@@ -14,6 +14,7 @@ pub mod media;
 pub mod net;
 pub mod notify;
 pub mod power;
+pub mod radio_battery;
 pub mod privacy;
 pub mod sqlite;
 pub mod shell_trace;
