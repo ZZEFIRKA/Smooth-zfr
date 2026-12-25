@@ -21,7 +21,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::General => (g::SETTINGS, tr("General")),
         Page::Look => (g::BRUSH, tr("Appearance")),
         Page::Bar => (g::APPS, tr("Bar")),
-        Page::Home => (g::HOME, "Extra tools"),
+        Page::Home => (g::HOME, tr("Extra tools")),
         Page::Search => (g::SEARCH, tr("Start and search")),
         Page::Alerts => (g::BELL, tr("Notifications")),
         Page::Keys => (g::KEYBOARD, tr("Shortcuts")),
@@ -71,8 +71,8 @@ pub fn draw(ui: &mut Ui, p: Page) {
         }
     }
     ui.text(page(p).1, head, 20.0, 600, c.text);
-    let grip = ui.spot(grab_area, "Drag to move Settings", 10.0, Act::SettingsGrip);
-    grip.tip = Some("Drag to move Settings".into());
+    let grip = ui.spot(grab_area, tr("Drag to move Settings"), 10.0, Act::SettingsGrip);
+    grip.tip = Some(tr("Drag to move Settings").into());
     a.cut_top(8.0);
     // Measure the page by laying it out without painting.
     let h = {
@@ -143,6 +143,11 @@ impl List<'_, '_, '_> {
     }
     fn slider(&mut self, title: &str, sub: &str, k: SettingSlider) {
         let (lo, hi, unit) = k.range();
+        let unit = match unit {
+            " px" => format!(" {}", tr("px")),
+            " ms" => format!(" {}", tr("ms")),
+            _ => unit.to_string(),
+        };
         let value = k.get(self.ui.st);
         let shown = if k == SettingSlider::BarOutlineWidth {
             format!("{:.1}{unit}", f32::from(value) * 0.1)
@@ -193,58 +198,58 @@ impl List<'_, '_, '_> {
 fn native_pin_review(l: &mut List) {
     use smooth_core::pins::{compare, Match, ReadStatus};
     let st = l.ui.st;
-    l.section("Start and Windows taskbar pins");
-    l.toggle("Follow Smooth Start pins", "Add explicit Start apps to the Smooth bar", st.cfg.bar.follow_start_pins, |c| c.bar.follow_start_pins ^= true);
-    l.note("Start-only apps are added individually. Removing a Start pin removes its contribution, not any independent bar pin. Folders remain groups in Start; hidden apps stay hidden.");
+    l.section(tr("Start and Windows taskbar pins"));
+    l.toggle(tr("Follow Smooth Start pins"), tr("Add explicit Start apps to the Smooth bar"), st.cfg.bar.follow_start_pins, |c| c.bar.follow_start_pins ^= true);
+    l.note(tr("Start-only apps are added individually. Removing a Start pin removes its contribution, not any independent bar pin. Folders remain groups in Start; hidden apps stay hidden."));
     let status = match st.native_pin_status {
-        ReadStatus::Unread => "Windows snapshot not read yet",
-        ReadStatus::Reading => "Reading Windows pins...",
-        ReadStatus::Read => "Recognized Windows entries",
-        ReadStatus::Partial => "Windows snapshot is incomplete",
-        ReadStatus::Unavailable => "Unavailable; may show earlier entries",
+        ReadStatus::Unread => tr("Windows snapshot not read yet"),
+        ReadStatus::Reading => tr("Reading Windows pins..."),
+        ReadStatus::Read => tr("Recognized Windows entries"),
+        ReadStatus::Partial => tr("Windows snapshot is incomplete"),
+        ReadStatus::Unavailable => tr("Unavailable; may show earlier entries"),
     };
-    l.button("Windows taskbar comparison", status, "Refresh", Act::RefreshPinSnapshot);
-    l.note("Read-only comparison. Smooth does not automatically modify native Windows pins. A missing app here is not proof that Windows has unpinned it.");
+    l.button(tr("Windows taskbar comparison"), status, tr("Refresh"), Act::RefreshPinSnapshot);
+    l.note(tr("Read-only comparison. Smooth does not automatically modify native Windows pins. A missing app here is not proof that Windows has unpinned it."));
     let known: Vec<_> = st.apps.iter().map(|a| a.id.as_str()).collect();
     let report = compare(st.cfg.bar.start_pins.as_deref(), &st.taskbar_pins, &known, &st.cfg.bar.folders);
     if !report.explicit {
-        l.note("Start currently inherits the bar's independent pins. There is no separate Start pin list to compare. Make an explicit Start pin change to review it here.");
+        l.note(tr("Start currently inherits the bar's independent pins. There is no separate Start pin list to compare. Make an explicit Start pin change to review it here."));
         return;
     }
     if report.entries.is_empty() {
-        l.note("The explicit Start pin list is empty.");
+        l.note(tr("The explicit Start pin list is empty."));
     }
-    l.note("To change Windows pins, quit Smooth from Settings > About, then use Windows Start search or the native taskbar. Right-click an app and choose Pin to taskbar, if offered, or Unpin from taskbar. Restart Smooth and refresh to check. Not all apps are eligible.");
+    l.note(tr("To change Windows pins, quit Smooth from Settings > About, then use Windows Start search or the native taskbar. Right-click an app and choose Pin to taskbar, if offered, or Unpin from taskbar. Restart Smooth and refresh to check. Not all apps are eligible."));
     for (id, status) in report.entries {
         let fresh = matches!(st.native_pin_status, ReadStatus::Read | ReadStatus::Partial);
         let native = match (status, fresh) {
-            (Match::Detected, true) => "Detected in Windows",
-            (Match::Detected, false) => "Earlier Windows pin",
-            (_, false) => "Windows check pending/unavailable",
-            (Match::NotDetected, true) => "Not detected in Windows",
-            (Match::Unresolved, true) => "App not recognized",
+            (Match::Detected, true) => tr("Detected in Windows"),
+            (Match::Detected, false) => tr("Earlier Windows pin"),
+            (_, false) => tr("Windows check pending/unavailable"),
+            (Match::NotDetected, true) => tr("Not detected in Windows"),
+            (Match::Unresolved, true) => tr("App not recognized"),
         };
         let smooth = if st.cfg.bar.hidden_apps.iter().any(|p| p.eq_ignore_ascii_case(&id)) {
-            "Hidden on bar"
+            tr("Hidden on bar")
         } else if st.pins().iter().any(|p| p.eq_ignore_ascii_case(&id)) {
-            "Independent bar pin"
+            tr("Independent bar pin")
         } else if st.following_start_pin(&id) {
-            "Followed from Start"
+            tr("Followed from Start")
         } else {
-            "Not on bar from Start"
+            tr("Not on bar from Start")
         };
         let _ = l.row(&st.app_name(&id), &format!("{native} · {smooth}"), 0.0);
     }
     if !report.folders.is_empty() {
-        l.note("Smooth Start groups cannot be mirrored as Windows taskbar folders; review their individual apps instead.");
+        l.note(tr("Smooth Start groups cannot be mirrored as Windows taskbar folders; review their individual apps instead."));
         for (name, count) in report.folders {
-            let _ = l.row(&name, &format!("Start folder · {count} pinned apps"), 0.0);
+            let _ = l.row(&name, &tr("Start folder · {count} pinned apps").replace("{count}", &count.to_string()), 0.0);
         }
     }
     if !report.windows_only.is_empty() {
-        l.note("Detected Windows pins outside your explicit Start list. They may be intentional; nothing is automatically removed.");
+        l.note(tr("Detected Windows pins outside your explicit Start list. They may be intentional; nothing is automatically removed."));
         for id in report.windows_only {
-            let _ = l.row(&st.app_name(&id), "Outside explicit Smooth Start pins", 0.0);
+            let _ = l.row(&st.app_name(&id), tr("Outside explicit Smooth Start pins"), 0.0);
         }
     }
 }
@@ -257,7 +262,7 @@ macro_rules! picks {
 
 pub fn island_name(i: Island) -> &'static str {
     match i {
-        Island::Clipboard => "Stash · Win + V",
+        Island::Clipboard => tr("Stash · Win + V"),
         Island::Status => tr("Clock and status"),
         Island::Pill => tr("Pill"),
         Island::Apps => tr("Apps"),
@@ -277,17 +282,17 @@ fn spotify(l: &mut List, cfg: &Config) {
     const DASH: &str = "https://developer.spotify.com/dashboard";
     const REDIRECT: &str = crate::spotify_web::REDIRECT;
     l.section("Spotify");
-    l.toggle("Spotify only", "Turn off for other Windows media sessions", cfg.bar.spotify_only, |c| c.bar.spotify_only ^= true);
-    l.button("1. Redirect URI", REDIRECT, tr("Copy"), Act::CopySetting(REDIRECT.into()));
-    l.button("2. Spotify Developer Dashboard", "Create an app for the Web API", "Open", Act::Url(DASH.into()));
-    l.note("In Create app, name it Smooth-zfr, add a description and paste the address into Redirect URIs. Choose Web API if asked and save. Open Settings for that app and copy Client ID.");
-    l.field("3. Client ID", "Paste, press Enter, then approve in your browser.", Field::SpotifyClient, "Client ID");
-    l.note("Use the exact 127.0.0.1 address above, not localhost. Never paste your client secret here. Basic playback works without this setup; the Spotify Web API may require Premium.");
+    l.toggle(tr("Spotify only"), tr("Turn off for other Windows media sessions"), cfg.bar.spotify_only, |c| c.bar.spotify_only ^= true);
+    l.button(tr("1. Redirect URI"), REDIRECT, tr("Copy"), Act::CopySetting(REDIRECT.into()));
+    l.button(tr("2. Spotify Developer Dashboard"), tr("Create an app for the Web API"), tr("Open"), Act::Url(DASH.into()));
+    l.note(tr("In Create app, name it Smooth-zfr, add a description and paste the address into Redirect URIs. Choose Web API if asked and save. Open Settings for that app and copy Client ID."));
+    l.field(tr("3. Client ID"), tr("Paste, press Enter, then approve in your browser."), Field::SpotifyClient, tr("Client ID"));
+    l.note(tr("Use the exact 127.0.0.1 address above, not localhost. Never paste your client secret here. Basic playback works without this setup; the Spotify Web API may require Premium."));
     if crate::app::file("spotify-session.dat").is_file() {
-        l.button("Spotify Web API", "Remove this device’s saved session", "Disconnect", Act::SpotifyDisconnect);
+        l.button("Spotify Web API", tr("Remove this device’s saved session"), tr("Disconnect"), Act::SpotifyDisconnect);
     }
     if crate::app::file("spotify-client.txt").is_file() {
-        l.button("Personal Spotify app", "Authorize in your browser", "Sign in", Act::SpotifyLogin);
+        l.button(tr("Personal Spotify app"), tr("Authorize in your browser"), tr("Sign in"), Act::SpotifyLogin);
     }
 }
 
@@ -299,13 +304,13 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Basics"));
             language(l);
             l.field(tr("What to call you"), "", Field::Name, st.user.split(' ').next().unwrap_or(""));
-            l.toggle("Windows account photo", "Use it in Start when there is no custom photo", cfg.bar.account_photo, |c| c.bar.account_photo ^= true);
-            l.button("Custom Start photo", "A local picture; this does not change your Windows account", "Choose", Act::ChooseAvatar);
-            l.button("Reset Start photo", "Return to Windows photo or initials", "Reset", Act::ResetAvatar);
-            l.slider(tr("Size"), "Applied when you release the control", SettingSlider::Scale);
-            l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, "24 h" => Clock::H24, "12 h" => Clock::H12));
+            l.toggle(tr("Windows account photo"), tr("Use it in Start when there is no custom photo"), cfg.bar.account_photo, |c| c.bar.account_photo ^= true);
+            l.button(tr("Custom Start photo"), tr("A local picture; this does not change your Windows account"), tr("Choose"), Act::ChooseAvatar);
+            l.button(tr("Reset Start photo"), tr("Return to Windows photo or initials"), tr("Reset"), Act::ResetAvatar);
+            l.slider(tr("Size"), tr("Applied when you release the control"), SettingSlider::Scale);
+            l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, tr("24 h") => Clock::H24, tr("12 h") => Clock::H12));
             l.toggle(tr("Week starts on Monday"), "", cfg.general.week_starts_monday, |c| c.general.week_starts_monday ^= true);
-            l.section("Windows");
+            l.section(tr("Windows"));
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
             l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
@@ -315,27 +320,27 @@ fn rows(l: &mut List, p: Page) {
             l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
             l.pick(
                 tr("Background"),
-                "Material for popovers and islands that use glass",
+                tr("Material for popovers and islands that use glass"),
                 picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
             );
             l.display_slider(tr("Tint"), tr("How strongly the glass is coloured"), (cfg.look.tint - 0.3) / 0.65, &format!("{:.0}%", cfg.look.tint * 100.0), Slide::Tint);
-            colour(l, "Glass colour", "Theme default, palette or a custom hue", ColourSetting::Glass);
-            l.slider("Panel background opacity", "Content and outlines stay visible", SettingSlider::GlassOpacity);
-            l.slider("Extra blur", "Live glass", SettingSlider::Blur);
-            l.toggle("Liquid highlights", "Light edges on open panels", cfg.look.liquid, |c| c.look.liquid ^= true);
+            colour(l, tr("Glass colour"), tr("Theme default, palette or a custom hue"), ColourSetting::Glass);
+            l.slider(tr("Panel background opacity"), tr("Content and outlines stay visible"), SettingSlider::GlassOpacity);
+            l.slider(tr("Extra blur"), tr("Live glass"), SettingSlider::Blur);
+            l.toggle(tr("Liquid highlights"), tr("Light edges on open panels"), cfg.look.liquid, |c| c.look.liquid ^= true);
             colour(l, tr("Accent"), tr("Automatic follows the wallpaper"), ColourSetting::Accent);
-            l.section("Shadows and outlines");
-            l.toggle("Panel shadows", "", cfg.look.shadow, |c| c.look.shadow ^= true);
+            l.section(tr("Shadows and outlines"));
+            l.toggle(tr("Panel shadows"), "", cfg.look.shadow, |c| c.look.shadow ^= true);
             if cfg.look.shadow {
-                colour(l, "Shadow colour", "", ColourSetting::Shadow);
-                l.slider("Shadow opacity", "", SettingSlider::ShadowOpacity);
+                colour(l, tr("Shadow colour"), "", ColourSetting::Shadow);
+                l.slider(tr("Shadow opacity"), "", SettingSlider::ShadowOpacity);
             }
-            l.toggle("Panel outlines", "For floating panels and menus", cfg.look.outline, |c| c.look.outline ^= true);
+            l.toggle(tr("Panel outlines"), tr("For floating panels and menus"), cfg.look.outline, |c| c.look.outline ^= true);
             if cfg.look.outline {
-                l.slider("Panel outline width", "", SettingSlider::OutlineWidth);
-                l.slider("Panel outline opacity", "", SettingSlider::OutlineOpacity);
+                l.slider(tr("Panel outline width"), "", SettingSlider::OutlineWidth);
+                l.slider(tr("Panel outline opacity"), "", SettingSlider::OutlineOpacity);
             }
-            colour(l, "Outline colour", "Used by panels and taskbar islands", ColourSetting::Outline);
+            colour(l, tr("Outline colour"), tr("Used by panels and taskbar islands"), ColourSetting::Outline);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
             l.section(tr("Motion"));
             l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
@@ -350,7 +355,7 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Position"));
             l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
             l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
-            l.slider("Distance from screen edge", "Moves the whole row vertically", SettingSlider::EdgeOffset);
+            l.slider(tr("Distance from screen edge"), tr("Moves the whole row vertically"), SettingSlider::EdgeOffset);
             l.pick(
                 tr("Hide by itself"),
                 tr("Touch the edge of the screen to bring it back"),
@@ -361,17 +366,17 @@ fn rows(l: &mut List, p: Page) {
                 Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
-            l.section("Taskbar appearance");
-            l.toggle("Slim bar", "Keep app icons at full size", cfg.look.compact, |c| c.look.compact ^= true);
-            l.toggle("Taskbar background", "Show a full-width backing behind the islands", cfg.bar.flat_bar, |c| c.bar.flat_bar ^= true);
+            l.section(tr("Taskbar appearance"));
+            l.toggle(tr("Slim bar"), tr("Keep app icons at full size"), cfg.look.compact, |c| c.look.compact ^= true);
+            l.toggle(tr("Taskbar background"), tr("Show a full-width backing behind the islands"), cfg.bar.flat_bar, |c| c.bar.flat_bar ^= true);
             if cfg.bar.flat_bar {
-                colour(l, "Taskbar background colour", "Independent of floating glass", ColourSetting::Bar);
-                l.slider("Taskbar background opacity", "", SettingSlider::BarOpacity);
-                l.slider("Taskbar background blur", "Uses Windows transparency effects", SettingSlider::BarBlur);
-                l.toggle("Fade into desktop", "Fade the colour and blur away from the edge", cfg.bar.background_fade, |c| c.bar.background_fade ^= true);
+                colour(l, tr("Taskbar background colour"), tr("Independent of floating glass"), ColourSetting::Bar);
+                l.slider(tr("Taskbar background opacity"), "", SettingSlider::BarOpacity);
+                l.slider(tr("Taskbar background blur"), tr("Uses Windows transparency effects"), SettingSlider::BarBlur);
+                l.toggle(tr("Fade into desktop"), tr("Fade the colour and blur away from the edge"), cfg.bar.background_fade, |c| c.bar.background_fade ^= true);
             }
-            l.slider("Island outline width", "Zero hides the outline", SettingSlider::BarOutlineWidth);
-            l.slider("Island outline opacity", "", SettingSlider::BarOutlineOpacity);
+            l.slider(tr("Island outline width"), tr("Zero hides the outline"), SettingSlider::BarOutlineWidth);
+            l.slider(tr("Island outline opacity"), "", SettingSlider::BarOutlineOpacity);
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));
             if let Some(headset) = &cfg.bar.headset_battery {
@@ -395,16 +400,16 @@ fn rows(l: &mut List, p: Page) {
                 }
             }
             l.section(tr("Apps"));
-            l.toggle("All apps in Start", "Show the full list below pins", cfg.bar.all_apps, |c| c.bar.all_apps ^= true);
-            l.toggle("Start folders", "Group pinned apps by dragging", cfg.bar.folders_enabled, |c| c.bar.folders_enabled ^= true);
-            l.slider("App icon size", "", SettingSlider::IconSize);
-            l.slider("Player width", "Also applies to screenshot previews", SettingSlider::PlayerWidth);
-            l.toggle("Separate audio button", "", cfg.bar.split_controls, |c| c.bar.split_controls ^= true);
-            l.toggle("Combined Home panel", "Open music, timer, tasks and notifications together", cfg.bar.classic_home, |c| c.bar.classic_home ^= true);
-            l.toggle("Close buttons in Alt+Tab", "", cfg.bar.switch_close, |c| c.bar.switch_close ^= true);
-            l.slider("Window previews", "Follows the window aspect ratio", SettingSlider::PreviewSize);
-            l.pick("Drag to restore","Hold a file over an app icon",picks!(cfg.bar.drag_delay,bar.drag_delay;"Off"=>0,"250 ms"=>250,"450 ms"=>450,"800 ms"=>800));
-            l.slider("Hover delay", "Time before a preview appears", SettingSlider::PreviewDelay);
+            l.toggle(tr("All apps in Start"), tr("Show the full list below pins"), cfg.bar.all_apps, |c| c.bar.all_apps ^= true);
+            l.toggle(tr("Start folders"), tr("Group pinned apps by dragging"), cfg.bar.folders_enabled, |c| c.bar.folders_enabled ^= true);
+            l.slider(tr("App icon size"), "", SettingSlider::IconSize);
+            l.slider(tr("Player width"), tr("Also applies to screenshot previews"), SettingSlider::PlayerWidth);
+            l.toggle(tr("Separate audio button"), "", cfg.bar.split_controls, |c| c.bar.split_controls ^= true);
+            l.toggle(tr("Combined Home panel"), tr("Open music, timer, tasks and notifications together"), cfg.bar.classic_home, |c| c.bar.classic_home ^= true);
+            l.toggle(tr("Close buttons in Alt+Tab"), "", cfg.bar.switch_close, |c| c.bar.switch_close ^= true);
+            l.slider(tr("Window previews"), tr("Follows the window aspect ratio"), SettingSlider::PreviewSize);
+            l.pick(tr("Drag to restore"),tr("Hold a file over an app icon"),picks!(cfg.bar.drag_delay,bar.drag_delay;tr("Off")=>0,tr("250 ms")=>250,tr("450 ms")=>450,tr("800 ms")=>800));
+            l.slider(tr("Hover delay"), tr("Time before a preview appears"), SettingSlider::PreviewDelay);
             l.toggle(tr("Magnify icons"), "", cfg.bar.magnify, |c| c.bar.magnify ^= true);
             l.toggle(tr("Show names while pointing"), "", cfg.bar.labels, |c| c.bar.labels ^= true);
             for id in &cfg.bar.hidden_apps {
@@ -414,8 +419,8 @@ fn rows(l: &mut List, p: Page) {
             native_pin_review(l);
         }
         Page::Home => {
-            l.section("Extra tools");
-            l.note("The clock opens the calendar. Music opens the player. Right-click the bar for extra tools.");
+            l.section(tr("Extra tools"));
+            l.note(tr("The clock opens the calendar. Music opens the player. Right-click the bar for extra tools."));
             l.toggle(tr("Music"), "", cfg.home.media, |c| c.home.media ^= true);
             l.toggle(tr("Timer and focus"), "", cfg.home.timer, |c| c.home.timer ^= true);
             l.toggle(tr("Stash"), tr("Remembers what you copied"), cfg.home.stash, |c| c.home.stash ^= true);
@@ -435,7 +440,7 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Find files"), tr("Uses the index Windows already keeps"), cfg.search.files, |c| c.search.files ^= true);
             l.section(tr("Start"));
             l.toggle(tr("Show recent files"), "", cfg.search.recent, |c| c.search.recent ^= true);
-            l.note("Click search to sort apps. Most opened counts new app windows on this PC. Newest uses the installation date or local file creation date.");
+            l.note(tr("Click search to sort apps. Most opened counts new app windows on this PC. Newest uses the installation date or local file creation date."));
             l.section(tr("Good to know"));
             l.note(tr("Type a sum to calculate it, “timer 10” to start a timer, “yt”, “gh”, “wiki” or “maps” and a few words to search there."));
         }
@@ -443,7 +448,7 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Notifications"));
             l.toggle(tr("Do not disturb"), tr("New ones wait quietly in the home panel"), cfg.alerts.do_not_disturb, |c| c.alerts.do_not_disturb ^= true);
             l.toggle(tr("Show in the pill"), "", cfg.alerts.in_pill, |c| c.alerts.in_pill ^= true);
-            l.pick(tr("For how long"), "", picks!(cfg.alerts.seconds, alerts.seconds; "4 s" => 4, "6 s" => 6, "10 s" => 10, "20 s" => 20));
+            l.pick(tr("For how long"), "", picks!(cfg.alerts.seconds, alerts.seconds; tr("4 s") => 4, tr("6 s") => 6, tr("10 s") => 10, tr("20 s") => 20));
             l.toggle(tr("Offer login codes"), tr("A code from a message is one click from the clipboard"), cfg.alerts.codes, |c| c.alerts.codes ^= true);
             l.toggle(tr("Screenshots"), tr("They wait in the pill for a moment, to be dragged where you need them"), cfg.alerts.shots, |c| c.alerts.shots ^= true);
             l.section("T3 Code");
@@ -498,7 +503,7 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Where the numbers come from"));
             match st.found.t3 {
                 Some(n) => {
-                    let sub = format!("{} {}", tr("Found:"), plural(n as u64, "account with limits", "accounts with limits", ["konto z limitami", "konta z limitami", "kont z limitami"]));
+                    let sub = format!("{} {}", tr("Found:"), plural(n as u64, "account with limits", "accounts with limits", ["konto z limitami", "konta z limitami", "kont z limitami"], ["аккаунт с лимитами", "аккаунта с лимитами", "аккаунтов с лимитами"]));
                     l.toggle("T3 Code", &sub, cfg.ai.t3, |c| c.ai.t3 ^= true)
                 }
                 None => {
@@ -515,7 +520,7 @@ fn rows(l: &mut List, p: Page) {
                 let name = if s.starts_with("https://") { short_url(s) } else { smooth_platform::util::file_stem(s) };
                 let sub = match st.found.own.get(i) {
                     Some(0) => tr("No limits in there").to_string(),
-                    Some(n) => plural(*n as u64, "account with limits", "accounts with limits", ["konto z limitami", "konta z limitami", "kont z limitami"]),
+                    Some(n) => plural(*n as u64, "account with limits", "accounts with limits", ["konto z limitami", "konta z limitami", "kont z limitami"], ["аккаунт с лимитами", "аккаунта с лимитами", "аккаунтов с лимитами"]),
                     None => String::new(),
                 };
                 let gone = s.clone();
@@ -564,12 +569,12 @@ fn rows(l: &mut List, p: Page) {
             }
             l.pick(tr("Units"), "", picks!(cfg.weather.units, weather.units; "°C" => Units::Celsius, "°F" => Units::Fahrenheit));
             l.section(tr("Calendars"));
-            l.button("Google Calendar", "Sync events every five minutes", "Connect", Act::Url("https://calendar.google.com/calendar/u/0/r/settings".into()));
-            l.note("Select your calendar, then Integrate calendar. Copy the secret iCal address, paste it below and press Enter. Keep this address private. You can hide a synced event in Smooth, but only the source calendar can delete it.");
+            l.button("Google Calendar", tr("Sync events every five minutes"), tr("Connect"), Act::Url("https://calendar.google.com/calendar/u/0/r/settings".into()));
+            l.note(tr("Select your calendar, then Integrate calendar. Copy the secret iCal address, paste it below and press Enter. Keep this address private. You can hide a synced event in Smooth, but only the source calendar can delete it."));
             for (i, u) in cfg.feeds.calendars.iter().enumerate() {
                 l.button(
                     &short_url(u),
-                    "Refreshes every five minutes",
+                    tr("Refreshes every five minutes"),
                     tr("Remove"),
                     Act::Set(Rc::new(move |c| {
                         if i < c.feeds.calendars.len() {
@@ -603,15 +608,15 @@ fn rows(l: &mut List, p: Page) {
             let title = format!("Smooth-zfr {} · Smooth {}", Version::own(), smooth_core::release::UPSTREAM);
             let last = || u.looked.map_or(String::new(), |t| format!("{} {}", tr("looked at"), st.clock(minutes(t))));
             match (&u.stage, u.newer()) {
-                (Stage::Fetching(_) | Stage::Ready, _) => drop(l.row(&title, "Downloading Smooth-zfr", 0.0)),
+                (Stage::Fetching(_) | Stage::Ready, _) => drop(l.row(&title, tr("Downloading Smooth-zfr"), 0.0)),
                 (_, Some(r)) => l.button(&title, &tr("Smooth {} is here").replace("{}", &r.version.to_string()), tr("See what is new"), Act::Open(What::Update)),
                 (Stage::Looking, _) => drop(l.row(&title, tr("Looking for a new version…"), 0.0)),
                 (Stage::Failed(e), _) => l.button(&title, e, tr("Look again"), Act::LookForUpdate),
                 (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("This is the newest version"), last()), tr("Look again"), Act::LookForUpdate),
                 (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
             }
-            l.note("Updates come from ZZEFIRKA/Smooth-zfr on GitHub.");
-            l.toggle("Automatic updates", "Install new Smooth-zfr releases from GitHub", cfg.general.updates, |c| c.general.updates ^= true);
+            l.note(tr("Updates come from ZZEFIRKA/Smooth-zfr on GitHub."));
+            l.toggle(tr("Automatic updates"), tr("Install new Smooth-zfr releases from GitHub"), cfg.general.updates, |c| c.general.updates ^= true);
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
             l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
         }
@@ -625,7 +630,7 @@ fn language(l: &mut List) {
     let selected = l.ui.st.cfg.general.language;
     let choice = SettingsChoice::Language;
     let open = l.ui.st.settings_choice == Some(choice);
-    let options = [(Lang::Auto, tr("Automatic")), (Lang::En, "English"), (Lang::Pl, "Polski")];
+    let options = [(Lang::Auto, tr("Automatic")), (Lang::En, "English"), (Lang::Pl, "Polski"), (Lang::Ru, "Русский")];
     let title = tr("Language");
     let label = options.iter().find(|(k, _)| *k == selected).map(|(_, label)| *label).unwrap_or(tr("Automatic"));
     let width = 155.0_f32.min(l.a.w * 0.5);
@@ -673,7 +678,7 @@ fn colour(l: &mut List, title: &str, sub: &str, k: ColourSetting) {
         hue_ring(l.ui, wheel.center_point(), 8.8, 3.2);
         l.ui.p.circle(wheel.cx(), wheel.cy(), 4.5, col);
         l.ui.text(if current.is_empty() { tr("Automatic") } else { current }, r, 12.5, 600, l.ui.c.text);
-        l.ui.spot(all, &format!("{title}: choose colour"), 12.0, Act::SettingsChoice(choice));
+        l.ui.spot(all, &format!("{title}: {}", tr("choose colour")), 12.0, Act::SettingsChoice(choice));
     }
     if !open {
         return;
@@ -702,14 +707,14 @@ fn colour(l: &mut List, title: &str, sub: &str, k: ColourSetting) {
         let (x, y) = (wheel.cx() + sin * 53.0, wheel.cy() - cos * 53.0);
         l.ui.p.ring(x, y, 7.0, 2.0, 1.0, Color::WHITE, Color::BLACK);
         l.ui.p.circle(wheel.cx(), wheel.cy(), 28.0, col);
-        let spot = l.ui.spot(wheel, "Choose hue on the colour wheel", 0.0, Act::SettingsHue(k));
+        let spot = l.ui.spot(wheel, tr("Choose hue on the colour wheel"), 0.0, Act::SettingsHue(k));
         spot.glow = None;
     }
-    l.display_slider("Hue", "", h / 360.0, &format!("{h:.0}\u{00b0}"), Slide::Colour(k, 0));
-    l.display_slider("Saturation", "", sat, &format!("{:.0}%", sat * 100.0), Slide::Colour(k, 1));
-    l.display_slider("Lightness", "", light, &format!("{:.0}%", light * 100.0), Slide::Colour(k, 2));
+    l.display_slider(tr("Hue"), "", h / 360.0, &format!("{h:.0}\u{00b0}"), Slide::Colour(k, 0));
+    l.display_slider(tr("Saturation"), "", sat, &format!("{:.0}%", sat * 100.0), Slide::Colour(k, 1));
+    l.display_slider(tr("Lightness"), "", light, &format!("{:.0}%", light * 100.0), Slide::Colour(k, 2));
     if k == ColourSetting::Glass {
-        l.field("Exact colour", "Hex colour or leave blank for automatic", Field::Background, "#152033");
+        l.field(tr("Exact colour"), tr("Hex colour or leave blank for automatic"), Field::Background, "#152033");
     }
 }
 fn short_url(u: &str) -> String {
@@ -731,7 +736,7 @@ mod tests {
         let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
         let gfx = Gfx::new()?;
         for dark in [true, false] {
-            let mut st = State::new(Config::default(), SystemLook { dark, transparency: true, animations: false, h24: true, polish: false });
+            let mut st = State::new(Config::default(), SystemLook { dark, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::En });
             st.pal = smooth_core::color::Palette::new(dark, st.accent, st.cfg.look.tint);
             let ctx = Ctx { apps: 0, monitor: 0, w: 960.0, h: 720.0 };
             for (page, choice, label) in [
@@ -749,6 +754,33 @@ mod tests {
                 assert!(pixels.chunks_exact(4).any(|p| p[3] > 32));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Windows native offscreen text rendering; run alone"]
+    fn private_russian_language_selector_and_glyphs() -> windows::core::Result<()> {
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+        let gfx = Gfx::new()?;
+        let mut cfg = Config::default();
+        cfg.general.language = Lang::Ru;
+        let mut st = State::new(cfg,SystemLook { dark: true, transparency: true, animations: false, h24: true, language: Lang::Ru });
+        st.settings_choice = Some(SettingsChoice::Language);
+        // Locale changes apply without rebuilding the Gfx object.
+        smooth_core::i18n::set_language(Lang::Ru);
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1350.0, h: 900.0 };
+        let pixels = gfx.offscreen(612, 1500, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            body(&mut ui, Page::General);
+            let options: Vec<_> = ui.out.spots.iter().filter(|s| matches!(s.act, Act::SettingsLanguage(_))).collect();
+            assert_eq!(options.len(), 4);
+            assert!(options.iter().any(|s|matches!(s.act,Act::SettingsLanguage(Lang::Ru)) && s.label=="Русский" && s.role==Role::Radio(true)));
+            let (w,h)=p.shared().measure("Настройки • Русский", 14.0, 600, None);
+            assert!(w > 90.0 && h > 10.0);
+        })?;
+        assert!(pixels.chunks_exact(4).any(|p|p[3]>32));
+        smooth_core::i18n::set_language(Lang::En);
         Ok(())
     }
 }

@@ -409,5 +409,11 @@ pub fn bytes(n: u64) -> String {
         _ => (n / 1024.0, "KB"),
     };
     let s = if v >= 100.0 || u == "KB" { format!("{v:.0}") } else { format!("{v:.1}") };
-    format!("{} {u}", if smooth_core::i18n::polish() { s.replace('.', ",") } else { s })
+    let u = match u {
+        "TB" => smooth_core::i18n::tr("TB"),
+        "GB" => smooth_core::i18n::tr("GB"),
+        "MB" => smooth_core::i18n::tr("MB"),
+        _ => smooth_core::i18n::tr("KB"),
+    };
+    format!("{} {u}", if smooth_core::i18n::decimal_comma() { s.replace('.', ",") } else { s })
 }

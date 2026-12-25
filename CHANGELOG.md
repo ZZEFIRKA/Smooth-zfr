@@ -2,6 +2,10 @@
 
 For full notes, see the linked releases and [revision handoff](docs/REVISION.md). Smooth-zfr is based on [Smooth 0.4.1](https://github.com/fursonek/smooth/releases/tag/v0.4.1) and [upstream fix be7aef9](https://github.com/fursonek/smooth/commit/be7aef9).
 
+## [1.1.1](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.1.1) - 2026-12-25
+
+- Russian interface translation, locale selection and localized dates.
+
 ## [1.1.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.1.0) - 2026-12-25
 
 - Movable background-app panels: create, merge, split, dock and restore them; larger drag grips and Show Desktop.

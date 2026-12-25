@@ -701,7 +701,7 @@ let _=self.to.media.send(cmd);
         self.dirty |= topic::MEDIA;
         let Some((current, actual)) = &self.st.spotify.volume else { return };
         if *current != source {
-            self.say("Spotify volume", "Playback moved to another device. Try again.");
+            self.say(tr("Spotify volume"), tr("Playback moved to another device. Try again."));
             return;
         }
         let id = crate::spotify::request_volume(&self.link, source.clone(), percent);

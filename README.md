@@ -1,6 +1,6 @@
 # Smooth-zfr
 
-A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.1.0**, maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA), builds on [Smooth 0.4.1 by fursonek](https://github.com/fursonek/smooth/releases/tag/v0.4.1) and [upstream fix be7aef9](https://github.com/fursonek/smooth/commit/be7aef9).
+A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.1.1**, maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA), builds on [Smooth 0.4.1 by fursonek](https://github.com/fursonek/smooth/releases/tag/v0.4.1) and [upstream fix be7aef9](https://github.com/fursonek/smooth/commit/be7aef9).
 
 [**Download smooth.exe**](https://github.com/ZZEFIRKA/Smooth-zfr/releases/latest/download/smooth.exe)
 
@@ -10,7 +10,7 @@ A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.1.0**, 
 - Movable player and background-app groups, custom colours, glass and shadows.
 - Spotify and Windows media controls, per-app audio routing and optional headset battery.
 - Calendar, clipboard, screenshot editing and adjustable live window previews.
-- Independent updates and local settings.
+- Independent updates, local settings, and English, Polish and Russian languages.
 
 ## Getting started
 

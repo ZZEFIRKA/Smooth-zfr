@@ -51,7 +51,7 @@ pub fn draw(ui: &mut Ui, q: Quick) {
             let st = ui.st;
             let mut foot = a.cut_bottom(88.);
             for (label, glyph, muted, value, act, slide) in
-                [("Microphone", g::MIC, st.sound.mic_muted, st.sound.mic, Act::MuteMic, Slide::Mic), ("Volume", volume_glyph(st), st.sound.muted, st.sound.volume, Act::Mute, Slide::Volume)]
+                [(tr("Microphone"), g::MIC, st.sound.mic_muted, st.sound.mic, Act::MuteMic, Slide::Mic), (tr("Volume"), volume_glyph(st), st.sound.muted, st.sound.volume, Act::Mute, Slide::Volume)]
             {
                 let mut row = foot.cut_top(44.);
                 ui.icon_button(row.cut_left(36.), glyph, label, act);
@@ -158,7 +158,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
             w.map(|_| Act::Open(What::Quick(Quick::Wifi))),
         ),
     }
-wide(ui,row[1],if st.sound.devices.iter().any(|d|d.id==st.sound.device && d.headphones){g::HEADPHONES}else{g::SPEAKER},tr("Sound"),"Mixer & Bluetooth",false,Act::Open(What::Quick(Quick::Sound)),None);
+wide(ui,row[1],if st.sound.devices.iter().any(|d|d.id==st.sound.device && d.headphones){g::HEADPHONES}else{g::SPEAKER},tr("Sound"),tr("Mixer & Bluetooth"),false,Act::Open(What::Quick(Quick::Sound)),None);
     a.cut_top(12.0);
     if let Some(s) = brightness(st, ui.ctx) {
         ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
@@ -444,7 +444,7 @@ fn draw_tray(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let icons = tray(st);
     if icons.is_empty() {
-        ui.center("No background apps", a, 13., 400, c.dim);
+        ui.center(tr("No background apps"), a, 13., 400, c.dim);
     } else {
         ui.text(tr("In the background"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         for row in icons.chunks(TRAY_COLS) {

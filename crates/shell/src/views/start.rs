@@ -71,9 +71,9 @@ pub fn draw(ui: &mut Ui) {
     let top = a.cut_top(48.0);
     if st.naming.is_some() {
         let mut r = top;
-        ui.icon_button(r.cut_right(42.0), g::CLOSE, "Cancel", Act::Folder(st.folder.clone()));
-        ui.button(r.cut_right(74.0).inset(4.0, 5.0), None, "Save", Kind::Primary, Act::Submit(Field::FolderName));
-        ui.field(r, Field::FolderName, "Folder name", Some(g::FOLDER), 15.0);
+        ui.icon_button(r.cut_right(42.0), g::CLOSE, tr("Cancel"), Act::Folder(st.folder.clone()));
+        ui.button(r.cut_right(74.0).inset(4.0, 5.0), None, tr("Save"), Kind::Primary, Act::Submit(Field::FolderName));
+        ui.field(r, Field::FolderName, tr("Folder name"), Some(g::FOLDER), 15.0);
     } else {
         ui.field(top, Field::Search, tr("Search apps, files and the web"), Some(g::SEARCH), 15.0);
     }
@@ -142,8 +142,8 @@ pub fn body(ui: &mut Ui) {
     }
     let mut header = a.cut_top(30.0);
     if let Some(name) = &st.folder {
-        ui.icon_button(header.cut_left(32.0), g::LEFT, "Back", Act::Folder(None));
-        ui.icon_button(header.cut_right(32.0), g::MORE, "Folder options", Act::Open(What::Menu(Menu::Folder(name.clone()))));
+        ui.icon_button(header.cut_left(32.0), g::LEFT, tr("Back"), Act::Folder(None));
+        ui.icon_button(header.cut_right(32.0), g::MORE, tr("Folder options"), Act::Open(What::Menu(Menu::Folder(name.clone()))));
         ui.text(name, header, 14.0, 600, c.text);
     } else {
         ui.text(tr("Pinned"), header.inset(6.0, 0.0), 13.0, 600, c.dim);
@@ -218,9 +218,9 @@ fn results(ui: &mut Ui, mut a: Rect) {
     side.h -= 32.0;
     a.cut_right(14.0);
     let mut sort = a.cut_top(34.0);
-    ui.icon_button(sort.cut_left(36.0), g::LEFT, "Back to pins", Act::Folder(st.folder.clone()));
+    ui.icon_button(sort.cut_left(36.0), g::LEFT, tr("Back to pins"), Act::Folder(st.folder.clone()));
     sort.cut_left(10.0);
-    let ranks = [("Relevance", Rank::Relevant), ("Most opened", Rank::Frequent), ("Newest", Rank::Newest)];
+    let ranks = [(tr("Relevance"), Rank::Relevant), (tr("Most opened"), Rank::Frequent), (tr("Newest"), Rank::Newest)];
     ui.segments(sort, &ranks.map(|(title, rank)| (title.into(), st.rank == rank, Act::Rank(rank))));
     a.cut_top(12.0);
     let mut foot = a.cut_bottom(20.0);
@@ -302,7 +302,7 @@ fn result_rows(ui: &mut Ui, mut a: Rect) {
 
 #[test]
 fn pins_grow_to_five_rows() {
-    let mut st = State::new(smooth_core::config::Config::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false });
+    let mut st = State::new(smooth_core::config::Config::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
     let ctx = Ctx { apps: 0, monitor: 0, w: 2400.0, h: 1200.0 };
     let mut height = |count| {
         st.cfg.bar.start_pins = Some((0..count).map(|i| i.to_string()).collect());
@@ -320,7 +320,7 @@ fn pins_grow_to_five_rows() {
 
 #[test]
 fn windows_avatar_is_opted_in_only_for_real_shell_and_custom_overrides_win() {
-    let mut st = State::new(smooth_core::config::Config::default(), smooth_platform::util::SystemLook { dark: false, transparency: true, animations: true, h24: true, polish: false });
+    let mut st = State::new(smooth_core::config::Config::default(), smooth_platform::util::SystemLook { dark: false, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
     assert_eq!(avatar_key(&st), None); // demo/offscreen rendering cannot load the account photo
     st.current_user_picture = true;
     assert_eq!(avatar_key(&st), Some(crate::icons::ACCOUNT));

@@ -69,15 +69,15 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             v
         }
         Menu::Folder(name) => vec![
-            i(g::EDIT, "Rename folder", Act::NameFolder(name.clone(), true)),
-            i(g::APPS, "Ungroup apps", Act::Ungroup(name.clone())),
-            i(g::DELETE, "Unpin folder and apps", Act::RemoveGroup(name.clone())),
+            i(g::EDIT, tr("Rename folder"), Act::NameFolder(name.clone(), true)),
+            i(g::APPS, tr("Ungroup apps"), Act::Ungroup(name.clone())),
+            i(g::DELETE, tr("Unpin folder and apps"), Act::RemoveGroup(name.clone())),
         ],
         Menu::MoveTo(id) => {
-            let mut v = vec![i(g::ADD, "New folder…", Act::NameFolder(id.clone(), false))];
+            let mut v = vec![i(g::ADD, tr("New folder…"), Act::NameFolder(id.clone(), false))];
             for (name, ids) in &st.cfg.bar.folders {
                 if ids.contains(id) {
-                    v.push(i(g::LEFT, "Move out of folder", Act::MoveTo(id.clone(), None)));
+                    v.push(i(g::LEFT, tr("Move out of folder"), Act::MoveTo(id.clone(), None)));
                 } else {
                     v.push(i(g::FOLDER, name, Act::MoveTo(id.clone(), Some(name.clone()))));
                 }
@@ -90,7 +90,7 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             v.extend(run.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
             v.push(None);
             v.extend(pins.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
-            v.push(i(g::FOLDER, "Move to folder…", Act::Open(What::Menu(Menu::MoveTo(id.clone())))));
+            v.push(i(g::FOLDER, tr("Move to folder…"), Act::Open(What::Menu(Menu::MoveTo(id.clone())))));
             if !gone.is_empty() {
                 v.push(None);
                 v.extend(gone.into_iter().map(|(glyph, label, act)| bad(glyph, label, act)));
@@ -112,7 +112,7 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             }
             v.extend([
                 i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
-                i(g::HOME, "Extra tools", Act::Toggle(What::Home)),
+                i(g::HOME, tr("Extra tools"), Act::Toggle(What::Home)),
                 i(g::APPS, tr("What is on the bar"), Act::Open(What::Settings(Page::Bar))),
                 None,
                 i(g::SPEED, tr("Task Manager"), Act::Url("taskmgr.exe".into())),

@@ -217,7 +217,7 @@ impl App {
                 use crate::spotify::Command as Sp;
 if self.st.spotify.web{
 let q=&mut self.st.spotify;
-q.status="Working…".into();
+q.status=tr("Working…").into();
 match &cmd{Sp::Like=>q.liked^=true,Sp::Shuffle=>q.shuffle^=true,Sp::Repeat=>q.repeat^=true,Sp::Queue=>q.history=false,Sp::History=>q.history=true,Sp::Transport(media::Cmd::Toggle)=>q.playing^=true,_=>{}}
 self.dirty|=topic::MEDIA;
 }
@@ -698,7 +698,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                         let i = list.iter().position(|v| v == &other).unwrap_or_default();
                         list.insert((i + usize::from(edge.unwrap_or(false))).min(list.len()), id);
                     } else {
-                        let name = (1..).map(|n| format!("Folder {n}")).find(|s| !c.bar.folders.contains_key(s)).unwrap();
+                        let name = (1..).map(|n| tr("Folder {}").replace("{}", &n.to_string())).find(|s| !c.bar.folders.contains_key(s)).unwrap();
                         c.bar.folders.insert(name, vec![other, id]);
                     }
                     c.bar.start_pins = Some(pins);
@@ -735,7 +735,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             Field::FolderName => {
                 let Some((key, rename)) = self.st.naming.clone() else { return };
                 if text.is_empty() || text.chars().count() > 48 || self.st.cfg.bar.folders.contains_key(&text) && (!rename || key != text) {
-                    self.say("Choose a unique folder name", "1–48 characters");
+                    self.say(tr("Choose a unique folder name"), tr("1–48 characters"));
                     return;
                 }
                 if rename {
@@ -807,7 +807,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                         link.send(jobs::Msg::SpotifyLogin(crate::spotify_web::login()));
                     });
                 } else {
-                    self.say("Enter a 32-character Spotify client ID", "");
+                    self.say(tr("Enter a 32-character Spotify client ID"), "");
                 }
             }
             Field::Calendar => {
@@ -861,7 +861,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 if t.is_empty() || smooth_core::color::Color::parse(&t).is_some() {
                     self.set(|c| c.look.background = t)
                 } else {
-                    self.say("Use #RRGGBB", "");
+                    self.say(tr("Use #RRGGBB"), "");
                 }
             }
             Field::Name => self.set(|c| c.general.name = t),

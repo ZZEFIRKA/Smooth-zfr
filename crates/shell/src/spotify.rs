@@ -1,5 +1,6 @@
 //! Local Spotify Desktop integration. Only inspect the player controls and the queue.
 //! UI Automation objects stay on the background MTA thread.
+use smooth_core::i18n::tr;
 use crate::spotify_volume::Source;
 use smooth_platform::{util, wins};
 use std::time::Duration;
@@ -130,7 +131,7 @@ fn desktop_range() -> Option<IUIAutomationRangeValuePattern> {
 fn read(cmd: &Command) -> Result<Snapshot> {
     let mut snap = Snapshot::default();
     let Some(h) = window() else {
-        snap.status = "Open Spotify Desktop to see your queue".into();
+        snap.status = tr("Open Spotify Desktop to see your queue").into();
         return Ok(snap);
     };
     unsafe {
@@ -138,7 +139,7 @@ fn read(cmd: &Command) -> Result<Snapshot> {
         let root = u.ElementFromHandle(h)?;
         let bar = player_bar(&u, &root);
         let Some(bar) = bar else {
-            snap.status = "Open the Spotify window, then refresh".into();
+            snap.status = tr("Open the Spotify window, then refresh").into();
             return Ok(snap);
         };
         snap.read_only_volume = volume_range(&u, &bar).as_ref().and_then(volume_value);
@@ -180,7 +181,7 @@ fn read(cmd: &Command) -> Result<Snapshot> {
             if let Some(el) = action {
                 press(&el)?
             } else {
-                snap.status = "This control is unavailable for this track".into();
+                snap.status = tr("This control is unavailable for this track").into();
                 return Ok(snap);
             }
             std::thread::sleep(Duration::from_millis(320));
@@ -274,7 +275,7 @@ fn read(cmd: &Command) -> Result<Snapshot> {
         }
         let Some(q) = q else {
             covers.finish(h, bottom, &mut snap);
-            snap.status = "Show the queue in Spotify to load upcoming tracks".into();
+            snap.status = tr("Show the queue in Spotify to load upcoming tracks").into();
             return Ok(snap);
         };
         let tabs = list(&u, &root, UIA_TabItemControlTypeId)?;
@@ -347,9 +348,9 @@ fn read(cmd: &Command) -> Result<Snapshot> {
             }
         }
         if matches!(cmd, Command::Play(..)) {
-            snap.status = "Queue changed. Select the track again.".into();
+            snap.status = tr("Queue changed. Select the track again.").into();
         } else if snap.items.is_empty() {
-            snap.status = "No upcoming tracks".into();
+            snap.status = tr("No upcoming tracks").into();
         }
         covers.finish(h, bottom, &mut snap);
     }
@@ -393,7 +394,7 @@ fn worker(link: &crate::jobs::Link) -> &'static std::sync::mpsc::Sender<Option<C
                     }
                 } else {
                     web = Default::default();
-                    let result = read(&cmd).unwrap_or_else(|_| Snapshot { status: "Spotify did not respond. Refresh to retry.".into(), ..Snapshot::default() });
+                    let result = read(&cmd).unwrap_or_else(|_| Snapshot { status: tr("Spotify did not respond. Refresh to retry.").into(), ..Snapshot::default() });
                     link.send(crate::jobs::Msg::Spotify(result));
                 }
             }

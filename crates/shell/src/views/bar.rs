@@ -90,7 +90,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
-        s.tip = if i == Island::Clipboard { Some("Stash  ·  Win + V".into()) } else { (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone()) };
+        s.tip = if i == Island::Clipboard { Some(format!("{}  ·  Win + V", tr("Stash"))) } else { (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone()) };
     }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
 }
@@ -140,7 +140,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             Pill::Next(_) => (tr("Calendar").into(), Act::Toggle(if st.cfg.bar.classic_home { What::Home } else { What::Calendar })),
             _ => (tr("Music").to_string(), Act::Toggle(if st.cfg.bar.classic_home { What::Home } else { What::Music })),
         }),
-        Island::Clipboard => Some(("Stash · Win + V".into(), Act::Toggle(What::Clips))),
+        Island::Clipboard => Some((format!("{} · Win + V", tr("Stash")), Act::Toggle(What::Clips))),
         Island::Memory => w("Memory"),
         Island::Cpu => w("Processor"),
         Island::Disk => w("Disks"),
@@ -189,7 +189,7 @@ pub fn limit(ai: &Ai, used: f32) -> String {
     }
 }
 pub fn speed(v: f64) -> String {
-    format!("{}/s", bytes(v as u64))
+    tr("{}/s").replace("{}", &bytes(v as u64))
 }
 
 fn gauge(f: &mut Flow, v: f32, glyph: char) {
@@ -377,7 +377,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             for (glyph, v) in [('↓', st.stats.down), ('↑', st.stats.up)] {
                 f.text(&glyph.to_string(), 13.0, 600, c.accent);
                 f.gap(4.0);
-                f.sized(&speed(v), "88.8 MB/s", 12.5, 400, c.text);
+                f.sized(&speed(v), &speed(88.8 * 1024.0 * 1024.0), 12.5, 400, c.text);
                 f.gap(if glyph == '↓' { 8.0 } else { 0.0 });
             }
         }
@@ -504,7 +504,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let name = st.app_name(&t.id);
             let on = t.windows.contains(&st.active);
             let alert = st.alert(t);
-            let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"])) };
+            let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"], ["окно", "окна", "окон"])) };
             let s = ui.spot(r.center(38.0, 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
             s.tip = Some(name.clone());
@@ -597,7 +597,10 @@ fn pill(f: &mut Flow, st: &State) {
                 ui.p.ring(ring.cx() - 3.0, ring.cy(), 10.5, 2.5, count as f32 / total as f32, c.accent, c.track);
                 let next = st.agenda(day).into_iter().find(|e| e.start >= st.now);
                 let (title, sub) =
-                    next.map_or_else(|| (greeting(st), format!("{}   ·   Day {count} of {total}", day.y)), |e| (e.title.to_string(), format!("Up next   ·   {}", st.clock(smooth_core::date::minutes(e.start)))));
+                    next.map_or_else(
+                        || (greeting(st), format!("{}   ·   {}", day.y, tr("Day {count} of {total}").replace("{count}", &count.to_string()).replace("{total}", &total.to_string()))),
+                        |e| (e.title.to_string(), format!("{}   ·   {}", tr("Up next"), st.clock(smooth_core::date::minutes(e.start)))),
+                    );
                 ui.text(&title, box_.cut_top(18.0), 13.0, 600, c.text);
                 ui.text(&sub, box_, 11.5, 400, c.dim);
             });
@@ -615,8 +618,8 @@ fn pill(f: &mut Flow, st: &State) {
             let n = list.len() as u64;
             let title = match n {
                 1 => a.title.clone(),
-                _ if waits => plural(n, "agent waits for you", "agents wait for you", ["agent czeka na Ciebie", "agenci czekają na Ciebie", "agentów czeka na Ciebie"]),
-                _ => plural(n, "agent at work", "agents at work", ["agent pracuje", "agenci pracują", "agentów pracuje"]),
+                _ if waits => plural(n, "agent waits for you", "agents wait for you", ["agent czeka na Ciebie", "agenci czekają na Ciebie", "agentów czeka na Ciebie"], ["агент ждёт вас", "агента ждут вас", "агентов ждут вас"]),
+                _ => plural(n, "agent at work", "agents at work", ["agent pracuje", "agenci pracują", "agentów pracuje"], ["агент работает", "агента работают", "агентов работают"]),
             };
             let w = f.sh.measure(&title, 13.0, 600, None).0.ceil() + 2.0;
             f.add(w.clamp(60.0, 208.0), |ui, r| {
@@ -762,7 +765,7 @@ fn pill(f: &mut Flow, st: &State) {
             let w = f.sh.measure(&e.title, 13.0, 600, None).0.min(148.0).ceil() + 1.0;
             f.add(w, |ui, r| ui.text(&e.title, r, 13.0, 600, c.text));
             f.gap(8.0);
-            f.text(&if min > 0 { format!("{} {min} min", tr("in")) } else { tr("now").to_string() }, 12.5, 400, c.dim);
+            f.text(&if min > 0 { tr("in {} min").replace("{}", &min.to_string()) } else { tr("now").to_string() }, 12.5, 400, c.dim);
             f.gap(18.0);
         }
     }
@@ -814,7 +817,7 @@ mod tests {
 
     #[test]
     fn screenshot_keeps_player_width_and_height() {
-        let mut st = State::new(Default::default(), SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false });
+        let mut st = State::new(Default::default(), SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
         let sh = smooth_compose::Gfx::fonts().unwrap();
         let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
         st.track = Some(Track { app: "Example".into(), title: "An intentionally long title".into(), artist: "Artist".into(), cover: None, playing: true, position: 0.0, duration: 100.0, at: Instant::now(), can_next: true, can_prev: true, can_seek: true, sources: 1 });

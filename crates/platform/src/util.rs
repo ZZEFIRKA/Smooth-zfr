@@ -138,7 +138,21 @@ pub struct SystemLook {
     pub transparency: bool,
     pub animations: bool,
     pub h24: bool,
-    pub polish: bool,
+    pub language: smooth_core::config::Lang,
+}
+/// Prefer a supported Windows display language; fall back to the regional format
+/// language for compatibility with the existing Polish automatic mode.
+fn windows_language(ui: u16, locale: &str) -> smooth_core::config::Lang {
+    use smooth_core::config::Lang;
+    match ui & 0x3ff {
+        0x19 => Lang::Ru,
+        0x15 => Lang::Pl,
+        _ => match locale.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase().as_str() {
+            "ru" => Lang::Ru,
+            "pl" => Lang::Pl,
+            _ => Lang::En,
+        }
+    }
 }
 pub fn system_look() -> SystemLook {
     const P: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
@@ -153,7 +167,7 @@ pub fn system_look() -> SystemLook {
             transparency: reg_u32(HKEY_CURRENT_USER, P, "EnableTransparency") != Some(0),
             animations: anim.as_bool(),
             h24,
-            polish: windows::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x15 || text(&lang).starts_with("pl"),
+            language: windows_language(windows::Win32::Globalization::GetUserDefaultUILanguage(), &text(&lang)),
         }
     }
 }
@@ -358,4 +372,20 @@ mod tests {
     fn sums() {
         assert_eq!(super::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_ui_and_format_locale_choose_language() {
+    use smooth_core::config::Lang;
+    assert_eq!(windows_language(0x0419, "en-US"), Lang::Ru);
+    assert_eq!(windows_language(0x0409, "ru-RU"), Lang::Ru);
+    assert_eq!(windows_language(0x0409, "RU_ru"), Lang::Ru);
+    assert_eq!(windows_language(0x0415, "en-US"), Lang::Pl);
+    assert_eq!(windows_language(0x0409, "pl-PL"), Lang::Pl);
+    assert_eq!(windows_language(0x0419, "pl-PL"), Lang::Ru);
+    assert_eq!(windows_language(0x0415, "ru-RU"), Lang::Pl);
+    assert_eq!(windows_language(0x0409, "en-US"), Lang::En);
+    assert_eq!(windows_language(0x0407, "de-DE"), Lang::En);
+    assert_eq!(windows_language(0x0409, ""), Lang::En);
 }

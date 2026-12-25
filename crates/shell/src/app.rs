@@ -11,7 +11,7 @@ use crate::win::{self, Call, Ev};
 use smooth_compose::{Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, Config, Edge, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme};
+use smooth_core::config::{Agents, Config, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
@@ -1013,8 +1013,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Msg::SpotifyLogin(result) => {
                 self.dirty |= topic::VIEW;
                 match result {
-                    Ok(()) => self.say("Spotify connected", "Open the player to browse your library."),
-                    Err(e) => self.say("Spotify login", &e),
+                    Ok(()) => self.say(tr("Spotify connected"), tr("Open the player to browse your library.")),
+                    Err(e) => self.say(tr("Spotify login"), &e),
                 }
             }
             Msg::SpotifyVolume(id, source, requested, result) => {
@@ -1027,10 +1027,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                             }
                         }
                         if latest && value != requested {
-                            self.say("Spotify volume", &format!("Device reports {value}% (requested {requested}%)"));
+                            self.say(tr("Spotify volume"), &tr("Device reports {value}% (requested {requested}%)").replace("{value}", &value.to_string()).replace("{requested}", &requested.to_string()));
                         }
                     }
-                    Err(error) if latest => self.say("Spotify volume", &error),
+                    Err(error) if latest => self.say(tr("Spotify volume"), &error),
                     Err(_) => {}
                 }
                 self.dirty |= topic::MEDIA;
@@ -1287,11 +1287,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// Everything about how it looks: language, colours, motion.
     pub fn look(&mut self) {
         let (cfg, sys) = (&self.st.cfg, self.st.look);
-        smooth_core::i18n::set_polish(match cfg.general.language {
-            Lang::Auto => sys.polish,
-            Lang::En => false,
-            Lang::Pl => true,
-        });
+        let language = cfg.general.language.resolve(sys.language);
+        let language_changed = smooth_core::i18n::language() != language;
+        smooth_core::i18n::set_language(language);
         let dark = match cfg.look.theme {
             Theme::Dark => true,
             Theme::Light => false,
@@ -1311,6 +1309,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if let Some(base) = Color::parse(&cfg.look.background) {
             self.st.pal.tint = (base.mix(Color::WHITE, 0.055).alpha(cfg.look.tint), base.alpha((cfg.look.tint + 0.08).min(0.97)));
             self.st.pal.solid = base;
+        }
+        // Search hits carry translated labels. Recompute those, not just the
+        // visible frame, so reopening Start never shows the old language.
+        if language_changed {
+            if self.st.browsing || !self.st.draft(Field::Search).is_empty() {
+                self.st.results = crate::search::results(&self.st, self.st.draft(Field::Search));
+                self.st.selected = 0;
+            }
+            self.st.towns.clear();
+            self.dirty |= topic::ALL;
         }
     }
     /// Without transparency in Windows there is nothing to blur.

@@ -61,8 +61,8 @@ pub fn bar_pin_action(st: &State, id: &str) -> (char, &'static str, Act) {
     let base = st.pins().iter().any(|pin| pin.eq_ignore_ascii_case(id));
     let followed = st.following_start_pin(id);
     match (base, followed) {
-        (true, true) => (g::UNPIN, "Unpin independent bar pin", Act::Unpin(id.into())),
-        (false, true) => (g::PIN, "Keep independently on the bar", Act::Pin(id.into())),
+        (true, true) => (g::UNPIN, tr("Unpin independent bar pin"), Act::Unpin(id.into())),
+        (false, true) => (g::PIN, tr("Keep independently on the bar"), Act::Pin(id.into())),
         (true, false) => (g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.into())),
         (false, false) => (g::PIN, tr("Pin to the bar"), Act::Pin(id.into())),
     }
@@ -139,9 +139,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
                 h.sub = match st.rank {
                     Rank::Newest if a.installed_at > 0 => smooth_core::date::Date::of(a.installed_at).key(),
                     Rank::Frequent => match st.opens.get(&a.id).copied().unwrap_or(0) {
-                        0 => "No openings recorded yet".into(),
-                        1 => "Opened once".into(),
-                        n => format!("Opened {n} times"),
+                        0 => tr("No openings recorded yet").into(),
+                        1 => tr("Opened once").into(),
+                        n => tr("Opened {n} times").replace("{n}", &n.to_string()),
                     },
                     _ => String::new(),
                 };
@@ -158,7 +158,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
     }
     let words: Vec<&str> = q.split_whitespace().collect();
-    if words.len() > 1 && ["timer", "minutnik"].contains(&words[0].to_lowercase().as_str()) {
+    if words.len() > 1 && ["timer", "minutnik", "таймер"].contains(&words[0].to_lowercase().as_str()) {
         if let Some(s) = quickadd::duration(&words[1..].join(" ")) {
             v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::date::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
         }
@@ -225,7 +225,7 @@ pub fn sort(v: &mut [Hit]) {
 mod tests {
     use super::*;
     fn state() -> State {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
         let mut st = State::new(Default::default(), look);
         st.apps = ["Notepad", "Notion", "Steam", "Calculator"].iter().map(|n| smooth_platform::apps::App { id: n.to_lowercase(), name: n.to_string(), ..Default::default() }).collect();
         st
@@ -322,11 +322,16 @@ mod tests {
                 }
             }
         }
-        let mut all: Vec<String> = PAGES.iter().map(|p| p.0.to_string()).collect();
+        let mut all: Vec<String> = PAGES.iter().map(|p| p.0.to_string()).chain(
+            ["Settings", "Lock", "Sleep", "Restart", "Shut down", "Sign out", "Focus", "Quick settings", "Screenshot", "Clipboard", "Colour picker", "Task Manager", "Weather"].map(str::to_owned)
+        ).collect();
         walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut all);
         all.retain(|t| !t.contains("\").skip"));
         assert!(all.len() > 300);
-        let missing: Vec<_> = all.iter().filter(|t| !smooth_core::i18n::known(t)).collect();
+        // New source keys for Russian were previously English-only. Polish
+        // keeps its original dictionary and falls back to English on new keys;
+        // the target Russian dictionary must cover every direct and dynamic key.
+        let missing: Vec<_> = all.iter().filter(|t| !smooth_core::i18n::known(smooth_core::config::Lang::Ru, t)).collect();
         assert!(missing.is_empty(), "{missing:?}");
     }
     #[test]

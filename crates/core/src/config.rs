@@ -47,7 +47,17 @@ choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
 choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
-choice!(Lang { Auto, En, Pl });
+choice!(Lang { Auto, En, Pl, Ru });
+impl Lang {
+    /// Explicit Smooth preferences take precedence over Windows' chosen language.
+    pub fn resolve(self, system: Self) -> Self {
+        match (self, system) {
+            (Self::Auto, Self::Auto) => Self::En,
+            (Self::Auto, other) => other,
+            (other, _) => other,
+        }
+    }
+}
 choice!(Size { Normal, Small, Large, Larger });
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
 
@@ -719,6 +729,23 @@ mod tests {
         assert_eq!(c.bar.background, "#365170");
         assert_eq!(c.look.shadow_opacity, 100);
         assert_eq!(c.bar.edge_offset, 36);
+    }
+    #[test]
+    fn language_choice_persists_and_auto_resolves() {
+        let read = |lang: &str| Config::parse(&format!("[general]\nlanguage = {lang:?}")).general.language;
+        assert_eq!(read("ru"), Lang::Ru);
+        let mut c = Config::default();
+        assert_eq!(c.general.language, Lang::Auto);
+        c.general.language = Lang::Ru;
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+        assert_eq!(read("pl"), Lang::Pl);
+        assert_eq!(read("en"), Lang::En);
+        assert_eq!(read("unknown"), Lang::Auto);
+        assert_eq!(Lang::Auto.resolve(Lang::Ru), Lang::Ru);
+        assert_eq!(Lang::Auto.resolve(Lang::Pl), Lang::Pl);
+        assert_eq!(Lang::Auto.resolve(Lang::Auto), Lang::En);
+        assert_eq!(Lang::En.resolve(Lang::Ru), Lang::En);
+        assert_eq!(Lang::Ru.resolve(Lang::Pl), Lang::Ru);
     }
     #[test]
     fn round_trip() {

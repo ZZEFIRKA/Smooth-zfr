@@ -912,7 +912,7 @@ mod tests {
     use super::*;
     #[test]
     fn a_hidden_subscription_event_is_not_in_the_agenda_or_next_pill() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false });
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
         let d = Date::new(2026, 12, 24);
         st.now = d.at(11 * 60);
         let key = EventKey { source: 1, uid: "a".into(), occurrence: None };
@@ -930,7 +930,7 @@ mod tests {
     }
     #[test]
     fn notification_focus_never_uses_an_unrelated_active_app() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false });
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
         let win = |hwnd, aumid: &str, minimized| os::wins::Win {
             hwnd, title: String::new(), aumid: aumid.into(), exe: String::new(), pid: 1, minimized, extent: (800, 600), monitor: 1,
         };
@@ -947,7 +947,7 @@ mod tests {
     }
     #[test]
     fn a_holiday_lasts_all_day() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false });
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
         let d = Date::new(2026, 12, 24);
         st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true, key: None }];
         for day in [d, d.add(1)] {
