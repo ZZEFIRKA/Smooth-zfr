@@ -625,3 +625,121 @@ pub fn call(c: Call) -> Option<u32> {
         PostMessageW(Some(h), call_message(), WPARAM(c as usize), LPARAM(0)).ok().map(|_| pid)
     }
 }
+
+#[cfg(test)]
+mod independent_showdesktop_qa {
+    use super::*;
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateDesktopW(name: PCWSTR, device: PCWSTR, mode: *const c_void, flags: u32, access: u32, attributes: *const c_void) -> HANDLE;
+        fn SetThreadDesktop(desktop: HANDLE) -> BOOL;
+        fn CloseDesktop(desktop: HANDLE) -> BOOL;
+    }
+
+    #[test]
+    #[ignore = "isolated private desktop native window behavior"]
+    fn actual_pair_restore_is_nonactivating_and_preserves_click_region() {
+        let name = HSTRING::from(format!("Smooth-Independent-QA-{}-{}", std::process::id(), smooth_platform::util::now()));
+        let original_foreground = unsafe { GetForegroundWindow() }.0 as usize;
+        let desktop = unsafe { CreateDesktopW(PCWSTR(name.as_ptr()), PCWSTR::null(), std::ptr::null(), 0, 0x000f, std::ptr::null()) };
+        assert!(!desktop.is_invalid(), "create private desktop: {}", Error::from_thread());
+        let ptr = desktop.0 as usize;
+        let checked = std::thread::spawn(move || unsafe {
+            assert!(SetThreadDesktop(HANDLE(ptr as *mut c_void)).as_bool(), "thread desktop selection: {}", Error::from_thread());
+            register().unwrap();
+            let pairs = [pair(-640, 32, 640, 480).unwrap(), pair(0, -40, 800, 600).unwrap()];
+            let other = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), w!("Independent QA unrelated"), WS_POPUP, 200, 170, 100, 50, None, None, None, None).unwrap();
+            let show = |w: isize| { let _ = ShowWindow(hwnd(w), SW_SHOWNOACTIVATE); };
+            let visible_noniconic = |w: isize| IsWindowVisible(hwnd(w)).as_bool() && !IsIconic(hwnd(w)).as_bool();
+            let get_rect = |w: isize| {
+                let mut r = RECT::default();
+                GetWindowRect(hwnd(w), &mut r).unwrap();
+                (r.left,r.top,r.right,r.bottom)
+            };
+            let style = |w: isize| GetWindowLongW(hwnd(w), GWL_EXSTYLE) as u32;
+            let point = |w: isize, x, y| {
+                let r = CreateRectRgn(0,0,0,0);
+                let _ = GetWindowRgn(hwnd(w), r);
+                let contains = PtInRegion(r, x, y).as_bool();
+                let _ = DeleteObject(r.into());
+                contains
+            };
+            let sizes = [(640,480),(800,600)];
+            let rects = [(-640,32,0,512),(0,-40,800,560)];
+            for (n,&(paint,input)) in pairs.iter().enumerate() {
+                let (w,h) = sizes[n];
+                // The method under test must never lose the already published region.
+                region(input, &[(w-6,h-36,w,h,0)]);
+                show(paint);
+                show(input);
+                assert!(visible_noniconic(paint) && visible_noniconic(input));
+                assert_eq!(get_rect(paint), rects[n]);
+                assert_eq!(get_rect(input), rects[n]);
+                assert!(point(input,w-1,h-1));
+                assert!(!point(input,w-7,h-1));
+                assert!(!point(input,20,20));
+            }
+            let expected_styles=pairs.map(|(a,b)| (style(a),style(b)));
+            let local_active=GetActiveWindow();
+            let local_focus=GetFocus();
+            let _ = ShowWindow(other, SW_SHOWMINNOACTIVE);
+            assert!(IsIconic(other).as_bool());
+            for iteration in 0..4 {
+                // Simulate actual Explorer visibility loss without touching Explorer/input desktop.
+                for &(paint,input) in &pairs {
+                    let _ = ShowWindow(hwnd(paint), if iteration % 2 == 0 { SW_SHOWMINNOACTIVE } else { SW_HIDE });
+                    let _ = ShowWindow(hwnd(input), if iteration % 2 == 0 { SW_HIDE } else { SW_SHOWMINNOACTIVE });
+                    assert!(!visible_noniconic(paint) && !visible_noniconic(input));
+                }
+                for &(paint,input) in &pairs {
+                    reconcile_visibility(paint,true);
+                    reconcile_visibility(input,true);
+                }
+                for (n,&(paint,input)) in pairs.iter().enumerate() {
+                    assert!(visible_noniconic(paint) && visible_noniconic(input));
+                    assert_eq!(get_rect(paint), rects[n], "paint placement {n}");
+                    assert_eq!(get_rect(input), rects[n], "input placement {n}");
+                    assert_eq!((style(paint),style(input)),expected_styles[n]);
+                    assert_ne!(style(paint) & WS_EX_TRANSPARENT.0,0);
+                    assert_eq!(style(input) & WS_EX_TRANSPARENT.0,0);
+                    assert_ne!(style(input) & WS_EX_NOACTIVATE.0,0);
+                    assert_ne!(style(input) & WS_EX_TOPMOST.0,0);
+                    let (w,h)=sizes[n];
+                    assert!(point(input,w-1,h-1));
+                    assert!(!point(input,w-7,h-1));
+                    assert!(!point(input,20,20));
+                }
+                assert!(IsIconic(other).as_bool(),"unrelated minimized app restored");
+                assert_eq!(GetActiveWindow(),local_active,"repair activated a private fixture HWND");
+                assert_eq!(GetFocus(),local_focus,"repair assigned keyboard focus");
+            }
+            for &(paint,input) in &pairs {
+                SetWindowPos(hwnd(paint),Some(HWND_NOTOPMOST),0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE).unwrap();
+                assert_eq!(style(paint)&WS_EX_TOPMOST.0,0);
+                reconcile_visibility(paint,true);
+                assert_ne!(style(paint)&WS_EX_TOPMOST.0,0);
+                reconcile_visibility(paint,false);
+                assert!(!IsWindowVisible(hwnd(paint)).as_bool());
+                assert!(visible_noniconic(input),"input intentionally remains for auto-hide wake");
+                reconcile_visibility(input,false);
+                assert!(!IsWindowVisible(hwnd(input)).as_bool());
+                reconcile_visibility(paint,true);
+                assert!(visible_noniconic(paint));
+                assert!(!IsWindowVisible(hwnd(input)).as_bool(),"paint-only repair must not wake game-hidden input");
+                reconcile_visibility(input,true);
+                assert!(visible_noniconic(input));
+            }
+            reconcile_visibility(id(other),true);
+            assert!(IsIconic(other).as_bool(),"same PID wrong-class window must not be repaired");
+            let _=ShowWindow(other,SW_SHOWNOACTIVATE);
+            reconcile_visibility(id(other),false);
+            assert!(IsWindowVisible(other).as_bool(),"same PID wrong-class window must not be hidden");
+            for (paint,input) in pairs { destroy(input); destroy(paint); }
+            let _ = DestroyWindow(other);
+        }).join();
+        assert!(unsafe { CloseDesktop(desktop) }.as_bool(), "close private desktop");
+        checked.unwrap();
+        println!("two physical pairs: alternating hidden/iconic restored with exact rect/style/region, unrelated app untouched; input foreground stable={}", original_foreground == unsafe { GetForegroundWindow() }.0 as usize);
+    }
+}

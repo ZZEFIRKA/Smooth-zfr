@@ -266,3 +266,37 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod independent_desktop_corner_qa {
+    use super::*;
+    use crate::surface::px;
+
+    #[test]
+    fn corner_at_all_dpis_owns_only_actual_taskbar_edge_and_keeps_margin() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+        let mut state=State::new(Default::default(), look);
+        for (w,h) in [(640,480),(1920,1080),(3440,1440),(800,600)] {
+            for k in [0.8_f32,1.0,1.25,1.5,1.75,2.0] {
+                let c=Ctx{ monitor:42,apps:0,w:w as f32/k,h:h as f32/k };
+                for offset in [0,3,12] {
+                    state.cfg.bar.edge_offset=offset;
+                    for edge in [Edge::Top,Edge::Bottom] {
+                        state.cfg.bar.edge=edge;
+                        let r=desktop_corner(&state,c);
+                        let pixel=px(r,k);
+                        let strip=px(edge_strip(&state,c),k);
+                        assert_eq!(pixel.right(),w as f32);
+                        assert_eq!(pixel.y,strip.y);
+                        assert_eq!(pixel.h,strip.h);
+                        assert!(pixel.w>= (6.0*k).floor() && pixel.w<= (6.0*k).ceil());
+                        assert!(pixel.contains(w as f32-1.0,strip.cy().floor()));
+                        assert!(!pixel.contains(pixel.x-1.0,strip.cy().floor()));
+                        assert!(!pixel.contains(w as f32-1.0,if edge==Edge::Bottom{0.0}else{h as f32-1.0}));
+                        assert!(pixel.x>=px(rect(c.w-MARGIN,0.0,MARGIN,c.h),k).x);
+                    }
+                }
+            }
+        }
+    }
+}
