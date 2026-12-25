@@ -594,3 +594,5 @@ Administrator input helper = Pomocnik skrótów administratora
 Enable now = Włącz teraz
 The input helper needs your UAC approval for elevated apps. If declined, Windows handles their shortcuts. = Pomocnik wymaga zgody UAC dla aplikacji z podwyższonymi uprawnieniami. W razie odmowy skróty obsługuje Windows.
 Previous Smooth removals stay hidden. New Windows pins appear after the initial sync; reset overrides to show the full native list. = Aplikacje wcześniej odpięte w Smooth pozostają ukryte. Nowe przypięcia Windows pojawiają się po pierwszej synchronizacji; zresetuj lokalne zmiany, aby wyświetlić całą listę Windows.
+
+Result actions = Akcje wyniku

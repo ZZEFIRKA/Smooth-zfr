@@ -22,6 +22,42 @@ const ROW: f32 = 50.0;
 const CARD: f32 = 198.0;
 const LINE: f32 = 34.0;
 
+/// A side preview needs room for both the result text and its actions. At high
+/// DPI, a wide physical screen can still have a very short logical work area.
+fn compact_search(ctx: Ctx) -> bool {
+    800.0_f32.min(ctx.w - 24.0) < 680.0 || ctx.h - 24.0 < 540.0
+}
+
+fn result_menu(h: &Hit) -> Option<Menu> {
+    match (&h.act, &h.icon) {
+        (Act::Launch(id), _) => Some(Menu::StartApp(id.clone())),
+        (_, IconRef::File(path)) => Some(Menu::File(path.clone())),
+        _ => None,
+    }
+}
+
+/// The input layer verifies a spot's label between press and release.
+/// Include immutable app/file identity, not just its potentially duplicate
+/// display name, so a late asynchronous result cannot retarget either button.
+fn result_action_label(h: &Hit, menu: Option<&Menu>) -> String {
+    match menu {
+        Some(Menu::StartApp(id) | Menu::File(id)) => format!("{}. {} · {id}", h.title, h.kind),
+        _ => format!("{}. {}", h.title, h.kind),
+    }
+}
+
+/// Opening the visible context button selects the same immutable result as a
+/// right-click. A late file-result update may move the row but never change
+/// the menu's identity; preserve an already selected match first.
+pub fn menu_result_index(st: &State, menu: &Menu) -> Option<usize> {
+    if !searching(st) { return None; }
+    let matches = |h: &Hit| result_menu(h).as_ref() == Some(menu);
+    if st.results.get(st.selected).is_some_and(matches) { return Some(st.selected); }
+    let mut found = st.results.iter().enumerate().filter(|(_, h)| matches(h));
+    let (index, _) = found.next()?;
+    found.next().is_none().then_some(index)
+}
+
 fn avatar_key(st: &State) -> Option<&str> {
     if !st.cfg.bar.avatar.is_empty() {
         Some(&st.cfg.bar.avatar)
@@ -61,9 +97,9 @@ fn searching(st: &State) -> bool {
 
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     if searching(st) {
-        let list = (st.results.len().min(ROWS) as f32 * ROW).max(CARD + 3.0 * LINE);
-        // Enough for any of them, so that it stays as it is while going through the list.
-        let list = list.max(CARD + 6.0 * LINE);
+        // Keep the height steady while navigating or receiving async file
+        // results. Compact search has a full-width scrollable result list.
+        let list = if compact_search(ctx) { ROWS as f32 * ROW } else { CARD + 6.0 * LINE };
         return (800.0f32.min(ctx.w - 24.0), (PAD + 48.0 + 12.0 + 46.0 + list + 12.0 + 20.0 + PAD).min(ctx.h - 24.0));
     }
     let width = 692.0_f32.min(ctx.w - 24.0);
@@ -77,13 +113,19 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
-    let top = a.cut_top(48.0);
+    let mut top = a.cut_top(48.0);
     if st.naming.is_some() {
         let mut r = top;
         ui.icon_button(r.cut_right(42.0), g::CLOSE, tr("Cancel"), Act::Folder(st.folder.clone()));
         ui.button(r.cut_right(74.0).inset(4.0, 5.0), None, tr("Save"), Kind::Primary, Act::Submit(Field::FolderName));
         ui.field(r, Field::FolderName, tr("Folder name"), Some(g::FOLDER), 15.0);
     } else {
+        if searching(st) && compact_search(ui.ctx) {
+            // On small screens the rank selector can use the entire next row.
+            let back = ui.icon_button(top.cut_left(36.0).center(36.0, 36.0), g::LEFT, tr("Back to pins"), Act::Folder(st.folder.clone()));
+            back.tip = Some(tr("Back to pins").into());
+            top.cut_left(6.0);
+        }
         ui.field(top, Field::Search, tr("Search apps, files and the web"), Some(g::SEARCH), 15.0);
     }
     a.cut_top(12.0);
@@ -243,38 +285,88 @@ pub fn body(ui: &mut Ui) {
     }
 }
 
+fn rank_selector(ui: &mut Ui, r: Rect, compact: bool) {
+    let c = ui.c;
+    let ranks = [
+        (tr("Relevance"), Rank::Relevant, g::SEARCH),
+        (tr("Most opened"), Rank::Frequent, g::APPS),
+        (tr("Newest"), Rank::Newest, g::CLOCK),
+    ];
+    if !compact {
+        let from = ui.out.spots.len();
+        ui.segments(r, &ranks.map(|(title, rank, _)| (title.into(), ui.st.rank == rank, Act::Rank(rank))));
+        for s in &mut ui.out.spots[from..] { s.tip = Some(s.label.clone()); }
+        return;
+    }
+    ui.p.fill(r, 12.0, c.well);
+    for ((label, rank, glyph), cell) in ranks.into_iter().zip(r.inset(3.0, 3.0).columns(3, 3.0)) {
+        let on = ui.st.rank == rank;
+        if on { ui.p.fill(cell, 9.5, c.raised); }
+        let text = if on { c.text } else { c.dim };
+        let weight = if on { 600 } else { 400 };
+        let q = cell.inset(4.0, 0.0);
+        if ui.p.measure(label, 12.5, weight) <= q.w {
+            ui.center(label, q, 12.5, weight, text);
+        } else {
+            let h = ui.p.height(label, 11.5, weight, q.w).ceil() + 1.0;
+            if h <= q.h {
+                let mut style = Ui::style(11.5, weight, text, smooth_compose::Align::Center);
+                style.wrap = true;
+                ui.p.text(label, rect(q.x, q.cy() - h / 2.0, q.w, h), style);
+            } else {
+                ui.p.icon(glyph, q, 15.0, text);
+            }
+        }
+        let s = ui.spot(cell, label, 9.5, Act::Rank(rank));
+        s.role = Role::Radio(on);
+        s.tip = Some(label.into());
+    }
+}
+
 fn results(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
-    let mut side = a.cut_right(a.w * 0.4);
-    side.h -= 32.0;
-    a.cut_right(14.0);
+    let compact = compact_search(ui.ctx);
+    let mut side = if compact {
+        None
+    } else {
+        let mut side = a.cut_right(a.w * 0.4);
+        side.h = (side.h - 32.0).max(0.0);
+        a.cut_right(14.0);
+        Some(side)
+    };
     let mut sort = a.cut_top(34.0);
-    ui.icon_button(sort.cut_left(36.0), g::LEFT, tr("Back to pins"), Act::Folder(st.folder.clone()));
-    sort.cut_left(10.0);
-    let ranks = [(tr("Relevance"), Rank::Relevant), (tr("Most opened"), Rank::Frequent), (tr("Newest"), Rank::Newest)];
-    ui.segments(sort, &ranks.map(|(title, rank)| (title.into(), st.rank == rank, Act::Rank(rank))));
-    a.cut_top(12.0);
-    let mut foot = a.cut_bottom(20.0);
-    foot.w = side.right() - foot.x;
-    for (key, what) in [("Enter", tr("Open")), ("Ctrl + Enter", tr("As administrator")), ("↑ ↓", tr("Choose")), ("Esc", tr("Close"))] {
-        let w = ui.p.measure(key, 11.0, 600) + 12.0;
-        let label_w = ui.p.measure(what, 11.5, 400) + 18.0;
-        if foot.w < w + 7.0 + label_w {
-            break; // don't draw clipped key hints or pills outside a narrow result panel
-        }
-        let k = foot.cut_left(w);
-        ui.p.fill(k, 6.0, c.track);
-        ui.center(key, k, 11.0, 600, c.dim);
-        foot.cut_left(7.0);
-        ui.text(what, foot.cut_left(label_w), 11.5, 400, c.faint);
+    if !compact {
+        ui.icon_button(sort.cut_left(36.0), g::LEFT, tr("Back to pins"), Act::Folder(st.folder.clone())).tip = Some(tr("Back to pins").into());
+        sort.cut_left(10.0);
     }
-    a.cut_bottom(12.0);
+    rank_selector(ui, sort, compact);
+    a.cut_top(12.0);
+    // On a very short work area, results take precedence over decorative
+    // keyboard hints. All keyboard shortcuts keep their original behavior.
+    if !compact || a.h >= 120.0 {
+        let mut foot = a.cut_bottom(20.0);
+        if let Some(side) = side { foot.w = side.right() - foot.x; }
+        let can_admin = st.results.get(st.selected).is_some_and(|h| crate::search::actions(st, h).iter().any(|(_, _, act)| matches!(act, Act::Admin(_))));
+        for (key, what) in [("Enter", tr("Open")), ("Ctrl + Enter", tr("As administrator")), ("↑ ↓", tr("Choose")), ("Esc", tr("Close"))] {
+            if key == "Ctrl + Enter" && !can_admin { continue; }
+            let w = ui.p.measure(key, 11.0, 600) + 12.0;
+            let label_w = ui.p.measure(what, 11.5, 400) + 18.0;
+            if foot.w < w + 7.0 + label_w { continue; }
+            let k = foot.cut_left(w);
+            ui.p.fill(k, 6.0, c.track);
+            ui.center(key, k, 11.0, 600, c.dim);
+            foot.cut_left(7.0);
+            ui.text(what, foot.cut_left(label_w), 11.5, 400, c.faint);
+        }
+        a.cut_bottom(12.0);
+    }
 
     if st.results.is_empty() {
         ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));
         return;
     }
     ui.out.body = Some((a, st.results.len() as f32 * ROW));
+    let Some(mut side) = side.take() else { return; };
     let Some(h) = st.results.get(st.selected) else { return };
     ui.card(side);
     side = side.inset(14.0, 16.0);
@@ -290,13 +382,12 @@ fn results(ui: &mut Ui, mut a: Rect) {
     side.cut_top(12.0);
     ui.button(side.cut_top(36.0), None, tr("Open"), Kind::Primary, Act::Result(st.selected));
     for (gl, l, act) in crate::search::actions(st,h).iter() {
-        if side.h < LINE {
-            break;
-        }
+        if side.h < LINE { break; }
         side.cut_top(2.0);
         let mut r = side.cut_top(32.0);
         let bad = *gl == g::DELETE;
-        ui.spot(r, l, 10.0, act.clone());
+        let spot = ui.spot(r, l, 10.0, act.clone());
+        spot.tip = Some((*l).into());
         r.cut_left(10.0);
         ui.p.icon(*gl, r.cut_left(18.0), 14.0, if bad { c.bad } else { c.dim });
         r.cut_left(10.0);
@@ -306,33 +397,212 @@ fn results(ui: &mut Ui, mut a: Rect) {
 
 fn result_rows(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
+    let compact = compact_search(ui.ctx);
+    // If a wide but height-constrained preview cannot hold all six actions,
+    // expose the same complete app/file menu explicitly on the result row.
+    let show_more = compact || ui.ctx.h - 24.0 < 580.0;
+    // The scroll thumb/drag rail lives on the right edge of the body. Keep
+    // the result and its explicit context button out of that input region.
+    a.cut_right(8.0);
     for (i, h) in st.results.iter().enumerate() {
         let r = a.cut_top(ROW);
-        let q = r.inset(0.0, 1.5);
+        let mut q = r.inset(0.0, 1.5);
+        let menu = result_menu(h);
+        let more = if show_more && menu.is_some() {
+            let more = q.cut_right(40.0);
+            q.cut_right(2.0);
+            Some(more.center(36.0, 36.0))
+        } else { None };
+        let details = if h.sub.is_empty() { format!("{} · {}", h.title, h.kind) } else { format!("{} · {}\n{}", h.title, h.kind, h.sub) };
         if i == st.selected {
             ui.out.ring = Some((q, 13.0));
         }
-        let s = ui.spot(q, &format!("{}. {}", h.title, h.kind), 13.0, Act::Result(i));
+        let label = result_action_label(h, menu.as_ref());
+        let s = ui.spot(q, &label, 13.0, Act::Result(i));
         s.role = Role::Radio(i == st.selected);
-        s.alt = match (&h.act, &h.icon) {
-            (Act::Launch(id), _) => Act::Open(What::Menu(Menu::StartApp(id.clone()))),
-            (_, IconRef::File(p)) => Act::Open(What::Menu(Menu::File(p.clone()))),
-            _ => Act::None,
-        };
-        if !ui.p.sees(q) {continue;}
+        s.tip = Some(details.clone());
+        s.detail = h.sub.clone();
+        s.alt = menu.as_ref().map_or(Act::None, |m| Act::Open(What::Menu(m.clone())));
+        if let (Some(r), Some(menu)) = (more, menu) {
+            let menu_label = format!("{}: {label}", tr("Result actions"));
+            let spot = ui.icon_button(r, g::MORE, &menu_label, Act::Open(What::Menu(menu)));
+            spot.tip = Some(format!("{} · {}", tr("Result actions"), h.title));
+            spot.detail = details;
+        }
+        if !ui.p.sees(q) { continue; }
         let mut r = q.inset(10.0, 0.0);
-        ui.picture(&h.icon, r.cut_left(30.0).center(28.0, 28.0));
-        r.cut_left(12.0);
-        let w = ui.p.measure(h.kind, 11.5, 400) + 4.0;
-        ui.right(h.kind, r.cut_right(w), 11.5, 400, c.faint);
-        r.cut_right(8.0);
-        if h.sub.is_empty() {
-            ui.text(&h.title, r, 13.5, 600, c.text);
+        if compact && i == st.selected {
+            // Keep the selected file's real image preview (when available)
+            // within its row, rather than dropping preview information entirely.
+            if let IconRef::File(path) = &h.icon {
+                let image = r.cut_left(34.0).center(34.0, 34.0);
+                if let Some(preview) = st.icon(&format!("preview:{path}")) {
+                    ui.p.image_fit(&preview, image, 1.0);
+                } else {
+                    ui.picture(&h.icon, image);
+                }
+            } else {
+                ui.picture(&h.icon, r.cut_left(30.0).center(28.0, 28.0));
+            }
         } else {
+            ui.picture(&h.icon, r.cut_left(30.0).center(28.0, 28.0));
+        }
+        r.cut_left(12.0);
+        if compact {
+            // Let the title keep the full line. The kind moves to the
+            // subtitle for apps; file paths remain visible and in the tooltip.
             ui.text(&h.title, rect(r.x, r.y + 5.0, r.w, 20.0), 13.5, 600, c.text);
-            ui.text(&h.sub, rect(r.x, r.y + 24.0, r.w, 17.0), 11.5, 400, c.dim);
+            let sub = if h.sub.is_empty() { h.kind } else { &h.sub };
+            if !h.sub.is_empty() {
+                let w = ui.p.measure(h.kind, 11.5, 400) + 8.0;
+                if r.w - w >= 180.0 {
+                    let kind = r.cut_right(w);
+                    ui.right(h.kind, rect(kind.x, r.y + 24.0, kind.w, 17.0), 11.5, 400, c.faint);
+                }
+            }
+            ui.text(sub, rect(r.x, r.y + 24.0, r.w, 17.0), 11.5, 400, c.dim);
+        } else {
+            let w = (ui.p.measure(h.kind, 11.5, 400) + 4.0).min((r.w - 80.0).max(0.0));
+            if w >= 24.0 {
+                ui.right(h.kind, r.cut_right(w), 11.5, 400, c.faint);
+                r.cut_right(8.0);
+            }
+            if h.sub.is_empty() {
+                ui.text(&h.title, r, 13.5, 600, c.text);
+            } else {
+                ui.text(&h.title, rect(r.x, r.y + 5.0, r.w, 20.0), 13.5, 600, c.text);
+                ui.text(&h.sub, rect(r.x, r.y + 24.0, r.w, 17.0), 11.5, 400, c.dim);
+            }
         }
     }
+}
+
+#[test]
+fn duplicate_search_result_names_do_not_retarget_pressed_actions() {
+    let hit = |id: &str| Hit { title: "Same title".into(), sub: String::new(), icon: IconRef::App(id.into()),
+        act: Act::Launch(id.into()), kind: "App", more: vec![], score: 10 };
+    let a = hit("first-id");
+    let b = hit("second-id");
+    assert_ne!(result_action_label(&a, result_menu(&a).as_ref()), result_action_label(&b, result_menu(&b).as_ref()));
+    let mut st = State::new(smooth_core::config::Config::default(), smooth_platform::util::system_look());
+    st.browsing = true;
+    st.results = vec![a, b];
+    assert_eq!(menu_result_index(&st, &Menu::StartApp("second-id".into())), Some(1));
+    st.results.swap(0, 1);
+    assert_eq!(menu_result_index(&st, &Menu::StartApp("second-id".into())), Some(0));
+    assert_eq!(menu_result_index(&st, &Menu::StartApp("vanished-id".into())), None);
+}
+
+#[test]
+fn compact_search_changes_only_small_or_short_logical_desktops() {
+    let ctx = |w, h| Ctx { apps: 0, monitor: 2, w, h };
+    assert!(compact_search(ctx(440.0, 460.0)));
+    assert!(compact_search(ctx(320.0, 720.0)));
+    assert!(compact_search(ctx(950.0, 330.0)));
+    assert!(!compact_search(ctx(960.0, 720.0)));
+}
+
+#[test]
+#[ignore = "Windows native offscreen rendering; run alone"]
+fn ui_polish_search_compact_keeps_launch_preview_and_complete_context_actions() -> windows::core::Result<()> {
+    use smooth_core::config::{Config, Lang};
+    use smooth_core::removal::Remove;
+    use smooth_platform::util::SystemLook;
+    use windows::Win32::System::WinRT::*;
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+    let gfx = smooth_compose::Gfx::new()?;
+    for language in [Lang::En, Lang::Ru, Lang::Pl] {
+        smooth_core::i18n::set_language(language);
+        let mut cfg = Config::default();
+        cfg.bar.native_start_pins = false;
+        cfg.bar.native_taskbar_pins = false;
+        let mut st = State::new(cfg, SystemLook { dark: true, transparency: true, animations: false, h24: true, language });
+        let app_id = "Mock.Package!Application";
+        let file = r"C:\Preview\Long folder name\Selected image.png";
+        st.apps = vec![smooth_platform::apps::App {
+            id: app_id.into(), name: "Mock application with a long name".into(),
+            target: r"C:\Preview\Mock.exe".into(), remove: Remove::Package("Mock.Package".into()),
+            ..Default::default()
+        }];
+        st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new("mock"));
+        st.results = vec![
+            Hit { title: st.apps[0].name.clone(), sub: String::new(), icon: IconRef::App(app_id.into()), act: Act::Launch(app_id.into()), kind: tr("App"), more: vec![], score: 100 },
+            crate::search::file_hit(&smooth_platform::files::Hit { name: "Selected image.png".into(), path: file.into(), folder: false }),
+        ];
+        for i in 0..9 {
+            st.results.push(Hit { title: format!("Mock web result {i}"), sub: "Long mock subtext".into(), icon: IconRef::Glyph(g::GLOBE),
+                act: Act::Url("https://example.invalid".into()), kind: tr("Web"), more: vec![], score: 20 });
+        }
+        st.selected = 1;
+        for (w, h) in [(960.0, 720.0), (960.0, 570.0), (950.0, 330.0), (440.0, 460.0), (320.0, 400.0)] {
+            let ctx = Ctx { apps: 0, monitor: 2, w, h };
+            let (pw, ph) = size(&st, ctx);
+            let compact = compact_search(ctx);
+            st.wanted.borrow_mut().clear();
+            gfx.offscreen(pw as u32, ph as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui);
+                assert_eq!(ui.out.spots.iter().filter(|s| matches!(s.act, Act::Rank(_)) && s.tip.is_some()).count(), 3);
+                assert_eq!(ui.out.spots.iter().filter(|s| matches!(s.act, Act::Folder(_))).count(), 1);
+                assert!(ui.out.spots.iter().all(|s| s.r.w > 0.0 && s.r.h > 0.0 && s.r.x >= 0.0 && s.r.y >= 0.0 && s.r.right() <= pw + 0.1 && s.r.bottom() <= ph + 0.1));
+                let (area, total) = ui.out.body.expect("search list");
+                assert_eq!(total, st.results.len() as f32 * ROW);
+                assert!(area.w > 0.0 && area.h > 0.0);
+                if compact { assert!(area.w >= pw - 2.0 * PAD - 0.1); }
+                else { assert!(area.w < pw * 0.65); }
+                assert_eq!(ui.out.spots.iter().any(|s| matches!(s.act, Act::Result(1))), !compact);
+                p.inner(rect(0.0, 0.0, area.w, total), |p| {
+                    let mut ui = Ui::new(p, &st, ctx);
+                    body(&mut ui);
+                    let result: Vec<_> = ui.out.spots.iter().filter(|s| matches!(s.act, Act::Result(_))).collect();
+                    assert_eq!(result.len(), st.results.len());
+                    assert_eq!(result.iter().filter(|s| s.role == Role::Radio(true)).count(), 1);
+                    assert!(result[1].tip.as_ref().unwrap().contains(r"C:\Preview\Long folder name"));
+                    assert!(matches!(&result[0].alt, Act::Open(What::Menu(Menu::StartApp(id))) if id == app_id));
+                    assert!(matches!(&result[1].alt, Act::Open(What::Menu(Menu::File(path))) if path == file));
+                    let menus: Vec<_> = ui.out.spots.iter().filter(|s| matches!(s.act, Act::Open(What::Menu(Menu::StartApp(_) | Menu::File(_))))).collect();
+                    assert_eq!(menus.len(), if compact || h - 24.0 < 580.0 { 2 } else { 0 });
+                    if !menus.is_empty() {
+                        assert!(menus[0].label.contains(app_id));
+                        assert!(menus[1].label.contains(file));
+                    }
+                    for (i, spot) in ui.out.spots.iter().enumerate() {
+                        let r = spot.r;
+                        assert!(r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.right() <= area.w - 8.0 + 0.1 && r.bottom() <= total + 0.1,
+                            "{language:?} {w}x{h} {r:?}");
+                        assert!(ui.out.spots[..i].iter().all(|s| s.r.right() <= r.x || s.r.x >= r.right() || s.r.bottom() <= r.y || s.r.y >= r.bottom()),
+                            "overlapping result/menu hitboxes");
+                    }
+                    if compact {
+                        assert!(st.wanted.borrow().iter().any(|k| k == &format!("preview:{file}")), "selected file preview not requested");
+                    }
+                });
+            })?;
+        }
+        // The explicit more button reuses the exact existing menu types. Their
+        // native hitboxes include every selected result action, not a partial list.
+        for (i, menu) in [Menu::StartApp(app_id.into()), Menu::File(file.into())].into_iter().enumerate() {
+            let actions = crate::search::actions(&st, &st.results[i]);
+            let (w, h) = super::menu::size(&st, &gfx.shared, &menu);
+            gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, Ctx { apps: 0, monitor: 2, w: 440.0, h: 460.0 });
+                super::menu::draw(&mut ui, &menu);
+                for (_, label, _) in &actions {
+                    assert!(ui.out.spots.iter().any(|s| &s.label == label), "missing context action: {label}");
+                }
+                if i == 0 {
+                    assert!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::Admin(id) if id == app_id)));
+                    assert!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::Open(What::Menu(Menu::Uninstall(id))) if id == app_id)));
+                } else {
+                    assert!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::Copy(path) if path == file)));
+                    assert!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::Reveal(path) if path == file)));
+                }
+            })?;
+        }
+    }
+    smooth_core::i18n::set_language(Lang::En);
+    Ok(())
 }
 
 #[test]
