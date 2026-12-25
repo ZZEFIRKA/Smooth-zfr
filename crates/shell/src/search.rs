@@ -113,6 +113,9 @@ pub fn file_hit(f: &smooth_platform::files::Hit) -> Hit {
 
 /// Everything that can be answered at once. Files arrive later, from `file_hit`.
 pub fn results(st: &State, query: &str) -> Vec<Hit> {
+    results_with_decimal(st, query, smooth_platform::util::decimal_style())
+}
+fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) -> Vec<Hit> {
     let q = query.trim();
     if st.browsing && (q.is_empty() || st.rank != Rank::Relevant) {
         let pins = crate::views::start::pinned(st);
@@ -160,7 +163,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         return vec![];
     }
     let mut v = vec![];
-    if let Some(x) = calc::eval(q) {
+    if let Some(x) = calc::eval_locale(q, decimal) {
         let s = calc::show(x);
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
     }
@@ -268,6 +271,17 @@ mod tests {
         assert_eq!(results(&st, "notep")[0].title, "Notepad");
         st.rank = Rank::Relevant;
         assert_eq!(results(&st, "2+4")[0].title, "6");
+    }
+    #[test]
+    fn calculator_result_and_copied_value_follow_regional_separators() {
+        let st = state();
+        for (style,want) in [(calc::DecimalStyle::Dot,"5500"),(calc::DecimalStyle::Comma,"505")] {
+            let hits=results_with_decimal(&st,"5,000+500",style);
+            assert_eq!(hits[0].title,want);
+            assert!(matches!(&hits[0].act,Act::Copy(value) if value==want));
+        }
+        let hits=results_with_decimal(&st,"5,000+500",calc::DecimalStyle::Unknown);
+        assert!(!hits.iter().any(|h|matches!(&h.act,Act::Copy(_))));
     }
     #[test]
     fn the_obvious_answer_comes_first() {
