@@ -256,7 +256,7 @@ pub struct App {
     pub revealed: Option<isize>,
     pub game: bool,
     visible: bool,
-    listening: bool,
+    level_feed: crate::level_feed::LevelFeed,
     used: (String, i64),
     /// The last notification shown, and when.
     said: (String, Instant),
@@ -499,7 +499,7 @@ impl App {
             revealed: None,
             game: false,
             visible: true,
-            listening: false,
+            level_feed: Default::default(),
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
             failed: 0,
@@ -720,15 +720,17 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.at(Tick::Pill, t);
         }
         let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
-        if dance != self.listening {
-            self.listening = dance;
+        if let Some(generation) = self.level_feed.transition(dance) {
+            let idle = [0.0; audio::BANDS];
+            self.st.levels = idle;
+            for s in &self.screens {
+                s.levels(&idle, if dance { Duration::ZERO } else { Duration::from_millis(250) });
+            }
             if dance {
-                audio::listen(self.link.post(Msg::Levels));
+                let link = self.link.clone();
+                audio::listen(std::sync::Arc::new(move |values| link.send(Msg::Levels(generation, values))));
             } else {
                 audio::stop_listening();
-                for s in &self.screens {
-                    s.levels(&[0.0; 5], Duration::from_millis(250));
-                }
             }
         }
     }
@@ -1353,10 +1355,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 st.track = t;
                 self.dirty |= topic::MEDIA;
             }
-            Msg::Levels(v) => {
-                st.levels = v;
-                for s in self.screens.iter().filter(|s| s.has_wave()) {
-                    s.levels(&v, Duration::from_millis(60));
+            Msg::Levels(generation, v) => {
+                let wanted = self.visible && !self.game && !self.motion.reduced
+                    && st.track.as_ref().is_some_and(|t| t.playing);
+                if let Some(v) = self.level_feed.sample(generation, wanted, v) {
+                    st.levels = v;
+                    for s in self.screens.iter().filter(|s| s.has_wave()) {
+                        s.levels(&v, Duration::from_millis(60));
+                    }
                 }
             }
             Msg::Sound(s) => {

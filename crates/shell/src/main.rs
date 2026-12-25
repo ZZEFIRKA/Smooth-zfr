@@ -9,6 +9,7 @@ mod input;
 mod install;
 mod jobs;
 mod layout;
+mod level_feed;
 mod overlay;
 mod pick;
 mod render;

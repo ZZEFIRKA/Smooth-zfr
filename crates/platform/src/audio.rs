@@ -366,7 +366,12 @@ pub fn listen(post: Post<[f32; BANDS]>) {
         while LISTENING.load(Relaxed) == me {
             // The output may change or vanish; start over with whatever is there.
             let _ = capture(me, &post);
-            std::thread::sleep(Duration::from_millis(500));
+            if LISTENING.load(Relaxed) == me {
+                // A disappeared or unsupported endpoint must leave the bars flat
+                // while we wait to retry, not frozen at its last nonzero sample.
+                post([0.0; BANDS]);
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
     });
 }
@@ -415,8 +420,14 @@ fn capture(me: u32, post: &Post<[f32; BANDS]>) -> Result<()> {
                 *o = if n > *o { *o + (n - *o) * 0.65 } else { *o * 0.80 + n * 0.20 };
             }
             quiet = if out.iter().all(|v| *v < 0.01) { quiet + 1 } else { 0 };
-            if quiet < 4 {
-                post(out);
+            if LISTENING.load(Relaxed) == me {
+                if quiet < 4 {
+                    post(out);
+                } else if quiet == 4 {
+                    // Send the exact idle value once before suppressing silent packets.
+                    out = [0.0; BANDS];
+                    post(out);
+                }
             }
         }
         c.Stop()

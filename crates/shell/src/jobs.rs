@@ -29,7 +29,7 @@ pub enum Msg {
     ElevatedInput(u64, os::elevated_input::Event),
     Launched(u64, bool),
     Track(Option<os::media::Track>),
-    Levels([f32; os::audio::BANDS]),
+    Levels(u64, [f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
     Net(os::net::Net),
     Screens(Vec<os::power::Screen>),
