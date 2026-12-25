@@ -73,7 +73,7 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
                 i(g::EDIT, tr("Rename folder"), Act::NameFolder(name.clone(), true)),
                 i(g::APPS, tr("Ungroup apps"), Act::Ungroup(name.clone())),
             ];
-            if !st.cfg.bar.native_start_pins { v.push(i(g::DELETE, tr("Unpin folder and apps"), Act::RemoveGroup(name.clone()))); }
+            v.push(i(g::DELETE, tr("Unpin folder and apps"), Act::RemoveGroup(name.clone())));
             v
         },
         Menu::MoveTo(id) => {

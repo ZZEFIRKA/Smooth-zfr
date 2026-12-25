@@ -441,6 +441,62 @@ fn pin_to_start_action_updates_visible_tiles_and_menu_even_during_native_sync() 
     assert_eq!(restarted.effective_pins(), ["dock"]);
 }
 
+#[test]
+fn legacy_start_never_flashes_deleted_apps_and_exclusions_survive_failed_reads_restart_and_repin() {
+    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
+    let cfg = Config::parse("[bar]\npin_policy_version=1\nstart_pins=['keep','folderOne','folderTwo']\npins=['dock']\n[bar.folders]\nTools=['folderOne','folderTwo']\n");
+    let mut st = State::new(cfg, smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
+    let native = |ids: &[&str]| NativeStart { pins: ids.iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None };
+    let snapshot = native(&["removed1", "folderTwo", "folderOne", "keep", "removed2", "removed3"]);
+    st.accept_native_start(Some(snapshot.clone()), ReadStatus::Read);
+    assert!(st.reconciled_start_config().is_none(), "wait until launch identities have arrived");
+    assert_eq!(pinned(&st), ["keep", "folderOne", "folderTwo"]);
+    st.apps = ["removed1", "removed2", "removed3", "folderOne", "folderTwo", "keep", "future", "dock"].iter().map(|s| smooth_platform::apps::App { id: (*s).into(), name: (*s).into(), ..Default::default() }).collect();
+    let apply = |st: &mut State| {
+        if let Some(cfg) = st.reconciled_start_config() { st.cfg = cfg; st.rebuild_native_start(); }
+    };
+    apply(&mut st);
+    assert_eq!(pinned(&st), ["folderTwo", "folderOne", "keep"]);
+    assert_eq!(tiles(&st), [("Tools".into(), true), ("keep".into(), false)]);
+    assert_eq!(st.cfg.bar.start_local_hidden.len(), 3);
+    assert_eq!(st.effective_pins(), ["dock"]);
+    st.accept_native_start(None, ReadStatus::Partial);
+    apply(&mut st);
+    assert_eq!(st.cfg.bar.start_local_hidden.len(), 3);
+    let mut reopened = State::new(st.cfg.clone(), st.look);
+    reopened.apps = st.apps.clone();
+    reopened.accept_native_start(Some(snapshot), ReadStatus::Read);
+    apply(&mut reopened);
+    assert_eq!(pinned(&reopened), ["folderTwo", "folderOne", "keep"]);
+
+    // Genuine native additions after the baseline appear in native order.
+    reopened.accept_native_start(Some(native(&["future", "removed1", "folderTwo", "folderOne", "keep", "removed2", "removed3"])), ReadStatus::Read);
+    apply(&mut reopened);
+    assert_eq!(pinned(&reopened), ["future", "folderTwo", "folderOne", "keep"]);
+
+    // Pin to Start from Smooth explicitly restores an excluded entry, instead of
+    // promising a Windows metadata change.
+    let (_, _, Act::StartPin(id, true)) = crate::search::start_pin_action(&reopened, "removed2") else { panic!("pin action missing") };
+    let mut edited = reopened.cfg.clone();
+    reopened.change_start_pin(&mut edited, &id, true);
+    reopened.cfg = edited; reopened.rebuild_native_start();
+    assert!(pinned(&reopened).contains(&"removed2".into()));
+    assert!(!pinned(&reopened).contains(&"removed3".into()));
+    assert_eq!(reopened.effective_pins(), ["dock"]);
+
+    // Manual-mode removal of a local-only pin, after a saved complete native
+    // observation proved it was absent, cannot suppress a genuine future Pin
+    // made in Windows. Removal of a known native pin does keep its exclusion.
+    let mut manual_cfg = reopened.cfg.clone();
+    manual_cfg.bar.native_start_pins = false;
+    manual_cfg.bar.start_pins = Some(vec!["localOnly".into(), "keep".into()]);
+    let manual = State::new(manual_cfg.clone(), reopened.look);
+    manual.change_start_pin(&mut manual_cfg, "localOnly", false);
+    manual.change_start_pin(&mut manual_cfg, "keep", false);
+    assert!(!manual_cfg.bar.start_local_hidden.contains(&"localOnly".into()));
+    assert!(manual_cfg.bar.start_local_hidden.contains(&"keep".into()));
+}
+
 /// Optional on-host software test. Reads Windows' actual supported Start export and taskbar
 /// metadata; never activates a window or changes native pins/config. A caller can supply a
 /// sanitized pin-only profile path; only aggregate counts are printed, no app IDs or settings.
@@ -468,6 +524,8 @@ fn windows_native_pin_snapshot_read_only() {
     let new_positions: Vec<_> = (0..resolved.len()).filter(|i| !old_positions.contains(i)).map(|i| i + 1).collect();
     let old_in_order = old_positions.windows(2).all(|p| p[0] < p[1]);
     st.accept_native_start(Some(source), read);
+    assert!(st.cfg == cfg, "reading native metadata must not mutate the current config");
+    if let Some(updated) = st.reconciled_start_config() { st.cfg = updated; st.rebuild_native_start(); }
     let (dock, status) = apps::taskbar_pin_snapshot();
     let dock_count = dock.len();
     st.accept_native_taskbar(dock, status);
@@ -476,6 +534,19 @@ fn windows_native_pin_snapshot_read_only() {
     let saved_members: usize = cfg.bar.folders.values().map(Vec::len).sum();
     println!("native Start entries={count}, catalog exact={known}, rendered app pins={}, rendered tiles={}, groups={}, known local members={known_members}/{saved_members}, structured folder evidence={exact_groups}, native taskbar={} ({status:?}), effective dock={}", layout.pins.len(), tiles(&st).len(), layout.folders.len(), dock_count, st.effective_pins().len());
     if !old.is_empty() { println!("saved Start identities matched={}/{}, old order preserved={old_in_order}, new source slots (1-based)={new_positions:?}", old_positions.len(), old.len()); }
-    assert!(st.cfg == cfg, "native refresh must not alter the local settings");
+    assert_eq!(st.cfg.bar.pins, cfg.bar.pins);
+    assert_eq!(st.cfg.bar.start_pins, cfg.bar.start_pins);
+    assert_eq!(st.cfg.bar.folders, cfg.bar.folders);
+    println!("legacy exclusions protected={}, source observation recorded={}", st.cfg.bar.start_local_hidden.len(), st.cfg.bar.start_native_seen.is_some());
+    if let Ok(names) = std::env::var("SMOOTH_QA_EXPECT_EXCLUDED") {
+        let expected: Vec<String> = serde_json::from_str(&names).expect("explicit expected display names");
+        let raw = st.native_start.as_ref().unwrap().layout(&catalog, &cfg.bar.folders);
+        for name in &expected {
+            let candidate: Vec<_> = raw.pins.iter().filter(|id| st.app_name(id).eq_ignore_ascii_case(name)).collect();
+            assert_eq!(candidate.len(), 1, "expected native item must be unambiguous");
+            assert!(!layout.pins.contains(candidate[0]), "expected removed native entry reappeared");
+        }
+        println!("explicit expected exclusions verified={}", expected.len());
+    }
     if let (Some(path), Some(before)) = (path, original) { assert!(std::fs::read(path).unwrap() == before, "QA profile changed"); }
 }

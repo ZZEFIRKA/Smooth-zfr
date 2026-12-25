@@ -1409,6 +1409,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 self.mend_pins();
                 self.st.rebuild_native_start();
+                self.reconcile_start_history();
                 self.st.rebuild_native_taskbar();
                 self.windows();
                 self.dirty |= topic::APPS | topic::SEARCH;
@@ -1418,18 +1419,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Msg::Uninstalled(_, name, Err(e)) => self.say(&format!("{}: {name}", tr("That did not work")), &e),
             Msg::Uninstalled(id, name, Ok(())) => {
-                let start = st.cfg.bar.start_pins.clone().filter(|v| v.contains(&id));
-                let bar = st.cfg.bar.pins.clone().filter(|v| v.contains(&id));
-                if start.is_some() || bar.is_some() || st.cfg.bar.start_local_added.iter().any(|p| p.eq_ignore_ascii_case(&id)) {
-                    let without = |v: Vec<String>| v.into_iter().filter(|p| *p != id).collect::<Vec<_>>();
-                    let (start, bar) = (start.map(without), bar.map(without));
-                    self.set(|c| {
-                        c.bar.start_pins = start.or(c.bar.start_pins.take());
-                        c.bar.pins = bar.or(c.bar.pins.take());
-                        c.bar.start_local_added.retain(|p| !p.eq_ignore_ascii_case(&id));
-                        c.bar.start_local_hidden.retain(|p| !p.eq_ignore_ascii_case(&id));
-                    });
+                // A successfully removed app can remain in an old exported Start
+                // link. Record the same explicit local deletion as any Unpin action.
+                let mut cfg = st.cfg.clone();
+                if st.start_layout().pins.iter().any(|p| p.eq_ignore_ascii_case(&id))
+                    || cfg.bar.start_pins.as_ref().is_some_and(|p| p.iter().any(|p| p.eq_ignore_ascii_case(&id))) {
+                    st.change_start_pin(&mut cfg, &id, false);
                 }
+                if let Some(pins) = &mut cfg.bar.pins { pins.retain(|p| !p.eq_ignore_ascii_case(&id)); }
+                self.set(|c| *c = cfg);
                 self.apps_at = None;
                 self.refresh_apps();
                 self.refresh_pin_snapshot();
@@ -1457,7 +1455,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let had_start = st.start_layout();
                 let start_status = st.native_start_status;
                 st.accept_native_start(snapshot, status);
-                let changed = had_start != st.start_layout();
+                if status == smooth_core::pins::ReadStatus::Read {
+                    self.reconcile_start_history();
+                }
+                let changed = had_start != self.st.start_layout();
                 if changed {
                     self.dirty |= topic::APPS | topic::SEARCH;
                     if self.apps_at.is_some_and(|t| t.elapsed().as_secs() >= 5) {
@@ -1741,6 +1742,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     pub fn refresh_pin_snapshot(&mut self) {
         self.poll_pin_snapshot(true);
+    }
+    fn reconcile_start_history(&mut self) {
+        if let Some(updated) = self.st.reconciled_start_config() {
+            // This is durable local preference data, written atomically by the
+            // same Config save path as an explicit Pin or Unpin.
+            self.set(|c| *c = updated);
+        }
     }
     fn poll_pin_snapshot(&mut self, force: bool) {
         use smooth_core::pins::ReadStatus;
@@ -2645,7 +2653,8 @@ self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|
         }
         let source_changed = was.bar.native_start_pins != now.bar.native_start_pins || was.bar.native_taskbar_pins != now.bar.native_taskbar_pins;
         let local_start_changed = was.bar.folders != now.bar.folders || was.bar.start_pins != now.bar.start_pins
-            || was.bar.start_local_added != now.bar.start_local_added || was.bar.start_local_hidden != now.bar.start_local_hidden;
+            || was.bar.start_local_added != now.bar.start_local_added || was.bar.start_local_hidden != now.bar.start_local_hidden
+            || was.bar.start_protect_legacy != now.bar.start_protect_legacy || was.bar.start_native_seen != now.bar.start_native_seen;
         let pins_changed = source_changed || was.bar.pins != now.bar.pins || local_start_changed || was.bar.follow_start_pins != now.bar.follow_start_pins;
         if source_changed || local_start_changed {
             self.st.rebuild_native_start();

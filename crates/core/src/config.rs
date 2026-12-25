@@ -219,6 +219,10 @@ pub struct Bar {
     /// Deliberate edits made in Smooth, distinct from the observed native list.
     pub start_local_added: Vec<String>,
     pub start_local_hidden: Vec<String>,
+    /// Last complete native observation to distinguish a genuine new pin from
+    /// an existing excluded pin or a renamed shortcut.
+    pub start_native_seen: Option<Vec<crate::pins::NativePinObservation>>,
+    pub start_protect_legacy: bool,
     /// Project explicit Start app pins onto the Smooth bar; never write to Windows.
     pub follow_start_pins: bool,
     pub pin_policy_version:u8,
@@ -493,8 +497,10 @@ impl Default for Bar {
             native_taskbar_pins: false,
             start_local_added: vec![],
             start_local_hidden: vec![],
+            start_native_seen: None,
+            start_protect_legacy: false,
             follow_start_pins: false,
-            pin_policy_version: 1,
+            pin_policy_version: 2,
             folders: BTreeMap::new(),
             avatar: String::new(),
             account_photo: true,
@@ -715,9 +721,11 @@ impl Config {
         };
         // Native Start can be followed without turning Windows or Start into dock pins.
         // Legacy 1.1.1 defaulted to flattening its Start; 1.1.2 explicitly broke that migration.
-        if t.get("bar").and_then(|b| b.get("pin_policy_version")).is_none() {
-            c.bar.follow_start_pins = false;
-            c.bar.pin_policy_version = 1;
+        let policy = t.get("bar").and_then(|b| b.get("pin_policy_version")).and_then(toml::Value::as_integer).unwrap_or(0);
+        if policy == 0 { c.bar.follow_start_pins = false; }
+        if policy < 2 {
+            c.bar.start_protect_legacy = c.bar.start_pins.is_some() && c.bar.start_native_seen.is_none();
+            c.bar.pin_policy_version = 2;
         }
         c.repair();
         c
@@ -832,6 +840,29 @@ mod tests {
         assert!(!roundtrip.bar.native_taskbar_pins);
         assert_eq!(roundtrip.bar.pins, c.bar.pins);
         assert_eq!(roundtrip.bar.start_pins, c.bar.start_pins);
+    }
+    #[test]
+    fn legacy_profile_and_observed_exclusions_migrate_only_once_and_per_profile() {
+        let old = "[bar]\npin_policy_version=1\nstart_pins=['keep']\npins=['dock']\n";
+        let mut c = Config::parse(old);
+        assert_eq!(c.bar.pin_policy_version, 2);
+        assert!(c.bar.start_protect_legacy);
+        assert!(c.bar.start_native_seen.is_none());
+        let obs = crate::pins::NativePinObservation { raw: "oldLink".into(), aliases: vec!["oldLink".into(), "gone".into()], target: "oldApp".into(), arguments: "--x".into() };
+        c.bar.start_native_seen = Some(vec![obs]);
+        c.bar.start_local_hidden = vec!["oldLink".into()];
+        c.bar.start_protect_legacy = false;
+        let restored = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(restored.bar.start_native_seen, c.bar.start_native_seen);
+        assert_eq!(restored.bar.start_local_hidden, c.bar.start_local_hidden);
+        assert!(!restored.bar.start_protect_legacy);
+        assert_eq!(restored.bar.start_pins, c.bar.start_pins);
+        let other = Config::parse("[bar]\npin_policy_version=1\n");
+        assert!(other.bar.start_native_seen.is_none());
+        assert!(!other.bar.start_protect_legacy);
+        assert!(other.bar.start_local_hidden.is_empty());
+        let empty = Config::parse("[bar]\nstart_pins=[]\n");
+        assert!(empty.bar.start_protect_legacy, "a deliberately emptied old Start is an explicit preference");
     }
     #[test]
     fn smooth_start_local_pin_overrides_are_persisted() {

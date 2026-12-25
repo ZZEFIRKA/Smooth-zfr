@@ -511,9 +511,11 @@ fn page_rows(l: &mut List, p: Page) {
                 }
             })));
             l.button(tr("Windows Start pins"), tr("Refresh native pins without changing your folders"), tr("Refresh"), Act::RefreshPinSnapshot);
+            l.note(tr("Previous Smooth removals stay hidden. New Windows pins appear after the initial sync; reset overrides to show the full native list."));
             l.button(tr("Reset Smooth Start pin overrides"), tr("Keep only native Windows pins and known folders"), tr("Reset"), Act::Set(Rc::new(|c| {
                 c.bar.start_local_added.clear();
                 c.bar.start_local_hidden.clear();
+                c.bar.start_protect_legacy = false;
             })));
             l.section(tr("Search"));
             l.pick(

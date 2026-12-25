@@ -845,3 +845,4 @@ Refresh native pins without changing your folders = Обновить закре�
 Reset Smooth Start pin overrides = Сбросить локальные закрепления Smooth
 Unpin from Smooth Start = Открепить из «Пуска» Smooth
 Windows pins are read-only. Changes made in Windows appear here automatically; Pin to Smooth Start edits only this menu. Refresh checks for new native pins. = Закрепления Windows доступны только для чтения. Изменения в Windows появляются здесь автоматически; команда закрепления в «Пуске» Smooth меняет только это меню. Можно обновить список вручную.
+Previous Smooth removals stay hidden. New Windows pins appear after the initial sync; reset overrides to show the full native list. = Ранее откреплённые в Smooth приложения остаются скрытыми. Новые закрепления Windows появятся после первой синхронизации. Чтобы показать весь список Windows, сбросьте локальные исключения.

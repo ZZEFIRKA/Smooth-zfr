@@ -583,3 +583,4 @@ Refresh native pins without changing your folders = Odśwież przypięcia Window
 Reset Smooth Start pin overrides = Zresetuj lokalne przypięcia Start Smooth
 Unpin from Smooth Start = Odepnij od Start Smooth
 Windows pins are read-only. Changes made in Windows appear here automatically; Pin to Smooth Start edits only this menu. Refresh checks for new native pins. = Przypięcia Windows są tylko do odczytu. Zmiany w Windows pojawiają się tutaj automatycznie; przypinanie do Start Smooth zmienia tylko to menu. Odświeżanie sprawdza nowe przypięcia Windows.
+Previous Smooth removals stay hidden. New Windows pins appear after the initial sync; reset overrides to show the full native list. = Aplikacje wcześniej odpięte w Smooth pozostają ukryte. Nowe przypięcia Windows pojawiają się po pierwszej synchronizacji; zresetuj lokalne zmiany, aby wyświetlić całą listę Windows.
