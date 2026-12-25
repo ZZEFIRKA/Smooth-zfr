@@ -88,7 +88,24 @@ struct Association {
 }
 impl Intent {
     fn matches(&self, a: &Association) -> bool {
-        self.interface == a.interface && self.signature == a.signature && self.profile == a.profile && (!matches!(&self.mode, Mode::Temporary { .. }) || a.temporary)
+        if self.interface != a.interface || self.profile != a.profile || self.signature.raw != a.signature.raw {
+            return false;
+        }
+        match &self.mode {
+            // A new temporary profile's measured security must exactly match
+            // its intended request before we may add it to Windows profiles.
+            Mode::Temporary { .. } => a.temporary && self.signature == a.signature,
+            // A saved profile is already approved/negotiated by Windows. Only
+            // its success status may accept a compatible AES cipher. It never
+            // becomes eligible for saving; auth/security/BSS must still match.
+            Mode::Saved => {
+                !a.temporary
+                    && self.signature.secure == a.signature.secure
+                    && self.signature.auth == a.signature.auth
+                    && self.signature.bss == a.signature.bss
+                    && (self.signature.cipher == a.signature.cipher || (self.signature.secure && aes_cipher(self.signature.cipher) && aes_cipher(a.signature.cipher)))
+            }
+        }
     }
     fn temporary_xml(&self, name: &str) -> Option<ProfileXml> {
         let Mode::Temporary { security, password } = &self.mode else { return None };
@@ -100,6 +117,9 @@ fn label(raw: &[u8]) -> Option<String> {
     // through a lossy name. SSID identity in all requests is the actual raw bytes.
     let name = std::str::from_utf8(raw).ok()?;
     (!name.is_empty() && raw.len() <= 32 && !name.chars().any(char::is_control)).then(|| name.to_owned())
+}
+fn aes_cipher(cipher: DOT11_CIPHER_ALGORITHM) -> bool {
+    matches!(cipher, DOT11_CIPHER_ALGO_CCMP | DOT11_CIPHER_ALGO_CCMP_256 | DOT11_CIPHER_ALGO_GCMP | DOT11_CIPHER_ALGO_GCMP_256)
 }
 fn security(s: &Signature) -> Option<NewSecurity> {
     if s.bss != dot11_BSS_type_infrastructure {
@@ -572,6 +592,32 @@ mod tests {
         assert_eq!(f.poll_with(g, true, Some(&t)), Poll::Stale);
         t.accepted.set(false);
         assert!(f.begin_with(Some(&t), "Network", Some("fixture-pass".into()), TOKEN).is_none());
+        assert!(t.commands.borrow().iter().all(|c| c.0 != "persist-new"));
+    }
+    #[test]
+    fn saved_profile_compatible_aes_negotiation_is_success_without_saving() {
+        let t = Fake::new(1, vec![candidate("Network", true, Some("old saved"))]);
+        let mut f = Flow::default();
+        let saved = f.begin_with(Some(&t), "Network", None, TOKEN).unwrap();
+        let exact = association(&f);
+        // Neither a security downgrade nor a different temporary profile can
+        // confirm the saved intent, even when the requested name/SSID match.
+        for bad in [
+            Association { signature: Signature { cipher: DOT11_CIPHER_ALGO_TKIP, ..exact.signature.clone() }, ..exact.clone() },
+            Association { signature: Signature { auth: DOT11_AUTH_ALGO_80211_OPEN, ..exact.signature.clone() }, ..exact.clone() },
+            Association { temporary: true, ..exact.clone() },
+        ] {
+            *t.current.borrow_mut() = Some(bad);
+            assert_eq!(f.poll_with(saved, false, Some(&t)), Poll::Waiting);
+        }
+        // Windows selected another valid AES variant of the saved connection.
+        *t.current.borrow_mut() = Some(Association { signature: Signature { cipher: DOT11_CIPHER_ALGO_GCMP, ..exact.signature.clone() }, ..exact });
+        assert_eq!(f.poll_with(saved, false, Some(&t)), Poll::Connected);
+        assert_eq!(*t.commands.borrow(), [("saved", "old saved".into())]);
+        let temp = f.begin_with(Some(&t), "Network", Some("fixture-pass".into()), TOKEN).unwrap();
+        let exact = association(&f);
+        *t.current.borrow_mut() = Some(Association { signature: Signature { cipher: DOT11_CIPHER_ALGO_GCMP, ..exact.signature.clone() }, ..exact });
+        assert_eq!(f.poll_with(temp, false, Some(&t)), Poll::Waiting);
         assert!(t.commands.borrow().iter().all(|c| c.0 != "persist-new"));
     }
     #[test]

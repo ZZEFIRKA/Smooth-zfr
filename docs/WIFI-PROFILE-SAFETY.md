@@ -20,7 +20,7 @@ The review does not execute the old or new live Wi-Fi mutation paths.
   radio-off, or a later join invalidates earlier timers. Polling is bounded (eleven
   checks, approximately 16.5 seconds). It verifies the actual connected adapter,
   raw SSID, expected profile name, authentication/cipher/BSS and temporary mode
-  before allowing a new profile save. Failure, ambiguous identity, stale timer,
+  before allowing a new profile save. Existing saved-profile status alone can accept a negotiated AES CCMP/GCMP variant with the same exact adapter, profile, raw SSID, security/auth and BSS. It must not be temporary and never becomes eligible for a save. A new temporary profile always requires the exact expected cipher. Failure, ambiguous identity, stale timer,
   failed initial request or disappeared adapter does not save/delete a profile.
 - A successful exact temporary join may add its **intended XML** per-user with
   `WlanSetProfile(..., WLAN_PROFILE_USER, ..., false)`. Name collision is never
@@ -32,7 +32,7 @@ The review does not execute the old or new live Wi-Fi mutation paths.
   it was saved or changing existing profiles. Open profiles remain manual.
 - The profile name need not be the broadcast SSID; the Wi-Fi status uses WinRT's
   connected SSID when available. Failed secured known profiles can ask for a new
-  password without deleting the old one. List/scan failure, lost adapter, radio off
+  password without deleting the old one. Disconnect targets only the adapter with the shown connected row; if its list/cache has meanwhile disappeared, the stale click is intentionally a no-op rather than guessing another adapter. List/scan failure, lost adapter, radio off
   and location denial remove stale selectable rows; denial remains explicit.
 - A network selection presented only by display name must not guess between
   conflicting SSIDs/security variants/profiles. Non-UTF-8/control/empty labels are
@@ -52,6 +52,7 @@ The review does not execute the old or new live Wi-Fi mutation paths.
 - [WlanConnect](https://learn.microsoft.com/windows/win32/api/wlanapi/nf-wlanapi-wlanconnect): accepted request is asynchronous, not proof of connection.
 - [WLAN_CONNECTION_ATTRIBUTES](https://learn.microsoft.com/windows/win32/api/wlanapi/ns-wlanapi-wlan_connection_attributes) and [WlanQueryInterface](https://learn.microsoft.com/windows/win32/api/wlanapi/nf-wlanapi-wlanqueryinterface): actual current adapter association/profile and status.
 - [WlanSetProfile](https://learn.microsoft.com/windows/win32/api/wlanapi/nf-wlanapi-wlansetprofile): per-user add with overwrite disabled.
+- [DOT11_CIPHER_ALGORITHM](https://learn.microsoft.com/windows/win32/nativewifi/dot11-cipher-algorithm): documented AES CCMP/GCMP cipher variants (saved-profile confirmation only).
 - [WLAN profile v1 schema](https://learn.microsoft.com/openspecs/windows_protocols/ms-gpwl/34054c93-cfcd-44df-89d8-5f2ba7532b67) and [sharedKey](https://learn.microsoft.com/windows/win32/nativewifi/wlan-profileschema-sharedkey-security-element): SSID hex, WPA2 printable passphrases and 64-hex network keys.
 
 ## Verification boundary
