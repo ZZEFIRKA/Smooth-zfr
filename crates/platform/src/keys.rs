@@ -323,6 +323,59 @@ pub fn open_native_start() -> bool {
     }
 }
 
+fn native_desktop_chord() -> [INPUT; 4] {
+    [press(VK_LWIN, false), press(VK_D, false), press(VK_D, true), press(VK_LWIN, true)]
+}
+fn native_desktop_cleanup(sent: u32) -> Vec<INPUT> {
+    match sent {
+        // A bare Win-down must be masked before its release if at all possible.
+        1 => masked_win_up(VK_LWIN).to_vec(),
+        2 => vec![press(VK_D, true), press(VK_LWIN, true)],
+        3 => vec![press(VK_LWIN, true)],
+        _ => vec![],
+    }
+}
+fn desktop_cleanup_remaining(sent: u32, accepted: u32) -> Vec<INPUT> {
+    // A partially accepted cleanup is not another Show Desktop request.
+    // Only finish any outstanding key-ups; never replay D or Win-down.
+    match (sent, accepted) {
+        (1, 0 | 2) => vec![press(VK_LWIN, true)],
+        (1, 1) => vec![press(NOTHING, true), press(VK_LWIN, true)],
+        (2, 0) => vec![press(VK_D, true), press(VK_LWIN, true)],
+        (2, 1) | (3, 0) => vec![press(VK_LWIN, true)],
+        _ => vec![],
+    }
+}
+
+/// Explicit corner-click equivalent of Windows+D. The old ShellDispatch
+/// invocation returned success but did nothing in the real replacement shell.
+/// Preserve Windows' own reversible desktop history, not a minimize list.
+/// Never use elevation/RPC, retry a toggle automatically or alter held keys.
+pub fn toggle_native_desktop(expected: isize) -> bool {
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.is_invalid() || crate::util::id(front) != expected
+            || !crate::elevated_input::medium_can_send_to(crate::wins::pid(front))
+            || (8..=254).any(|vk| GetAsyncKeyState(vk) < 0)
+            || GetForegroundWindow() != front {
+            crate::shell_trace::note("desktop.shortcut", [0, expected as i64, crate::util::id(front) as i64, 1, 0]);
+            return false;
+        }
+        let sent = SendInput(&native_desktop_chord(), size_of::<INPUT>() as i32);
+        let mut cleaned = 0u32;
+        if sent != 4 {
+            let cleanup = native_desktop_cleanup(sent);
+            if !cleanup.is_empty() {
+                cleaned = SendInput(&cleanup, size_of::<INPUT>() as i32);
+                let remaining = desktop_cleanup_remaining(sent, cleaned);
+                if !remaining.is_empty() { let _ = SendInput(&remaining, size_of::<INPUT>() as i32); }
+            }
+        }
+        crate::shell_trace::note("desktop.shortcut", [sent as i64, expected as i64, crate::util::id(front) as i64, 0, cleaned as i64]);
+        sent == 4
+    }
+}
+
 /// Press Ctrl+V for the user.
 pub fn paste() {
     unsafe {
@@ -620,6 +673,36 @@ mod tests {
             assert!(run(&mut m, &ALL, &seq).iter().all(|v| *v == Verdict::default()));
         }
     }
+    #[test]
+    fn desktop_button_uses_fixed_windows_d_and_only_cleans_partial_releases() {
+        let tuple = |v: &INPUT| unsafe {
+            let k = v.Anonymous.ki;
+            (k.wVk, k.dwFlags, k.dwExtraInfo)
+        };
+        assert_eq!(native_desktop_chord().iter().map(tuple).collect::<Vec<_>>(), [
+            (VK_LWIN, KEYEVENTF_EXTENDEDKEY, OURS), (VK_D, Default::default(), OURS),
+            (VK_D, KEYEVENTF_KEYUP, OURS), (VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, OURS),
+        ]);
+        assert!(native_desktop_cleanup(0).is_empty());
+        assert!(native_desktop_cleanup(4).is_empty());
+        assert_eq!(native_desktop_cleanup(1).iter().map(tuple).collect::<Vec<_>>(), masked_win_up(VK_LWIN).iter().map(tuple).collect::<Vec<_>>());
+        assert_eq!(native_desktop_cleanup(2).iter().map(tuple).collect::<Vec<_>>(), [
+            tuple(&press(VK_D, true)), tuple(&press(VK_LWIN, true)),
+        ]);
+        assert_eq!(native_desktop_cleanup(3).iter().map(tuple).collect::<Vec<_>>(), [tuple(&press(VK_LWIN, true))]);
+        for sent in 0..=4 {
+            for accepted in 0..=4 {
+                assert!(desktop_cleanup_remaining(sent, accepted).iter().all(|v| {
+                    let (_, flags, tag) = tuple(v);
+                    flags.contains(KEYEVENTF_KEYUP) && tag == OURS
+                }));
+            }
+        }
+        assert_eq!(desktop_cleanup_remaining(1, 1).iter().map(tuple).collect::<Vec<_>>(), [
+            tuple(&press(NOTHING, true)), tuple(&press(VK_LWIN, true)),
+        ]);
+    }
+
     #[test]
     fn native_start_button_is_ctrl_escape_and_partial_input_only_releases_keys() {
         let tuple = |k: &INPUT| unsafe {

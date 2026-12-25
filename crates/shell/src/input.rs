@@ -42,7 +42,7 @@ pub enum Grab {
     App(String, isize),
     Pin(String),
     /// The invisible Show Desktop target takes a normal click, not a drag.
-    DesktopPress { win: isize, x: f32, y: f32 },
+    DesktopPress { win: isize, x: f32, y: f32, foreground: isize },
     /// The region above a panel or its blank margins are a panel drag handle.
     IslandPress { win: isize, island: Island, x: f32, y: f32 },
     Island(Island, f32),
@@ -407,7 +407,7 @@ impl App {
         let blank_bar = hit.is_none() && self.screens[n].edge_strip_at(&self.st, x, y);
         if hit.is_none() && button == Button::Left && self.screens[n].desktop_corner_at(&self.st, x, y) {
             win::capture(Some(h));
-            self.grab = Grab::DesktopPress { win: h, x, y };
+            self.grab = Grab::DesktopPress { win: h, x, y, foreground: wins::foreground() };
             self.watch_outside();
             return;
         }
@@ -588,12 +588,12 @@ impl App {
                     self.drop_tray_icon(n, key, from, x, y);
                 }
             }
-            Grab::DesktopPress { win, x: down_x, y: down_y } if win == h && button == Button::Left
+            Grab::DesktopPress { win, x: down_x, y: down_y, foreground } if win == h && button == Button::Left
                 && (x - down_x).hypot(y - down_y) <= ISLAND_DRAG
                 && self.screens[n].hit(&self.st, x, y).is_none() && self.screens[n].desktop_corner_at(&self.st, x, y) =>
             {
                 smooth_platform::shell_trace::note("desktop.corner", [monitor as i64, h as i64, 0, 0, 0]);
-                self.show_desktop();
+                self.show_desktop(foreground);
             }
             Grab::Window => self.drop_window(),
             _ => {}

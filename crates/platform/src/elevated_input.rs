@@ -163,6 +163,21 @@ pub fn medium_process() -> bool {
     level_matches(unsafe { GetCurrentProcess() }, false)
 }
 
+/// The normal UI can submit an explicitly requested native keyboard shortcut
+/// only to a verified same-session, equal/lower-integrity foreground process.
+/// Unknown or elevated targets require a real pointer focus handoff first.
+pub fn medium_can_send_to(pid: u32) -> bool {
+    if pid == 0 || !medium_process() { return false; }
+    let me = unsafe { GetCurrentProcessId() };
+    if pid == me { return true; }
+    let target_session = session(pid);
+    if target_session.is_none() || target_session != session(me) { return false; }
+    let Ok(raw) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else { return false };
+    let Some(p) = Handle::new(raw) else { return false };
+    let ours = integrity(unsafe { GetCurrentProcess() });
+    integrity(p.0).zip(ours).is_some_and(|(target, current)| target <= current)
+}
+
 fn image(p: HANDLE) -> Option<Vec<u16>> {
     let mut path = vec![0u16; 32_768];
     let mut n = path.len() as u32;

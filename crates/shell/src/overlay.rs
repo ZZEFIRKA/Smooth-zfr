@@ -736,7 +736,8 @@ impl Overlay {
                 page: f.page.click_page(|act| click_policy(st, act)),
             })
         }).collect();
-        win::publish_click_map(self.input, win::ClickMap { scale: self.scale, layers });
+        let desktop = (!self.click_menu_open).then(|| self.desktop_corner(st)).flatten().map(|r| px(r, self.scale));
+        win::publish_click_map(self.input, win::ClickMap { scale: self.scale, layers, desktop });
     }
 
     /// The part between the middle of an island and the edge of the screen. It belongs to the island

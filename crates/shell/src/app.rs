@@ -2591,16 +2591,26 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// The corner is an explicit request to reveal/restore the whole desktop,
     /// not a new focus handoff or an app's minimize action.
-    pub fn show_desktop(&mut self) {
+    pub fn show_desktop(&mut self, expected_foreground: isize) {
         self.focus_request = None;
         self.passing = None;
         self.cancel(Tick::FocusRequest);
         self.cancel(Tick::Passing);
-        self.close(false);
-        if !self.run.hands_off {
-            taskbar::toggle_desktop();
+        if self.run.hands_off { return; }
+        // A real activation can finish between button-down and button-up.
+        // Accept only that exact borrowed input (never a later unrelated app).
+        let expected_foreground = self.click_activation
+            .filter(|(input, previous)| *previous == expected_foreground && wins::foreground() == *input)
+            .map_or(expected_foreground, |(input, _)| input);
+        if keys::toggle_native_desktop(expected_foreground) {
+            // The explicit shortcut, not a cancelled borrowed click, now
+            // determines native desktop focus/restoration.
+            self.accept_click_activation();
+            self.close(false);
+            self.after(Tick::Windows, 80);
+        } else {
+            self.say(tr("Show Desktop"), tr("Press Win+D to show the desktop."));
         }
-        self.after(Tick::Windows, 80);
     }
 
     /// Close what is open. `back`: return the keyboard to whoever had it.
