@@ -888,11 +888,9 @@ impl State {
         let aliases = self.start_aliases(id);
         let current_native_known = self.native_start.is_some() && self.native_start_status == smooth_core::pins::ReadStatus::Read;
         let native_history_known = self.cfg.bar.start_native_seen.is_some() || current_native_known;
-        // Old history is sufficient to identify an exclusion, not to guarantee
-        // that a new explicit Smooth pin is still present in Windows. Keep the
-        // local addition while the fresh native observation is pending/failed.
-        // If the next complete snapshot includes it, the native layout deduplicates it.
-        let native_key = if on && !current_native_known { None } else { self.native_start_pin_key(id) };
+        // Raw native history identifies an exclusion; explicit Pin is stored
+        // independently regardless of whether a last native read was positive.
+        let native_key = self.native_start_pin_key(id);
         // Manual fallback is never seeded with the entire live Windows layout.
         let mut pins = cfg.bar.start_pins.take().unwrap_or_default();
         smooth_core::pins::change_local_start(&mut pins, &mut cfg.bar.start_local_added,
@@ -914,9 +912,24 @@ impl State {
         let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
         let mut proposed = self.cfg.clone();
         let bar = &mut proposed.bar;
-        smooth_core::pins::reconcile_start_history(source.observations(&apps),
+        let local_alias_changes = smooth_core::pins::reconcile_start_history(source.observations(&apps),
             bar.start_pins.as_deref().unwrap_or_default(), &mut bar.start_local_added,
             &mut bar.start_local_hidden, &mut bar.start_native_seen, &mut bar.start_protect_legacy);
+        // The same proven local identity remap applies to its saved fallback
+        // slot and folder membership. Otherwise a manual-mode unpin could
+        // leave behind another copy under the former catalogue id.
+        for (old, new) in local_alias_changes {
+            if let Some(pins) = &mut bar.start_pins {
+                if pins.iter().any(|p| p.eq_ignore_ascii_case(&old)) {
+                    smooth_core::pins::coalesce_local_alias(pins, &new, std::slice::from_ref(&old));
+                }
+            }
+            for members in bar.folders.values_mut() {
+                if members.iter().any(|p| p.eq_ignore_ascii_case(&old)) {
+                    smooth_core::pins::coalesce_local_alias(members, &new, std::slice::from_ref(&old));
+                }
+            }
+        }
         (proposed != self.cfg).then_some(proposed)
     }
     pub fn rebuild_native_start(&mut self) {

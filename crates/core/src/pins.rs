@@ -198,7 +198,7 @@ impl NativeStart {
 pub fn reconcile_start_history(
     current: Vec<NativePinObservation>, manual: &[String], added: &mut Vec<String>,
     hidden: &mut Vec<String>, previous: &mut Option<Vec<NativePinObservation>>, protect_legacy: &mut bool,
-) {
+) -> Vec<(String, String)> {
     let former = previous.as_deref().unwrap_or_default();
     let mut keep = Vec::new();
     let mut hide = |raw: &str| { if !contains(&keep, raw) { keep.push(raw.to_owned()); } };
@@ -239,6 +239,27 @@ pub fn reconcile_start_history(
             else { hide(id); }
         }
     }
+    // A Smooth-local addition is durable, but its catalog/span identity can
+    // change under an existing native link. Normalize only via exact raw or
+    // unique matching launch evidence; never guess which duplicate it is.
+    let mut normalized = Vec::new();
+    let mut local_alias_changes = Vec::new();
+    for id in added.iter() {
+        let mut resolved = id.clone();
+        if !current.iter().any(|n| n.names(id)) {
+            if let Some(old) = former.iter().find(|n| n.names(id)) {
+                let exact = current.iter().find(|n| n.raw.eq_ignore_ascii_case(&old.raw));
+                let compatible: Vec<_> = current.iter().filter(|n| old.compatible(n)
+                    && !former.iter().any(|p| !p.raw.eq_ignore_ascii_case(&old.raw) && p.raw.eq_ignore_ascii_case(&n.raw))).collect();
+                let matched = exact.or_else(|| (compatible.len() == 1).then(|| compatible[0]));
+                if let Some(now) = matched { resolved = now.aliases.first().cloned().unwrap_or_else(|| now.raw.clone()); }
+            }
+        }
+        if !id.eq_ignore_ascii_case(&resolved) { local_alias_changes.push((id.clone(), resolved.clone())); }
+        if !contains(&normalized, &resolved) { normalized.push(resolved); }
+    }
+    *added = normalized;
+
     if *protect_legacy && previous.is_none() {
         for now in &current {
             if !manual.iter().chain(added.iter()).any(|id| now.names(id)) { hide(&now.raw); }
@@ -251,6 +272,7 @@ pub fn reconcile_start_history(
     *hidden = keep;
     *previous = Some(current);
     *protect_legacy = false;
+    local_alias_changes
 }
 
 /// Explicit Smooth-only change to a synchronized Start; both override lists and
@@ -261,9 +283,10 @@ pub fn change_local_start(pins: &mut Vec<String>, added: &mut Vec<String>, hidde
     if on {
         coalesce_local_alias(pins, id, aliases);
         hidden.retain(|x| !matches(x));
-        if native_key.is_none() {
-            coalesce_local_alias(added, id, aliases);
-        }
+        // Pin to Smooth Start is an explicit local intent even if the last
+        // native snapshot also contains this app. The native view deduplicates
+        // it while present and a later Windows-only unpin cannot erase it.
+        coalesce_local_alias(added, id, aliases);
     } else {
         pins.retain(|x| !matches(x));
         added.retain(|x| !matches(x));
@@ -501,6 +524,21 @@ mod tests {
         assert_eq!(hidden, ids(&[r"C:\Renamed.lnk"]));
         change_local_start(&mut saved, &mut added, &mut hidden, r"C:\Renamed.lnk", &[], true, Some(r"C:\Renamed.lnk"));
         assert!(hidden.is_empty());
+    }
+
+    #[test]
+    fn explicit_local_pin_alias_change_deduplicates_against_the_same_native_launcher() {
+        let before = NativeStart { pins: vec![NativePin { id: r"C:\Old.lnk".into(), target: r"C:\App.exe".into(), arguments: "--mode".into(), ..Default::default() }], folders: None };
+        let after = NativeStart { pins: vec![NativePin { id: r"C:\Renamed.lnk".into(), target: r"C:\App.exe".into(), arguments: "--mode".into(), ..Default::default() }], folders: None };
+        let catalog = |id: &str| [NativePin { id: id.into(), target: r"C:\App.exe".into(), arguments: "--mode".into(), ..Default::default() }];
+        let (mut added, mut hidden, mut seen, mut protect) = (vec!["oldApp".into()], vec![], None, false);
+        reconcile_start_history(before.observations(&catalog("oldApp")), &[], &mut added, &mut hidden, &mut seen, &mut protect);
+        reconcile_start_history(after.observations(&catalog("newApp")), &[], &mut added, &mut hidden, &mut seen, &mut protect);
+        assert_eq!(added, ids(&["newApp"]));
+        assert_eq!(after.layout_with_local_overrides(&catalog("newApp"), &BTreeMap::new(), &added, &hidden).pins, ids(&["newApp"]));
+        let absent = NativeStart { pins: vec![], folders: None };
+        reconcile_start_history(absent.observations(&catalog("newApp")), &[], &mut added, &mut hidden, &mut seen, &mut protect);
+        assert_eq!(absent.layout_with_local_overrides(&catalog("newApp"), &BTreeMap::new(), &added, &hidden).pins, ids(&["newApp"]));
     }
 
     #[test]

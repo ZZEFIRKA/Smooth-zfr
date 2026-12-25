@@ -26,7 +26,7 @@ shortcut remains excluded when supported exact identity evidence ties it to a
 previous hidden launcher; an already-known distinct duplicate does not inherit
 its sibling's hide. A confirmed complete native removal followed by a newly
 observed re-pin is new evidence and can show again. An explicit Smooth repin
-removes the exclusion immediately. An explicit pin during a pending/failed read is retained even if the prior native history was positive but a fresh snapshot no longer contains that item. All data is local to each user's profile,
+removes the exclusion immediately. An explicit Smooth pin remains local even if the last native observation was positive; it stays visible if Windows later unpins that app. While the app is also native, only one tile is rendered. Native-only pins still follow native Windows removals. A proven local pin identity rename also updates its exact saved manual slot and folder membership, avoiding a stale local duplicate. All data is local to each user's profile,
 and the independent dock is not changed. Known local folders are preserved;
 no native folder membership is guessed.
 
@@ -37,7 +37,7 @@ profiles. The opt-in host probe can compare a sanitized copy of the older
 profile against the current supported Windows export; reconciliation is done
 only in memory, and the file and native UI are not changed.
 
-Workspace test run: 219 passed, 0 failed, 14 intentionally ignored.
+Workspace test run: 222 passed, 0 failed, 14 intentionally ignored.
 All-target workspace check and Clippy exited 0. On the target Windows host,
 33/33 exact native identities were resolved, all 27 saved pins and three
 existing groups (12/12 members) were retained, six native-only legacy

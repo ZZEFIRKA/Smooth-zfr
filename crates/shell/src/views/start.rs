@@ -433,7 +433,7 @@ fn pin_to_start_action_updates_visible_tiles_and_menu_even_during_native_sync() 
     st.accept_native_start(None, ReadStatus::Unavailable);
     assert_eq!(st.start_layout(), before);
     let cfg = st.cfg.clone();
-    assert_eq!(cfg.bar.start_local_added, ["unrelated"]);
+    assert_eq!(cfg.bar.start_local_added, ["clicked", "unrelated"]);
     let mut restarted = State::new(cfg, st.look);
     restarted.apps = st.apps.clone();
     restarted.accept_native_start(Some(native(&["clicked", "old", "fromWindows"])), ReadStatus::Read);
@@ -529,6 +529,81 @@ fn explicit_smooth_repin_while_native_history_is_stale_survives_the_fresh_snapsh
     if let Some(updated) = st.reconciled_start_config() { st.cfg = updated; st.rebuild_native_start(); }
     assert_eq!(pinned(&st), ["desired", "other"]);
     assert_eq!(st.effective_pins(), ["dock"]);
+}
+
+#[test]
+fn explicit_smooth_pin_is_durable_even_with_a_last_complete_native_positive() {
+    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
+    let native = |ids: &[&str]| NativeStart { pins: ids.iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None };
+    let mut cfg = Config::default();
+    cfg.bar.start_pins = Some(vec!["other".into()]);
+    cfg.bar.pins = Some(vec!["dock".into()]);
+    cfg.bar.start_local_hidden = vec!["desired".into()];
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+    let mut st = State::new(cfg, look);
+    st.apps = ["desired", "other", "nativeOnly"].iter().map(|id| smooth_platform::apps::App { id: (*id).into(), name: (*id).into(), ..Default::default() }).collect();
+    let apply = |st: &mut State| {
+        if let Some(cfg) = st.reconciled_start_config() { st.cfg = cfg; st.rebuild_native_start(); }
+    };
+    let click = |st: &mut State, name: &str| {
+        let (_, _, Act::StartPin(id, on)) = crate::search::start_pin_action(st, name) else { panic!("pin action missing") };
+        let mut cfg = st.cfg.clone();
+        st.change_start_pin(&mut cfg, &id, on);
+        st.cfg = cfg; st.rebuild_native_start();
+    };
+    st.accept_native_start(Some(native(&["desired", "other", "nativeOnly"])), ReadStatus::Read);
+    apply(&mut st);
+    assert_eq!(pinned(&st), ["other", "nativeOnly"]);
+    // Even the last completed read is allowed to be stale at the exact moment
+    // of a user click. Smooth Pin is an explicit, independent local intent.
+    click(&mut st, "desired");
+    assert_eq!(pinned(&st), ["desired", "other", "nativeOnly"]);
+    st.accept_native_start(Some(native(&["other"])), ReadStatus::Read);
+    apply(&mut st);
+    assert_eq!(pinned(&st), ["other", "desired"]);
+    assert!(st.cfg.bar.start_local_added.contains(&"desired".into()));
+    assert!(!pinned(&st).contains(&"nativeOnly".into()));
+    // A genuine later native pin does not append a duplicate, and explicit
+    // local unpin means the existing native entry is excluded again.
+    st.accept_native_start(Some(native(&["desired", "other"])), ReadStatus::Read);
+    apply(&mut st);
+    assert_eq!(pinned(&st), ["desired", "other"]);
+    click(&mut st, "desired");
+    assert_eq!(pinned(&st), ["other"]);
+    assert!(st.cfg.bar.start_local_added.is_empty());
+    assert_eq!(st.effective_pins(), ["dock"]);
+}
+
+#[test]
+fn aliased_local_addition_keeps_saved_slot_and_folder_without_stale_manual_duplicate() {
+    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
+    let mut cfg = Config::default();
+    cfg.bar.start_pins = Some(vec!["oldApp".into(), "other".into()]);
+    cfg.bar.start_local_added = vec!["oldApp".into()];
+    cfg.bar.folders.insert("Tools".into(), vec!["oldApp".into(), "other".into()]);
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+    let mut st = State::new(cfg, look);
+    let native = |raw: &str| NativeStart { pins: vec![NativePin { id: raw.into(), target: r"C:\App.exe".into(), ..Default::default() }, NativePin { id: "other".into(), ..Default::default() }], folders: None };
+    let catalogue = |id: &str| vec![smooth_platform::apps::App { id: id.into(), name: id.into(), target: r"C:\App.exe".into(), ..Default::default() }, smooth_platform::apps::App { id: "other".into(), ..Default::default() }];
+    let apply = |st: &mut State| {
+        if let Some(cfg) = st.reconciled_start_config() { st.cfg = cfg; st.rebuild_native_start(); }
+    };
+    st.apps = catalogue("oldApp");
+    st.accept_native_start(Some(native(r"C:\Old.lnk")), ReadStatus::Read);
+    apply(&mut st);
+    st.apps = catalogue("newApp");
+    st.accept_native_start(Some(native(r"C:\Renamed.lnk")), ReadStatus::Read);
+    apply(&mut st);
+    assert_eq!(pinned(&st), ["newApp", "other"]);
+    assert_eq!(st.cfg.bar.start_pins.as_ref().unwrap(), &["newApp", "other"]);
+    assert_eq!(st.cfg.bar.folders["Tools"], ["newApp", "other"]);
+    assert_eq!(tiles(&st), [("Tools".into(), true)]);
+    let mut manual = st.cfg.clone();
+    manual.bar.native_start_pins = false;
+    st.change_start_pin(&mut manual, "newApp", false);
+    st.cfg = manual; st.rebuild_native_start();
+    assert_eq!(pinned(&st), ["other"]);
+    assert!(st.cfg.bar.start_local_added.is_empty());
 }
 
 /// Optional on-host software test. Reads Windows' actual supported Start export and taskbar
