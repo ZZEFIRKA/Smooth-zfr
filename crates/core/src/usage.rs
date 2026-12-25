@@ -9,7 +9,7 @@ pub struct Window {
     pub label: String,
     /// Per cent.
     pub used: f32,
-    /// Unix seconds; 0 when nobody said.
+    /// Unix seconds; 0 for a reported measurement without a rolling boundary, -1 if a required boundary is unknown.
     pub resets_at: i64,
     pub length: i64,
 }
@@ -66,7 +66,7 @@ impl Window {
     /// A clock crossing that boundary is NOT a fresh provider measurement.
     pub fn measured(&self, now: i64) -> Option<f32> {
         (self.used.is_finite() && (0.0..=100.0).contains(&self.used)
-            && (self.resets_at <= 0 || now < self.resets_at)).then_some(self.used)
+            && (self.resets_at == 0 || (self.resets_at > 0 && now < self.resets_at))).then_some(self.used)
     }
     /// How much of its time has gone by, 0–1.
     pub fn gone(&self, now: i64) -> Option<f32> {
@@ -194,9 +194,12 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
             let Some(w) = limits.get(k).filter(|w| w.is_object()) else { continue };
             let Some(used) = num(w, &["used_percent", "usedPercent"]) else { continue };
             let long = num(w, &["window_minutes", "windowDurationMins"]).map(|m| length(Some(m))).unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
-            let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).map(|n| secs(if n > 1e11 { n / 1000.0 } else { n }))
-                .or_else(|| num(w, &["resets_in_seconds"]).map(|t| seen.saturating_add(secs(t))))
-                .unwrap_or(0);
+            // Codex reports rolling windows. Without a valid boundary we cannot
+            // keep an old observation looking fresh indefinitely.
+            let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).filter(|t| t.is_finite() && *t > 0.0)
+                .map(|n| secs(if n > 1e11 { n / 1000.0 } else { n }))
+                .or_else(|| num(w, &["resets_in_seconds"]).filter(|t| t.is_finite() && *t >= 0.0 && seen > 0).map(|t| seen.saturating_add(secs(t))))
+                .filter(|t| *t > 0).unwrap_or(-1);
             windows.push(Window { label: String::new(), used: used as f32, resets_at, length: long });
         }
         (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, spare: 0 })
@@ -303,6 +306,14 @@ mod tests {
         assert_eq!(p.seen, 5, "last token-count event, not later file modification");
         assert_eq!(p.windows, [win(60.0, 25, 7 * DAY)]);
         assert_eq!(p.windows[0].measured(100), None);
+    }
+    #[test]
+    fn codex_missing_reset_cannot_leave_a_rolling_quota_valid_forever() {
+        let f = r#"{"timestamp":"1970-01-01T00:00:05Z","payload":{"rate_limits":{"primary":{"used_percent":12,"window_minutes":300},"secondary":{"used_percent":60,"window_minutes":10080,"resets_in_seconds":200}}}}"#;
+        let p = codex(f, 100).unwrap();
+        assert_eq!(p.main(Number::Fullest, 100).unwrap().measured(100), None);
+        assert_eq!(p.main(Number::Session, 100).unwrap().measured(100), None);
+        assert_eq!(p.main(Number::Week, 100).unwrap().measured(100), Some(60.0));
     }
     const T3: &str = r#"{"displayName":"Work","driver":"cursor","instanceId":"cursor_work","enabled":true,"auth":{"x":1},"usageLimits":{"checkedAt":"1970-01-02T00:00:10.500Z","windows":[
         {"id":"a","kind":"monthly","label":"Other Models","usedPercent":100,"resetsAt":"1970-01-03T01:00:00.000Z","windowDurationMins":44640},
