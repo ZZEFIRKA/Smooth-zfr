@@ -2,6 +2,12 @@
 
 For full notes, see the linked releases and [revision handoff](docs/REVISION.md). Smooth-zfr is based on [Smooth 0.4.1](https://github.com/fursonek/smooth/releases/tag/v0.4.1) and [upstream fix be7aef9](https://github.com/fursonek/smooth/commit/be7aef9).
 
+## [1.1.3](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.1.3) - 2026-12-25
+
+- Keep the Windows taskbars hidden across fullscreen and monitor changes; improve bare Win handling without taking ordinary Windows shortcuts.
+- Improve opening and switching windows from fullscreen, including the dock on another monitor.
+- Synchronize native Start pins and apply local Pin/Unpin immediately, preserving known folders and independent taskbar pins.
+
 ## [1.1.2](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.1.2) - 2026-12-25
 
 - Show the active keyboard layout beside the weather. Click it to cycle input languages. New profiles place the status panel and optional headset charge on the right.
