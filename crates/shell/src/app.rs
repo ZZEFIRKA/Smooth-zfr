@@ -272,7 +272,7 @@ pub struct Services {
     pub net: Sender<net::Cmd>,
     pub radio_devices: crate::headsetcontrol::Worker,
     pub notes: Sender<notify::Cmd>,
-    pub light: Sender<power::Cmd>,
+    pub light: power::Controller,
     pub stats: Sender<Option<bool>>,
     pub clips: Sender<()>,
     pub loader: Loader,
@@ -1150,8 +1150,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 self.after(Tick::Display, 400);
             }
-            Ev::Display => self.after(Tick::Display, 400),
+            Ev::Display => {
+                self.invalidate_brightness();
+                self.after(Tick::Display, 400);
+            }
             Ev::Resumed => {
+                self.invalidate_brightness();
                 self.after(Tick::Display, 800);
                 self.after(Tick::Cover, 0);
                 self.after(Tick::Minute, 0);
@@ -1595,9 +1599,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Msg::Screens(v) => {
-                if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
-                    st.screens = v;
-                    self.dirty |= topic::SOUND;
+                if v.epoch==st.brightness_epoch {
+                    let held=match &self.grab {crate::input::Grab::Slide(Slide::Brightness(target),..)=>Some(*target),_=>None};
+                    let next=power::merge_preview(&st.screens,v.screens,held);
+                    if st.screens!=next {
+                        st.screens=next;
+                        self.dirty|=topic::SOUND;
+                    }
                 }
             }
             Msg::InUse(v) => {
@@ -1888,8 +1896,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.restyle();
         Ok(())
     }
+    fn invalidate_brightness(&mut self) {
+        self.st.brightness_epoch=self.to.light.invalidate();
+        self.st.screens.clear();
+        self.dirty|=topic::SOUND;
+    }
     /// Screens came, went or changed size.
     fn rebuild(&mut self) {
+        // Recheck again once display changes settle, even if GDI geometry
+        // appears identical and no visual rebuild is needed.
+        let _=self.to.light.send(power::Cmd::Refresh);
         let same = {
             let now = self.monitors();
             now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m)
@@ -1901,7 +1917,6 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             return;
         }
         self.start_over();
-        let _ = self.to.light.send(power::Cmd::Refresh);
     }
     pub fn start_over(&mut self) {
         win::set_drop_access(false,false);

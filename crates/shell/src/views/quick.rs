@@ -81,7 +81,7 @@ mod device_tests {
     }
 }
 fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
-    st.screens.iter().find(|s| s.monitor == ctx.monitor).or(st.screens.first())
+    smooth_platform::power::screen_for_monitor(&st.screens,ctx.monitor)
 }
 
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
@@ -225,7 +225,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
 wide(ui,row[1],if st.sound.devices.iter().any(|d|d.id==st.sound.device && d.headphones){g::HEADPHONES}else{g::SPEAKER},tr("Sound"),tr("Mixer & wireless devices"),false,Act::Open(What::Quick(Quick::Sound)),None);
     a.cut_top(12.0);
     if let Some(s) = brightness(st, ui.ctx) {
-        ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
+        ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.target()));
         a.cut_top(10.0);
     }
     if !st.cfg.bar.split_controls {

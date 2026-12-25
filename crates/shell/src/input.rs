@@ -706,12 +706,14 @@ impl App {
                 self.st.spotify_volume.preview(source.clone(), v);
                 self.dirty |= topic::MEDIA;
             }
-            Slide::Brightness(m) => {
-                for x in self.st.screens.iter_mut().filter(|x| x.monitor == *m) {
-                    x.level = v;
+            Slide::Brightness(target) => {
+                // A display change can invalidate the rendered slider while it
+                // is held. Never apply an old slider to a replacement target.
+                if let Some(x)=self.st.screens.iter_mut().find(|x|x.target()==*target) {
+                    x.level=v;
+                    let _=self.to.light.send(smooth_platform::power::Cmd::Set(*target,v));
+                    self.dirty|=topic::SOUND;
                 }
-                let _ = self.to.light.send(smooth_platform::power::Cmd::Set(*m, v));
-                self.dirty |= topic::SOUND;
             }
             Slide::Seek => {
                 if let Some(t) = &mut self.st.track {
@@ -737,6 +739,11 @@ impl App {
         }
     }
     fn slide_end(&mut self, s: &Slide) {
+        // Reconcile the released preview with the actual/quantized hardware
+        // level, including a rejected or disconnected target.
+        if matches!(s, Slide::Brightness(_)) {
+            let _=self.to.light.send(smooth_platform::power::Cmd::Refresh);
+        }
         // An absolute volume write is sent on commit, not on each pointer move.
         if matches!(s, Slide::SpotifyVolume(_)) {
             if let Some((source, percent)) = self.st.spotify_volume.take() {

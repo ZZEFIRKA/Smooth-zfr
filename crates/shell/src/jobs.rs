@@ -34,7 +34,7 @@ pub enum Msg {
     Net(os::net::Net),
     RadioDevices(crate::headsetcontrol::Snapshot),
     HeadsetControlPicked(crate::headsetcontrol::Picked),
-    Screens(Vec<os::power::Screen>),
+    Screens(os::power::Snapshot),
     InUse(os::privacy::InUse),
     Notes(os::notify::Event),
     Tray(os::tray::Event),
