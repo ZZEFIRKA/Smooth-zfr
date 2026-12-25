@@ -17,7 +17,7 @@ Open **Settings → Weather and accounts**.
 
 ## Compatibility
 
-Background/tray apps can be combined into movable groups. Explicit Start pins can follow onto the Smooth bar, but Windows owns its native pins: compare them in **Settings → Bar → Start and Windows taskbar pins** and change them in Windows yourself. Some apps need playback restarted after a preferred output changes. Headset charge is available only when Windows reports it. Fullscreen apps, dynamic wallpapers, tray menus and external editors vary by Windows build and application.
+Background/tray apps can be combined into movable groups. Start and taskbar pins now use independent Windows sources in **Settings → Bar → Start and Windows taskbar pins**. Start follows the supported Windows `Export-StartLayout` app order, refreshing on changes, periodically, or with Refresh. The export does not include native app-folder names or membership on Windows 11; Smooth preserves its known local group membership, orders those groups by the first matching native pin, and places new pins separately until you group them locally. It cannot detect native folder edits. A failed/incomplete snapshot leaves the last complete list (or saved local layout on launch) intact. Windows pins are never modified by Smooth. Existing custom taskbar pins stay custom unless you explicitly enable Windows taskbar following. Disable either source to use your own Smooth pins again. Installing an app never pins it. The legacy option to append Smooth Start pins to a custom bar is disabled by default, and may be explicitly enabled only with both Windows sources turned off. Some apps need playback restarted after a preferred output changes. Headset charge is available only when Windows reports it. Fullscreen apps, dynamic wallpapers, tray menus and external editors vary by Windows build and application.
 
 ## Build from source
 
@@ -28,7 +28,7 @@ cargo build --release --locked -p smooth-shell
 cargo test --workspace --locked --profile fast
 ```
 
-Before the first launch, `.\Import-Start.ps1` can seed pins from a Windows Start layout export. Folder mappings depend on Windows' export.
+Before the first launch, `.\Import-Start.ps1` can optionally seed a local layout and manually supplied folder mappings. Automatic Start pin order does not require this script; Windows exports no folder boundaries on the tested Windows 11 build.
 
 ## Local data and credits
 

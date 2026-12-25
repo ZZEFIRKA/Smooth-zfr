@@ -47,7 +47,7 @@ pub enum Msg {
     Uninstalled(String, String, Result<(), String>),
     Apps(Vec<os::apps::App>),
     /// What is pinned to the taskbar: the id and the program.
-    Pins(Vec<(String, String)>, smooth_core::pins::ReadStatus),
+    Pins(Vec<(String, String)>, smooth_core::pins::ReadStatus, Option<(Option<smooth_core::pins::NativeStart>, smooth_core::pins::ReadStatus)>),
     Name(String, String),
     Recent(Vec<(String, String)>),
     Files(String, Vec<os::files::Hit>),
@@ -234,18 +234,17 @@ pub fn stats(link: &Link) -> Sender<Option<bool>> {
     tx
 }
 
-pub fn refresh_pin_snapshot(link: &Link) {
+pub fn refresh_pin_snapshot(link: &Link, read_start: bool) {
     let link = link.clone();
-    thread("taskbar pins", move || {
+    thread("Windows pins", move || {
         let (pins, status) = os::apps::taskbar_pin_snapshot();
-        link.send(Msg::Pins(pins, status));
+        let start = read_start.then(os::apps::start_pin_snapshot);
+        link.send(Msg::Pins(pins, status, start));
     });
 }
 pub fn apps(link: &Link) {
     let link = link.clone();
     thread("apps", move || {
-        let (pins, status) = os::apps::taskbar_pin_snapshot();
-        link.send(Msg::Pins(pins, status));
         let mut v = os::apps::installed();
         for g in os::apps::steam() {
             // Steam puts shortcuts of its own into the Start menu.

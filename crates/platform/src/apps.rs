@@ -2,6 +2,7 @@
 use crate::image::{self, Pixels};
 use crate::util::{reg_bytes, reg_keys, reg_text, reg_u32, take};
 use smooth_core::removal::{self, Entries, Entry, Remove};
+use smooth_core::pins::{NativePin, NativeStart, ReadStatus, StartEntry};
 use std::path::{Path, PathBuf};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -24,6 +25,17 @@ pub struct App {
     pub place: String,
     pub remove: Remove,
     pub installed_at: i64,
+    /// Original launcher identity, before clearing shared executable owners.
+    pub native: NativePin,
+}
+
+impl App {
+    pub fn pin_identity(&self) -> NativePin {
+        let mut pin = self.native.clone();
+        pin.id = self.id.clone();
+        if pin.target.is_empty() { pin.target = self.target.clone(); }
+        pin
+    }
 }
 
 fn prop(i: &IShellItem2, k: &PROPERTYKEY) -> String {
@@ -94,6 +106,9 @@ pub fn installed() -> Vec<App> {
                 let i = i.cast::<IShellItem2>().ok();
                 let get = |k| i.as_ref().map(|i| prop(i, k)).unwrap_or_default();
                 let mut a = App { id: take(id), name: take(name), target: get(&PKEY_Link_TargetParsingPath), ..Default::default() };
+                if let Some(item) = &i {
+                    a.native = launcher_identity(item, &a.id);
+                }
                 if a.id.contains('!') {
                     a.place = get(&PACKAGE_PLACE);
                     a.remove = removable(get(&PACKAGE_NAME));
@@ -335,6 +350,125 @@ pub fn launch(id: &str, admin: bool) -> bool {
     crate::util::run(&if direct { id.to_string() } else { format!("shell:AppsFolder\\{id}") }, "", admin)
 }
 
+/// Keep the actual launcher identity separate from window-owner heuristics. The shortcut
+/// itself is always an admissible launch target when its catalog model cannot be matched.
+fn launcher_identity(item: &IShellItem2, id: &str) -> NativePin {
+    let mut target = prop(item, &PKEY_Link_TargetParsingPath);
+    if target.is_empty() { target = prop(item, &PKEY_Link_TargetUrl); }
+    let shortcut = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH).ok().map(take) }.unwrap_or_default();
+    NativePin {
+        id: id.into(),
+        model: prop(item, &PKEY_AppUserModel_ID),
+        shortcut,
+        target,
+        arguments: prop(item, &PKEY_Link_Arguments),
+    }
+}
+
+fn known_folder(id: &GUID) -> Option<String> {
+    unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok().map(take) }
+}
+
+/// Windows exports legacy environment aliases, including ALLUSERSPROFILE which may not
+/// exist in an inherited process environment. Known folders are authoritative for these.
+fn expand_start_link(link: &str, var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mut rest = link;
+    let mut out = String::new();
+    while let Some((before, after)) = rest.split_once('%') {
+        out.push_str(before);
+        let (name, tail) = after.split_once('%')?;
+        if name.is_empty() { return None; }
+        out.push_str(&var(name)?);
+        rest = tail;
+        if out.len() > 4096 { return None; }
+    }
+    out.push_str(rest);
+    Some(out.replace('/', "\\"))
+}
+fn start_variable(name: &str) -> Option<String> {
+    let folder = match name.to_ascii_uppercase().as_str() {
+        "ALLUSERSPROFILE" | "PROGRAMDATA" => Some(FOLDERID_ProgramData),
+        "APPDATA" => Some(FOLDERID_RoamingAppData),
+        "LOCALAPPDATA" => Some(FOLDERID_LocalAppData),
+        "USERPROFILE" => Some(FOLDERID_Profile),
+        _ => None,
+    };
+    folder.as_ref().and_then(known_folder).or_else(|| std::env::var(name).ok())
+}
+fn read_start_link(link: &str) -> Option<NativePin> {
+    let path = expand_start_link(link, start_variable)?;
+    // Only pinned local links: never probe a remote UNC share or a malformed relative path.
+    let p = Path::new(&path);
+    if path.get(1..3) != Some(":\\") || !p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url")) || !p.is_file() { return None; }
+    let i: IShellItem2 = unsafe { SHCreateItemFromParsingName(&HSTRING::from(&path), None).ok()? };
+    let mut pin = launcher_identity(&i, &path);
+    pin.shortcut = path;
+    Some(pin)
+}
+
+/// Timestamp/size only used as a cheap invalidation signal; never read or decode the private
+/// Start store, whose undocumented encrypted format varies by Windows release.
+pub fn start_pin_stamp() -> Vec<(u64, Option<std::time::SystemTime>)> {
+    let Some(root) = std::env::var_os("LOCALAPPDATA") else { return vec![]; };
+    let dir = PathBuf::from(root).join(r"Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState");
+    ["start.bin", "start2.bin"].iter().filter_map(|n| std::fs::metadata(dir.join(n)).ok()).map(|m| (m.len(), m.modified().ok())).collect()
+}
+
+/// The supported Windows PowerShell cmdlet exports pin order, but currently no app-folder
+/// boundaries. Run off the UI thread; no native settings, policies or shell pins are written.
+/// Only a disposable JSON file in our unique temp directory is created and removed.
+fn export_start() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+    let system = PathBuf::from(std::env::var_os("SystemRoot")?);
+    let exe = system.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_nanos();
+    let dir = std::env::temp_dir().join(format!("Smooth-zfr-start-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&dir).ok()?;
+    struct Temp { dir: PathBuf, path: PathBuf }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+    let tmp = Temp { path: dir.join("layout.json"), dir };
+    let mut child = Command::new(exe)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; Export-StartLayout -Path $env:SMOOTH_START_EXPORT -ErrorAction Stop"])
+        .env("SMOOTH_START_EXPORT", &tmp.path)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0).spawn().ok()?;
+    let at = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(None) if at.elapsed() < Duration::from_secs(12) => std::thread::sleep(Duration::from_millis(50)),
+            _ => { let _ = child.kill(); let _ = child.wait(); return None; }
+        }
+    }
+    if std::fs::metadata(&tmp.path).ok()?.len() > 1024 * 1024 { return None; }
+    let bytes = std::fs::read(&tmp.path).ok()?;
+    if bytes.len() > 1024 * 1024 { return None; }
+    String::from_utf8(bytes).ok()
+}
+
+pub fn start_pin_snapshot() -> (Option<NativeStart>, ReadStatus) {
+    let before = start_pin_stamp();
+    let Some(json) = export_start() else { return (None, ReadStatus::Unavailable); };
+    let Some(entries) = smooth_core::pins::parse_start_export(&json) else { return (None, ReadStatus::Partial); };
+    let pins = entries.into_iter().map(|entry| match entry {
+        StartEntry::AppId(id) => Some(NativePin { id, ..Default::default() }),
+        StartEntry::Link(path) => read_start_link(&path),
+    }).collect::<Option<Vec<_>>>();
+    // A file change during export may describe a mixed layout. Retry on the next poll.
+    match pins {
+        Some(pins) if before == start_pin_stamp() => (Some(NativeStart { pins, folders: None }), ReadStatus::Read),
+        _ => (None, ReadStatus::Partial),
+    }
+}
+
 /// What is pinned to the Windows taskbar, in its order: the id, and the program if the shortcut only starts one.
 /// The shell's existing read-only Taskband inspection is best effort; it is not a Windows pinning API.
 pub fn taskbar_pins() -> Vec<(String, String)> {
@@ -381,6 +515,15 @@ mod taskbar_snapshot_tests {
     use smooth_core::pins::ReadStatus;
 
     #[test]
+    fn environment_alias_expansion_never_needs_display_names() {
+        let vars = |name: &str| match name { "ALLUSERSPROFILE" => Some(r"C:\ProgramData".into()), "APPDATA" => Some(r"C:\AppData".into()), _ => None };
+        assert_eq!(expand_start_link(r"%ALLUSERSPROFILE%\Start Menu\Programs\Test.lnk", vars), Some(r"C:\ProgramData\Start Menu\Programs\Test.lnk".into()));
+        assert_eq!(expand_start_link(r"%APPDATA%\Ссылка.lnk", vars), Some(r"C:\AppData\Ссылка.lnk".into()));
+        assert_eq!(expand_start_link(r"%UNKNOWN%\Test.lnk", vars), None);
+        assert_eq!(expand_start_link(r"%APPDATA\Test.lnk", vars), None);
+    }
+
+    #[test]
     fn distinction_between_empty_recognized_and_incomplete_snapshot_is_preserved() {
         let resolve = |entry: &[u8]| (entry == [42]).then(|| ("id".into(), "".into()));
         assert_eq!(decode_taskbar_pins(&[0xff], resolve), (vec![], ReadStatus::Read));
@@ -409,14 +552,12 @@ fn pin(list: &[u8]) -> Option<(String, String)> {
         let i: IShellItem2 = SHCreateItemFromIDList(list.as_ptr() as *const ITEMIDLIST).ok()?;
         let target = prop(&i, &PKEY_Link_TargetParsingPath);
         let mut id = prop(&i, &PKEY_AppUserModel_ID);
-        if id.is_empty() {
-            id = target.clone();
-        }
+        // With arguments it can be anything that program does, such as a web page in a window of its own.
+        let plain = prop(&i, &PKEY_Link_Arguments).is_empty();
+        if id.is_empty() && plain { id = target.clone(); }
         if id.is_empty() {
             id = i.GetDisplayName(SIGDN_FILESYSPATH).ok().map(take)?;
         }
-        // With arguments it can be anything that program does, such as a web page in a window of its own.
-        let plain = prop(&i, &PKEY_Link_Arguments).is_empty();
         Some((id, if plain { target } else { String::new() }))
     }
 }

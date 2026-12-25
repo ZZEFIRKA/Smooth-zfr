@@ -58,6 +58,7 @@ pub fn place(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
 }
 /// Distinguish permanent bar pins from items that appear only because Start is followed.
 pub fn bar_pin_action(st: &State, id: &str) -> (char, &'static str, Act) {
+    if st.cfg.bar.native_taskbar_pins { return (g::SETTINGS, tr("Windows taskbar pin settings"), Act::Open(What::Settings(Page::Bar))); }
     let base = st.pins().iter().any(|pin| pin.eq_ignore_ascii_case(id));
     let followed = st.following_start_pin(id);
     match (base, followed) {
@@ -78,8 +79,12 @@ pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
         run.push((g::SETTINGS, tr("App settings"), Act::Url(format!("ms-settings:appsfeatures-app?{family}"))));
     }
     let mut v = vec![];
-    let start = st.cfg.bar.start_pins.as_deref().unwrap_or_else(|| st.pins()).iter().any(|p| p.eq_ignore_ascii_case(id));
-    v.push(if start { (g::UNPIN, tr("Unpin from Start"), Act::StartPin(id.into(), false)) } else { (g::PIN, tr("Pin to Start"), Act::StartPin(id.into(), true)) });
+    if st.cfg.bar.native_start_pins {
+        v.push((g::SETTINGS, tr("Windows Start pin settings"), Act::Open(What::Settings(Page::Bar))));
+    } else {
+        let start = st.start_layout().pins.iter().any(|p| p.eq_ignore_ascii_case(id));
+        v.push(if start { (g::UNPIN, tr("Unpin from Start"), Act::StartPin(id.into(), false)) } else { (g::PIN, tr("Pin to Start"), Act::StartPin(id.into(), true)) });
+    }
     v.push(bar_pin_action(st, id));
     let gone = match st.app(id).map_or(&Remove::No, |a| &a.remove) {
         Remove::No => vec![],
@@ -227,6 +232,9 @@ mod tests {
     fn state() -> State {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
         let mut st = State::new(Default::default(), look);
+        st.cfg.bar.native_start_pins = false;
+        st.cfg.bar.native_taskbar_pins = false;
+        st.cfg.bar.follow_start_pins = true;
         st.apps = ["Notepad", "Notion", "Steam", "Calculator"].iter().map(|n| smooth_platform::apps::App { id: n.to_lowercase(), name: n.to_string(), ..Default::default() }).collect();
         st
     }

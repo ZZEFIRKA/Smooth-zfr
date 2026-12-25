@@ -87,6 +87,7 @@ impl App {
             Act::NewWindow(id) => self.launch(id, false),
             Act::RefreshPinSnapshot => self.refresh_pin_snapshot(),
             Act::Pin(id) => {
+                if self.st.cfg.bar.native_taskbar_pins { return; }
                 let mut v = self.st.pins().to_vec();
                 if !v.iter().any(|p| p.eq_ignore_ascii_case(&id)) {
                     v.push(id);
@@ -94,6 +95,7 @@ impl App {
                 self.set(|c| c.bar.pins = Some(v));
             }
             Act::Unpin(id) => {
+                if self.st.cfg.bar.native_taskbar_pins { return; }
                 let mut v = self.st.pins().to_vec();
                 v.retain(|p| !p.eq_ignore_ascii_case(&id));
                 self.set(|c| c.bar.pins = Some(v));
@@ -107,6 +109,7 @@ impl App {
             }
             Act::Folder(name) => self.show_folder(name),
             Act::NameFolder(key, rename) => {
+                if !self.st.local_start_folders() { return; }
                 self.show_folder(self.st.folder.clone());
                 self.st.naming = Some((key.clone(), rename));
                 let mut field = TextBox::new(if rename { &key } else { "" });
@@ -116,6 +119,7 @@ impl App {
             }
             Act::MoveTo(id, name) => self.move_pin(id, name),
             Act::RemoveGroup(name) => {
+                if self.st.cfg.bar.native_start_pins { return; }
                 self.set(|c| {
                     if let Some(ids) = c.bar.folders.remove(&name) {
                         if let Some(pins) = &mut c.bar.start_pins {
@@ -126,12 +130,14 @@ impl App {
                 self.show_folder(None);
             }
             Act::Ungroup(name) => {
+                if !self.st.local_start_folders() { return; }
                 self.set(|c| {
                     c.bar.folders.remove(&name);
                 });
                 self.show_folder(None);
             }
             Act::StartPin(id, on) => {
+                if self.st.cfg.bar.native_start_pins { return; }
                 let mut v = crate::views::start::pinned(&self.st);
                 v.retain(|p| !p.eq_ignore_ascii_case(&id));
                 if on {
@@ -686,6 +692,32 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         self.dirty |= topic::VIEW | topic::SEARCH;
     }
     pub fn drop_pin(&mut self, id: String, target: Act, edge: Option<bool>) {
+        if !self.st.local_start_folders() { return; }
+        if self.st.uses_native_start() {
+            // The exported app order is read-only. Drag to a folder or the centre of
+            // another app to edit local folder membership, never fake a native reorder.
+            match target {
+                Act::Folder(name) => self.move_pin(id, name),
+                Act::Launch(other) if id != other && self.st.folder.is_none() && edge.is_none() => {
+                    let id_aliases = self.st.start_aliases(&id);
+                    let other_aliases = self.st.start_aliases(&other);
+                    let aliases: Vec<_> = id_aliases.iter().chain(&other_aliases).cloned().collect();
+                    let fallback = self.st.cfg.bar.start_pins.clone().unwrap_or_else(|| crate::views::start::pinned(&self.st));
+                    self.set(|c| {
+                        let mut pins = fallback;
+                        smooth_core::pins::coalesce_local_alias(&mut pins, &other, &other_aliases);
+                        smooth_core::pins::coalesce_local_alias(&mut pins, &id, &id_aliases);
+                        for ids in c.bar.folders.values_mut() { ids.retain(|p| !aliases.iter().any(|a| a.eq_ignore_ascii_case(p))); }
+                        let name = (1..).map(|n| tr("Folder {}").replace("{}", &n.to_string())).find(|s| !c.bar.folders.contains_key(s)).unwrap();
+                        c.bar.folders.insert(name, vec![other, id]);
+                        c.bar.start_pins = Some(pins);
+                    });
+                    self.show_folder(None);
+                }
+                _ => {}
+            }
+            return;
+        }
         match target {
             Act::Folder(name) => self.move_pin(id, name),
             Act::Launch(other) if id != other => {
@@ -709,14 +741,16 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         }
     }
     fn move_pin(&mut self, id: String, name: Option<String>) {
-        let mut pins = crate::views::start::pinned(&self.st);
-        if !pins.contains(&id) {
-            pins.push(id.clone());
-        }
+        if !self.st.local_start_folders() { return; }
+        let visible = crate::views::start::pinned(&self.st);
+        if self.st.cfg.bar.native_start_pins && !visible.iter().any(|p| p.eq_ignore_ascii_case(&id)) { return; }
+        let aliases = self.st.start_aliases(&id);
+        let mut pins = if self.st.uses_native_start() { self.st.cfg.bar.start_pins.clone().unwrap_or(visible) } else { visible };
+        smooth_core::pins::coalesce_local_alias(&mut pins, &id, &aliases);
         self.set(|c| {
             c.bar.start_pins = Some(pins);
             for v in c.bar.folders.values_mut() {
-                v.retain(|x| x != &id);
+                v.retain(|x| !aliases.iter().any(|a| a.eq_ignore_ascii_case(x)));
             }
             if let Some(n) = name {
                 c.bar.folders.entry(n).or_default().push(id);

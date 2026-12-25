@@ -23,24 +23,22 @@ fn avatar_key(st: &State) -> Option<&str> {
     }
 }
 
-/// What is pinned in Start: the user's choice, or else the taskbar's pins.
+/// What is pinned in Start: the native ordered snapshot, or the intact local fallback.
 pub fn pinned(st: &State) -> Vec<String> {
-    match &st.cfg.bar.start_pins {
-        Some(p) => p.clone(),
-        None => st.pins().to_vec(),
-    }
+    st.start_layout().pins
 }
 // A folder occupies the slot of its first pinned member.
 fn tiles(st: &State) -> Vec<(String, bool)> {
     if !st.cfg.bar.folders_enabled {
         return pinned(st).into_iter().map(|i| (i, false)).collect();
     }
-    let folders = &st.cfg.bar.folders;
+    let layout = st.start_layout();
+    let folders = &layout.folders;
     if let Some(ids) = st.folder.as_ref().and_then(|n| folders.get(n)) {
         return ids.iter().cloned().map(|id| (id, false)).collect();
     }
     let mut seen = std::collections::HashSet::new();
-    pinned(st)
+    layout.pins
         .into_iter()
         .filter_map(|id| match folders.iter().find(|(_, v)| v.contains(&id)) {
             Some((n, _)) => seen.insert(n).then(|| (n.clone(), true)),
@@ -118,7 +116,7 @@ fn recent(st: &State) -> usize {
 }
 
 fn tile(ui: &mut Ui, r: Rect, id: &str, draggable: bool) {
-    let drag = draggable && ui.st.cfg.bar.folders_enabled;
+    let drag = draggable && ui.st.cfg.bar.folders_enabled && ui.st.local_start_folders() && (!ui.st.uses_native_start() || ui.st.folder.is_none());
     let name = ui.st.app_name(id);
     let q = r.inset(4.0, 3.0);
     let spot = ui.spot(q, &name, 14.0, Act::Launch(id.into()));
@@ -143,14 +141,28 @@ pub fn body(ui: &mut Ui) {
     let mut header = a.cut_top(30.0);
     if let Some(name) = &st.folder {
         ui.icon_button(header.cut_left(32.0), g::LEFT, tr("Back"), Act::Folder(None));
-        ui.icon_button(header.cut_right(32.0), g::MORE, tr("Folder options"), Act::Open(What::Menu(Menu::Folder(name.clone()))));
+        if st.local_start_folders() {
+            ui.icon_button(header.cut_right(32.0), g::MORE, tr("Folder options"), Act::Open(What::Menu(Menu::Folder(name.clone()))));
+        }
         ui.text(name, header, 14.0, 600, c.text);
     } else {
+        let source = if st.cfg.bar.native_start_pins {
+            Some(if st.uses_native_start() {
+                if st.native_start_status == smooth_core::pins::ReadStatus::Partial || st.native_start_status == smooth_core::pins::ReadStatus::Unavailable { tr("Earlier Windows pins · Local folders") }
+                else if st.local_start_folders() { tr("Windows order · Local folders") } else { tr("Windows Start") }
+            } else { tr("Local fallback · Windows pins pending") })
+        } else { None };
+        if let Some(source) = source {
+            let width = ui.p.measure(source, 11.5, 400) + 12.0;
+            ui.right(source, header.cut_right(width), 11.5, 400, c.faint);
+        }
         ui.text(tr("Pinned"), header.inset(6.0, 0.0), 13.0, 600, c.dim);
     }
+    let layout = st.start_layout();
     let pins = tiles(st);
     if pins.is_empty() {
-        ui.text(tr("Right-click an app to pin it here"), a.cut_top(TILE).inset(6.0, 0.0), 13.0, 400, c.faint);
+        let note = if st.cfg.bar.native_start_pins { tr("Pin apps in Windows Start to see them here") } else { tr("Right-click an app to pin it here") };
+        ui.text(note, a.cut_top(TILE).inset(6.0, 0.0), 13.0, 400, c.faint);
     }
     for row in pins.chunks(COLS) {
         for ((id, folder), r) in row.iter().zip(a.cut_top(TILE).columns(COLS, 0.0)) {
@@ -158,7 +170,7 @@ pub fn body(ui: &mut Ui) {
                 let q = r.inset(4.0, 3.0);
                 if src != id && q.contains(*x, *y) {
                     if !folder && (*x - q.cx()).abs() > q.w * 0.32 {
-                        ui.p.fill(rect(if *x > q.cx() { q.right() } else { q.x } - 1.5, q.y + 6.0, 3.0, q.h - 12.0), 1.5, c.accent);
+                        if !st.uses_native_start() { ui.p.fill(rect(if *x > q.cx() { q.right() } else { q.x } - 1.5, q.y + 6.0, 3.0, q.h - 12.0), 1.5, c.accent); }
                     } else {
                         ui.p.fill(q, 14.0, c.accent.alpha(0.22));
                         ui.p.stroke(q, 14.0, 1.4, c.accent);
@@ -170,9 +182,9 @@ pub fn body(ui: &mut Ui) {
                 continue;
             }
             let q = r.inset(4.0, 3.0);
-            let apps = &st.cfg.bar.folders[id];
+            let apps = &layout.folders[id];
             let s = ui.spot(q, id, 14.0, Act::Folder(Some(id.clone())));
-            s.alt = Act::Open(What::Menu(Menu::Folder(id.clone())));
+            if st.local_start_folders() { s.alt = Act::Open(What::Menu(Menu::Folder(id.clone()))); }
             s.tip = Some(format!("{id} · {}", apps.len()));
             let face = rect(q.cx() - 20.0, q.y + 4.0, 40.0, 40.0);
             ui.p.fill(face, 11.0, c.accent.alpha(0.19));
@@ -330,4 +342,91 @@ fn windows_avatar_is_opted_in_only_for_real_shell_and_custom_overrides_win() {
     assert_eq!(avatar_key(&st), Some(st.cfg.bar.avatar.as_str()));
     st.cfg.bar.avatar.clear();
     assert_eq!(avatar_key(&st), None);
+}
+
+
+#[test]
+fn actual_start_tiles_keep_three_groups_and_both_independent_pin_sources() {
+    use smooth_core::pins::{NativePin, NativeStart, ReadStatus};
+    let ids: Vec<_> = (0..28).map(|n| format!("old{n}")).collect();
+    let mut cfg = smooth_core::config::Config::default();
+    cfg.bar.start_pins = Some(ids.clone());
+    cfg.bar.pins = Some(vec!["customDock".into()]);
+    cfg.bar.native_taskbar_pins = false;
+    cfg.bar.folders = std::collections::BTreeMap::from([("Art".into(), ids[0..7].to_vec()), ("Tools".into(), ids[7..10].to_vec()), ("Games".into(), ids[10..12].to_vec())]);
+    let mut st = State::new(cfg.clone(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
+    let mut ordered = vec!["newFirst".to_string(), "newSecond".to_string()];
+    ordered.extend(ids); ordered.extend(["newLast1".into(), "newLast2".into()]);
+    st.apps = ordered.iter().chain(["catalogOnly".to_string()].iter()).map(|id| smooth_platform::apps::App { id: id.clone(), ..Default::default() }).collect();
+    let native = |ids: &[String]| NativeStart { pins: ids.iter().map(|id| NativePin { id: id.clone(), ..Default::default() }).collect(), folders: None };
+    st.accept_native_start(Some(native(&ordered)), ReadStatus::Read);
+    st.accept_native_taskbar(vec![("NativeDock1".into(), "".into()), ("NativeDock2".into(), "".into())], ReadStatus::Read);
+    assert_eq!(pinned(&st), ordered);
+    let tile = tiles(&st);
+    assert_eq!(tile[..5], [("newFirst".into(), false), ("newSecond".into(), false), ("Art".into(), true), ("Tools".into(), true), ("Games".into(), true)]);
+    assert_eq!(tile.len(), 23);
+    assert_eq!(tile[tile.len()-2..], [("newLast1".into(), false), ("newLast2".into(), false)]);
+    st.folder = Some("Art".into()); assert_eq!(tiles(&st).len(), 7); st.folder = None;
+    assert_eq!(st.effective_pins(), ["customDock"]);
+    st.cfg.bar.native_taskbar_pins = true;
+    assert_eq!(st.effective_pins(), ["NativeDock1", "NativeDock2"]);
+    assert!(st.effective_pins().iter().all(|id| !ordered.contains(id)));
+    assert!(!st.following_start_pin("old0"));
+    let previous = st.start_layout();
+    st.accept_native_start(None, ReadStatus::Unavailable);
+    st.accept_native_taskbar(vec![], ReadStatus::Partial);
+    assert_eq!(st.start_layout(), previous);
+    assert_eq!(st.effective_pins(), ["NativeDock1", "NativeDock2"]);
+    let mut changed = ordered.clone(); changed.retain(|x| x != "old1"); changed.swap(0,1);
+    st.accept_native_start(Some(native(&changed)), ReadStatus::Read);
+    assert_eq!(pinned(&st), changed);
+    st.folder = Some("Art".into()); assert_eq!(tiles(&st).len(), 6); st.folder = None;
+    st.accept_native_taskbar(vec![("NativeDock2".into(), "".into()), ("NativeDock3".into(), "".into())], ReadStatus::Read);
+    assert_eq!(st.effective_pins(), ["NativeDock2", "NativeDock3"]);
+    assert_eq!(st.cfg.bar.start_pins, cfg.bar.start_pins);
+    assert_eq!(st.cfg.bar.folders, cfg.bar.folders);
+    assert_eq!(st.cfg.bar.pins, cfg.bar.pins);
+    st.cfg.bar.native_start_pins = false; st.cfg.bar.native_taskbar_pins = false;
+    assert_eq!(pinned(&st), cfg.bar.start_pins.unwrap()); assert_eq!(st.effective_pins(), ["customDock"]);
+    st.cfg.bar.follow_start_pins = true;
+    assert_eq!(st.effective_pins()[0], "customDock"); assert_eq!(st.effective_pins().len(), 29);
+}
+
+/// Optional on-host software test. Reads Windows' actual supported Start export and taskbar
+/// metadata; never activates a window or changes native pins/config. A caller can supply a
+/// sanitized pin-only profile path; only aggregate counts are printed, no app IDs or settings.
+#[test]
+#[ignore = "requires an interactive Windows user's native pin metadata; read-only"]
+fn windows_native_pin_snapshot_read_only() {
+    use smooth_core::pins::{ReadStatus, resolve_native};
+    use smooth_platform::apps;
+    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+    let path = std::env::var_os("SMOOTH_QA_PIN_PROFILE");
+    let original = path.as_ref().map(|p| std::fs::read(p).expect("read explicitly supplied QA profile"));
+    let cfg = original.as_ref().map(|b| smooth_core::config::Config::parse(std::str::from_utf8(b).unwrap())).unwrap_or_default();
+    let mut st = State::new(cfg.clone(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
+    st.apps = apps::installed();
+    let (source, read) = apps::start_pin_snapshot();
+    assert_eq!(read, ReadStatus::Read);
+    let source = source.expect("recognized native export");
+    let catalog: Vec<_> = st.apps.iter().map(|a| a.pin_identity()).collect();
+    let known = source.pins.iter().filter(|p| catalog.iter().any(|a| a.id == resolve_native(p, &catalog))).count();
+    let count = source.pins.len();
+    let exact_groups = source.folders.is_some();
+    let resolved = source.resolved(&catalog);
+    let old = cfg.bar.start_pins.as_deref().unwrap_or(&[]);
+    let old_positions: Vec<_> = old.iter().filter_map(|id| resolved.iter().position(|(_, aliases)| aliases.iter().any(|a| a.eq_ignore_ascii_case(id)))).collect();
+    let new_positions: Vec<_> = (0..resolved.len()).filter(|i| !old_positions.contains(i)).map(|i| i + 1).collect();
+    let old_in_order = old_positions.windows(2).all(|p| p[0] < p[1]);
+    st.accept_native_start(Some(source), read);
+    let (dock, status) = apps::taskbar_pin_snapshot();
+    let dock_count = dock.len();
+    st.accept_native_taskbar(dock, status);
+    let layout = st.start_layout();
+    let known_members: usize = layout.folders.values().map(Vec::len).sum();
+    let saved_members: usize = cfg.bar.folders.values().map(Vec::len).sum();
+    println!("native Start entries={count}, catalog exact={known}, rendered app pins={}, rendered tiles={}, groups={}, known local members={known_members}/{saved_members}, structured folder evidence={exact_groups}, native taskbar={} ({status:?}), effective dock={}", layout.pins.len(), tiles(&st).len(), layout.folders.len(), dock_count, st.effective_pins().len());
+    if !old.is_empty() { println!("saved Start identities matched={}/{}, old order preserved={old_in_order}, new source slots (1-based)={new_positions:?}", old_positions.len(), old.len()); }
+    assert!(st.cfg == cfg, "native refresh must not alter the local settings");
+    if let (Some(path), Some(before)) = (path, original) { assert!(std::fs::read(path).unwrap() == before, "QA profile changed"); }
 }

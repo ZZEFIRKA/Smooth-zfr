@@ -212,6 +212,9 @@ pub struct Bar {
     pub hidden_apps: Vec<String>,
     pub icons: BTreeMap<String, String>,
     pub start_pins: Option<Vec<String>>,
+    /// Follow the two native Windows layouts independently; local edits remain a fallback.
+    pub native_start_pins: bool,
+    pub native_taskbar_pins: bool,
     /// Project explicit Start app pins onto the Smooth bar; never write to Windows.
     pub follow_start_pins: bool,
     pub folders: BTreeMap<String, Vec<String>>,
@@ -388,7 +391,9 @@ impl Default for Bar {
             hidden_apps: vec![],
             icons: BTreeMap::new(),
             start_pins: None,
-            follow_start_pins: true,
+            native_start_pins: true,
+            native_taskbar_pins: true,
+            follow_start_pins: false,
             folders: BTreeMap::new(),
             avatar: String::new(),
             account_photo: true,
@@ -600,6 +605,15 @@ impl Config {
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
         };
+        // Older profiles that made a deliberate custom dock arrangement keep it. New
+        // profiles (or those still inheriting Windows' taskbar) follow the native source.
+        let bar = t.get("bar").and_then(toml::Value::as_table);
+        let has_source = |field| bar.is_some_and(|b| b.get(field).and_then(toml::Value::as_bool).is_some());
+        if c.bar.pins.is_some() && !has_source("native_taskbar_pins") { c.bar.native_taskbar_pins = false; }
+        // 1.1.1 defaulted to flattening its explicit Start list into the dock. Do not
+        // revive that default when someone returns to a saved custom Start layout.
+        // Projection is still available as a new, explicit option in fully custom mode.
+        if !has_source("native_start_pins") && !has_source("native_taskbar_pins") { c.bar.follow_start_pins = false; }
         c.repair();
         c
     }
@@ -689,17 +703,30 @@ mod tests {
     }
 
     #[test]
-    fn older_profiles_follow_only_their_explicit_start_pins() {
-        let c = Config::parse("[bar]\npins = ['native']\nstart_pins = ['custom']\n");
-        assert!(c.bar.follow_start_pins);
+    fn older_profiles_preserve_custom_dock_and_stop_legacy_flattening() {
+        let c = Config::parse("[bar]\npins = ['native']\nstart_pins = ['custom']\nfollow_start_pins = true\n");
+        assert!(!c.bar.follow_start_pins);
+        assert!(c.bar.native_start_pins);
+        assert!(!c.bar.native_taskbar_pins, "an old explicit dock remains custom");
         assert_eq!(c.bar.pins.as_deref(), Some(&["native".to_string()][..]));
         assert_eq!(c.bar.start_pins.as_deref(), Some(&["custom".to_string()][..]));
         let mut c = c;
         c.bar.follow_start_pins = false;
         let roundtrip = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert!(!roundtrip.bar.follow_start_pins);
+        assert!(!roundtrip.bar.native_taskbar_pins);
         assert_eq!(roundtrip.bar.pins, c.bar.pins);
         assert_eq!(roundtrip.bar.start_pins, c.bar.start_pins);
+    }
+    #[test]
+    fn new_profiles_follow_native_and_explicit_opt_in_survives_migration() {
+        assert!(Config::default().bar.native_taskbar_pins);
+        assert!(Config::parse("[bar]\nstart_pins = ['local']\n").bar.native_taskbar_pins);
+        let c = Config::parse("[bar]\npins = ['custom']\nnative_taskbar_pins = true\nnative_start_pins = false\nfollow_start_pins = true\n");
+        assert!(c.bar.native_taskbar_pins);
+        assert!(!c.bar.native_start_pins);
+        assert!(c.bar.follow_start_pins, "an explicit setting in the new source schema is retained");
+        assert_eq!(c.bar.pins.unwrap(), ["custom"]);
     }
     #[test]
     fn private_folders_survive_restart_and_unpin() {

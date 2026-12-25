@@ -1,0 +1,13 @@
+# Native Start and taskbar pin checkpoint
+
+Base: Smooth-zfr 1.1.1 (`82e3a28`), no version bump or installation.
+
+- Start follows the read-only, ordered Windows `Export-StartLayout` snapshot. Native links resolve by exact app/shortcut identity or a unique target **and** arguments; distinct ambiguous links stay distinct. The app catalog itself never creates pins. Refresh runs off the UI thread with a bounded exporter process, and incomplete results cannot erase a complete snapshot.
+- Start and the dock are separate sources. Existing explicit custom docks keep their own pin order and do not inherit Start. Windows taskbar following is separate and optional; new profiles without a custom dock follow Windows. Turning native Start off restores the saved local layout; the legacy Start-to-dock projection requires new explicit opt-in in fully custom mode.
+- Windows 11 build 26300 returns a flat, ordered app list without folder names or boundaries. Smooth preserves known local folder membership and orders their tiles by the first matching native member. New apps stay separate until grouped locally; native folder creation, rename, or changed membership is **not** detectable through this export. The opaque Start store is not decoded or written. No native pin writes are performed.
+
+## Verification
+
+- `cargo test --workspace --locked --quiet`: 197 passed, 11 ignored (including a new explicit read-only host probe). Synthetic regressions exercise native add/reorder/unpin, 7/3/2 known folder membership, independent dock and manual fallback, partial/unavailable reads, link identity collisions, and environment aliases.
+- `cargo test -p smooth-shell --locked windows_native_pin_snapshot_read_only -- --ignored --nocapture --test-threads=1`: on the existing Windows 26H2 host, native export provided 32 entries, all 32 resolved exactly to app catalog identities. Actual Start tile construction produced 32 app pins in 23 top-level tiles; all three existing folders and all 12 of their members were retained. Native taskbar and effective independent custom dock each contained five pins. The earlier 28 Start pins match in order, with four additions; no native folder evidence is present. QA uses a disposable sanitized pin-only config or no profile, and never activates foreground UI or changes settings.
+- The real export and tile construction were read-only tested; add/remove/reorder and failed reads were tested with synthetic snapshots. We did not create or change native Windows pins, install the candidate, or operate the user's live Start UI. Exact native folder synchronization remains unsupported on the tested Windows export.
