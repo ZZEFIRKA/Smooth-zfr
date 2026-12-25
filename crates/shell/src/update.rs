@@ -54,12 +54,16 @@ fn old(exe: &Path) -> PathBuf {
     exe.with_extension("update-owned-old.exe")
 }
 fn artifacts_file() -> PathBuf { crate::app::file("update-artifacts.json") }
+pub(crate) fn runtime_updates_allowed(trial: bool, hands_off: bool) -> bool { !trial && !hands_off }
+fn normal_runtime(trial: bool) -> bool {
+    runtime_updates_allowed(trial, std::env::var_os("SMOOTH_TEST").is_some())
+}
 fn path_key(path: &Path) -> Vec<u16> { path.as_os_str().encode_wide().collect() }
 
 /// Clean only our own transaction's exact old/new file objects, never any
 /// user's preexisting reserved name or an unrelated replacement.
 pub fn clean() {
-    if !smooth_platform::elevated_input::medium_process() { return; }
+    if !normal_runtime(false) || !smooth_platform::elevated_input::medium_process() { return; }
     let path = exe();
     let record: UpdateArtifacts = store::load(&artifacts_file());
     clean_owned(&path, &record, release::Version::own());
@@ -84,7 +88,7 @@ pub fn look(link: &Link, mut cache: CheckCache) {
 pub fn fetch(link: &Link, r: Release, trial: bool) {
     let link = link.clone();
     thread("update", move || {
-        let done = if !smooth_platform::elevated_input::medium_process() {
+        let done = if !normal_runtime(trial) || !smooth_platform::elevated_input::medium_process() {
             Err(tr("Restart Smooth normally to install an update.").into())
         } else {
             bytes(&link, &r).and_then(|b| {
@@ -238,7 +242,7 @@ fn lock_verified_stage(path: &Path, r: &Release) -> Option<std::fs::File> {
 }
 
 fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), String> {
-    if !smooth_platform::elevated_input::medium_process() || smooth_platform::elevated_input::broker_active() {
+    if !normal_runtime(trial) || !smooth_platform::elevated_input::medium_process() || smooth_platform::elevated_input::broker_active() {
         return Err(tr("Restart Smooth normally to install an update.").into());
     }
     if r.version <= release::Version::own() || !verified_bytes(bytes, r) {
@@ -307,8 +311,7 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
         return Err(tr("Smooth cannot verify its own file").into());
     }
     let mut c = Command::new(&old);
-    c.args(["--handover", &std::process::id().to_string(), &parent_created.to_string(), &r.version.to_string()])
-        .args(trial.then_some("--try"));
+    c.args(["--handover", &std::process::id().to_string(), &parent_created.to_string(), &r.version.to_string()]);
     let child = c.creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
     drop(backup_lock); drop(installed_lock);
     child.map(drop).map_err(|e| {
@@ -403,8 +406,8 @@ fn matches_handover(record: &UpdateArtifacts, exe: &Path, pid: u32, created: u64
 /// The old program, started under its new name: wait for the running copy to end, start the new one,
 /// and take its place again if it ends badly or never gets anywhere.
 pub fn hand_over(pid: u32, parent_created: u64, version: &str, args: &[String]) {
-    if !smooth_platform::elevated_input::medium_process() || pid == 0 || parent_created == 0 || release::Version::parse(version).is_none()
-        || !(args.is_empty() || args == ["--try"]) { return; }
+    if !args.is_empty() || !normal_runtime(false) || !smooth_platform::elevated_input::medium_process()
+        || pid == 0 || parent_created == 0 || release::Version::parse(version).is_none() { return; }
     let me = exe();
     // smooth.update-owned-old.exe -> smooth.exe
     let exe = me.with_extension("").with_extension("exe");
@@ -483,6 +486,41 @@ fn rollback_files(exe: &Path, old: &Path, record: &UpdateArtifacts) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn runtime_workers_reject_trial_and_diagnostic_updates_before_any_file_access() {
+        assert!(runtime_updates_allowed(false, false));
+        assert!(!runtime_updates_allowed(true, false));
+        assert!(!runtime_updates_allowed(false, true));
+        assert!(!runtime_updates_allowed(true, true));
+        assert_disabled_replace(true);
+        // Test the real environment boundary in a child test harness, not by
+        // modifying the parent environment or invoking the shell.
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "update::tests::diagnostic_update_child"])
+            .env("SMOOTH_TEST", "1")
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW.0).spawn().unwrap();
+        let out = capture_bounded(child, 4096, Duration::from_secs(10)).expect("diagnostic child");
+        assert!(String::from_utf8_lossy(&out).contains("1 passed; 0 failed"), "exact child test must run");
+    }
+    #[test]
+    #[ignore = "child of the isolated diagnostic updater fixture, never starts the shell"]
+    fn diagnostic_update_child() {
+        assert_eq!(std::env::var("SMOOTH_TEST").as_deref(), Ok("1"));
+        assert_disabled_replace(false);
+    }
+    fn assert_disabled_replace(trial: bool) {
+        // Even an apparently valid, newer candidate must not reach filesystem
+        // or profile operations in a trial. The directory is never created.
+        let exe = std::env::temp_dir().join(format!("smooth-disabled-update-{}", std::process::id())).join("smooth.exe");
+        let bytes = b"synthetic verified bytes";
+        let candidate = Release { version: release::Version(99, 99, 99), notes: vec![], url: String::new(),
+            api: String::new(), size: bytes.len() as u64, sum: sha256(bytes), page: String::new() };
+        // The exact early-return reason matters: a later missing-file error
+        // would look like a false pass if we tested only is_err().
+        assert_eq!(replace(&exe, bytes, &candidate, trial).unwrap_err(), tr("Restart Smooth normally to install an update."));
+        assert!(!exe.parent().unwrap().exists());
+    }
     #[test]
     fn names_of_the_files() {
         let exe = Path::new(r"C:\Some.folder\smooth.exe");

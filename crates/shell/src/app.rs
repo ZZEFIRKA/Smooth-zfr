@@ -199,6 +199,21 @@ pub struct Run {
     pub screens: u32,
 }
 
+impl Run {
+    /// A trial or hands-off diagnostic copy must not replace executables,
+    /// consume the normal update memory, or launch a background update check.
+    fn updates_allowed(self) -> bool { crate::update::runtime_updates_allowed(self.trial, self.hands_off) }
+}
+
+#[test]
+fn updater_is_disabled_in_trial_and_hands_off_modes() {
+    for (trial, hands_off, allowed) in [(false, false, true), (true, false, false),
+        (false, true, false), (true, true, false)] {
+        let run = Run { trial, hands_off, screens: 0 };
+        assert_eq!(run.updates_allowed(), allowed);
+    }
+}
+
 pub struct App {
     pub gfx: Rc<Gfx>,
     pub st: State,
@@ -920,6 +935,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Tick::Update => {
                 if self.st.cfg.general.updates { self.check_update(false); }
             }
+            Tick::Clean if !self.run.updates_allowed() => {},
             Tick::Clean if self.st.update.busy() => self.after(Tick::Clean, 5000),
             Tick::Clean => crate::update::clean(),
             Tick::Save => self.save(),
@@ -1548,18 +1564,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Msg::Release(a) => self.newest(a),
             Msg::Fetched(v) => {
-                if st.update.busy() {
+                if self.run.updates_allowed() && st.update.busy() {
                     st.update.stage = Stage::Fetching(v);
                     self.dirty |= topic::UPDATE;
                 }
             }
-            Msg::Updated(Ok(())) => {
+            Msg::Updated(Ok(())) if self.run.updates_allowed() => {
                 st.update.stage = Stage::Ready;
                 self.dirty |= topic::UPDATE;
                 self.keep_timer();
                 self.quit();
             }
-            Msg::Updated(Err(e)) => {
+            Msg::Updated(Err(e)) if self.run.updates_allowed() => {
                 if self.panel() != Some(&What::Update) {
                     self.say(tr("That did not work"), &e);
                 }
@@ -1567,6 +1583,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if self.st.cfg.general.updates { self.later(Tick::Update, 30 * 60_000); }
                 self.dirty |= topic::UPDATE;
             }
+            Msg::Updated(_) => {}
             Msg::Agents(now) => {
                 if now != st.agents {
                     self.agents(now);
@@ -2629,6 +2646,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.st.timer = Some(Timer { total: t.total, ends: Instant::now() + left, paused: t.paused.then_some(left), focus: t.focus });
             }
         }
+        if !self.run.updates_allowed() { return; }
         let was = self.memory.clone();
         let own = Version::own();
         let news = self.memory.begin(own);
@@ -2665,7 +2683,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn look_for_update(&mut self) { self.check_update(true); }
 
     fn check_update(&mut self, asked: bool) {
-        if !self.st.update.can_begin_check(asked) { return; }
+        if !self.run.updates_allowed() || !self.st.update.can_begin_check(asked) { return; }
         let wait = self.memory.check.wait_seconds(util::now());
         if wait > 0 {
             // A user click during a rate limit or short success cooldown uses
@@ -2692,7 +2710,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     pub fn install_update(&mut self, trial: bool) {
-        if self.st.update.busy() { return; }
+        if trial || !self.run.updates_allowed() || self.st.update.busy() { return; }
         let Some(r) = self.st.update.newer().cloned() else { return };
         let now = util::now();
         if self.memory.check.checked_at.is_none_or(|at| now.saturating_sub(at) > smooth_core::release::NORMAL_CHECK) {
@@ -2713,7 +2731,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     fn newest(&mut self, a: Answer) {
-        if self.st.update.stage != Stage::Looking { return; }
+        if !self.run.updates_allowed() || self.st.update.stage != Stage::Looking { return; }
         let asked = std::mem::take(&mut self.st.update.check_requested);
         self.memory.check = a.cache;
         let _ = store::save(&crate::update::memory_file(), &self.memory);
@@ -2735,7 +2753,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
         }
         let Some(v) = self.st.update.newer().map(|r| r.version) else { return };
-        if !asked && self.st.cfg.general.updates && !self.game && !self.run.trial && self.memory.auto_allowed(v) {
+        if !asked && self.st.cfg.general.updates && !self.game && self.run.updates_allowed() && self.memory.auto_allowed(v) {
             self.install_update(false);
             return;
         }
