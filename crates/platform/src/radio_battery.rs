@@ -22,7 +22,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Kind { Mouse, Keyboard, Headset, #[default] Other }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Source { #[default] WindowsProperty, HidBattery, Hidpp, Vendor }
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Device {
@@ -105,7 +105,7 @@ fn dev_property(node: u32, key: &DEVPROPKEY) -> Option<(DEVPROPTYPE, Vec<u8>)> {
 fn node_text(node: u32, key: &DEVPROPKEY) -> Option<String> {
     let (t,b) = dev_property(node, key)?;
     if t != DEVPROP_TYPE_STRING || b.len() % 2 != 0 { return None; }
-    let chars: Vec<u16> = b.chunks_exact(2).map(|v| u16::from_le_bytes([v[0],v[1]])).collect();
+    let chars: Vec<u16> = b.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
     let text = crate::util::text(&chars);
     clean_name(&text).then_some(text)
 }
@@ -264,7 +264,7 @@ fn generic(c:&Collection) -> Option<Device> {
         else if c.reported.is_some() { (c.reported,Source::WindowsProperty) }
         else { (None,Source::HidBattery) };
     Some(Device { id: stable(&format!("usb:{}",c.physical_id.to_ascii_lowercase()))?, name:name.clone(),
-        kind:kind(&name,c.page,c.usage), battery, charging:None,source,container:c.container.clone(),estimated:false })
+        kind:kind(&name,c.page,c.usage), battery, charging:None,source,container:c.container.clone(),estimated:source==Source::HidBattery&&active.is_some()&&c.feature.is_some_and(|f|f.min!=0||f.max!=100) })
 }
 
 // G703 HERO is the intentionally narrow, hardware-reviewed HID++ allowlist.
@@ -362,14 +362,23 @@ fn io(h:&Handle, data:Vec<u8>, write:bool, timeout:Duration)->Result<Option<Vec<
     pending.buf.truncate(n as usize);
     Ok(Some(pending.buf))
 }
+// Revalidate metadata on the actual reopened handle; the enumerated interface
+// may have disappeared or been replaced at any point during a hotplug.
+fn matching_vendor_handle(h:&Handle,c:&Collection)->bool {
+    let Some(a)=attributes(h) else{return false};
+    let Some((_,caps))=preparsed(h) else{return false};
+    a.VendorID==c.vid&&a.ProductID==c.pid&&caps.UsagePage==c.page&&caps.Usage==c.usage&&
+        caps.InputReportByteLength==c.input&&caps.OutputReportByteLength==c.output
+}
 struct Link { long:Handle, short:Option<Handle>, slot:u8 }
 impl Link {
     fn open(c:&Collection,short:Option<&Collection>)->Option<Self> {
         if !g703(c)||!long_collection(c)||IO_QUARANTINED.load(Relaxed){return None;}
         let long=open(&c.path,GENERIC_READ.0|GENERIC_WRITE.0,FILE_FLAG_OVERLAPPED)?;
+        if !matching_vendor_handle(&long,c){return None;}
         // Read-only short collection is sometimes where a long request's short reply arrives.
         let short=short.filter(|s|g703(s)&&short_collection(s)&&s.physical_id==c.physical_id&&s.pid==c.pid)
-            .and_then(|s|open(&s.path,GENERIC_READ.0,FILE_FLAG_OVERLAPPED));
+            .and_then(|s|open(&s.path,GENERIC_READ.0,FILE_FLAG_OVERLAPPED).filter(|h|matching_vendor_handle(h,s)));
         Some(Self {long,short,slot:if c.pid==G703_USB{0xff}else{1}})
     }
     fn exchange(&self,req:Request)->Option<Vec<u8>> {
@@ -492,35 +501,52 @@ fn confidence(d:&Device)->u8{
 /// USB container are ambiguous (perhaps multiple paired accessories), never averaged.
 struct SnapshotRows {
     rows:BTreeMap<String,Device>,
+    seen_value:std::collections::HashMap<(String,Source,Option<bool>),u8>,
+    seen_role:std::collections::HashMap<String,Kind>,
     ambiguous:std::collections::HashSet<String>,
+    ambiguous_role:std::collections::HashSet<String>,
 }
 impl SnapshotRows {
-    fn new()->Self{Self{rows:BTreeMap::new(),ambiguous:Default::default()}}
+    fn new()->Self{Self{rows:BTreeMap::new(),seen_value:Default::default(),seen_role:Default::default(),ambiguous:Default::default(),ambiguous_role:Default::default()}}
     fn merge(&mut self,d:Device) {
-        if self.ambiguous.contains(&d.id){return;}
-        match self.rows.entry(d.id.clone()){
+        let id=d.id.clone();
+        // Track evidence independently of the winning row. A stronger report can
+        // never hide two contradictory values from a weaker source by arriving first.
+        // HID++ may see one physical mouse over both USB cable (charging) and radio;
+        // sample conflicts within the same charging state are still ambiguous.
+        if let Some(value)=d.battery {
+            let state=(d.source==Source::Hidpp).then_some(d.charging).flatten();
+            let before=self.seen_value.entry((id.clone(),d.source,state)).or_insert(value);
+            if *before!=value {self.ambiguous.insert(id.clone());}
+        }
+        // A generic/Other HID collection is neutral, not evidence for a second
+        // accessory. Two distinct known roles sharing a receiver are ambiguous.
+        if d.kind!=Kind::Other {
+            let before=self.seen_role.entry(id.clone()).or_insert(d.kind);
+            if *before!=d.kind {self.ambiguous.insert(id.clone());self.ambiguous_role.insert(id.clone());}
+        }
+        // Strongest measurement first. Charging is preferred for the same verified
+        // HID++ unit seen over cable as well as radio; stable metadata breaks ties.
+        fn rank(d:&Device)->(u8,u8,bool,&str,Option<&str>){
+            (confidence(d),match d.charging{Some(true)=>2,Some(false)=>1,None=>0},d.kind!=Kind::Other,&d.name,d.container.as_deref())
+        }
+        match self.rows.entry(id){
             std::collections::btree_map::Entry::Vacant(v)=>{v.insert(d);}
             std::collections::btree_map::Entry::Occupied(mut o)=>{
-                let old=o.get_mut();
-                let generic=matches!(d.source,Source::WindowsProperty|Source::HidBattery|Source::Vendor)
-                    && matches!(old.source,Source::WindowsProperty|Source::HidBattery|Source::Vendor);
-                // Different roles on one generic receiver/container do not establish
-                // which physical thing owns this percentage. Same-source conflicts also
-                // remain unknown for the ENTIRE snapshot, even if later rows agree.
-                let roles=generic&&old.kind!=d.kind;
-                let conflict=generic&&old.source==d.source&&old.battery.is_some()&&d.battery.is_some()&&old.battery!=d.battery;
-                if roles||conflict{
-                    self.ambiguous.insert(d.id);
-                    old.battery=None;old.charging=None;old.estimated=false;
-                    if roles{old.kind=Kind::Other;}
-                    return;
-                }
-                if confidence(&d)>confidence(old) || d.source==Source::Hidpp&&old.source==Source::Hidpp&&d.charging==Some(true)&&old.charging!=Some(true){*old=d;}
+                if rank(&d)>rank(o.get()){o.insert(d);}
             }
         }
     }
+    fn finish(self)->BTreeMap<String,Device>{
+        let Self{mut rows,seen_role,ambiguous,ambiguous_role,..}=self;
+        for (id,d) in &mut rows {
+            if ambiguous.contains(id) {d.battery=None;d.charging=None;d.estimated=false;}
+            if ambiguous_role.contains(id){d.kind=Kind::Other;}
+            else if let Some(kind)=seen_role.get(id){d.kind=*kind;}
+        }
+        rows
+    }
 }
-
 /// Read-only snapshot, independent from Bluetooth radio state. No background cache
 /// for vanished/sleeping peripherals, no estimated charge from device presence.
 pub fn scan()->Vec<Device>{
@@ -543,7 +569,7 @@ pub fn scan()->Vec<Device>{
         else if let Some(d)=generic(c){out.merge(d);}
     }
     for d in vendor_status(){out.merge(d);}
-    let mut rows:Vec<_>=out.rows.into_values().collect();
+    let mut rows:Vec<_>=out.finish().into_values().collect();
     rows.sort_by_key(|d|(d.name.to_ascii_lowercase(),d.id.clone()));
     rows
 }
@@ -613,12 +639,30 @@ mod tests{
         for values in [[50,60,50],[60,50,60],[50,60,70],[70,50,60]]{
             let mut set=SnapshotRows::new();
             for v in values{set.merge(a(v,Kind::Mouse));}
-            assert_eq!(set.rows["receiver:fixture"].battery,None);
+            assert_eq!(set.finish()["receiver:fixture"].battery,None);
         }
         let mut set=SnapshotRows::new();
         set.merge(a(50,Kind::Mouse));set.merge(a(50,Kind::Keyboard));set.merge(a(50,Kind::Mouse));
-        assert_eq!(set.rows["receiver:fixture"].battery,None);
-        assert_eq!(set.rows["receiver:fixture"].kind,Kind::Other);
+        let rows=set.finish();
+        assert_eq!(rows["receiver:fixture"].battery,None);
+        assert_eq!(rows["receiver:fixture"].kind,Kind::Other);
+    }
+    #[test]
+    fn mixed_source_precedence_is_order_independent(){
+        let d=|source,value,kind|Device{id:"receiver:fixture".into(),name:"Fixture".into(),kind,battery:Some(value),source,..Default::default()};
+        let orders=[[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]];
+        let conflicting=[d(Source::WindowsProperty,50,Kind::Mouse),d(Source::WindowsProperty,60,Kind::Mouse),d(Source::HidBattery,70,Kind::Other)];
+        let consistent=[d(Source::WindowsProperty,50,Kind::Mouse),d(Source::WindowsProperty,50,Kind::Mouse),d(Source::HidBattery,70,Kind::Other)];
+        for order in orders{
+            let mut set=SnapshotRows::new();
+            for i in order{set.merge(conflicting[i].clone());}
+            let rows=set.finish();assert_eq!(rows["receiver:fixture"].battery,None);
+            assert_eq!(rows["receiver:fixture"].kind,Kind::Mouse);
+            let mut set=SnapshotRows::new();
+            for i in order{set.merge(consistent[i].clone());}
+            let rows=set.finish();assert_eq!(rows["receiver:fixture"].battery,Some(70));
+            assert_eq!(rows["receiver:fixture"].kind,Kind::Mouse);assert_eq!(rows["receiver:fixture"].source,Source::HidBattery);
+        }
     }
     #[test]
     #[ignore="explicit one-shot read-only supported battery hardware probe; never normal tests"]
