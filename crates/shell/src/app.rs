@@ -45,6 +45,7 @@ pub enum Tick {DragRestore,
     Stats,
     /// Something the pill shows has run out.
     Pill,
+    WaveIdle,
     Windows,
     /// Is anything covering a screen?
     Look,
@@ -721,6 +722,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
         if let Some(generation) = self.level_feed.transition(dance) {
+            self.cancel(Tick::WaveIdle);
             let idle = [0.0; audio::BANDS];
             self.st.levels = idle;
             for s in &self.screens {
@@ -728,7 +730,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             if dance {
                 let link = self.link.clone();
-                audio::listen(std::sync::Arc::new(move |values| link.send(Msg::Levels(generation, values))));
+                audio::listen(std::sync::Arc::new(move |values| link.send(Msg::Levels(generation, Instant::now(), values))));
             } else {
                 audio::stop_listening();
             }
@@ -807,6 +809,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 self.shot_expires();
                 self.dirty |= topic::PILL | topic::NOTES;
+            }
+            Tick::WaveIdle => {
+                if self.level_feed.expire(Instant::now()) {
+                    let idle = [0.0; audio::BANDS];
+                    self.st.levels = idle;
+                    for s in &self.screens { s.levels(&idle, Duration::from_millis(250)); }
+                } else if let Some(at) = self.level_feed.deadline() {
+                    self.at(Tick::WaveIdle, at);
+                }
             }
             Tick::Paste => self.go_on_pasting(),
             Tick::Land => self.land(),
@@ -1357,14 +1368,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 st.track = t;
                 self.dirty |= topic::MEDIA;
             }
-            Msg::Levels(generation, v) => {
+            Msg::Levels(generation, captured, v) => {
                 let wanted = self.visible && !self.game && !self.motion.reduced
                     && st.track.as_ref().is_some_and(|t| t.playing);
-                if let Some(v) = self.level_feed.sample(generation, wanted, v) {
+                if let Some(v) = self.level_feed.sample_at(generation, wanted, captured, Instant::now(), v) {
                     st.levels = v;
                     for s in self.screens.iter().filter(|s| s.has_wave()) {
                         s.levels(&v, Duration::from_millis(60));
                     }
+                    // Keep the earliest watchdog wake; it reschedules from the
+                    // latest accepted sample if playback is still arriving.
+                    if let Some(at) = self.level_feed.deadline() { self.at(Tick::WaveIdle, at); }
+                    else { self.cancel(Tick::WaveIdle); }
                 }
             }
             Msg::Sound(s) => {
