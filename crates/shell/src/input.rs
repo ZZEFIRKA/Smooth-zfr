@@ -36,6 +36,8 @@ pub enum Grab {
     /// The slider and its box, and whether it is one of the thick ones.
     Slide(Slide, Rect, bool),
     Text(Field, Slot),
+    /// A captured independent body gutter, never a launch/control press.
+    Scrollbar { win:isize, slot:Slot, what:What, key:String, grip:f32 },
     /// Drag the centre of Settings, keeping the point originally under the pointer.
     Settings(f32, f32),
     /// An app being moved along the bar.
@@ -186,6 +188,10 @@ impl App {
                     }
                     _ => {}
                 }
+            }
+            Grab::Scrollbar { win,slot,what,key,grip } => {
+                let (win,slot,what,key,grip)=(*win,*slot,what.clone(),key.clone(),*grip);
+                if win!=h || !self.drag_scrollbar(n,slot,&what,&key,y,grip) {win::capture(None);self.let_go();}
             }
             Grab::Slide(s, r, thick) => {
                 let (s, r, thick) = (s.clone(), *r, *thick);
@@ -376,6 +382,7 @@ impl App {
     }
 
     fn press(&mut self, h: isize, button: Button, x: i32, y: i32) {
+        if matches!(self.grab,Grab::Scrollbar{..}) {return;}
         let Some(n) = self.index(h) else { return };
         if matches!(self.grab, Grab::Window) {
             // Any other button means "never mind".
@@ -391,6 +398,24 @@ impl App {
             self.close_menu();
             // The menu was in the way of whatever is under it: this click only closed it.
             return;
+        }
+        if button==Button::Left {
+            let scrollbar=hit.and_then(|(slot,_)| {
+                let s=self.screens[n].surface(slot)?;
+                let (lx,ly)=s.local(x,y)?;
+                Some((slot,s.what.clone(),s.page.scrollbar_at(lx,ly)?))
+            });
+            if let Some((slot,what,grip))=scrollbar {
+                // The rail is a passive blank margin and does not activate or
+                // launch underlying content, including on mouse-up elsewhere.
+                self.reveal=false;
+                win::capture(Some(h));
+                let key=crate::views::key(&self.st,&what);
+                self.grab=Grab::Scrollbar{win:h,slot,what:what.clone(),key:key.clone(),grip};
+                self.drag_scrollbar(n,slot,&what,&key,y,grip);
+                self.watch_outside();
+                return;
+            }
         }
         let grip = self.screens[n].island_grip_at(&self.st, x, y);
         let blank_bar = hit.is_none() && self.screens[n].edge_strip_at(&self.st, x, y);
@@ -459,6 +484,20 @@ impl App {
         };
         self.watch_outside();
     }
+    fn drag_scrollbar(&mut self,n:usize,slot:Slot,what:&What,key:&str,y:f32,grip:f32)->bool {
+        if crate::views::key(&self.st,what)!=key {return false;}
+        if self.screens[n].surface(slot).is_none_or(|s| &s.what!=what) {return false;}
+        self.screens[n].with(&self.st,self.motion,slot,|cx,s| {
+            let local_y=y-s.rect.y;
+            s.page.drag_scrollbar(cx,what,local_y,grip)
+        }).is_some_and(|r|r.unwrap_or(false))
+    }
+    fn end_scrollbar(&mut self,win:isize,slot:Slot,what:&What,key:&str) {
+        if crate::views::key(&self.st,what)!=key {return;}
+        if let Some(n)=self.index(win) {
+            if let Some(s)=self.screens[n].surface(slot).filter(|s|&s.what==what) {let _=s.page.release_scrollbar();}
+        }
+    }
     /// What was pressed gives way and lights up at that point; `None` when it is let go.
     fn feel(&mut self, n: usize, slot: Slot, place: Place, at: Option<(f32, f32)>) {
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
@@ -484,6 +523,7 @@ impl App {
     }
 
     fn release(&mut self, h: isize, button: Button, x: i32, y: i32) {
+        if button!=Button::Left && matches!(self.grab,Grab::Scrollbar{..}) {return;}
         self.release_inner(h, button, x, y);
         self.finish_click_activation();
     }
@@ -536,6 +576,10 @@ impl App {
             Grab::Press { slot, place, .. } => {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
+            }
+            Grab::Scrollbar{win,slot,what,key,grip} => {
+                if win==h && button==Button::Left {self.drag_scrollbar(n,slot,&what,&key,y,grip);}
+                self.end_scrollbar(win,slot,&what,&key);
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::Pin(id) => {
@@ -603,6 +647,7 @@ impl App {
                     self.feel(n, slot, place, None);
                 }
             }
+            Grab::Scrollbar{win,slot,what,key,..} => self.end_scrollbar(win,slot,&what,&key),
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, win) => {
                 if let Some(n) = self.index(win) {
@@ -872,6 +917,7 @@ let _=self.to.media.send(cmd);
     }
 
     fn wheel(&mut self, h: isize, delta: i32, x: i32, y: i32) {
+        if matches!(self.grab,Grab::Scrollbar{..}) {return;}
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].point(x, y);
         let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
@@ -1000,6 +1046,7 @@ let _=self.to.media.send(cmd);
         self.st.drafts[&f].text != before
     }
     pub fn typed(&mut self, c: char) {
+        if matches!(self.grab,Grab::Scrollbar{..}) {return;}
         if c.is_control() || win::held(VK_CONTROL) && !win::held(VK_MENU) {
             return;
         }
@@ -1045,6 +1092,10 @@ let _=self.to.media.send(cmd);
 
     fn key_down(&mut self, k: u16) {
         let k = VIRTUAL_KEY(k);
+        if matches!(self.grab,Grab::Scrollbar{..}) {
+            if k==VK_ESCAPE {win::capture(None);self.let_go();}
+            return;
+        }
         let (ctrl, shift) = (win::held(VK_CONTROL), win::held(VK_SHIFT));
         if self.shown.panel.is_none() && self.shown.menu.is_none() {
             return;
@@ -1075,6 +1126,14 @@ let _=self.to.media.send(cmd);
                 return;
             }
             _ if self.clips_key(k, ctrl) => return,
+            VK_PRIOR | VK_NEXT if !menu && self.st.field.is_none() && self.focus.is_none() => {
+                if let Some((n,slot))=self.front() {
+                    let scrolled=self.screens[n].with(&self.st,self.motion,slot,|cx,s| {
+                        let what=s.what.clone(); s.page.page_scroll(cx,&what,k==VK_NEXT)
+                    }).is_some_and(|r|r.unwrap_or(false));
+                    if scrolled {self.reveal=false;return;}
+                }
+            }
             VK_TAB => return self.step(if shift { -1 } else { 1 }),
             VK_UP | VK_DOWN if menu => return self.step(if k == VK_UP { -1 } else { 1 }),
             VK_UP | VK_DOWN if searching && self.focus.is_none() => {

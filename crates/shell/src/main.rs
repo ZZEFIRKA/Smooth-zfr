@@ -14,6 +14,7 @@ mod overlay;
 mod pick;
 mod render;
 mod search;
+mod scrollbar;
 mod spotify;
 mod spotify_volume;
 mod spotify_web;
