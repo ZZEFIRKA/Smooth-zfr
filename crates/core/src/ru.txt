@@ -855,3 +855,4 @@ Stopping administrator input helper = Остановка помощника вв
 Administrator input helper = Помощник ввода для приложений администратора
 Enable now = Включить сейчас
 The input helper needs your UAC approval for elevated apps. If declined, Windows handles their shortcuts. = Для работы с приложениями администратора помощнику нужно ваше подтверждение UAC. При отказе горячие клавиши обрабатывает Windows.
+Previous Smooth removals stay hidden. New Windows pins appear after the initial sync; reset overrides to show the full native list. = Ранее откреплённые в Smooth приложения остаются скрытыми. Новые закрепления Windows появятся после первой синхронизации. Чтобы показать весь список Windows, сбросьте локальные исключения.

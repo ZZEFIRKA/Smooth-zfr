@@ -126,14 +126,17 @@ impl App {
             }
             Act::MoveTo(id, name) => self.move_pin(id, name),
             Act::RemoveGroup(name) => {
-                if self.st.cfg.bar.native_start_pins { return; }
-                self.set(|c| {
-                    if let Some(ids) = c.bar.folders.remove(&name) {
-                        if let Some(pins) = &mut c.bar.start_pins {
-                            pins.retain(|id| !ids.contains(id));
-                        }
-                    }
-                });
+                if !self.st.local_start_folders() { return; }
+                let mut cfg = self.st.cfg.clone();
+                // Use saved membership too: every explicitly removed folder
+                // member must leave the manual fallback and future native view.
+                let mut ids = cfg.bar.folders.get(&name).cloned().unwrap_or_default();
+                if let Some(members) = self.st.start_layout().folders.get(&name) {
+                    for id in members { if !ids.contains(id) { ids.push(id.clone()); } }
+                }
+                for id in ids { self.st.change_start_pin(&mut cfg, &id, false); }
+                cfg.bar.folders.remove(&name);
+                self.set(|c| *c = cfg);
                 self.show_folder(None);
             }
             Act::Ungroup(name) => {

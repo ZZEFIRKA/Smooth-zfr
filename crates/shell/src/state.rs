@@ -874,29 +874,41 @@ impl State {
     /// All exact aliases of a visible native pin, so local folder moves do not leave
     /// another copy behind under the original .lnk identifier.
     pub fn start_aliases(&self, id: &str) -> Vec<String> {
-        if self.uses_native_start() {
+        if let Some(source) = &self.native_start {
             let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
-            if let Some(source) = &self.native_start {
-                if let Some((_, aliases)) = source.resolved(&apps).into_iter().find(|(key, aliases)| key.eq_ignore_ascii_case(id) || aliases.iter().any(|a| a.eq_ignore_ascii_case(id))) { return aliases; }
+            if let Some((_, aliases)) = source.resolved(&apps).into_iter().find(|(key, aliases)| key.eq_ignore_ascii_case(id) || aliases.iter().any(|a| a.eq_ignore_ascii_case(id))) {
+                return aliases;
             }
+        }
+        if let Some(record) = self.cfg.bar.start_native_seen.as_ref().and_then(|seen| seen.iter().find(|pin| pin.names(id))) {
+            return record.aliases.clone();
         }
         vec![id.to_owned()]
     }
     pub fn native_start_pin_key(&self, id: &str) -> Option<String> {
-        let source = self.native_start.as_ref()?;
-        let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
-        let (_, aliases) = source.resolved(&apps).into_iter().find(|(key, aliases)|
-            key.eq_ignore_ascii_case(id) || aliases.iter().any(|a| a.eq_ignore_ascii_case(id)))?;
-        source.pins.iter().find(|pin| aliases.iter().any(|a| a.eq_ignore_ascii_case(&pin.id))).map(|pin| pin.id.clone())
+        if let Some(source) = &self.native_start {
+            let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
+            if let Some(record) = source.observations(&apps).into_iter().find(|pin| pin.names(id)) {
+                return Some(record.raw);
+            }
+            // A complete fresh snapshot can prove the pin is not currently native.
+            if self.native_start_status == smooth_core::pins::ReadStatus::Read { return None; }
+        }
+        self.cfg.bar.start_native_seen.as_ref()
+            .and_then(|seen| seen.iter().find(|pin| pin.names(id))).map(|pin| pin.raw.clone())
     }
     pub fn change_start_pin(&self, cfg: &mut smooth_core::config::Config, id: &str, on: bool) {
         let aliases = self.start_aliases(id);
+        let current_native_known = self.native_start.is_some() && self.native_start_status == smooth_core::pins::ReadStatus::Read;
+        let native_history_known = self.cfg.bar.start_native_seen.is_some() || current_native_known;
+        // Raw native history identifies an exclusion; explicit Pin is stored
+        // independently regardless of whether a last native read was positive.
         let native_key = self.native_start_pin_key(id);
         // Manual fallback is never seeded with the entire live Windows layout.
         let mut pins = cfg.bar.start_pins.take().unwrap_or_default();
         smooth_core::pins::change_local_start(&mut pins, &mut cfg.bar.start_local_added,
-            &mut cfg.bar.start_local_hidden, id, &aliases, on, cfg.bar.native_start_pins,
-            native_key.as_deref().or_else(|| (!on && self.native_start.is_none()).then_some(id)));
+            &mut cfg.bar.start_local_hidden, id, &aliases, on,
+            native_key.as_deref().or_else(|| (!on && !native_history_known).then_some(id)));
         cfg.bar.start_pins = Some(pins);
         if !on {
             for members in cfg.bar.folders.values_mut() {
@@ -904,12 +916,49 @@ impl State {
             }
         }
     }
+    /// Derive the persisted history update only from a complete ordered native
+    /// read and the installed catalog. App applies it via the normal save path.
+    pub fn reconciled_start_config(&self) -> Option<smooth_core::config::Config> {
+        if !self.cfg.bar.native_start_pins || self.native_start_status != smooth_core::pins::ReadStatus::Read
+            || self.apps.is_empty() { return None; }
+        let source = self.native_start.as_ref()?;
+        let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
+        let mut proposed = self.cfg.clone();
+        let bar = &mut proposed.bar;
+        let local_alias_changes = smooth_core::pins::reconcile_start_history(source.observations(&apps),
+            bar.start_pins.as_deref().unwrap_or_default(), &mut bar.start_local_added,
+            &mut bar.start_local_hidden, &mut bar.start_native_seen, &mut bar.start_protect_legacy);
+        // The same proven local identity remap applies to its saved fallback
+        // slot and folder membership. Otherwise a manual-mode unpin could
+        // leave behind another copy under the former catalogue id.
+        for (old, new) in local_alias_changes {
+            if let Some(pins) = &mut bar.start_pins {
+                if pins.iter().any(|p| p.eq_ignore_ascii_case(&old)) {
+                    smooth_core::pins::coalesce_local_alias(pins, &new, std::slice::from_ref(&old));
+                }
+            }
+            for members in bar.folders.values_mut() {
+                if members.iter().any(|p| p.eq_ignore_ascii_case(&old)) {
+                    smooth_core::pins::coalesce_local_alias(members, &new, std::slice::from_ref(&old));
+                }
+            }
+        }
+        (proposed != self.cfg).then_some(proposed)
+    }
     pub fn rebuild_native_start(&mut self) {
+        // Until the first complete observation and identity reconciliation, keep
+        // the saved local layout visible; never flash previously removed apps.
+        if self.cfg.bar.start_protect_legacy && self.cfg.bar.start_native_seen.is_none() {
+            self.native_start_view = None;
+            return;
+        }
         // The shell initially receives native pins and the app catalog on different workers.
         // Never briefly flatten an established group while waiting to resolve launcher IDs.
         if self.apps.is_empty() && !self.cfg.bar.folders.is_empty() { return; }
         let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
-        self.native_start_view = self.native_start.as_ref().map(|layout| layout.layout_with_local_overrides(&apps, &self.cfg.bar.folders, &self.cfg.bar.start_local_added, &self.cfg.bar.start_local_hidden));
+        let proposed = self.reconciled_start_config();
+        let bar = proposed.as_ref().map_or(&self.cfg.bar, |c| &c.bar);
+        self.native_start_view = self.native_start.as_ref().map(|layout| layout.layout_with_local_overrides(&apps, &bar.folders, &bar.start_local_added, &bar.start_local_hidden));
         if self.uses_native_start() && self.folder.as_ref().is_some_and(|name| !self.native_start_view.as_ref().unwrap().folders.contains_key(name)) {
             self.folder = None;
             self.naming = None;
@@ -917,8 +966,9 @@ impl State {
     }
     /// Preserve the last complete read, including an intentionally empty layout.
     pub fn accept_native_start(&mut self, snapshot: Option<smooth_core::pins::NativeStart>, status: smooth_core::pins::ReadStatus) {
-        self.native_start_status = status;
-        if status == smooth_core::pins::ReadStatus::Read {
+        use smooth_core::pins::ReadStatus;
+        self.native_start_status = if status == ReadStatus::Read && snapshot.is_none() { ReadStatus::Partial } else { status };
+        if self.native_start_status == ReadStatus::Read {
             if let Some(snapshot) = snapshot { self.native_start = Some(snapshot); }
         }
         self.rebuild_native_start();
