@@ -39,7 +39,7 @@ fn time(tok: &str) -> Option<i64> {
         Some(_) => return None,
         None => h,
     };
-    ((0..24).contains(&h) && (0..60).contains(&m)).then_some(h * 60 + m)
+    ((0..24).contains(&h) && (0..60).contains(&m)).then(|| h * 60 + m)
 }
 
 pub fn parse(text: &str, today: Date) -> Option<Entry> {
@@ -156,6 +156,23 @@ mod tests {
         assert_eq!(p("Buy 2 tickets"), Some(("Buy 2 tickets".into(), t, None)));
         assert_eq!(p("15:00"), None);
         assert_eq!(p("  "), None);
+    }
+    #[test]
+    fn invalid_clock_times_do_not_overflow_or_consume_the_title() {
+        let t = Date::new(2026, 12, 24);
+        for value in ["9223372036854775807:00", "-9223372036854775808:00",
+            "9223372036854775807.59", "9223372036854775807pm",
+            "24:00", "-1:30", "10:60"] {
+            assert_eq!(time(value), None, "{value}");
+            let title = format!("Appointment {value}");
+            let entry = parse(&title, t).expect("malformed clock is part of the title");
+            assert_eq!(entry.title, title);
+            assert_eq!(entry.minutes, None);
+        }
+        assert_eq!(time("00:00"), Some(0));
+        assert_eq!(time("23:59"), Some(1439));
+        assert_eq!(time("12am"), Some(0));
+        assert_eq!(time("12pm"), Some(720));
     }
     #[test]
     fn durations() {
