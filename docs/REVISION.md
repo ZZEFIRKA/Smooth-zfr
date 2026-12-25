@@ -1,8 +1,8 @@
 # Smooth-zfr revision handoff
 
-This is a source and verification handoff for the main reviewer. Nothing here authorizes a release or an update to users' installed copies. The published release remains **Smooth-zfr 1.0.0**, based on **Smooth 0.4.1** plus upstream correction `be7aef9`. The upstream author is [fursonek](https://github.com/fursonek); this fork is maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA).
+This records the pre-release review checkpoint and the later live verification of the **Smooth-zfr 1.1.0** candidate, still based on **Smooth 0.4.1** plus upstream correction `be7aef9`. At the checkpoint, 1.0.0 was the latest published release. The upstream author is [fursonek](https://github.com/fursonek); this fork is maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA). This evidence is not a publication receipt; final versioned build, release and asset verification must be recorded separately.
 
-## Review scope and exact state
+## Historical checkpoint scope and exact state
 
 | Record | Value |
 | --- | --- |
@@ -14,7 +14,7 @@ This is a source and verification handoff for the main reviewer. Nothing here au
 | Final additional native or off-screen tests | Exact candidate: targeted off-screen material and both-theme Settings checks, isolated local Calendar bridge, current-account image probe (in memory only), Bluetooth and Windows audio policy read-only probes; 14 synthetic off-screen views rendered from the fresh released-profile binary. No live routing writes, real Spotify playback changes or installed profile changes. |
 | Final all-target check, Clippy and Windows build | All-target check and Clippy passed (style warnings only). `cargo build --release --offline --locked -p smooth-shell -j 3` passed in a fresh target. Uninstalled `smooth.exe` 4,191,744 bytes; FileDescription `Smooth-zfr`, FileVersion/ProductVersion `1.0.0`; SHA-256 `7888B56A1B1B7346899F23A9B236256F6C580B195B58BAA169225ECAADF0D350`. |
 
-Keep control snapshots on the review branch. Do not promote them to `main`, move the release tag, publish an asset, change the version or change the user's running profile during review. The [original acceptance checklist](REVIEW.md) records the initial baseline and detailed pass conditions. This handoff describes the later integrated snapshot, rather than retroactively marking every original task complete.
+Control snapshots were kept separate during pre-release review. The 1.1.0 candidate proceeds through the final release gate below without moving or overwriting the old 1.0.0 tag or asset. The [original acceptance checklist](REVIEW.md) records the initial baseline and detailed pass conditions; later live observations are recorded separately rather than retroactively marking every task complete.
 
 **Evidence terminology:** Implemented means the requested behavior has a source path in the inspected build. Automated evidence means a deterministic logic test, native Windows executable test, or off-screen rendering test was run; these are not equivalent to interactive acceptance. Partial means the implementation intentionally stops short of the requested behavior. Live checks require the real app, device or Windows interaction. Results cited from individual work slices were run on those slices and are not substituted for the final combined test totals above.
 
@@ -95,7 +95,31 @@ Keep control snapshots on the review branch. Do not promote them to `main`, move
 
 Counts above refer to overlapping suites from separate checkpoints, so do not add them. Final combined verification and actual candidate hash belong in the first table.
 
-## Release and live Windows review gates
+## Live verification after checkpoint 66ac93e
+
+These observations came from the Windows host after the 186-test checkpoint. The earlier automated and 14 off-screen render results remain distinct from real interactions.
+
+| Workflow | Observed evidence | Remaining limitation |
+| --- | --- | --- |
+| Google Calendar subscription | Actual synchronization was checked against the expected entries and matched. Local calendar operations and feed identity/hiding had already passed isolated tests. | The subscribed feed is read-only. Hiding/restoring in Smooth is not editing or deleting an event at Google. |
+| Screenshot editing | A synthetic screenshot actually opened in Paint and was edited during the Windows acceptance work, using the editable-copy workflow. | Do not assume every external image editor has been verified. |
+| Windows per-app output routing | A silent synthetic audio session on Windows was assigned an output and reset. Only one physical output was available in the test. | Switching a real pair of physical output devices and hardware-specific restart behavior still need verification. This was a controlled test, not a claim that unrelated user audio routes were changed or tested. |
+| Spotify volume | The native accessibility control was exposed but the real native volume operation did not produce the required result. The supported connected Web API playback-device path is the advertised absolute-volume mechanism for 1.1.0; the native path must not be presented as verified. | Record the final media correction and its tests. Real Web API volume requires an authenticated supported device; account/device restrictions remain. |
+| Other shell controls | Prior in-process fixtures and native Windows off-screen graphics views exercise settings, popovers, geometry, identity, grouping, preview synchronization, clipboard and palette behavior. | These are not proof of every interactive Steam, game/fullscreen, wallpaper, multi-display, Bluetooth or Spotify behavior; retain the earlier live-acceptance distinctions where no live observation was recorded. |
+
+## 1.1.0 release gate
+
+| Record | Value |
+| --- | --- |
+| Final versioned source commit | **TO FILL AFTER MEDIA CORRECTION AND VERSIONED INTEGRATION** |
+| Final workspace tests and all-target/Clippy results | **TO FILL: exact commands and results** |
+| Release-profile Windows build | **TO FILL: executable size, SHA-256 and PE version metadata, with local source paths remapped** |
+| Isolated trial and outstanding runtime caveats | **TO FILL: verified behavior and limitations** |
+| Stable release/tag and verified uploaded asset | **TO FILL ONLY AFTER PUBLICATION AND DOWNLOAD VERIFICATION** |
+
+Before publishing, verify all six inherited workspace packages are 1.1.0 with dependency resolution unchanged; check `smooth.exe --version` reports `Smooth 1.1.0`, the PE product version is 1.1.0 and the original filename remains smooth.exe. Build without including private profile data or credentials. Verify the exact GitHub asset size and digest against the local release executable. Publish the new stable tag only after final acceptance because enabled installations will start automatic updates when GitHub marks that release latest.
+
+## Historical release and live Windows review gates
 
 1. Review the final diff and ensure only the review branch is updated. Confirm version and original executable name are still 1.0.0 / smooth.exe. Verify the working tree is clean and no personal data, tokens, calendar feed URLs, media metadata, screenshots, debug dumps or local paths entered the commit.
 2. Record exact commands and results for workspace tests, all-target build/check and Clippy. Run supported native off-screen/material/geometry fixtures under isolated data where needed. Do not blindly run ignored tests involving a real Spotify account or physical audio devices.

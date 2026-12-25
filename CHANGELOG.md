@@ -4,18 +4,19 @@ This records changes made in the Smooth-zfr fork. Upstream Smooth has its own hi
 
 ## Unreleased
 
-These changes are in the review branch. The current public release is still 1.0.0.
+## [1.1.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.1.0) - 2026-12-25
+
+Based on Smooth 0.4.1 and upstream correction `be7aef9`.
 
 ### Added
 
 - Start can use the current Windows account photo locally, with a custom-photo override or initials as a fallback.
-
 - Drag background-app icons onto the taskbar to create panels, combine or split them, move icons between panels, and remove or restore them in Bar settings. Panels can be positioned at the left, centre or right. Removing a shortcut does not stop its app.
 - Toggle Show Desktop in the bottom-right corner. The action uses Windows' reversible Show Desktop command.
 - Follow explicitly pinned Smooth Start apps on the Smooth bar, with independent bar pins preserved. A read-only comparison helps users adjust native Windows taskbar pins themselves.
 - Set a preferred playback output for each app in the Sound mixer on supported Windows builds, or clear that preference to use the system default. Some apps require playback to restart.
 - Optionally display a connected Bluetooth headset's Windows-reported battery percentage, matched by stable device identity with conservative migration from legacy names.
-- Copy the Spotify redirect URI directly from Settings and follow the in-app connection guide. The player can set an absolute volume on the supported active Spotify device.
+- Copy the Spotify redirect URI directly from Settings and follow the in-app connection guide. Absolute player volume is available on the active, supported playback device when connected through the Spotify Web API. The Windows session mixer remains separate.
 - Hide synced calendar entries locally and restore them in Weather and accounts. A paged agenda makes days with more than four entries accessible. This does not delete events from Google Calendar or other subscribed calendars.
 - Move the Settings window by dragging its title bar. Added a language dropdown, adjustable interface scale, numerical size sliders, and palettes with a custom colour wheel.
 - Configure glass, panel shadows and outlines, vertical bar offset, and independent taskbar backing colour, opacity, blur and edge fade.
@@ -40,7 +41,7 @@ These changes are in the review branch. The current public release is still 1.0.
 - Activate the app associated with a notification without toggling or activating an unrelated window. Preserve successful Spotify transport commands when library refresh is stale, without retrying the command. Distinguish tray icons with native GUIDs and refuse ambiguous legacy aliases.
 - Restore an app window when a file drag is held over its taskbar icon for the configured delay.
 
-Native taskbar pin writes and arbitrary non-tray widget merging are not implemented. Vendor-specific playback, fullscreen apps, live animated wallpapers, third-party tray menus, external editors and physical audio devices still need runtime acceptance checks. See [the revision handoff](docs/REVISION.md).
+Native Windows taskbar pins are not modified automatically; background-app group merging is limited to tray items, and synced calendar hiding never deletes the provider's record. Spotify account/device support, fullscreen behavior, animated wallpapers, tray menus and audio routing across different physical devices may vary. See [the revision handoff](docs/REVISION.md) for verification and limitations.
 
 ## [1.0.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.0.0) - 2026-12-25
 

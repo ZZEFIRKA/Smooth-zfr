@@ -605,8 +605,9 @@ let mut keys = bottom.cut_top(40.0).center(195.0, 40.0);
         player_line(ui, bottom, (t.now() / t.duration) as f32, Slide::Seek, "Seek");
     }
     right.cut_left(14.0);
-    if let Some((source, actual)) = &q.volume {
-        let percent = st.spotify_volume.shown(source, *actual);
+    use crate::spotify_volume::Display;
+    if let Display::Adjustable(source, actual) = crate::spotify_volume::display(q.volume.as_ref(), q.read_only_volume) {
+        let percent = st.spotify_volume.shown(source, actual);
         let v = f32::from(percent) / 100.0;
         let (glyph, label, target) =
             if percent == 0 { (g::MUTE, "Unmute Spotify", st.spotify_volume.unmute(source)) } else { (g::VOLUME[(v * 3.0).ceil() as usize], "Mute Spotify", 0) };
@@ -615,6 +616,12 @@ let mut keys = bottom.cut_top(40.0).center(195.0, 40.0);
         player_line(ui, right.inset(7.0, 23.0), v, Slide::SpotifyVolume(source.clone()), "Spotify player volume");
     } else {
         ui.p.icon(g::VOLUME[0], right.cut_left(32.0), 14.0, c.dim);
-        ui.text("Volume unavailable", right, 10.5, 400, c.dim);
+        match crate::spotify_volume::display(q.volume.as_ref(), q.read_only_volume) {
+            Display::ReadOnly(value) => {
+                ui.text(&format!("{value}% · Read-only"), right.cut_top(18.0), 11.5, 500, c.dim);
+                ui.text("Adjust in Spotify", right.cut_top(18.0), 10.5, 400, c.dim);
+            }
+            _ => ui.text("Volume unavailable", right, 10.5, 400, c.dim),
+        }
     }
 }

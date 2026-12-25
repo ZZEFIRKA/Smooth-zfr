@@ -2,8 +2,23 @@
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
-    Desktop,
+    /// Only Spotify Connect devices that advertise and accept absolute-volume commands.
     Web(String),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Display<'a> {
+    Adjustable(&'a Source, u8),
+    ReadOnly(u8),
+    Unavailable,
+}
+pub fn display(adjustable: Option<&(Source, u8)>, reported: Option<u8>) -> Display<'_> {
+    if let Some((source, value)) = adjustable {
+        Display::Adjustable(source, *value)
+    } else if let Some(value) = reported {
+        Display::ReadOnly(value)
+    } else {
+        Display::Unavailable
+    }
 }
 
 /// Native accessibility ranges may use 0–1, 0–100, or another scale.
@@ -75,6 +90,14 @@ mod tests {
         assert_eq!(target(0.0, f64::INFINITY, 25), None);
         assert_eq!(percent(10.0, 90.0, 30.0), Some(25));
         assert_eq!(percent(0.0, 1.0, f64::NAN), None);
+    }
+
+    #[test]
+    fn native_report_alone_never_offers_a_writable_volume_slider() {
+        assert_eq!(display(None, Some(20)), Display::ReadOnly(20));
+        assert_eq!(display(None, None), Display::Unavailable);
+        let web = (Source::Web("speaker".into()), 30);
+        assert_eq!(display(Some(&web), Some(20)), Display::Adjustable(&web.0, 30));
     }
 
     #[test]

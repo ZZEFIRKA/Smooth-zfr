@@ -1,27 +1,28 @@
 # Smooth-zfr
 
-A Windows 11 taskbar based on [Smooth by fursonek](https://github.com/fursonek/smooth). **Smooth-zfr 1.0.0** builds on **Smooth 0.4.1** with [one subsequent upstream fix](https://github.com/fursonek/smooth/commit/be7aef9).
+A Windows 11 taskbar based on [Smooth by fursonek](https://github.com/fursonek/smooth). **Smooth-zfr 1.1.0** builds on **Smooth 0.4.1** with [one subsequent upstream fix](https://github.com/fursonek/smooth/commit/be7aef9).
 
 [Download smooth.exe](https://github.com/ZZEFIRKA/Smooth-zfr/releases/latest/download/smooth.exe) · [Release notes](https://github.com/ZZEFIRKA/Smooth-zfr/releases)
 
 ## What's different from Smooth 0.4.1
 
-- **Start:** The pinned grid grows to five rows. Drag one pin onto another to make a folder, or sort search results by relevance, most opened or newest.
-- **Taskbar:** Open the calendar, clipboard, sound and background apps separately. The player and screenshot preview share an adjustable width. Choose a flat black background or use the configured glass style.
-- **Sound:** Switch Windows playback and recording devices from the Sound panel. Microphone and master volume controls sit below the per-app mixer.
-- **Media:** Use Windows media sessions, including YouTube in supported browsers, or show Spotify only. An optional Spotify connection adds the library, queue and listening history.
-- **Windows:** Change the size and hover delay of window previews and show close buttons in Alt+Tab. Clicking a notification brings its app forward.
-- **Calendar:** The clock opens the calendar on its own, and settings link directly to Google Calendar setup. The iCal subscription is still read-only; edit synced events in their source calendar.
+- **Start:** The pinned grid grows to five rows. Create and rearrange folders by dragging. Search sorts by relevance, most opened or newest. Show your Windows account photo, a custom portrait or initials.
+- **Taskbar:** Open the calendar, clipboard, sound and background apps separately. Promote background apps to their own panels, group and split them, and position panels at the left, centre or right. Easily drag islands and the player, right-click the bar's empty backing to open Smooth's menu, and toggle Windows Show Desktop from the bottom-right corner.
+- **Appearance:** Move Settings, choose a language, adjust sizes with numerical sliders, and pick presets or custom colours. Configure glass, transparency, shadows, outlines, bar offset and an independent background with blur and fade. The player and screenshot preview share an adjustable width.
+- **Sound:** Switch Windows playback and recording devices from the Sound panel. Set a preferred output per app or clear it to use Windows defaults on supported Windows builds. Microphone and master volume controls stay below the mixer. An optional headset badge displays battery charge reported by Windows.
+- **Media:** Use Windows media sessions, including YouTube in supported browsers, or show Spotify only. The optional Spotify Web API connection provides access to available library, queue and listening history; absolute player volume requires a supported active playback device.
+- **Windows:** Adjust preview size and hover delay, close windows from Alt+Tab, and hold a dragged file over an app icon to raise its window. Notification activation and foreground behavior have been refined.
+- **Calendar and clipboard:** Open the calendar directly from the clock, browse longer agendas, and hide or restore synced entries locally. Edit a screenshot copy without overwriting the original clipboard item.
 
-Smooth-zfr has its own releases, automatic update setting and local profile. It does not replace the upstream project's release channel.
+Smooth-zfr has its own releases, optional automatic updates and local profile. It does not replace the upstream project's release channel.
 
 ## Run
 
 Quit any running copy of Smooth first. Run `smooth.exe --try` to preview alongside the Windows taskbar, or `smooth.exe --install` to install for your account. The executable is unsigned. Quit from **Settings → About** to bring the Windows taskbar back. Use `smooth.exe --restore` for recovery.
 
-**Settings → Bar** controls the layout, player width, previews, folders, All apps and combined Home panel. **Appearance** controls tint, blur, glass and animation. Turn off the black background to apply glass to the bar.
+**Settings → Bar** controls panel groups, layout, player width, previews, folders, All apps, the combined Home panel and the independent taskbar backing. **Appearance** controls tint, blur, glass, shadows and animation.
 
-**In this review build**, **Settings → Bar → Start and Windows taskbar pins** can follow explicit Smooth Start pins on the Smooth bar without altering its independent pins. It also shows a read-only comparison against detected Windows pins and how to adjust them through Windows itself. Smooth folders are kept in Start; their recognized members can appear individually on the Smooth bar. Turning off following removes only Start-derived pins. Native Windows changes remain manual.
+**Settings → Bar → Start and Windows taskbar pins** can follow explicit Smooth Start pins on the Smooth bar without altering its independent pins. It also shows a read-only comparison against detected Windows pins and how to adjust them through Windows itself. Smooth folders are kept in Start; their recognized members can appear individually on the Smooth bar. Turning off following removes only Start-derived pins. Native Windows changes remain manual.
 
 **Settings → About → Automatic updates** is on by default. Smooth-zfr checks this repository, verifies the GitHub asset digest and executable version, then restarts to apply a newer stable release. Upstream Smooth releases are merged separately.
 
@@ -29,10 +30,14 @@ Quit any running copy of Smooth first. Run `smooth.exe --try` to preview alongsi
 
 Open **Settings → Weather and accounts**.
 
-- **Spotify only** hides other media sessions. Basic playback uses Windows. Desktop browsing depends on the controls Spotify exposes. For library access while minimized, create a personal app in the [Spotify dashboard](https://developer.spotify.com/dashboard), register `http://127.0.0.1:43827/callback`, enter its client ID and press Enter. Approve access in your browser. No client secret is needed. Spotify account, playlist and playback restrictions apply. Start playback on a device before selecting a track.
-- **Google Calendar** opens calendar settings. Under **Integrate calendar**, copy the secret iCal address into **Add a calendar** and press Enter. Smooth-zfr reads the feed every five minutes and when you open the calendar. Add events through Google Calendar or a connected assistant. The local calendar is separate.
+- **Spotify only** hides other media sessions. Basic transport uses Windows. Follow the in-app Spotify guide: copy the redirect URI, create a personal app in the [Spotify dashboard](https://developer.spotify.com/dashboard), register the exact address `http://127.0.0.1:43827/callback`, enter its client ID and approve access in your browser. No client secret is needed. Absolute player volume requires a connected Spotify Web API playback device that supports volume. The Windows app-session mixer is separate. Library access while minimized, queue capabilities and playback depend on Spotify account, API and device restrictions. Start playback on a device before selecting a track.
+- **Google Calendar** opens calendar settings. Under **Integrate calendar**, copy the secret iCal address into **Add a calendar** and press Enter. Smooth-zfr reads the feed every five minutes and when you open the calendar. Add events through Google Calendar or a connected assistant. Delete local calendar entries or hide synced entries in Smooth and restore them from settings; hiding never deletes the provider's event.
 
 Settings, clipboard history, calendar cache and other local data live under `%LOCALAPPDATA%\Smooth-zfr`. Keep this folder private. Calendar addresses are stored in the profile. Spotify credentials are encrypted for your Windows account using DPAPI. Disconnect removes the local session. To revoke access, use Spotify account settings.
+
+## Compatibility and limits
+
+Native Windows taskbar pins remain manual, and only background/tray applications can be merged into movable groups at present. Explicit Start pins can follow onto the Smooth bar without changing Windows' pins. Subscribed calendar events are read-only at their source. Some apps need playback restarted after a preferred audio output is changed; a headset with no Windows battery report shows no invented percentage. Fullscreen behavior, live wallpapers, tray context menus and external image editors can vary across applications and Windows builds. Please report reproducible problems rather than assuming every configuration has been tested.
 
 ## Roadmap
 
@@ -47,7 +52,7 @@ These are development priorities, not a schedule or promise of a particular rele
 
 ## Feedback and support
 
-Share feature ideas in [Discussions](https://github.com/ZZEFIRKA/Smooth-zfr/discussions/categories/ideas). If you need help or found a bug, see [where to ask and what to include](SUPPORT.md).
+Share feature ideas in the [feedback discussion](https://github.com/ZZEFIRKA/Smooth-zfr/discussions/1). If you need help or found a bug, see [where to ask and what to include](SUPPORT.md).
 
 ## Build
 

@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub enum Msg {
     SpotifyLogin(std::result::Result<(), String>),
     Spotify(crate::spotify::Snapshot),
-    SpotifyVolume(u64, crate::spotify_volume::Source, Result<u8, String>),
+    SpotifyVolume(u64, crate::spotify_volume::Source, u8, Result<u8, String>),
     Key(os::keys::Key),
     Track(Option<os::media::Track>),
     Levels([f32; os::audio::BANDS]),

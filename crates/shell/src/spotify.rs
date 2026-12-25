@@ -45,8 +45,11 @@ pub web:bool,pub playing:bool,pub ids:std::collections::HashMap<(usize,usize),St
     pub liked: bool,
     pub ready: bool,
     pub library_label: String,
-    /// The native player's volume, not the separately configurable Windows mixer.
+    /// Absolute player-volume control, only when the current Spotify Connect device supports it.
     pub volume: Option<(Source, u8)>,
+    /// Native UI Automation reports volume but current Spotify Desktop can ignore RangeValue writes
+    /// despite advertising a writable range. Do not present that readback as an editable control.
+    pub read_only_volume: Option<u8>,
 }
 fn window() -> Option<HWND> {
     unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
@@ -98,16 +101,14 @@ fn volume_range(u: &IUIAutomation, bar: &Element) -> Option<IUIAutomationRangeVa
     unsafe {
         for i in 0..sliders.Length().ok()? {
             let Ok(slider) = sliders.GetElement(i) else { continue };
-            // The same bar contains playback position. Never write to an unidentified slider.
+            // The same bar contains playback position. Only read an identified volume slider.
             let label = name(&slider).to_lowercase();
             let id = slider.CurrentAutomationId().unwrap_or_default().to_string().to_lowercase();
             if !["volume", "громкость", "głośność"].iter().any(|word| label.contains(word) || id.contains(word)) {
                 continue;
             }
             if let Ok(range) = slider.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) {
-                if range.CurrentIsReadOnly().is_ok_and(|v| !v.as_bool()) {
-                    return Some(range);
-                }
+                return Some(range);
             }
         }
     }
@@ -123,24 +124,9 @@ fn desktop_range() -> Option<IUIAutomationRangeValuePattern> {
         volume_range(&u, &player_bar(&u, &root)?)
     }
 }
-fn set_desktop_volume(percent: u8) -> std::result::Result<u8, String> {
-    let unavailable = "Spotify Desktop did not expose a writable volume slider.";
-    let range = desktop_range().ok_or(unavailable)?;
-    unsafe {
-        let min = range.CurrentMinimum().map_err(|_| unavailable)?;
-        let max = range.CurrentMaximum().map_err(|_| unavailable)?;
-        let target = crate::spotify_volume::target(min, max, percent).ok_or(unavailable)?;
-        range.SetValue(target).map_err(|_| unavailable)?;
-    }
-    // UI Automation can acknowledge before Chromium updates the exposed range value.
-    for _ in 0..6 {
-        if let Some(value) = volume_value(&range).filter(|v| v.abs_diff(percent) <= 1) {
-            return Ok(value);
-        }
-        std::thread::sleep(Duration::from_millis(45));
-    }
-    Err("Spotify Desktop did not confirm the volume change.".into())
-}
+// Deliberately no UIA write fallback. Spotify's native Chromium accessibility provider
+// can expose a writable RangeValue pattern but ignore SetValue, even at an advertised step.
+// Native readback is still useful, and the user may adjust it directly in Spotify.
 fn read(cmd: &Command) -> Result<Snapshot> {
     let mut snap = Snapshot::default();
     let Some(h) = window() else {
@@ -155,7 +141,7 @@ fn read(cmd: &Command) -> Result<Snapshot> {
             snap.status = "Open the Spotify window, then refresh".into();
             return Ok(snap);
         };
-        snap.volume = volume_range(&u, &bar).as_ref().and_then(volume_value).map(|value| (Source::Desktop, value));
+        snap.read_only_volume = volume_range(&u, &bar).as_ref().and_then(volume_value);
         let controls = bar.FindAll(TreeScope_Descendants, &u.CreateTrueCondition()?)?;
         snap.ready = true;
         let mut queue = None;
@@ -388,10 +374,9 @@ fn worker(link: &crate::jobs::Link) -> &'static std::sync::mpsc::Sender<Option<C
                     let volume = VOLUME.lock().unwrap().take();
                     if let Some((id, source, percent)) = volume {
                         let result = match &source {
-                            Source::Desktop => set_desktop_volume(percent),
                             Source::Web(device) => web.set_volume(device, percent),
                         };
-                        link.send(crate::jobs::Msg::SpotifyVolume(id, source, result));
+                        link.send(crate::jobs::Msg::SpotifyVolume(id, source, percent, result));
                     }
                     continue;
                 };
@@ -401,8 +386,8 @@ fn worker(link: &crate::jobs::Link) -> &'static std::sync::mpsc::Sender<Option<C
                 if crate::app::file("spotify-session.dat").exists() {
                     if !matches!(cmd, Command::Page(..)) {
                         let mut snap = web.snapshot(&cmd);
-                        if snap.volume.is_none() {
-                            snap.volume = desktop_range().as_ref().and_then(volume_value).map(|value| (Source::Desktop, value));
+                        if snap.volume.is_none() && snap.read_only_volume.is_none() {
+                            snap.read_only_volume = desktop_range().as_ref().and_then(volume_value);
                         }
                         link.send(crate::jobs::Msg::Spotify(snap));
                     }

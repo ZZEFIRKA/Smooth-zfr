@@ -206,13 +206,21 @@ fn transport(control: &smooth_platform::media::Cmd, playing: Option<bool>) -> Re
         _ => Err("Unsupported command".into()),
     }
 }
+fn reported_volume(device: &Value) -> Option<u8> {
+    device["volume_percent"].as_u64().filter(|value| *value <= 100).map(|value| value as u8)
+}
 fn volume_device(device: &Value) -> Option<(&str, u8)> {
     if device["supports_volume"] != true || device["is_restricted"] == true {
         return None;
     }
-    let id = device["id"].as_str().filter(|s| !s.is_empty())?;
-    let percent = device["volume_percent"].as_u64().filter(|value| *value <= 100)? as u8;
-    Some((id, percent))
+    Some((device["id"].as_str().filter(|s| !s.is_empty())?, reported_volume(device)?))
+}
+fn verified_volume(device: &Value, expected_device: &str) -> Result<u8> {
+    let (device, actual) = volume_device(device).ok_or("Spotify did not report the current device’s volume.")?;
+    if device != expected_device {
+        return Err("Spotify playback moved to another device. Refresh and try again.".into());
+    }
+    Ok(actual)
 }
 #[derive(Debug, PartialEq, Eq)]
 enum RunOutcome {
@@ -252,9 +260,20 @@ impl Library {
             }
             let percent = percent.min(100);
             api.send(&format!("me/player/volume?volume_percent={percent}&device_id={}", encode(device)), "PUT", "")?;
-            self.player["device"] = player["device"].clone();
-            self.player["device"]["volume_percent"] = json!(percent);
-            Ok(percent)
+            // Never turn the successful HTTP acknowledgement into a fabricated percent.
+            // Query the same device. A device may quantize or apply the command asynchronously.
+            let mut actual = None;
+            for _ in 0..2 {
+                std::thread::sleep(Duration::from_millis(240));
+                let observed = api.get("me/player").map_err(|error| format!("Spotify accepted the volume request but readback failed: {error}"))?;
+                let observed_volume = verified_volume(&observed["device"], expected_device)?;
+                self.player["device"] = observed["device"].clone();
+                actual = Some(observed_volume);
+                if observed_volume == percent {
+                    break;
+                }
+            }
+            actual.ok_or("Spotify accepted the volume request but did not confirm a value.".into())
         })();
         if result.as_ref().is_err_and(|error| error.contains("429")) {
             self.backoff = util::now() + 120;
@@ -417,6 +436,7 @@ if current["currently_playing"]["uri"].is_string(){player["item"]=current["curre
             status,
             library_label: if self.liked { "Remove from Liked Songs" } else { "Save to Liked Songs" }.into(),
             volume: volume_device(&self.player["device"]).map(|(device, percent)| (crate::spotify_volume::Source::Web(device.into()), percent)),
+            read_only_volume: reported_volume(&self.player["device"]),
             shuffle: self.player["shuffle_state"] == true,
             repeat: matches!(self.player["repeat_state"].as_str(), Some("context" | "track")),
             ..Default::default()
@@ -488,6 +508,16 @@ fn provider_transport_uses_current_playback_and_refuses_to_guess() {
     assert!(transport(&Cmd::Other, None).is_err());
 }
 
+#[test]
+fn volume_readback_preserves_device_quantization_and_rejects_a_switched_device() {
+    let device = json!({"id":"speaker","supports_volume":true,"volume_percent":20});
+    assert_eq!(verified_volume(&device, "speaker").unwrap(), 20);
+    assert!(verified_volume(&device, "other").is_err());
+    let unsupported = json!({"id":"speaker","supports_volume":false,"volume_percent":50});
+    assert_eq!(reported_volume(&unsupported), Some(50));
+    assert!(verified_volume(&unsupported, "speaker").is_err());
+    assert_eq!(reported_volume(&json!({"volume_percent":255})), None);
+}
 #[test]
 fn web_volume_requires_a_supported_unrestricted_device() {
     assert_eq!(volume_device(&json!({"id":"active","supports_volume":true,"volume_percent":0})), Some(("active", 0)));

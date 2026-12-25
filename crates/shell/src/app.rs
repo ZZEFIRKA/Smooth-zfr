@@ -1017,7 +1017,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     Err(e) => self.say("Spotify login", &e),
                 }
             }
-            Msg::SpotifyVolume(id, source, result) => {
+            Msg::SpotifyVolume(id, source, requested, result) => {
                 let latest = st.spotify_volume.finished(id);
                 match result {
                     Ok(value) => {
@@ -1025,6 +1025,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                             if *current == source {
                                 *level = value;
                             }
+                        }
+                        if latest && value != requested {
+                            self.say("Spotify volume", &format!("Device reports {value}% (requested {requested}%)"));
                         }
                     }
                     Err(error) if latest => self.say("Spotify volume", &error),
