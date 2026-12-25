@@ -206,10 +206,7 @@ impl App {
             Act::Window(h) => self.select_window(h, at.monitor),
             Act::CloseWindow(h) => {
                 if self.panel() == Some(&What::Switcher) {
-                    self.st.switch.retain(|x| *x != h);
-                    self.switch_all.retain(|x| *x != h);
-                    self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
-                    self.dirty |= topic::VIEW;
+                    self.remove_switch_window(h);
                 }
                 wins::close(h);
                 self.after(Tick::Windows, 200);

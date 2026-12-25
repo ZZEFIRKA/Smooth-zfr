@@ -7,6 +7,44 @@ use smooth_core::rect;
 const PAD: f32 = 16.0;
 const HEAD: f32 = 32.0;
 
+/// Seed keyboard navigation from the actual foreground, never the mouse position.
+pub(crate) fn seed_switch(mut windows: Vec<isize>, foreground: isize, owner: isize, fallback: Option<isize>, back: bool) -> (Vec<isize>, usize) {
+    let active = [Some(foreground), Some(owner), fallback].into_iter().flatten()
+        .filter(|h| *h != 0)
+        .find_map(|h| windows.iter().position(|w| *w == h));
+    if let Some(i) = active {
+        // Preserve the remaining Z order: a topmost tool window can be above the
+        // user's actual active app and must not shift the first Tab selection.
+        let h = windows.remove(i);
+        windows.insert(0, h);
+    }
+    let len = windows.len();
+    let selected = if len == 0 { 0 } else if back { len - 1 } else if active.is_some() { 1 % len } else { 0 };
+    (windows, selected)
+}
+
+/// Find an actual window tile, ignoring action buttons and the filter field.
+pub(crate) fn vertical_neighbor<'a>(windows: &[isize], selected: usize, spots: impl IntoIterator<Item = (&'a Act, smooth_core::Rect)>, dy: f32) -> Option<usize> {
+    let tiles: Vec<_> = spots.into_iter().filter_map(|(act, r)| {
+        let Act::Window(h) = act else { return None; };
+        Some((windows.iter().position(|w| w == h)?, r))
+    }).collect();
+    let here = tiles.iter().find(|(index, _)| *index == selected)?.1;
+    tiles.iter().filter(|(_, r)| (r.y - here.y) * dy > 1.0)
+        .min_by(|a,b| {
+            let distance = |r: &smooth_core::Rect| (r.y - here.y).abs() * 10.0 + (r.cx() - here.cx()).abs();
+            distance(&a.1).total_cmp(&distance(&b.1))
+        }).map(|(index, _)| *index)
+}
+
+/// Keep the selected window when closing a different preview.
+pub(crate) fn remove_switch_window(windows: &mut Vec<isize>, selected: usize, removed: isize) -> usize {
+    let previous = windows.get(selected).copied();
+    windows.retain(|h| *h != removed);
+    previous.and_then(|h| windows.iter().position(|w| *w == h))
+        .unwrap_or_else(|| selected.min(windows.len().saturating_sub(1)))
+}
+
 /// Columns and tile size for `n` windows on this screen.
 fn grid(n: usize, ctx: Ctx) -> (usize, f32, f32) {
     let n = n.max(1);
@@ -57,7 +95,9 @@ pub fn draw(ui: &mut Ui) {
         }
         let s = ui.spot(r, &win.title, 16.0, Act::Window(*hwnd));
         s.role = Role::Radio(on);
-        s.glow = None;
+        // A mouse hover gets its own ordinary highlight; keyboard selection is
+        // represented by the separate ring, never changed by pointer position.
+        s.glow = Some(16.0);
         let mut t = rect(r.x + 10.0, r.y + 5.0, r.w - 14.0, 22.0);
         ui.picture(&IconRef::App(id.clone()), t.cut_left(18.0).center(17.0, 17.0));
         t.cut_left(7.0);
@@ -80,6 +120,48 @@ pub fn draw(ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn switcher_begins_from_the_live_foreground_not_an_arbitrary_z_order_slot() {
+        let seed = |foreground, owner, fallback, back| seed_switch(vec![10,20,30,40], foreground, owner, fallback, back);
+        assert_eq!(seed(30,30,None,false), (vec![30,10,20,40], 1));
+        assert_eq!(seed(99,20,None,true), (vec![20,10,30,40], 3), "owned dialog");
+        assert_eq!(seed(99,99,None,false), (vec![10,20,30,40], 0), "desktop: no current app to skip");
+        assert_eq!(seed(99,99,None,true), (vec![10,20,30,40], 3));
+        assert_eq!(seed(99,99,Some(40),false), (vec![40,10,20,30], 1), "Smooth's own input: last external app");
+        assert_eq!(seed_switch(vec![], 0,0,None,false), (vec![], 0));
+        assert_eq!(seed_switch(vec![1], 1,1,None,false), (vec![1], 0));
+    }
+    #[test]
+    fn vertical_navigation_uses_window_handles_not_interleaved_button_indices() {
+        let windows = [10,20,30,40];
+        let spots = [
+            (Act::Field(Field::Filter), rect(0.,0.,100.,8.)),
+            (Act::Window(10), rect(0.,10.,40.,35.)),
+            (Act::CloseWindow(10), rect(30.,10.,9.,10.)),
+            (Act::Window(20), rect(50.,10.,40.,35.)),
+            (Act::CloseWindow(20), rect(80.,10.,9.,10.)),
+            (Act::Window(30), rect(0.,50.,40.,35.)),
+            (Act::CloseWindow(30), rect(30.,50.,9.,10.)),
+            (Act::Window(40), rect(50.,50.,40.,35.)),
+            (Act::CloseWindow(40), rect(80.,50.,9.,10.)),
+        ];
+        let find = |selected, dy| vertical_neighbor(&windows, selected, spots.iter().map(|(act,r)| (act,*r)), dy);
+        assert_eq!(find(0,1.), Some(2));
+        assert_eq!(find(1,1.), Some(3));
+        assert_eq!(find(3,-1.), Some(1));
+        assert_eq!(find(2,1.), None);
+    }
+    #[test]
+    fn close_does_not_move_selection_to_an_unrelated_window() {
+        let mut windows = vec![10,20,30,40];
+        let selected = remove_switch_window(&mut windows, 2, 10);
+        assert_eq!(windows[selected], 30);
+        let selected = remove_switch_window(&mut windows, selected, 30);
+        assert_eq!(windows[selected], 40);
+        let selected = remove_switch_window(&mut windows, selected, 40);
+        assert_eq!(windows[selected], 20);
+        assert_eq!(remove_switch_window(&mut windows, selected, 20), 0);
+    }
     #[test]
     fn any_number_of_windows_fits_the_screen() {
         for (w, h) in [(1920.0, 1080.0), (1366.0, 768.0), (1080.0, 1920.0), (2560.0, 1440.0)] {

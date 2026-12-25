@@ -302,13 +302,7 @@ impl App {
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
         win::text_cursor(spot.as_ref().is_some_and(|s| s.role == Role::Field));
-        // Pointing chooses in the switcher.
-        if let (Some(What::Switcher), Some(Act::Window(w))) = (self.panel(), spot.as_ref().map(|s| &s.act)) {
-            if let Some(i) = self.st.switch.iter().position(|x| x == w).filter(|i| *i != self.st.selected) {
-                self.st.selected = i;
-                self.dirty |= topic::VIEW;
-            }
-        }
+        // Hover is visual feedback only; Alt+Tab/arrow/digit selection is independent of it.
         self.previews(hit, spot.map(|s| (s.act, s.tip)));
     }
 
@@ -1324,22 +1318,32 @@ let _=self.to.media.send(cmd);
             }
             Key::Switch(back) => {
                 if self.st.switch.is_empty() {
+                    let foreground = wins::foreground();
+                    let owner = wins::root_owner(foreground);
+                    let fallback = self.screens.iter().any(|s| s.input == foreground || s.input == owner)
+                        .then_some(self.st.active);
                     self.windows();
-                    self.switch_all = self.st.wins.iter().map(|w| w.hwnd).collect();
+                    let (order, selected) = crate::views::switcher::seed_switch(
+                        self.st.wins.iter().map(|w| w.hwnd).collect(), foreground, owner, fallback, back);
+                    self.switch_all = order;
                     self.st.switch = self.switch_all.clone();
-                    self.st.selected = 0;
+                    self.st.selected = selected;
                     self.st.drafts.remove(&Field::Filter);
+                    self.dirty |= topic::VIEW;
                     // A quick press switches at once, without showing anything.
                     self.after(Tick::Switcher, 90);
+                } else {
+                    self.choose(if back { -1 } else { 1 });
                 }
-                self.choose(if back { -1 } else { 1 });
             }
             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
             Key::SwitchDone => {
                 let to = self.st.switch.get(self.st.selected).copied();
+                let monitor = self.shown.panel.as_ref().filter(|p| p.what == What::Switcher)
+                    .map(|p| p.monitor).unwrap_or_else(|| self.here());
                 self.end_switch();
                 if let Some(h) = to {
-                    self.select_window(h, self.here());
+                    self.select_window(h, monitor);
                 }
             }
         }
@@ -1365,6 +1369,17 @@ let _=self.to.media.send(cmd);
             self.close(false);
         }
     }
+    pub fn remove_switch_window(&mut self, h: isize) {
+        self.st.selected = crate::views::switcher::remove_switch_window(&mut self.st.switch, self.st.selected, h);
+        self.switch_all.retain(|x| *x != h);
+        self.dirty |= topic::VIEW;
+    }
+    /// An explicit app action wins over a still-held Alt or a queued switcher popup.
+    pub fn cancel_switch_for_action(&mut self) {
+        if keys::SWITCHING.load(Relaxed) || !self.switch_all.is_empty() || self.panel() == Some(&What::Switcher) {
+            self.end_switch();
+        }
+    }
     fn switch_key(&mut self, k: VIRTUAL_KEY) {
         let filter = !self.st.draft(Field::Filter).is_empty();
         match k {
@@ -1375,10 +1390,7 @@ let _=self.to.media.send(cmd);
             VK_DELETE => {
                 if let Some(h) = self.st.switch.get(self.st.selected).copied() {
                     wins::close(h);
-                    self.st.switch.retain(|x| *x != h);
-                    self.switch_all.retain(|x| *x != h);
-                    self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
-                    self.dirty |= topic::VIEW;
+                    self.remove_switch_window(h);
                 }
                 return;
             }
@@ -1404,12 +1416,9 @@ let _=self.to.media.send(cmd);
     fn go_switcher(&mut self, dy: f32) {
         let Some((n, slot)) = self.front() else { return };
         let Some(s) = self.screens[n].surface(slot) else { return };
-        let Some(here) = s.page.out.spots.get(self.st.selected).map(|s| s.r) else { return };
-        let best = s.page.out.spots.iter().enumerate().filter(|(_, s)| (s.r.y - here.y) * dy > 1.0).min_by(|a, b| {
-            let d = |r: &Rect| (r.y - here.y).abs() * 10.0 + (r.cx() - here.cx()).abs();
-            d(&a.1.r).total_cmp(&d(&b.1.r))
-        });
-        if let Some((i, _)) = best {
+        let best = crate::views::switcher::vertical_neighbor(&self.st.switch, self.st.selected,
+            s.page.out.spots.iter().map(|spot| (&spot.act, spot.r)), dy);
+        if let Some(i) = best {
             self.st.selected = i;
             self.dirty |= topic::VIEW;
         }

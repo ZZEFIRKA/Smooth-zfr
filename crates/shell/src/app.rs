@@ -1115,6 +1115,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// focus this one target. If restore is still queued, try again without emulating more input.
     pub fn select_window(&mut self, handle: isize, monitor: isize) {
         if self.run.hands_off { return; }
+        self.cancel_switch_for_action();
         let pid = wins::pid(util::hwnd(handle));
         if handle == 0 || pid == 0 { return; }
         self.accept_click_activation();
@@ -1150,6 +1151,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     pub fn launch_requested(&mut self, id: String, admin: bool, monitor: isize) {
         if self.run.hands_off { return; }
+        self.cancel_switch_for_action();
         self.accept_click_activation();
         os::shell_trace::note("choose.launch", [monitor as i64, admin as i64, wins::foreground() as i64, 0, 0]);
         // Windows can grant the newly launched process focus when we hold it from this click.
@@ -2167,6 +2169,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// keyboard later; this avoids wallpaper engines seeing our monitor-sized input HWND as
     /// a foreground fullscreen application just because a volume slider or a menu opened.
     pub fn open_with_keyboard(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, keyboard: bool) {
+        if what != What::Switcher && self.panel() == Some(&What::Switcher) {
+            self.end_switch();
+        }
         self.clear_menu();
         self.cancel(Tick::Unhover);
         // A screen that has just lost its bar cannot show anything.
@@ -2423,6 +2428,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.watch_outside();
             return;
         };
+        // Dismissal of Alt+Tab is final; the later physical Alt-up cannot choose a
+        // window from a switcher that the user has already closed.
+        if p.what == What::Switcher { self.end_switch(); }
         self.st.settings_choice = None;
         self.commit_field();
         self.set_field(None);
