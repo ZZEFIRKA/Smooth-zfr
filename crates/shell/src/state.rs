@@ -886,9 +886,13 @@ impl State {
     }
     pub fn change_start_pin(&self, cfg: &mut smooth_core::config::Config, id: &str, on: bool) {
         let aliases = self.start_aliases(id);
-        let native_key = self.native_start_pin_key(id);
-        let native_history_known = self.cfg.bar.start_native_seen.is_some()
-            || (self.native_start.is_some() && self.native_start_status == smooth_core::pins::ReadStatus::Read);
+        let current_native_known = self.native_start.is_some() && self.native_start_status == smooth_core::pins::ReadStatus::Read;
+        let native_history_known = self.cfg.bar.start_native_seen.is_some() || current_native_known;
+        // Old history is sufficient to identify an exclusion, not to guarantee
+        // that a new explicit Smooth pin is still present in Windows. Keep the
+        // local addition while the fresh native observation is pending/failed.
+        // If the next complete snapshot includes it, the native layout deduplicates it.
+        let native_key = if on && !current_native_known { None } else { self.native_start_pin_key(id) };
         // Manual fallback is never seeded with the entire live Windows layout.
         let mut pins = cfg.bar.start_pins.take().unwrap_or_default();
         smooth_core::pins::change_local_start(&mut pins, &mut cfg.bar.start_local_added,

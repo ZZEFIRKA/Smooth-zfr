@@ -497,6 +497,40 @@ fn legacy_start_never_flashes_deleted_apps_and_exclusions_survive_failed_reads_r
     assert!(manual_cfg.bar.start_local_hidden.contains(&"keep".into()));
 }
 
+#[test]
+fn explicit_smooth_repin_while_native_history_is_stale_survives_the_fresh_snapshot() {
+    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
+    let native = |ids: &[&str]| NativeStart { pins: ids.iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None };
+    let mut cfg = Config::default();
+    cfg.bar.start_pins = Some(vec!["other".into()]);
+    cfg.bar.pins = Some(vec!["dock".into()]);
+    // In the previous Smooth run desired had been locally unpinned while it
+    // was still a native Windows pin. The persisted native observation is stale.
+    cfg.bar.start_native_seen = Some(native(&["desired", "other"]).observations(&[]));
+    cfg.bar.start_local_hidden = vec!["desired".into()];
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+    let mut st = State::new(cfg.clone(), look);
+    st.apps = ["desired", "other"].iter().map(|id| smooth_platform::apps::App { id: (*id).into(), name: (*id).into(), ..Default::default() }).collect();
+    let (_, _, Act::StartPin(id, true)) = crate::search::start_pin_action(&st, "desired") else { panic!("local repin action missing") };
+    st.change_start_pin(&mut cfg, &id, true);
+    st.cfg = cfg;
+    st.rebuild_native_start();
+    assert_eq!(pinned(&st), ["other", "desired"]);
+
+    // The app was unpinned natively while Smooth was closed: seeing an
+    // old positive ID must not erase this new deliberate Smooth pin.
+    st.accept_native_start(Some(native(&["other"])), ReadStatus::Read);
+    if let Some(updated) = st.reconciled_start_config() { st.cfg = updated; st.rebuild_native_start(); }
+    assert_eq!(pinned(&st), ["other", "desired"]);
+    assert!(st.cfg.bar.start_local_added.contains(&"desired".into()));
+
+    // If it later becomes native again, exactly one tile is shown, in Windows order.
+    st.accept_native_start(Some(native(&["desired", "other"])), ReadStatus::Read);
+    if let Some(updated) = st.reconciled_start_config() { st.cfg = updated; st.rebuild_native_start(); }
+    assert_eq!(pinned(&st), ["desired", "other"]);
+    assert_eq!(st.effective_pins(), ["dock"]);
+}
+
 /// Optional on-host software test. Reads Windows' actual supported Start export and taskbar
 /// metadata; never activates a window or changes native pins/config. A caller can supply a
 /// sanitized pin-only profile path; only aggregate counts are printed, no app IDs or settings.
