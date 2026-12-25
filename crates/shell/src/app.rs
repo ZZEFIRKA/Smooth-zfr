@@ -121,6 +121,19 @@ fn monitor_point(origin: (i32, i32), size: (i32, i32), at: (i32, i32)) -> Option
     (x >= 0 && x < size.0 && y >= 0 && y < size.1).then_some((x, y))
 }
 
+fn receiver_battery_deadline(started: Instant, now: Instant) -> Option<Instant> {
+    started.checked_add(Duration::from_secs(90)).filter(|expires| *expires > now)
+}
+
+#[test]
+fn delayed_receiver_reading_expires_from_scan_start_not_delivery() {
+    let started = Instant::now();
+    let deliver_after_close = started + Duration::from_secs(89);
+    assert_eq!(receiver_battery_deadline(started, deliver_after_close), Some(started + Duration::from_secs(90)));
+    assert!(receiver_battery_deadline(started, started + Duration::from_secs(90)).is_none());
+    assert!(receiver_battery_deadline(started, started + Duration::from_secs(120)).is_none());
+}
+
 fn new_outside_press(previous: u8, down: u8, inside: bool, dragging: bool) -> bool {
     down & !previous != 0 && !inside && !dragging
 }
@@ -281,7 +294,7 @@ pub struct App {
     /// Bring what is selected into view after the next painting.
     pub reveal: bool,
     apps_at: Option<Instant>,
-    radio_read_at: Option<Instant>,
+    radio_expires_at: Option<Instant>,
     pins_pending: bool,
     pins_at: Option<Instant>,
     start_pending: bool,
@@ -518,7 +531,7 @@ impl App {
             taking: None,drag_target:None,settings_y:None,
             reveal: false,
             apps_at: None,
-            radio_read_at: None,
+            radio_expires_at: None,
             pins_pending: false,
             pins_at: None,
             start_pending: false,
@@ -881,8 +894,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Tick::RadioBattery => {
                 // Never keep a disconnected or stalled receiver's last charge indefinitely.
-                if self.radio_read_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(90)) {
-                    self.radio_read_at = None;
+                if self.radio_expires_at.is_some_and(|at| at <= Instant::now()) {
+                    self.radio_expires_at = None;
                     if self.st.radio_devices.take().is_some() {
                         self.dirty |= topic::NET;
                     }
@@ -891,10 +904,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if open || self.radio_battery_pinned() {
                     let _ = self.to.radio_devices.try_send(());
                     self.after(Tick::RadioBattery, if open { 15_000 } else { 30_000 });
-                } else if let Some(at) = self.radio_read_at {
-                    // Keep an expiry even if the sheet closes before the next scheduled scan.
-                    let expires = Duration::from_secs(90).saturating_sub(at.elapsed());
-                    self.after(Tick::RadioBattery, (expires.as_millis() as u64).max(1));
+                }
+                if let Some(expires) = self.radio_expires_at {
+                    self.at(Tick::RadioBattery, expires);
                 }
             }
             Tick::Rescan => {
@@ -1411,11 +1423,19 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.set(|cfg| cfg.bar.headset_battery_id = Some(id));
                 }
             }
-            Msg::RadioDevices(v) => {
-                self.radio_read_at = Some(Instant::now());
-                if st.radio_devices.as_ref() != Some(&v) {
-                    st.radio_devices = Some(v);
-                    self.dirty |= topic::NET;
+            Msg::RadioDevices(started, v) => {
+                if let Some(expires) = receiver_battery_deadline(started, Instant::now()) {
+                    self.radio_expires_at = Some(expires);
+                    if st.radio_devices.as_ref() != Some(&v) {
+                        st.radio_devices = Some(v);
+                        self.dirty |= topic::NET;
+                    }
+                    // A reply received after closing the sheet still needs its own expiry.
+                    self.at(Tick::RadioBattery, expires);
+                    if self.radio_battery_pinned() {
+                        // This scan may have just identified a verified receiver for a Bluetooth pin.
+                        self.after(Tick::RadioBattery, 30_000);
+                    }
                 }
             }
             Msg::Screens(v) => {
@@ -2752,8 +2772,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     fn radio_battery_pinned(&self) -> bool {
-        let bar = &self.st.cfg.bar;
-        bar.headset_battery.is_some() && bar.headset_battery_id.as_deref().is_some_and(|id| id.starts_with("receiver:"))
+        crate::views::device_battery::track_pinned_receiver(&self.st)
     }
 
     // Settings and files.

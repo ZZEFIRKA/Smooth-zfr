@@ -185,6 +185,15 @@ impl Badge<'_> {
     }
 }
 
+fn linked_radio<'a>(st: &'a State, id: &str) -> Option<&'a Device> {
+    // If the Bluetooth inventory contains duplicate IDs, there is no unique link.
+    (st.net.devices.iter().filter(|b| b.id.eq_ignore_ascii_case(id)).count() <= 1).then(|| other_radio(st, id)).flatten()
+}
+
+pub fn track_pinned_receiver(st: &State) -> bool {
+    st.cfg.bar.headset_battery.is_some() && st.cfg.bar.headset_battery_id.as_deref().is_some_and(|id| receiver_id(id) || linked_radio(st, id).is_some())
+}
+
 pub fn pinned(st: &State) -> Option<Badge<'_>> {
     let name = st.cfg.bar.headset_battery.as_deref()?;
     let id = st.cfg.bar.headset_battery_id.as_deref();
@@ -198,10 +207,7 @@ pub fn pinned(st: &State) -> Option<Badge<'_>> {
     }
     let bluetooth = st.net.selected_bluetooth(id, name);
     let container = id.or_else(|| bluetooth.map(|d| d.id.as_str()));
-    if let Some(radio) = container.and_then(|id| other_radio(st, id)).filter(|_| {
-        // If the Bluetooth inventory explicitly contains duplicate IDs, do not merge them.
-        container.is_some_and(|id| st.net.devices.iter().filter(|b| b.id.eq_ignore_ascii_case(id)).count() <= 1)
-    }) {
+    if let Some(radio) = container.and_then(|id| linked_radio(st, id)) {
         let choice = bluetooth.map_or(Row::Receiver(radio), |d| preferred(bluetooth_on, radio, d));
         return Some(Badge { name: &radio.name, kind: radio.kind, radio: true, charge: choice.charge() });
     }
@@ -217,7 +223,7 @@ pub fn row_pinned(st: &State, row: Row<'_>) -> bool {
         return true;
     }
     match row {
-        Row::Receiver(d) => other_radio(st, chosen).is_some_and(|r| r.id == d.id) && st.net.devices.iter().filter(|b| b.id.eq_ignore_ascii_case(chosen)).count() <= 1,
+        Row::Receiver(d) => linked_radio(st, chosen).is_some_and(|r| r.id == d.id),
         Row::Bluetooth(d) => other_radio(st, &d.id).filter(|r| other_bluetooth(st, r).is_some_and(|b| std::ptr::eq(b, d))).is_some_and(|r| r.id == chosen),
         Row::MissingReceiver { .. } => false,
     }
@@ -332,6 +338,7 @@ mod tests {
         st.cfg.bar.headset_battery_id = Some("container:ONE".into());
         let (r, b) = rows(&st);
         assert_eq!((r.len(), b.len()), (1, 0));
+        assert!(track_pinned_receiver(&st), "a verified dual-mode pin keeps receiving USB refreshes after closing the sheet");
         assert_eq!(pinned(&st).unwrap().charge.unwrap().percent, 35);
         assert!(row_pinned(&st, r[0]));
         st.net.bluetooth = Some(false);
@@ -348,6 +355,7 @@ mod tests {
         st.radio_devices.as_mut().unwrap().push(device("two", Some("container:one"), Some(37)));
         let (r, b) = rows(&st);
         assert_eq!((r.len(), b.len()), (2, 1), "a shared receiver container does not identify one physical battery");
+        assert!(!track_pinned_receiver(&st), "ambiguous receiver identities must not keep probing for a Bluetooth-only pin");
     }
 
     #[test]

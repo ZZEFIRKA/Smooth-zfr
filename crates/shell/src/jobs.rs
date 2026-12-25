@@ -32,7 +32,7 @@ pub enum Msg {
     Levels([f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
     Net(os::net::Net),
-    RadioDevices(Vec<os::radio_battery::Device>),
+    RadioDevices(Instant, Vec<os::radio_battery::Device>),
     Screens(Vec<os::power::Screen>),
     InUse(os::privacy::InUse),
     Notes(os::notify::Event),
@@ -229,7 +229,8 @@ pub fn radio_devices(link: &Link) -> std::sync::mpsc::SyncSender<()> {
     thread("receiver batteries", move || {
         while rx.recv().is_ok() {
             while rx.try_recv().is_ok() {}
-            link.send(Msg::RadioDevices(os::radio_battery::scan()));
+            let started = Instant::now();
+            link.send(Msg::RadioDevices(started, os::radio_battery::scan()));
         }
     });
     tx
