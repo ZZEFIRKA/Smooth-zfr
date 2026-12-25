@@ -11,6 +11,10 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{Acquire, Release},
+};
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
@@ -44,6 +48,7 @@ pub struct ApprovedHeadsetControl {
     path: PathBuf,
     sha256: String,
     scratch: std::sync::Arc<std::sync::Mutex<Option<Scratch>>>,
+    revoked: std::sync::Arc<AtomicBool>,
 }
 impl PartialEq for ApprovedHeadsetControl {
     fn eq(&self, other: &Self) -> bool {
@@ -56,7 +61,7 @@ impl ApprovedHeadsetControl {
     /// exact binary digests are supported; renamed installers/custom builds fail.
     pub fn inspect(path: &Path) -> Option<Self> {
         let (path, _, digest, _) = locked_image(path)?;
-        Some(Self { path, sha256: digest, scratch: Default::default() })
+        Some(Self { path, sha256: digest, scratch: Default::default(), revoked: Default::default() })
     }
     /// Restore a previous explicit selection. The image is rechecked at use time;
     /// a changed path/digest does not silently approve a new binary.
@@ -64,13 +69,29 @@ impl ApprovedHeadsetControl {
         if !approved_name(&path) || release(&sha256).is_none() {
             return None;
         }
-        Some(Self { path, sha256, scratch: Default::default() })
+        Some(Self { path, sha256, scratch: Default::default(), revoked: Default::default() })
     }
     pub fn path(&self) -> &Path {
         &self.path
     }
     pub fn sha256(&self) -> &str {
         &self.sha256
+    }
+    /// Verify the selected file and process integrity without staging/launching.
+    pub fn available(&self) -> bool {
+        !self.cancelled() && normal_integrity().is_some() && locked_image(&self.path).is_some_and(|(p, _, sha, _)| p == self.path && sha == self.sha256) && !self.cancelled()
+    }
+    fn cancelled(&self) -> bool {
+        self.revoked.load(Acquire)
+    }
+    /// Irreversibly revoke this approval and all worker clones. This never waits
+    /// on the worker; its owned child detects cancellation and exits promptly.
+    /// Re-enable by explicitly restoring/selecting a fresh approval object.
+    pub fn revoke(&self) {
+        self.revoked.store(true, Release);
+        if let Ok(mut cached) = self.scratch.try_lock() {
+            let _ = cached.take();
+        }
     }
     pub fn version(&self) -> &'static str {
         release(&self.sha256).unwrap_or("")
@@ -434,8 +455,9 @@ fn stop_child(child: &mut Child) {
     // Don't launch more helpers if the owned one failed to terminate promptly.
     CHILD_STALLED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
-fn capture(mut command: Command, deadline: Instant) -> Option<Vec<u8>> {
-    if CHILD_STALLED.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline {
+fn capture(mut command: Command, deadline: Instant, cancelled: Option<&AtomicBool>) -> Option<Vec<u8>> {
+    let stop = || cancelled.is_some_and(|flag| flag.load(Acquire));
+    if stop() || CHILD_STALLED.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline {
         return None;
     }
     let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null()).spawn().ok()?;
@@ -458,7 +480,7 @@ fn capture(mut command: Command, deadline: Instant) -> Option<Vec<u8>> {
     }
     let mut output = None;
     loop {
-        if Instant::now() >= deadline {
+        if stop() || Instant::now() >= deadline {
             stop_child(&mut child);
             return None;
         }
@@ -479,7 +501,21 @@ fn capture(mut command: Command, deadline: Instant) -> Option<Vec<u8>> {
                 if !status.success() {
                     return None;
                 }
-                return output.or_else(|| rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok().flatten());
+                if stop() {
+                    return None;
+                }
+                if output.is_some() {
+                    return output;
+                }
+                while !stop() && Instant::now() < deadline {
+                    let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(10));
+                    match rx.recv_timeout(wait) {
+                        Ok(bytes) => return bytes,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                        _ => {}
+                    }
+                }
+                return None;
             }
             Ok(None) => {}
             Err(_) => {
@@ -531,6 +567,9 @@ fn physical_unique(c: &Collection) -> bool {
     exact_usb_parent_id(&list, &expected, c.vid, c.pid)
 }
 fn query(config: &ApprovedHeadsetControl, c: &Collection, deadline: Instant) -> Option<Reading> {
+    if config.cancelled() {
+        return None;
+    }
     normal_integrity()?;
     if !physical_unique(c) {
         return None;
@@ -540,8 +579,16 @@ fn query(config: &ApprovedHeadsetControl, c: &Collection, deadline: Instant) -> 
         return None;
     }
     let mut cached = config.scratch.lock().ok()?;
+    if config.cancelled() {
+        let _ = cached.take();
+        return None;
+    }
     if cached.is_none() {
         *cached = Some(Scratch::stage(&bytes, &digest)?);
+    }
+    if config.cancelled() {
+        let _ = cached.take();
+        return None;
     }
     let scratch = cached.as_ref()?;
     if !scratch.only_owned_image() {
@@ -550,7 +597,12 @@ fn query(config: &ApprovedHeadsetControl, c: &Collection, deadline: Instant) -> 
     let (system, windows) = system_dir()?;
     let mut command = Command::new(&scratch.exe);
     command.args(args(c.vid, c.pid)?).creation_flags(CREATE_NO_WINDOW.0).current_dir(&system).env_clear().env("SystemRoot", &windows).env("WINDIR", windows).env("PATH", system);
-    parse_output(&capture(command, deadline)?, c.vid, c.pid, model(c.vid, c.pid)?)
+    let result = capture(command, deadline, Some(&config.revoked));
+    if config.cancelled() {
+        let _ = cached.take();
+        return None;
+    }
+    parse_output(&result?, c.vid, c.pid, model(c.vid, c.pid)?)
 }
 
 /// The CLI itself groups by VID/PID, not physical unit. Never attribute its output
@@ -566,28 +618,28 @@ fn unique(collections: &[Collection]) -> BTreeMap<(u16, u16), &Collection> {
     groups.into_iter().filter_map(|(key, c)| Some((key, c?))).collect()
 }
 pub(super) fn scan(config: &ApprovedHeadsetControl, collections: &[Collection]) -> Vec<Device> {
-    if normal_integrity().is_none() {
+    if config.cancelled() || normal_integrity().is_none() {
         return vec![];
     }
     let candidates = unique(collections);
     let end = Instant::now() + SCAN_TIMEOUT;
     let mut measured = vec![];
     for (key, c) in candidates.into_iter().take(MAX_DEVICES) {
-        if Instant::now() >= end {
+        if config.cancelled() || Instant::now() >= end {
             break;
         }
         if let Some(reading) = query(config, c, end.min(Instant::now() + QUERY_TIMEOUT)) {
             measured.push((key, c, reading));
         }
     }
-    if measured.is_empty() {
+    if config.cancelled() || measured.is_empty() {
         return vec![];
     }
     // One metadata-only post-scan rejects removed/replaced/new ambiguous units;
     // no further output reports. IDs match generic native USB container rows.
     let current = super::collect(true);
     let current = unique(&current);
-    measured
+    let rows = measured
         .into_iter()
         .filter_map(|(key, c, r)| {
             let now = current.get(&key)?;
@@ -606,7 +658,12 @@ pub(super) fn scan(config: &ApprovedHeadsetControl, collections: &[Collection]) 
                 estimated: m.estimated,
             })
         })
-        .collect()
+        .collect();
+    if config.cancelled() {
+        vec![]
+    } else {
+        rows
+    }
 }
 
 #[cfg(test)]
@@ -702,14 +759,31 @@ mod tests {
         c
     }
     #[test]
-    fn bounded_capture_uses_owned_child() {
-        let valid = capture(fixture_command("valid"), Instant::now() + Duration::from_secs(3)).unwrap();
-        assert!(String::from_utf8_lossy(&valid).contains("battery-fixture"));
-        assert!(capture(fixture_command("oversize"), Instant::now() + Duration::from_secs(3)).is_none());
+    fn cloned_approval_revoke_cancels_owned_process() {
+        let approved = ApprovedHeadsetControl::restore(PathBuf::from(r"C:\Trusted\headsetcontrol.exe"), RELEASES[0].1.into()).unwrap();
+        let other = approved.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            other.revoke();
+        });
         let start = Instant::now();
-        assert!(capture(fixture_command("slow"), start + Duration::from_millis(200)).is_none());
+        assert!(capture(fixture_command("slow"), start + Duration::from_secs(3), Some(&approved.revoked)).is_none());
+        worker.join().unwrap();
         assert!(start.elapsed() < Duration::from_secs(2));
-        assert!(capture(fixture_command("valid"), Instant::now() + Duration::from_secs(3)).is_some());
+        assert!(approved.cancelled());
+        assert!(!approved.available());
+        assert!(capture(fixture_command("valid"), Instant::now() + Duration::from_secs(3), Some(&approved.revoked)).is_none());
+        assert!(capture(fixture_command("valid"), Instant::now() + Duration::from_secs(3), None).is_some());
+    }
+    #[test]
+    fn bounded_capture_uses_owned_child() {
+        let valid = capture(fixture_command("valid"), Instant::now() + Duration::from_secs(3), None).unwrap();
+        assert!(String::from_utf8_lossy(&valid).contains("battery-fixture"));
+        assert!(capture(fixture_command("oversize"), Instant::now() + Duration::from_secs(3), None).is_none());
+        let start = Instant::now();
+        assert!(capture(fixture_command("slow"), start + Duration::from_millis(200), None).is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(capture(fixture_command("valid"), Instant::now() + Duration::from_secs(3), None).is_some());
     }
     #[test]
     fn identical_receivers_are_ambiguous() {
