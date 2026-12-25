@@ -188,7 +188,8 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
         let v: Value = serde_json::from_str(l).ok()?;
         let limits = v.pointer("/payload/rate_limits").or_else(|| v.get("rate_limits"))?;
         // Later unrelated log entries can touch the file without a quota reading.
-        let seen = v.get("timestamp").and_then(moment).unwrap_or(seen);
+        let event_seen = v.get("timestamp").and_then(moment).filter(|t| *t > 0);
+        let seen = event_seen.unwrap_or(seen);
         let mut windows = vec![];
         for k in ["primary", "secondary"] {
             let Some(w) = limits.get(k).filter(|w| w.is_object()) else { continue };
@@ -198,7 +199,7 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
             // keep an old observation looking fresh indefinitely.
             let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).filter(|t| t.is_finite() && *t > 0.0)
                 .map(|n| secs(if n > 1e11 { n / 1000.0 } else { n }))
-                .or_else(|| num(w, &["resets_in_seconds"]).filter(|t| t.is_finite() && *t >= 0.0 && seen > 0).map(|t| seen.saturating_add(secs(t))))
+                .or_else(|| { let at = event_seen?; num(w, &["resets_in_seconds"]).filter(|t| t.is_finite() && *t >= 0.0).map(|t| at.saturating_add(secs(t))) })
                 .filter(|t| *t > 0).unwrap_or(-1);
             windows.push(Window { label: String::new(), used: used as f32, resets_at, length: long });
         }
@@ -296,7 +297,7 @@ mod tests {
     }
     #[test]
     fn reads_the_last_codex_line() {
-        let f = "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":10.0,\"window_minutes\":300,\"resets_at\":50}}}}\n{\"x\":1}\n{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":46.0,\"window_minutes\":300,\"resets_at\":99},\"secondary\":{\"used_percent\":61.0,\"window_minutes\":10080,\"resets_in_seconds\":10}}}}\nbroken rate_limits";
+        let f = "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":10.0,\"window_minutes\":300,\"resets_at\":50}}}}\n{\"x\":1}\n{\"timestamp\":100,\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":46.0,\"window_minutes\":300,\"resets_at\":99},\"secondary\":{\"used_percent\":61.0,\"window_minutes\":10080,\"resets_in_seconds\":10}}}}\nbroken rate_limits";
         assert_eq!(codex(f, 100).unwrap().windows, [win(46.0, 99, 18000), win(61.0, 110, 7 * DAY)]);
     }
     #[test]
@@ -314,6 +315,15 @@ mod tests {
         assert_eq!(p.main(Number::Fullest, 100).unwrap().measured(100), None);
         assert_eq!(p.main(Number::Session, 100).unwrap().measured(100), None);
         assert_eq!(p.main(Number::Week, 100).unwrap().measured(100), Some(60.0));
+    }
+    #[test]
+    fn codex_relative_reset_needs_the_event_time_not_the_file_modification() {
+        for stamp in ["", r#""timestamp":"invalid","#] {
+            let f = format!(r#"{{{}"payload":{{"rate_limits":{{"primary":{{"used_percent":12,"resets_in_seconds":200}},"secondary":{{"used_percent":60,"resets_at":500}}}}}}}}"#, stamp);
+            let p = codex(&f, 100).unwrap();
+            assert_eq!(p.main(Number::Session, 100).unwrap().measured(100), None);
+            assert_eq!(p.main(Number::Week, 100).unwrap().measured(100), Some(60.0));
+        }
     }
     const T3: &str = r#"{"displayName":"Work","driver":"cursor","instanceId":"cursor_work","enabled":true,"auth":{"x":1},"usageLimits":{"checkedAt":"1970-01-02T00:00:10.500Z","windows":[
         {"id":"a","kind":"monthly","label":"Other Models","usedPercent":100,"resetsAt":"1970-01-03T01:00:00.000Z","windowDurationMins":44640},
