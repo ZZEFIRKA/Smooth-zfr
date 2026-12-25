@@ -27,6 +27,7 @@ pub enum Grab {
         slot: Slot,
         place: Place,
         label: String,
+        search: Option<crate::search_identity::PressKey>,
         button: Button,
         x: f32,
         y: f32,
@@ -484,7 +485,7 @@ impl App {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
+                Grab::Press { win: h, slot, place, label: spot.label.clone(), search: crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot)), button, x, y, drag: spot.drag.clone(), take: spot.take }
             }
         };
         self.watch_outside();
@@ -543,13 +544,14 @@ impl App {
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press { win, slot, place, label, button: b, .. } if win == h && b == button => {
+            Grab::Press { win, slot, place, label, search, button: b, .. } if win == h && b == button => {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label {
+                if hit != Some((slot, Some(place))) || spot.label != label
+                    || crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot)) != search {
                     return;
                 }
                 let at = At { monitor, slot, from, x, y, keyboard: false };
@@ -557,9 +559,12 @@ impl App {
                     Button::Left => self.act(spot.act, at),
                     Button::Right => {
                         // The menu is about this one, so the card next to the results should be too.
-                        if let Act::Result(i) = spot.act {
-                            self.st.selected = i;
-                            self.dirty |= topic::SEARCH;
+                        if let Act::Result(invocation) = &spot.act {
+                            if invocation.is_primary() {
+                                let Some((i, _)) = crate::search_identity::resolve(&self.st, invocation) else { return; };
+                                self.st.selected = i;
+                                self.dirty |= topic::SEARCH;
+                            }
                         }
                         let act = match (&spot.alt, slot) {
                             (Act::None, _) if self.is_island(n, slot) => Act::Open(What::Menu(Menu::Bar)),
@@ -1070,6 +1075,7 @@ let _=self.to.media.send(cmd);
     pub fn edited(&mut self, f: Field) {
         match f {
             Field::Search => {
+                crate::search_identity::advance(&mut self.st);
                 self.st.browsing = true;
                 self.reveal = true;
                 (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
@@ -1144,17 +1150,19 @@ let _=self.to.media.send(cmd);
                 self.reveal = true;
                 let n = self.st.results.len();
                 if n > 0 {
-                    self.st.selected = (self.st.selected + if k == VK_UP { n - 1 } else { 1 }) % n;
+                    self.st.selected = smooth_core::result_binding::next(self.st.selected, n, k == VK_UP);
                     self.dirty |= topic::SEARCH;
                 }
                 return;
             }
             VK_RETURN if self.focus.is_none() => {
                 if searching {
-                    let hit = self.st.results.get(self.st.selected).cloned();
-                    if let Some(h) = hit {
-                        let admin = if ctrl {crate::search::actions(&self.st,&h).into_iter().find(|m|matches!(m.2,Act::Admin(_))).map(|m|m.2)} else {None};
-                        self.act(admin.unwrap_or(h.act), self.keyboard());
+                    let index = self.st.selected;
+                    if let Some(h) = self.st.results.get(index) {
+                        let admin = if ctrl { crate::search::actions(&self.st, h).into_iter().find(|m| matches!(m.2, Act::Admin(_))).map(|m| m.2) } else { None };
+                        let action = admin.as_ref().map_or_else(|| crate::search_identity::primary(&self.st, index, true),
+                            |act| crate::search_identity::secondary(&self.st, index, act));
+                        self.act(action, self.keyboard());
                     }
                 } else if let Some(f) = self.st.field {
                     self.submit(f);
@@ -1260,8 +1268,14 @@ let _=self.to.media.send(cmd);
     }
     pub fn show_focus(&mut self, f: Option<(isize, Slot, Place)>) {
         if f.is_none() && self.focus.is_none() {
+            self.focus_search = None;
             return;
         }
+        self.focus_search = f.and_then(|(w, slot, p)| {
+            let n = self.index(w)?;
+            let (spot, _) = self.screens[n].spot(slot, p)?;
+            crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot))
+        });
         if let Some((w, slot, _)) = self.focus.filter(|o| f.is_none_or(|n| (n.0, n.1) != (o.0, o.1))) {
             if let Some(n) = self.index(w) {
                 let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.focus(cx, &s.what.clone(), None));
@@ -1279,6 +1293,10 @@ let _=self.to.media.send(cmd);
         let Some((w, slot, p)) = self.focus else { return };
         let Some(n) = self.index(w) else { return };
         let Some((s, r)) = self.screens[n].spot(slot, p).map(|(s, r)| (s.clone(), r)) else { return };
+        if crate::search_identity::press_key(&s.act, &s.alt, self.search_menu_for(slot)) != self.focus_search {
+            self.show_focus(None);
+            return;
+        }
         // Shift+F10 opens the normal menu, never the Shift+right click action (End task).
         let act = if menu { s.alt } else { s.act };
         let (x, y) = if matches!(act, Act::Tray(_) | Act::TrayMenu(_)) { r.center_point() } else { (r.x, r.bottom()) };
@@ -1303,7 +1321,10 @@ let _=self.to.media.send(cmd);
                 }
             }
         } else if let Some((w, slot, p)) = self.focus {
-            let there = self.index(w).is_some_and(|n| self.screens[n].spot(slot, p).is_some());
+            let there = self.index(w).and_then(|n| self.screens[n].spot(slot, p))
+                .is_some_and(|(spot, _)| crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot)) == self.focus_search);
+            // A Tab-focused search control that has been replaced is no
+            // longer a safe keyboard activation target.
             self.show_focus(there.then_some((w, slot, p)));
         }
         if let (Some((w, x, y)), Grab::None) = (self.pointer, &self.grab) {
@@ -1599,7 +1620,10 @@ let _=self.to.media.send(cmd);
         let Some(n) = self.index(h) else { return };
         let Some((s, r)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
         match (what, &s.act) {
-            (Ask::Focus, _) => self.focus_on(n, slot, place),
+            (Ask::Focus(expected), act) if expected == crate::search_identity::activation_key(act, self.search_menu_for(slot)) => self.focus_on(n, slot, place),
+            (Ask::Press(expected), act) if expected == crate::search_identity::activation_key(act, self.search_menu_for(slot)) => {
+                self.act(s.act, At { monitor: self.screens[n].m.id, slot, from: r, x: r.x, y: r.bottom(), keyboard: true });
+            }
             (Ask::Value(v), Act::Slide(x)) => {
                 self.slide_to(x, v);
                 self.slide_end(x);
@@ -1610,7 +1634,9 @@ let _=self.to.media.send(cmd);
                 self.dirty |= topic::EDIT;
                 self.edited(*f);
             }
-            _ => self.act(s.act, At { monitor: self.screens[n].m.id, slot, from: r, x: r.x, y: r.bottom(), keyboard: true }),
+            // A queued value/text/focus request must not fall through to
+            // launching whichever search result now occupies its old place.
+            _ => {},
         }
     }
 

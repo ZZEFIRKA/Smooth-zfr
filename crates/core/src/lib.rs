@@ -12,6 +12,7 @@ pub mod layout;
 pub mod pins;
 pub mod quickadd;
 pub mod release;
+pub mod result_binding;
 pub mod removal;
 pub mod search;
 pub mod stash;

@@ -56,10 +56,20 @@ impl App {
     }
 
     pub fn act(&mut self, a: Act, at: At) {
-        // A menu is gone once something was chosen from it.
-        if at.slot == Slot::Menu {
+        // Closing a search-origin menu must not lose its exact target guard
+        // before dispatch or before entering its uninstall confirmation.
+        let inherited = if at.slot == Slot::Menu {
+            let guard = self.search_menu_guard.take();
+            if let Some(g) = &guard {
+                let current = self.shown.menu.as_ref().and_then(|p| match &p.what { What::Menu(m) => Some(m), _ => None });
+                if self.panel() != Some(&What::Start) || !g.allows(&self.st, current, &a) {
+                    self.close_menu();
+                    return;
+                }
+            }
             self.close_menu();
-        }
+            guard
+        } else { None };
         if matches!(a,Act::Open(What::Settings(_))) {
             self.st.drafts.remove(&Field::SettingsSearch);
             self.settings_y=Some(0.);
@@ -109,7 +119,9 @@ impl App {
                     // foreground before opening a pointer-only context menu, not after losing it.
                     self.close(true);
                 }
-                self.open_menu_with_keyboard(What::Menu(m), at.monitor, at.x, at.y, at.keyboard)
+                let guard = inherited.as_ref().and_then(|g| g.transfer(&m));
+                self.open_menu_with_keyboard(What::Menu(m), at.monitor, at.x, at.y, at.keyboard);
+                self.search_menu_guard = guard;
             }
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
@@ -403,9 +415,30 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
             }
             Act::Field(f) => self.set_field(Some(f)),
             Act::Submit(f) => self.submit(f),
-            Act::Result(i) => {
-                if let Some(h) = self.st.results.get(i).cloned() {
-                    self.act(h.act, at);
+            Act::Result(invocation) => {
+                // A callback may arrive after file sorting, catalogue refresh,
+                // a new query or an intervening selected-card repaint.
+                if self.panel() != Some(&What::Start) { return; }
+                if let Some((index, action)) = crate::search_identity::resolve(&self.st, &invocation) {
+                    if invocation.is_context() {
+                        self.st.selected = index;
+                        self.dirty |= topic::SEARCH;
+                    }
+                    if let Act::Window(handle) = action {
+                        if let Some((h, listed, raw)) = invocation.window_target() {
+                            if invocation.matches_window_activation(handle, wins::matches_listed_pid(h, listed), wins::pid(util::hwnd(h))) {
+                                self.select_window_for_pid(h, at.monitor, Some(raw));
+                            }
+                        }
+                    } else {
+                        let guard = crate::search_identity::MenuGuard::opening(&invocation, &action);
+                        self.act(action, at);
+                        if let Some(guard) = guard {
+                            if self.shown.menu.as_ref().is_some_and(|p| p.what == What::Menu(guard.menu().clone())) {
+                                self.search_menu_guard = Some(guard);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -716,6 +749,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     }
 
     fn show_folder(&mut self, name: Option<String>) {
+        crate::search_identity::advance(&mut self.st);
         self.st.naming = None;
         self.st.browsing = false;
         self.st.rank = Rank::Relevant;

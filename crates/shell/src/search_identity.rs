@@ -1,0 +1,476 @@
+//! Search-only action binding. A rendered row or detail button is a promise
+//! about one exact target and one allowed command, not about a mutable index.
+use crate::state::{Act, Field, Hit, IconRef, Menu, Rank, Session, State, What};
+use smooth_core::{pins::NativePin, removal::Remove, result_binding::{self, Binding}};
+
+#[derive(Clone, Debug, PartialEq)]
+enum ActionKey {
+    Launch(String), Admin(String), Url(String), Copy(String), Reveal(String),
+    Timer(i64), Focus, ColorPicker, Open(What), Session(Session), Window(isize),
+    Pin(String), Unpin(String), StartPin(String, bool), Uninstall(String),
+    NameFolder(String, bool), MoveTo(String, Option<String>), Noop, Unsupported,
+}
+impl ActionKey {
+    fn of(act: &Act) -> Option<Self> {
+        Some(match act {
+            Act::Launch(v) => Self::Launch(v.clone()),
+            Act::Admin(v) => Self::Admin(v.clone()),
+            Act::Url(v) => Self::Url(v.clone()),
+            Act::Copy(v) => Self::Copy(v.clone()),
+            Act::Reveal(v) => Self::Reveal(v.clone()),
+            Act::Timer(v) => Self::Timer(*v),
+            Act::Focus => Self::Focus,
+            Act::ColorPicker => Self::ColorPicker,
+            Act::Open(v) => Self::Open(v.clone()),
+            Act::Session(v) => Self::Session(*v),
+            Act::Window(v) => Self::Window(*v),
+            Act::Pin(v) => Self::Pin(v.clone()),
+            Act::Unpin(v) => Self::Unpin(v.clone()),
+            Act::StartPin(v, on) => Self::StartPin(v.clone(), *on),
+            Act::Uninstall(v) => Self::Uninstall(v.clone()),
+            Act::NameFolder(v, rename) => Self::NameFolder(v.clone(), *rename),
+            Act::MoveTo(v, folder) => Self::MoveTo(v.clone(), folder.clone()),
+            Act::None => Self::Noop,
+            // Unknown actions cannot accidentally become implicitly authorized
+            // search callbacks when another feature adds a new Act variant.
+            _ => return None,
+        })
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+enum Guard {
+    Plain,
+    App { launcher: NativePin, target: String, place: String, remove: Remove },
+    Window { pid: u32, raw_pid: u32, exe: String, aumid: String },
+}
+impl Guard {
+    fn app(app: &smooth_platform::apps::App) -> Self {
+        Self::App { launcher: app.pin_identity(), target: app.target.clone(), place: app.place.clone(), remove: app.remove.clone() }
+    }
+    fn window(window: &smooth_platform::wins::Win, raw_pid: u32) -> Self {
+        Self::Window { pid: window.pid, raw_pid, exe: window.exe.clone(), aumid: window.aumid.clone() }
+    }
+}
+
+/// The action and the immutable catalogue identity actually found at search
+/// time. Store it on the Hit, so rendering hundreds of results does not
+/// re-enumerate the application catalogue or inspect real files.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    primary: ActionKey,
+    guard: Guard,
+}
+impl Target {
+    pub fn plain(act: &Act) -> Option<Self> {
+        let primary = ActionKey::of(act)?;
+        // Apps and windows always have a catalogue identity. Never create
+        // an unguarded launcher from an action alone.
+        if !matches!(primary, ActionKey::Url(_) | ActionKey::Copy(_) | ActionKey::Timer(_) |
+            ActionKey::Focus | ActionKey::ColorPicker | ActionKey::Open(_) | ActionKey::Session(_)) {
+            return None;
+        }
+        Some(Self { primary, guard: Guard::Plain })
+    }
+    pub fn app(app: &smooth_platform::apps::App) -> Self {
+        Self { primary: ActionKey::Launch(app.id.clone()), guard: Guard::app(app) }
+    }
+    pub fn window(window: &smooth_platform::wins::Win, raw_pid: u32) -> Option<Self> {
+        (raw_pid != 0 && window.pid != 0).then(|| Self { primary: ActionKey::Window(window.hwnd), guard: Guard::window(window, raw_pid) })
+    }
+    fn live(&self, st: &State) -> bool {
+        match (&self.primary, &self.guard) {
+            (ActionKey::Launch(id), Guard::App { .. }) => st.app(id).is_some_and(|app| Guard::app(app) == self.guard),
+            (ActionKey::Window(hwnd), Guard::Window { raw_pid, .. }) => st.wins.iter().find(|w| w.hwnd == *hwnd).is_some_and(|w| Guard::window(w, *raw_pid) == self.guard),
+            (ActionKey::Launch(_) | ActionKey::Window(_), _) => false,
+            (_, Guard::Plain) => true,
+            _ => false,
+        }
+    }
+}
+fn target(h: &Hit) -> Option<&Target> {
+    let t = h.identity.as_ref()?;
+    (ActionKey::of(&h.act).as_ref() == Some(&t.primary)).then_some(t)
+}
+pub fn active(st: &State) -> bool {
+    st.browsing || !st.draft(Field::Search).trim().is_empty()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Command {
+    Primary,
+    Secondary(ActionKey),
+    Context(Menu),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Invocation {
+    binding: Binding<Target>,
+    query: String,
+    generation: u64,
+    rank: Rank,
+    browsing: bool,
+    command: Command,
+}
+impl Invocation {
+    #[cfg(test)]
+    pub fn index_hint(&self) -> usize { self.binding.index }
+    pub fn is_primary(&self) -> bool { matches!(self.command, Command::Primary) }
+    pub fn is_context(&self) -> bool { matches!(self.command, Command::Context(_)) }
+    /// The actual activation path, unlike pure click-map construction, must
+    /// recheck both hosted-window listed PID and raw HWND owning PID.
+    pub fn window_target(&self) -> Option<(isize, u32, u32)> {
+        if !self.is_primary() { return None; }
+        match (&self.binding.key.primary, &self.binding.key.guard) {
+            (ActionKey::Window(hwnd), Guard::Window { pid, raw_pid, .. }) => Some((*hwnd, *pid, *raw_pid)),
+            _ => None,
+        }
+    }
+    pub fn matches_window_activation(&self, handle: isize, listed_matches: bool, raw_pid: u32) -> bool {
+        self.window_target().is_some_and(|(expected, _, pid)| handle == expected && listed_matches && raw_pid == pid)
+    }
+}
+fn bind(st: &State, index: usize, selected_only: bool, command: Command) -> Act {
+    let Some(key) = st.results.get(index).and_then(target).cloned() else { return Act::None; };
+    Act::Result(Invocation {
+        binding: Binding { index, key, selected_only },
+        query: st.draft(Field::Search).to_owned(), generation: st.search_generation,
+        rank: st.rank, browsing: st.browsing, command,
+    })
+}
+pub fn primary(st: &State, index: usize, selected_only: bool) -> Act {
+    bind(st, index, selected_only, Command::Primary)
+}
+pub fn secondary(st: &State, index: usize, action: &Act) -> Act {
+    ActionKey::of(action).map_or(Act::None, |key| bind(st, index, true, Command::Secondary(key)))
+}
+pub fn context(st: &State, index: usize, menu: &Menu) -> Act {
+    bind(st, index, false, Command::Context(menu.clone()))
+}
+pub fn menu_for_hit(h: &Hit) -> Option<Menu> {
+    match (&h.act, &h.icon) {
+        (Act::Launch(id), _) => Some(Menu::StartApp(id.clone())),
+        (_, IconRef::File(path)) => Some(Menu::File(path.clone())),
+        _ => None,
+    }
+}
+
+/// Resolve immediately before any action (pointer, keyboard, click-policy
+/// query or queued accessibility callback). Reordering alone can relocate a
+/// row; a changed query/generation, selected-card target, catalogue target,
+/// or offered secondary command must not perform any action.
+fn same_scope(st: &State, invocation: &Invocation) -> bool {
+    active(st) && invocation.generation == st.search_generation
+        && invocation.query == st.draft(Field::Search) && invocation.rank == st.rank
+        && invocation.browsing == st.browsing
+}
+
+/// This is only the cheap classification for borrowing foreground during a
+/// mouse click, not execution authorization. Avoid catalogue scans for every
+/// offscreen row. The callback resolves and validates the actual target.
+pub fn takes_foreground(st: &State, invocation: &Invocation) -> bool {
+    if !same_scope(st, invocation) { return false; }
+    let key = match &invocation.command {
+        Command::Primary => &invocation.binding.key.primary,
+        Command::Secondary(key) => key,
+        Command::Context(_) => return false,
+    };
+    matches!(key, ActionKey::Launch(_) | ActionKey::Window(_) | ActionKey::Admin(_) | ActionKey::Open(What::Start))
+}
+
+pub fn resolve(st: &State, invocation: &Invocation) -> Option<(usize, Act)> {
+    if !same_scope(st, invocation) { return None; }
+    let index = invocation.binding.resolve(st.results.len(), st.selected,
+        |i| st.results.get(i).and_then(target).cloned())?;
+    let h = st.results.get(index)?;
+    if !invocation.binding.key.live(st) { return None; }
+    let action = match &invocation.command {
+        Command::Primary => h.act.clone(),
+        Command::Secondary(key) => crate::search::actions(st, h).into_iter()
+            .find(|(_, _, act)| ActionKey::of(act).as_ref() == Some(key))?.2,
+        Command::Context(menu) => {
+            if menu_for_hit(h).as_ref() != Some(menu) { return None; }
+            Act::Open(What::Menu(menu.clone()))
+        }
+    };
+    Some((index, action))
+}
+
+pub fn invocation(act: &Act) -> Option<&Invocation> {
+    match act { Act::Result(v) => Some(v), _ => None }
+}
+/// Search-origin menus are still the existing StartApp/File/Uninstall/MoveTo
+/// menus. Their exact result identity survives nested confirmation and is
+/// checked again before any menu command is dispatched.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuGuard {
+    origin: Invocation,
+    menu: Menu,
+}
+impl MenuGuard {
+    pub fn opening(origin: &Invocation, action: &Act) -> Option<Self> {
+        let Act::Open(What::Menu(menu)) = action else { return None; };
+        Some(Self { origin: origin.clone(), menu: menu.clone() })
+    }
+    pub fn menu(&self) -> &Menu { &self.menu }
+    pub fn valid(&self, st: &State) -> bool { resolve(st, &self.origin).is_some() }
+    pub fn transfer(&self, menu: &Menu) -> Option<Self> {
+        match (&self.origin.binding.key.primary, menu) {
+            (ActionKey::Launch(id), Menu::Uninstall(other) | Menu::MoveTo(other)) if id == other =>
+                Some(Self { origin: self.origin.clone(), menu: menu.clone() }),
+            _ => None,
+        }
+    }
+    /// Recheck the actually available commands, not just the menu's display
+    /// label. In particular, a replaced launcher cannot be run or removed
+    /// using a confirmation that belonged to the old catalogue entry.
+    pub fn allows(&self, st: &State, current: Option<&Menu>, action: &Act) -> bool {
+        if current != Some(&self.menu) { return false; }
+        let Some((i, _)) = resolve(st, &self.origin) else { return false; };
+        let h = &st.results[i];
+        let Some(key) = ActionKey::of(action) else { return false; };
+        if key == ActionKey::Noop { return true; }
+        let offered = || crate::search::actions(st, h).iter().any(|(_, _, a)| ActionKey::of(a).as_ref() == Some(&key));
+        match (&self.menu, &self.origin.binding.key.primary) {
+            (Menu::StartApp(id), ActionKey::Launch(target)) if id == target => {
+                if key == ActionKey::Launch(id.clone()) { return true; }
+                if key == ActionKey::Open(What::Menu(Menu::MoveTo(id.clone()))) {
+                    return st.local_start_folders() && (!st.cfg.bar.native_start_pins ||
+                        st.start_layout().pins.iter().any(|p| p.eq_ignore_ascii_case(id)));
+                }
+                offered()
+            }
+            (Menu::File(path), ActionKey::Url(target)) if path == target =>
+                key == ActionKey::Url(path.clone()) || offered(),
+            (Menu::Uninstall(id), ActionKey::Launch(target)) if id == target =>
+                key == ActionKey::Uninstall(id.clone()) &&
+                crate::search::actions(st, h).iter().any(|(_, _, a)|
+                    matches!(a, Act::Open(What::Menu(Menu::Uninstall(candidate))) if candidate == id)),
+            (Menu::MoveTo(id), ActionKey::Launch(target)) if id == target && st.local_start_folders() =>
+                match key {
+                    ActionKey::NameFolder(candidate, false) => &candidate == id,
+                    ActionKey::MoveTo(candidate, destination) => &candidate == id &&
+                        match destination {
+                            Some(folder) => st.start_layout().folders.get(&folder).is_some_and(|ids| !ids.contains(id)),
+                            None => st.start_layout().folders.values().any(|ids| ids.contains(id)),
+                        },
+                    _ => false,
+                },
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Activation {
+    Search(Invocation),
+    Menu(MenuGuard, ActionKey),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivationKey(Activation);
+
+/// UIA snapshots and pointer/keyboard presses share the same immutable key.
+/// For a raw action inside a search-origin menu, include its origin and
+/// command too: a positional menu node may be reused for another app.
+pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<ActivationKey> {
+    if let Some(invocation) = invocation(act) {
+        Some(ActivationKey(Activation::Search(invocation.clone())))
+    } else {
+        guard.map(|guard| ActivationKey(Activation::Menu(guard.clone(),
+            ActionKey::of(act).unwrap_or(ActionKey::Unsupported))))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PressKey {
+    primary: Option<ActivationKey>,
+    alternate: Option<ActivationKey>,
+}
+/// The input layer keeps ordinary controls' existing label-based behavior.
+/// Only bound search spots and their exact menus opt into comparison.
+pub fn press_key(act: &Act, alt: &Act, guard: Option<&MenuGuard>) -> Option<PressKey> {
+    let primary = activation_key(act, guard);
+    let alternate = activation_key(alt, guard);
+    (primary.is_some() || alternate.is_some()).then_some(PressKey { primary, alternate })
+}
+pub fn selected_target(st: &State) -> Option<Target> {
+    st.results.get(st.selected).and_then(target).cloned()
+}
+pub fn restore_selection(st: &mut State, previous: usize, key: Option<Target>) {
+    st.selected = result_binding::after_refresh(previous, key, st.results.len(),
+        |i| st.results.get(i).and_then(target).cloned());
+}
+pub fn advance(st: &mut State) {
+    st.search_generation = st.search_generation.wrapping_add(1);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smooth_core::config::{Config, Lang};
+    use smooth_platform::{apps::App, util::SystemLook};
+
+    fn state() -> State {
+        let mut cfg = Config::default();
+        cfg.bar.native_start_pins = false;
+        cfg.bar.native_taskbar_pins = false;
+        cfg.bar.start_pins = Some(vec![]);
+        let mut st = State::new(cfg, SystemLook { dark: true, transparency: true, animations: false, h24: true, language: Lang::En });
+        st.browsing = true;
+        st.search_generation = 7;
+        st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new("mock"));
+        st.apps = ["a", "b"].into_iter().map(|id| App {
+            id: id.into(), name: "Same name".into(), target: format!(r"C:\Preview\{id}.exe"),
+            remove: Remove::Package(format!("Package.{id}")), ..Default::default()
+        }).collect();
+        st.results = st.apps.iter().map(|app| Hit { title: app.name.clone(), sub: String::new(), icon: IconRef::App(app.id.clone()),
+            act: Act::Launch(app.id.clone()), identity: Some(Target::app(app)), kind: "App", more: vec![], score: 50 }).collect();
+        st
+    }
+    fn resolved(st: &State, act: &Act) -> Option<(usize, Act)> {
+        resolve(st, invocation(act)?)
+    }
+
+    #[test]
+    fn stale_rendered_row_never_runs_the_new_action_at_its_old_index() {
+        let mut st = state();
+        let rendered = primary(&st, 0, false);
+        st.results.insert(0, Hit { title: "Shutdown".into(), sub: String::new(), icon: IconRef::Glyph('x'),
+            act: Act::Session(Session::ShutDown), identity: Target::plain(&Act::Session(Session::ShutDown)), kind: "Command", more: vec![], score: 500 });
+        // No actual action is executed in the test. Even a very dangerous new
+        // result at exactly the original index cannot become that callback.
+        assert!(matches!(resolved(&st, &rendered), Some((1, Act::Launch(id))) if id == "a"));
+        st.results.remove(1);
+        assert!(resolved(&st, &rendered).is_none());
+    }
+
+    #[test]
+    fn wide_card_open_admin_and_uninstall_are_bound_to_original_selection() {
+        let mut st = state();
+        let old = primary(&st, 0, true);
+        let admin = secondary(&st, 0, &Act::Admin("a".into()));
+        let uninstall = secondary(&st, 0, &Act::Open(What::Menu(Menu::Uninstall("a".into()))));
+        assert!(matches!(resolved(&st, &admin), Some((0, Act::Admin(id))) if id == "a"));
+        st.results.swap(0, 1);
+        assert!(resolved(&st, &old).is_none());
+        assert!(resolved(&st, &admin).is_none());
+        assert!(resolved(&st, &uninstall).is_none());
+        let new = primary(&st, 0, true);
+        assert_ne!(press_key(&old, &Act::None, None), press_key(&new, &Act::None, None), "generic Open labels must not authorize a new target");
+        let new_admin = secondary(&st, 0, &Act::Admin("b".into()));
+        assert_ne!(press_key(&admin, &Act::None, None), press_key(&new_admin, &Act::None, None));
+        st.selected = 1;
+        assert!(matches!(resolved(&st, &old), Some((1, Act::Launch(id))) if id == "a"));
+        assert!(matches!(resolved(&st, &uninstall), Some((1, Act::Open(What::Menu(Menu::Uninstall(id))))) if id == "a"));
+    }
+
+    #[test]
+    fn stale_secondary_command_or_changed_launcher_is_refused() {
+        let mut st = state();
+        let pin = secondary(&st, 0, &Act::StartPin("a".into(), true));
+        assert!(matches!(resolved(&st, &pin), Some((0, Act::StartPin(id, true))) if id == "a"));
+        st.cfg.bar.start_pins = Some(vec!["a".into()]);
+        assert!(resolved(&st, &pin).is_none(), "old Pin action no longer offered");
+        let open = primary(&st, 0, false);
+        let admin = secondary(&st, 0, &Act::Admin("a".into()));
+        st.apps[0].target = r"C:\Other\a.exe".into();
+        assert!(resolved(&st, &open).is_none(), "same app id but changed executable");
+        assert!(resolved(&st, &admin).is_none());
+    }
+
+    #[test]
+    fn nested_search_menu_confirmation_cannot_outlive_its_launcher_or_command() {
+        let mut st = state();
+        let open = context(&st, 0, &Menu::StartApp("a".into()));
+        let (_, menu_act) = resolved(&st, &open).unwrap();
+        let guard = MenuGuard::opening(invocation(&open).unwrap(), &menu_act).unwrap();
+        let admin = Act::Admin("a".into());
+        assert!(guard.allows(&st, Some(guard.menu()), &admin));
+        assert!(!guard.allows(&st, Some(guard.menu()), &Act::Admin("b".into())));
+        let old_key = activation_key(&admin, Some(&guard));
+        let changed = context(&st, 1, &Menu::StartApp("b".into()));
+        let (_, other_menu) = resolved(&st, &changed).unwrap();
+        let other = MenuGuard::opening(invocation(&changed).unwrap(), &other_menu).unwrap();
+        assert_ne!(old_key, activation_key(&Act::Admin("b".into()), Some(&other)));
+        let pin = Act::StartPin("a".into(), true);
+        assert!(guard.allows(&st, Some(guard.menu()), &pin));
+        st.cfg.bar.start_pins = Some(vec!["a".into()]);
+        assert!(!guard.allows(&st, Some(guard.menu()), &pin));
+
+        let confirm = Menu::Uninstall("a".into());
+        assert!(guard.allows(&st, Some(guard.menu()), &Act::Open(What::Menu(confirm.clone()))));
+        let confirmation = guard.transfer(&confirm).unwrap();
+        assert!(confirmation.allows(&st, Some(&confirm), &Act::Uninstall("a".into())));
+        assert!(!confirmation.allows(&st, Some(&confirm), &Act::Uninstall("b".into())));
+        assert!(guard.transfer(&Menu::Uninstall("b".into())).is_none());
+        st.apps[0].remove = Remove::Package("Changed.Package".into());
+        assert!(!confirmation.valid(&st));
+        assert!(!confirmation.allows(&st, Some(&confirm), &Act::Uninstall("a".into())));
+        assert!(!guard.allows(&st, Some(guard.menu()), &admin));
+    }
+
+    #[test]
+    fn window_binding_rejects_changed_cached_or_observed_process_identity() {
+        let mut st = state();
+        let h = 123;
+        let w = smooth_platform::wins::Win { hwnd: h, title: "Same name".into(), aumid: "test.app".into(),
+            exe: r"C:\Preview\app.exe".into(), pid: 42, minimized: false, extent: (100, 100), monitor: 0 };
+        st.wins = vec![w.clone()];
+        st.results = vec![Hit { title: w.title.clone(), sub: String::new(), icon: IconRef::Glyph('x'),
+            act: Act::Window(h), identity: Target::window(&w, 77), kind: "Window", more: vec![], score: 50 }];
+        let old = primary(&st, 0, true);
+        let command = invocation(&old).unwrap();
+        assert!(matches!(resolved(&st, &old), Some((0, Act::Window(handle))) if handle == h));
+        assert_eq!(command.window_target(), Some((h, 42, 77)));
+        assert!(command.matches_window_activation(h, true, 77));
+        assert!(!command.matches_window_activation(h, false, 77));
+        assert!(!command.matches_window_activation(h, true, 999));
+        assert!(!command.matches_window_activation(999, true, 77));
+        st.wins[0].pid = 43; // reused HWND
+        assert!(resolved(&st, &old).is_none());
+        st.wins[0] = w;
+        st.wins[0].exe = r"C:\Other\app.exe".into();
+        assert!(resolved(&st, &old).is_none());
+        st.wins.clear();
+        assert!(resolved(&st, &old).is_none());
+    }
+
+    #[test]
+    fn generation_rank_and_query_prevent_late_callbacks_even_if_name_returns() {
+        let mut st = state();
+        let original = primary(&st, 0, false);
+        st.rank = Rank::Newest;
+        assert!(resolved(&st, &original).is_none());
+        st.rank = Rank::Relevant;
+        st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new("different"));
+        assert!(resolved(&st, &original).is_none());
+        st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new("mock"));
+        advance(&mut st); // even the same eventual query is a new interaction
+        assert!(resolved(&st, &original).is_none());
+        assert!(matches!(resolved(&st, &primary(&st, 0, true)), Some((0, Act::Launch(id))) if id == "a"));
+    }
+
+    #[test]
+    fn async_refresh_follows_selected_identity_and_file_context_keeps_exact_path() {
+        let mut st = state();
+        let previous = st.selected;
+        let chosen = selected_target(&st);
+        st.results.swap(0, 1);
+        restore_selection(&mut st, previous, chosen);
+        assert_eq!(st.selected, 1);
+        let path = r"C:\Preview\selected.txt";
+        let path2 = r"C:\Other\selected.txt";
+        st.results = vec![crate::search::file_hit(&smooth_platform::files::Hit { name: "Same filename".into(), path: path.into(), folder: false })];
+        st.selected = 0;
+        let file_menu = context(&st, 0, &Menu::File(path.into()));
+        let copy = secondary(&st, 0, &Act::Copy(path.into()));
+        assert!(matches!(resolved(&st, &file_menu), Some((0, Act::Open(What::Menu(Menu::File(p))))) if p == path));
+        assert!(matches!(resolved(&st, &copy), Some((0, Act::Copy(p))) if p == path));
+        let previous = st.selected;
+        let chosen = selected_target(&st);
+        st.results[0] = crate::search::file_hit(&smooth_platform::files::Hit { name: "Same filename".into(), path: path2.into(), folder: false });
+        restore_selection(&mut st, previous, chosen);
+        assert_eq!(st.selected, result_binding::NO_SELECTION);
+        assert!(resolved(&st, &file_menu).is_none());
+        assert!(resolved(&st, &copy).is_none());
+    }
+}

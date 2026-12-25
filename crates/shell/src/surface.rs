@@ -1029,9 +1029,9 @@ mod hover_tests {
         let grip=s.page.scrollbar_at(x,y).expect("All Apps scrollbar grip");
         assert!(s.page.drag_scrollbar(&cx,&what,area.bottom()+100.,grip)?);
         let b=s.page.body.as_ref().unwrap();
-        let last=b.out.spots.iter().position(|sp|matches!(sp.act,Act::Result(79))).unwrap();
+        let last=b.out.spots.iter().position(|sp|crate::search_identity::invocation(&sp.act).is_some_and(|a| a.is_primary() && a.index_hint() == 79)).unwrap();
         let r=s.page.place(Place::Body(last)).unwrap();
-        assert!(matches!(s.page.hit(r.cx(),r.cy()).and_then(|p|s.page.spot(p)).map(|sp|&sp.act),Some(Act::Result(79))));
+        assert!(matches!(s.page.hit(r.cx(),r.cy()).and_then(|p|s.page.spot(p)).map(|sp|&sp.act),Some(Act::Result(a)) if a.is_primary() && a.index_hint() == 79));
         assert!(s.page.page_scroll(&cx,&what,false)?);
         assert!(s.page.offset_y()<total-area.h);
         s.page.release_scrollbar()?;

@@ -374,7 +374,7 @@ pub enum Act {
     Rank(Rank),
     Submit(Field),
     Slide(Slide),
-    Result(usize),
+    Result(crate::search_identity::Invocation),
     Session(Session),
     Wifi(bool),
     Bluetooth(bool),
@@ -436,6 +436,7 @@ pub struct Hit {
     pub sub: String,
     pub icon: IconRef,
     pub act: Act,
+    pub identity: Option<crate::search_identity::Target>,
     pub kind: &'static str,
     /// Further things to do: glyph, name, action.
     pub more: Vec<(char, &'static str, Act)>,
@@ -680,6 +681,8 @@ pub struct State {
     pub rank: Rank,
     pub opens: HashMap<String, u64>,
     pub results: Vec<Hit>,
+    /// Changes on a new query/rank/browsing session, not async reorder.
+    pub search_generation: u64,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
     pub sort: Sort,
@@ -815,6 +818,7 @@ impl State {
             rank: Rank::Relevant,
             opens: HashMap::new(),
             results: vec![],
+            search_generation: 0,
             clips: vec![],
             sort: Sort::All,
             selected: 0,

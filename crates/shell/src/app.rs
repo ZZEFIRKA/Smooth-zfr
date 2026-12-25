@@ -335,6 +335,8 @@ pub struct App {
     pub grab: crate::input::Grab,
     pub focus_tray: bool,
     pub focus: Option<(isize, Slot, Place)>,
+    pub focus_search: Option<crate::search_identity::PressKey>,
+    pub search_menu_guard: Option<crate::search_identity::MenuGuard>,
     /// The panel was opened by pointing, so it leaves with the pointer and never takes the keyboard.
     pub soft: bool,
     /// Whose keyboard it was before a panel took it.
@@ -588,6 +590,8 @@ impl App {
             grab: crate::input::Grab::None,
             focus_tray: false,
             focus: None,
+            focus_search: None,
+            search_menu_guard: None,
             soft: false,
             before: 0,
             click_activation: None,
@@ -1442,6 +1446,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             self.cancel(Tick::LostTrack);
         }
+        let search_open = self.panel() == Some(&What::Start);
         let st = &mut self.st;
         match m {
             Msg::Key(k) => self.key(k),
@@ -1642,18 +1647,22 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.dirty |= topic::ICONS;
             }
             Msg::Apps(v) => {
+                let previous = st.selected;
+                let chosen = search_open.then(|| crate::search_identity::selected_target(st)).flatten();
                 // A failed catalog enumeration cannot replace established launcher
                 // identities with an empty list during a native pin refresh.
                 if !v.is_empty() || st.apps.is_empty() { st.apps = v; }
                 if st.browsing {
                     st.results = crate::search::results(st, st.draft(Field::Search));
-                    st.selected = 0;
+                    if search_open { crate::search_identity::restore_selection(st, previous, chosen); }
+                    else { st.selected = 0; }
                 }
                 self.mend_pins();
                 self.st.rebuild_native_start();
                 self.reconcile_start_history();
                 self.st.rebuild_native_taskbar();
                 self.windows();
+                self.close_stale_search_menu();
                 self.dirty |= topic::APPS | topic::SEARCH;
                 if self.panel() == Some(&What::Settings(Page::Bar)) {
                     self.dirty |= topic::VIEW;
@@ -1723,10 +1732,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Msg::Files(q, v) => {
                 if st.rank == Rank::Relevant && st.draft(Field::Search).trim() == q {
+                    let previous = st.selected;
+                    let chosen = search_open.then(|| crate::search_identity::selected_target(st)).flatten();
                     st.results.retain(|h| !matches!(h.icon, IconRef::File(_)));
                     st.results.extend(v.iter().map(crate::search::file_hit));
                     crate::search::sort(&mut st.results);
+                    if search_open { crate::search_identity::restore_selection(st, previous, chosen); }
                     self.dirty |= topic::SEARCH;
+                    self.close_stale_search_menu();
                 }
             }
             Msg::Weather(w) => match w {
@@ -1839,8 +1852,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // visible frame, so reopening Start never shows the old language.
         if language_changed {
             if self.st.browsing || !self.st.draft(Field::Search).is_empty() {
+                let previous = self.st.selected;
+                let chosen = crate::search_identity::selected_target(&self.st);
+                crate::search_identity::advance(&mut self.st);
                 self.st.results = crate::search::results(&self.st, self.st.draft(Field::Search));
-                self.st.selected = 0;
+                if self.panel() == Some(&What::Start) { crate::search_identity::restore_selection(&mut self.st, previous, chosen); }
+                else { self.st.selected = 0; }
             }
             self.st.towns.clear();
             self.dirty |= topic::ALL;
@@ -2616,6 +2633,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let _ = self.to.audio.send(audio::Cmd::Watch(watch));
         match w {
             What::Start => {
+                crate::search_identity::advance(&mut self.st);
                 self.st.browsing = false;
                 self.st.rank = Rank::Relevant;
                 self.st.folder = None;
@@ -2754,7 +2772,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.st.wifi_ask = None;
         self.st.drafts.remove(&Field::WifiPassword);
     }
+    pub(crate) fn search_menu_for(&self, slot: Slot) -> Option<&crate::search_identity::MenuGuard> {
+        if slot == Slot::Menu { self.search_menu_guard.as_ref() } else { None }
+    }
+    fn close_stale_search_menu(&mut self) {
+        if self.search_menu_guard.as_ref().is_some_and(|guard| !guard.valid(&self.st)) {
+            self.close_menu();
+        }
+    }
     fn clear_menu(&mut self) -> bool {
+        self.search_menu_guard = None;
         if self.shown.menu.take().is_some() {
             self.focus = None;
             self.dirty |= topic::VIEW;
@@ -2775,6 +2802,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.open_menu_with_keyboard(what, monitor, x, y, false);
     }
     pub fn open_menu_with_keyboard(&mut self, what: What, monitor: isize, x: f32, y: f32, keyboard: bool) {
+        self.search_menu_guard = None;
         self.focus_request = None;
         self.cancel(Tick::FocusRequest);
         self.shown.tip = None;

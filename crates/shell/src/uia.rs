@@ -28,8 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 /// What somebody wants from a place.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
-    Press,
-    Focus,
+    Press(Option<crate::search_identity::ActivationKey>),
+    Focus(Option<crate::search_identity::ActivationKey>),
     Value(f32),
     Text(String),
 }
@@ -41,6 +41,8 @@ struct Node {
     parent: usize,
     name: String,
     role: Option<Role>,
+    // Snapshot the immutable search action alongside the positional UIA id.
+    search: Option<crate::search_identity::ActivationKey>,
     /// In pixels of the window.
     r: Rect,
     value: f32,
@@ -109,7 +111,7 @@ pub fn publish(a: &App) {
             let Some(f) = s.surface(slot).filter(|_| !matches!(slot, Slot::Bar(i) if !s.side.shows(i))) else { continue };
             let group = surface_no(slot) << 20 | GROUP;
             let px = |r: Rect| crate::surface::px(r, s.scale);
-            let node = Node { id: group, parent: 0, name: crate::views::title(&a.st, &f.what), role: None, r: px(f.rect), value: 0.0, text: None, secret: false, hidden: false };
+            let node = Node { id: group, parent: 0, name: crate::views::title(&a.st, &f.what), role: None, search: None, r: px(f.rect), value: 0.0, text: None, secret: false, hidden: false };
             out.nodes.push(node.clone());
             for p in f.page.order() {
                 let (Some(spot), Some(r)) = (f.page.spot(p), f.page.place(p)) else { continue };
@@ -127,6 +129,7 @@ pub fn publish(a: &App) {
                     parent: group,
                     name: if spot.detail.is_empty() { spot.label.clone() } else { format!("{}, {}", spot.label, spot.detail) },
                     role: Some(spot.role),
+                    search: crate::search_identity::activation_key(&spot.act, a.search_menu_for(slot)),
                     r: px(r.offset(f.rect.x, f.rect.y)),
                     value: spot.value,
                     text: field.map(|x| if x == Field::WifiPassword { String::new() } else { a.st.draft(x).to_string() }),
@@ -175,9 +178,12 @@ pub fn focused(a: &App) {
     let Some((win, slot, p)) = a.focus else { return };
     if listening() {
         publish(a);
-        let it: IRawElementProviderSimple = Item { win, id: encode(slot, p) }.into();
-        unsafe {
-            let _ = UiaRaiseAutomationEvent(&it, UIA_AutomationFocusChangedEventId);
+        let snap = snap(win);
+        if let Some(n) = snap.node(encode(slot, p)) {
+            let it: IRawElementProviderSimple = Item::new(win, n).into();
+            unsafe {
+                let _ = UiaRaiseAutomationEvent(&it, UIA_AutomationFocusChangedEventId);
+            }
         }
     }
 }
@@ -250,7 +256,7 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
             NavigateDirection_LastChild => s.kids(0).next_back(),
             _ => None,
         };
-        to.map(|n| Item { win: self.win, id: n.id }.into()).ok_or(Error::empty())
+        to.map(|n| Item::new(self.win, n).into()).ok_or(Error::empty())
     }
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
         Ok(std::ptr::null_mut())
@@ -278,11 +284,11 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
         // The groups come from the top layer down, and later places lie above earlier ones.
         let group = s.kids(0).find(|g| g.r.contains(x, y));
         let hit = group.map(|g| s.kids(g.id).rfind(|n| !n.hidden && n.r.contains(x, y)).unwrap_or(g));
-        hit.map(|n| Item { win: self.win, id: n.id }.into()).ok_or(Error::empty())
+        hit.map(|n| Item::new(self.win, n).into()).ok_or(Error::empty())
     }
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
         let s = snap(self.win);
-        s.node(s.focus).map(|n| Item { win: self.win, id: n.id }.into()).ok_or(Error::empty())
+        s.node(s.focus).map(|n| Item::new(self.win, n).into()).ok_or(Error::empty())
     }
 }
 
@@ -290,17 +296,21 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
 struct Item {
     win: isize,
     id: usize,
+    search: Option<crate::search_identity::ActivationKey>,
 }
 impl Item {
+    fn new(win: isize, node: &Node) -> Item {
+        Item { win, id: node.id, search: node.search.clone() }
+    }
     fn get<T>(&self, f: impl FnOnce(&Node) -> T) -> Result<T> {
-        snap(self.win).node(self.id).map(f).ok_or_else(missing)
+        snap(self.win).node(self.id).filter(|n| n.search == self.search).map(f).ok_or_else(missing)
     }
     fn again(&self) -> Item {
-        Item { win: self.win, id: self.id }
+        Item { win: self.win, id: self.id, search: self.search.clone() }
     }
     fn press(&self) -> Result<()> {
         self.get(|_| ())?;
-        ask(self.win, self.id, Ask::Press);
+        ask(self.win, self.id, Ask::Press(self.search.clone()));
         Ok(())
     }
 }
@@ -350,7 +360,7 @@ impl IRawElementProviderSimple_Impl for Item_Impl {
 impl IRawElementProviderFragment_Impl for Item_Impl {
     fn Navigate(&self, d: NavigateDirection) -> Result<IRawElementProviderFragment> {
         let s = snap(self.win);
-        let me = s.node(self.id).ok_or_else(missing)?;
+        let me = s.node(self.id).filter(|n| n.search == self.search).ok_or_else(missing)?;
         let near = |by: isize| {
             let all: Vec<&Node> = s.kids(me.parent).collect();
             let i = all.iter().position(|n| n.id == me.id)?;
@@ -365,7 +375,7 @@ impl IRawElementProviderFragment_Impl for Item_Impl {
             NavigateDirection_LastChild => s.kids(me.id).next_back(),
             _ => None,
         };
-        to.map(|n| Item { win: self.win, id: n.id }.into()).ok_or(Error::empty())
+        to.map(|n| Item::new(self.win, n).into()).ok_or(Error::empty())
     }
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
         unsafe {
@@ -383,7 +393,8 @@ impl IRawElementProviderFragment_Impl for Item_Impl {
         Ok(std::ptr::null_mut())
     }
     fn SetFocus(&self) -> Result<()> {
-        ask(self.win, self.id, Ask::Focus);
+        self.get(|_| ())?;
+        ask(self.win, self.id, Ask::Focus(self.search.clone()));
         Ok(())
     }
     fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
@@ -460,6 +471,38 @@ impl IValueProvider_Impl for Item_Impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn positional_accessibility_item_cannot_activate_replacement_search_action() {
+        use crate::state::{Hit, IconRef, State, Session};
+        use crate::search_identity::{self, Target};
+        use smooth_core::config::{Config, Lang};
+        use smooth_platform::util::SystemLook;
+        let mut st = State::new(Config::default(), SystemLook { dark: true, transparency: true,
+            animations: false, h24: true, language: Lang::En });
+        st.browsing = true;
+        let make_hit = |act| Hit { title: "Open".into(), sub: String::new(), icon: IconRef::Glyph('x'),
+            identity: Target::plain(&act), act, kind: "Result", more: vec![], score: 50 };
+        st.results = vec![make_hit(Act::Url(r"C:\Preview\original.txt".into()))];
+        let old_act = search_identity::primary(&st, 0, true);
+        let win = -77;
+        let id = encode(Slot::Sheet, Place::Chrome(0));
+        let make_node = |act: &Act| Node { id, parent: 1, name: "Open".into(), role: Some(Role::Button),
+            search: search_identity::activation_key(act, None), r: Rect::default(), value: 0.0,
+            text: None, secret: false, hidden: false };
+        let old = make_node(&old_act);
+        let provider = Item::new(win, &old);
+        let queued = Ask::Press(old.search.clone());
+        SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![old], focus: id })));
+        assert!(provider.get(|node| node.name == "Open").unwrap());
+        st.results[0] = make_hit(Act::Session(Session::Lock));
+        let new = make_node(&search_identity::primary(&st, 0, true));
+        assert_ne!(queued, Ask::Press(new.search.clone()));
+        SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![new], focus: id })));
+        assert!(provider.get(|_| ()).is_err());
+        assert!(provider.again().get(|_| ()).is_err());
+        SNAPS.with_borrow_mut(|s| s.remove(&win));
+    }
+
     #[test]
     fn numbers_lead_back_to_places() {
         let slots = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().chain(Island::ALL.iter().map(|i| Slot::Bar(*i)));

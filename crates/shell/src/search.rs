@@ -34,13 +34,16 @@ const PAGES: &[(&str, &str, char)] = &[
 ];
 
 fn hit(title: &str, sub: &str, icon: IconRef, kind: &'static str, act: Act, score: i32) -> Hit {
-    Hit { title: title.into(), sub: sub.into(), icon, act, kind, more: vec![], score }
+    let identity = crate::search_identity::Target::plain(&act);
+    Hit { title: title.into(), sub: sub.into(), icon, act, identity, kind, more: vec![], score }
 }
 
 fn app_hit(st:&State,app:&smooth_platform::apps::App,score:i32)->Hit {
     let id=&app.id;
     let key=st.cfg.bar.icons.get(id).unwrap_or(id).clone();
-    hit(&app.name,"",IconRef::App(key),if id.starts_with("steam:"){tr("Game")}else{tr("App")},Act::Launch(id.clone()),score)
+    let mut h = hit(&app.name,"",IconRef::App(key),if id.starts_with("steam:"){tr("Game")}else{tr("App")},Act::Launch(id.clone()),score);
+    h.identity = Some(crate::search_identity::Target::app(app));
+    h
 }
 
 /// Generate only the selected result's actions. They always reflect current pins.
@@ -232,7 +235,10 @@ fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) ->
         if q.chars().count() >= 3 {
             if let Some(s) = search::score(q, &w.title).filter(|s| *s > 100) {
                 let id = st.owner.get(&w.hwnd).cloned().unwrap_or_default();
-                v.push(hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70));
+                let mut h = hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70);
+                let raw_pid = smooth_platform::wins::pid(smooth_platform::util::hwnd(w.hwnd));
+                h.identity = crate::search_identity::Target::window(w, raw_pid);
+                if h.identity.is_some() { v.push(h); }
             }
         }
     }
