@@ -157,6 +157,11 @@ fn level_matches(p: HANDLE, high: bool) -> bool {
         if high { (0x3000..0x4000).contains(&rid) } else { (0x2000..0x3000).contains(&rid) }
     })
 }
+/// Operations touching an executable are only permitted from the normal UI.
+pub fn medium_process() -> bool {
+    level_matches(unsafe { GetCurrentProcess() }, false)
+}
+
 fn image(p: HANDLE) -> Option<Vec<u16>> {
     let mut path = vec![0u16; 32_768];
     let mut n = path.len() as u32;
@@ -298,6 +303,8 @@ struct Shared {
     focus: SyncSender<(isize, Instant)>,
 }
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Remains true until the verified elevated helper process has actually exited.
+pub fn broker_active() -> bool { ACTIVE.load(SeqCst) }
 struct Active;
 impl Drop for Active { fn drop(&mut self) { ACTIVE.store(false, SeqCst); } }
 

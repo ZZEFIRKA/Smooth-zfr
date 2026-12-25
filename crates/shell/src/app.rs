@@ -918,12 +918,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.dirty |= topic::APPS | topic::PILL;
             }
             Tick::Update => {
-                if self.st.cfg.general.updates && !self.st.update.busy() {
-                    crate::update::look(&self.link);
-                    self.after(Tick::Update, LOOK);
-                }
+                if self.st.cfg.general.updates { self.check_update(false); }
             }
-            Tick::Clean if self.st.update.busy() => {}
+            Tick::Clean if self.st.update.busy() => self.after(Tick::Clean, 5000),
             Tick::Clean => crate::update::clean(),
             Tick::Save => self.save(),
             Tick::Restyle => self.restyle(),
@@ -1567,6 +1564,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.say(tr("That did not work"), &e);
                 }
                 self.st.update.stage = Stage::Failed(e);
+                if self.st.cfg.general.updates { self.later(Tick::Update, 30 * 60_000); }
                 self.dirty |= topic::UPDATE;
             }
             Msg::Agents(now) => {
@@ -1731,7 +1729,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let g = &self.st.cfg.general;
         static MEDIUM_UI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let medium = *MEDIUM_UI.get_or_init(|| wins::confirmed_elevated(std::process::id()) == Some(false));
-        medium && !self.run.trial && !self.run.hands_off && self.failed < GIVE_BACK && g.elevated_input
+        medium && !self.st.update.installing() && !self.run.trial && !self.run.hands_off && self.failed < GIVE_BACK && g.elevated_input
             && (g.win_key || g.clips_key && self.st.cfg.feeds.clipboard)
     }
 
@@ -2638,6 +2636,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             crate::install::refresh();
             let _ = store::save(&crate::update::memory_file(), &self.memory);
         }
+        // Restore only revalidated public metadata and the actual last-success
+        // time. A persisted failed/backoff state is not "already newest".
+        self.st.update.release = self.memory.check.cached();
+        self.st.update.looked = self.memory.check.checked_at.filter(|_| self.st.update.release.is_some()).map(util::to_local);
+        if let Some(issue) = self.memory.check.issue {
+            self.st.update.stage = Stage::CheckFailed(crate::update::check_message(issue, self.memory.check.wait_seconds(util::now())));
+        }
         // Whoever has just updated may ask at once what is new. Otherwise there is no hurry, and maybe no network yet.
         self.after(Tick::Update, if news == Some(News::Updated) { 1000 } else { 40_000 });
         // By then the old copy has seen that this one is well.
@@ -2657,45 +2662,87 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             t.until += Duration::from_secs(6);
         }
     }
-    pub fn look_for_update(&mut self) {
-        if !self.st.update.busy() {
-            self.st.update.stage = Stage::Looking;
+    pub fn look_for_update(&mut self) { self.check_update(true); }
+
+    fn check_update(&mut self, asked: bool) {
+        if !self.st.update.can_begin_check(asked) { return; }
+        let wait = self.memory.check.wait_seconds(util::now());
+        if wait > 0 {
+            // A user click during a rate limit or short success cooldown uses
+            // the existing result. It cannot serialize into another request.
+            if let Some(issue) = self.memory.check.issue {
+                self.st.update.stage = Stage::CheckFailed(crate::update::check_message(issue, wait));
+            } else if let Some(release) = self.memory.check.cached() {
+                self.st.update.release = Some(release);
+                self.st.update.looked = self.memory.check.checked_at.map(util::to_local);
+                self.st.update.stage = Stage::Rest;
+            } else {
+                self.st.update.stage = Stage::CheckFailed(crate::update::check_message(smooth_core::release::CheckIssue::Unavailable, wait));
+            }
+            if self.st.cfg.general.updates {
+                self.later(Tick::Update, (wait as u64).saturating_mul(1000).min(LOOK));
+            }
             self.dirty |= topic::UPDATE;
-            crate::update::look(&self.link);
-        }
-    }
-    fn newest(&mut self, a: Answer) {
-        let u = &mut self.st.update;
-        if u.busy() {
             return;
         }
-        let asked = u.stage == Stage::Looking;
-        u.stage = Stage::Rest;
-        match a {
-            Answer::Newest(r) => (u.release, u.looked) = (Some(r), Some(util::local_now())),
-            Answer::Nothing => u.looked = Some(util::local_now()),
-            Answer::Silence => {
-                if asked {
-                    u.stage = Stage::Failed(tr("GitHub does not answer").into());
-                }
-                self.later(Tick::Update, 30 * 60_000);
+        self.st.update.stage = Stage::Looking;
+        self.st.update.check_requested = asked;
+        self.dirty |= topic::UPDATE;
+        crate::update::look(&self.link, self.memory.check.clone());
+    }
+
+    pub fn install_update(&mut self, trial: bool) {
+        if self.st.update.busy() { return; }
+        let Some(r) = self.st.update.newer().cloned() else { return };
+        let now = util::now();
+        if self.memory.check.checked_at.is_none_or(|at| now.saturating_sub(at) > smooth_core::release::NORMAL_CHECK) {
+            let wait = self.memory.check.wait_seconds(now);
+            if wait > 0 {
+                let issue = self.memory.check.issue.unwrap_or(smooth_core::release::CheckIssue::Unavailable);
+                self.st.update.stage = Stage::CheckFailed(crate::update::check_message(issue, wait));
+                self.dirty |= topic::UPDATE;
+            } else { self.check_update(true); }
+            return;
+        }
+        self.st.update.stage = Stage::Fetching(0.0);
+        // The scoped high-input process must exit normally before any binary
+        // replacement; never force-kill it or obtain elevation for an update.
+        self.stop_elevated_input();
+        self.dirty |= topic::UPDATE;
+        crate::update::fetch(&self.link, r, trial);
+    }
+
+    fn newest(&mut self, a: Answer) {
+        if self.st.update.stage != Stage::Looking { return; }
+        let asked = std::mem::take(&mut self.st.update.check_requested);
+        self.memory.check = a.cache;
+        let _ = store::save(&crate::update::memory_file(), &self.memory);
+        self.dirty |= topic::UPDATE;
+        match a.result {
+            Err(issue) => {
+                let wait = self.memory.check.wait_seconds(util::now());
+                self.st.update.stage = Stage::CheckFailed(crate::update::check_message(issue, wait));
+                if self.st.cfg.general.updates { self.later(Tick::Update, (wait.max(1) as u64).saturating_mul(1000).min(LOOK)); }
+                // Never use previously returned metadata to auto-fetch after
+                // an unavailable/invalid/rate-limited check.
+                return;
+            }
+            Ok(r) => {
+                self.st.update.release = Some(r);
+                self.st.update.looked = self.memory.check.checked_at.map(util::to_local);
+                self.st.update.stage = Stage::Rest;
+                if self.st.cfg.general.updates { self.later(Tick::Update, LOOK); }
             }
         }
-        self.dirty |= topic::UPDATE;
-        // Told once for each version, and not while somebody wants quiet. A later look tells it then.
         let Some(v) = self.st.update.newer().map(|r| r.version) else { return };
-        if !asked && self.st.cfg.general.updates && !self.game && !self.run.trial && self.memory.failed != v.to_string() {
-            let r = self.st.update.newer().unwrap().clone();
-            self.st.update.stage = Stage::Fetching(0.0);
-            crate::update::fetch(&self.link, r, false);
+        if !asked && self.st.cfg.general.updates && !self.game && !self.run.trial && self.memory.auto_allowed(v) {
+            self.install_update(false);
             return;
         }
         let looking = asked || matches!(self.panel(), Some(What::Update));
         if (looking || !self.quiet() && !self.game) && self.memory.tell(v) {
             let _ = store::save(&crate::update::memory_file(), &self.memory);
-            if looking {
-                return;
-            }
+            if looking { return; }
             self.say_update(&tr("Smooth {} is here").replace("{}", &v.to_string()), tr("Click to see what is new"));
         }
     }

@@ -60,8 +60,11 @@ pub fn read(json: &str) -> Option<Release> {
     }
     let file = v.get("assets")?.as_array()?.iter().find(|a| text(a, "name") == FILE)?;
     let digest = text(file, "digest").to_lowercase();
+    let tag = text(&v, "tag_name");
+    let version = Version::parse(&tag)?;
+    if tag != version.to_string() && tag != format!("v{version}") { return None; }
     let r = Release {
-        version: Version::parse(&text(&v, "tag_name"))?,
+        version,
         notes: notes(&text(&v, "body")),
         url: text(file, "browser_download_url"),
         api: text(file, "url"),
@@ -69,9 +72,10 @@ pub fn read(json: &str) -> Option<Release> {
         sum: digest.strip_prefix("sha256:")?.into(),
         page: text(&v, "html_url"),
     };
-    let ours = r.url.starts_with(&format!("https://github.com/{REPO}/releases/download/"))
-        && r.api.starts_with(&format!("https://api.github.com/repos/{REPO}/releases/assets/"))
-        && r.page.starts_with(&format!("https://github.com/{REPO}/releases/"));
+    let ours = r.url == format!("https://github.com/{REPO}/releases/download/{tag}/{FILE}")
+        && r.api.strip_prefix(&format!("https://api.github.com/repos/{REPO}/releases/assets/"))
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
+        && r.page == format!("https://github.com/{REPO}/releases/tag/{tag}");
     let whole = r.sum.len() == 64 && r.sum.bytes().all(|b| b.is_ascii_hexdigit()) && (1..=LARGEST).contains(&r.size);
     (ours && whole).then_some(r)
 }
@@ -115,6 +119,122 @@ fn plain(s: &str) -> String {
     out.replace("**", "").replace('`', "").trim().chars().take(400).collect()
 }
 
+/// The public latest-release document is small. Cache the validated original
+/// JSON, not a deserialized trust bypass, and validate it again when loading.
+pub const RELEASE_METADATA_LIMIT: usize = 512 * 1024;
+pub const CHECK_COOLDOWN: i64 = 60;
+pub const NORMAL_CHECK: i64 = 6 * 60 * 60;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HttpMeta {
+    pub code: u32,
+    pub retry_after: Option<String>,
+    pub rate_remaining: Option<u32>,
+    pub rate_reset: Option<i64>,
+    pub etag: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckIssue { Network, RateLimited, NoVerifiedRelease, Unavailable }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckCache {
+    json: String,
+    etag: String,
+    pub checked_at: Option<i64>,
+    pub retry_at: i64,
+    pub issue: Option<CheckIssue>,
+    failures: u8,
+}
+
+fn safe_etag(s: &str) -> bool {
+    let quoted = s.strip_prefix("W/").unwrap_or(s);
+    quoted.len() >= 2 && quoted.starts_with('"') && quoted.ends_with('"')
+        && s.len() <= 256 && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+fn retry_after_utc(now: i64, value: &str) -> Option<i64> {
+    let v = value.trim();
+    if let Ok(seconds) = v.parse::<i64>() {
+        return (seconds >= 0).then(|| now.saturating_add(seconds));
+    }
+    // IMF-fixdate, the current HTTP-date format, in UTC rather than local time.
+    let items: Vec<_> = v.split_whitespace().collect();
+    if items.len() != 6 || !items[0].ends_with(',') || items[5] != "GMT" { return None; }
+    let month = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
+        .iter().position(|m| *m == items[2])? as u8 + 1;
+    let date = crate::date::Date::new(items[3].parse().ok()?, month, items[1].parse().ok()?);
+    if !(1970..=9999).contains(&date.y) || date.d == 0 || date.d > date.month_len() { return None; }
+    let mut hms = items[4].split(':').map(|n| n.parse::<i64>().ok());
+    let (h,m,s) = (hms.next()??,hms.next()??,hms.next()??);
+    if hms.next().is_some() || !(0..24).contains(&h) || !(0..60).contains(&m) || !(0..60).contains(&s) { return None; }
+    Some(date.at(h * 60 + m) + s)
+}
+impl HttpMeta {
+    fn deadline(&self, now: i64) -> i64 {
+        let retry = self.retry_after.as_deref().and_then(|v| retry_after_utc(now, v)).unwrap_or(now);
+        let reset = if self.rate_remaining == Some(0) { self.rate_reset.unwrap_or(now) } else { now };
+        // Do not retry at the boundary itself. Saturation avoids overflow; a
+        // scheduler can wake at bounded intervals to check a distant deadline.
+        retry.max(reset).max(now).saturating_add(1)
+    }
+    fn limited(&self, body: &str) -> bool {
+        self.code == 429 || self.code == 403 && (self.rate_remaining == Some(0)
+            || self.retry_after.is_some() || body.to_ascii_lowercase().contains("rate limit"))
+    }
+}
+impl CheckCache {
+    pub fn cached(&self) -> Option<Release> {
+        if self.json.len() > RELEASE_METADATA_LIMIT { return None; }
+        read(&self.json)
+    }
+    pub fn conditional_etag(&self) -> Option<&str> {
+        (safe_etag(&self.etag) && self.cached().is_some()).then_some(&self.etag)
+    }
+    pub fn wait_seconds(&self, now: i64) -> i64 { self.retry_at.saturating_sub(now).max(0) }
+
+    /// Only HTTP 200 with fully verified release metadata, or a 304 against the
+    /// exact validated cached document, confirms a latest release.
+    pub fn apply(&mut self, now: i64, meta: &HttpMeta, body: &str) -> Result<Release, CheckIssue> {
+        let parsed = match meta.code {
+            200 if body.len() <= RELEASE_METADATA_LIMIT => read(body),
+            304 if self.conditional_etag().is_some() => self.cached(),
+            _ => None,
+        };
+        if let Some(release) = parsed {
+            if meta.code == 200 {
+                self.json = body.to_owned();
+                self.etag = meta.etag.as_deref().filter(|e| safe_etag(e)).unwrap_or_default().to_owned();
+            }
+            self.checked_at = Some(now);
+            self.issue = None;
+            self.failures = 0;
+            self.retry_at = now.saturating_add(CHECK_COOLDOWN).max(meta.deadline(now));
+            return Ok(release);
+        }
+        let issue = if meta.limited(body) { CheckIssue::RateLimited }
+            else if matches!(meta.code, 200 | 404) { CheckIssue::NoVerifiedRelease }
+            else { CheckIssue::Unavailable };
+        self.fail(now, meta, issue);
+        Err(issue)
+    }
+    pub fn network_error(&mut self, now: i64) -> CheckIssue {
+        self.fail(now, &HttpMeta::default(), CheckIssue::Network);
+        CheckIssue::Network
+    }
+    fn fail(&mut self, now: i64, meta: &HttpMeta, issue: CheckIssue) {
+        // A failure must never be a successful last-check timestamp. Keep the
+        // previously validated document for conditional requests and details,
+        // but do not offer automatic installation from this failed look.
+        self.failures = self.failures.saturating_add(1);
+        self.issue = Some(issue);
+        let base = if issue == CheckIssue::RateLimited { 60i64 } else { 30 * 60 };
+        let delay = (base * (1i64 << (self.failures.saturating_sub(1).min(8)))).min(NORMAL_CHECK);
+        self.retry_at = now.saturating_add(delay).max(meta.deadline(now));
+    }
+}
+
 /// Kept in `update.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -123,8 +243,12 @@ pub struct Memory {
     pub ran: String,
     /// The newest one the user was told about.
     pub told: String,
-    /// One that did not start and was taken back.
+    /// One that did not start and was taken back, awaiting a one-time notice.
     pub failed: String,
+    /// A failed rollback version stays quarantined for automatic installation
+    /// even after its notice has been displayed.
+    pub rolled_back: String,
+    pub check: CheckCache,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum News {
@@ -136,9 +260,18 @@ impl Memory {
     pub fn begin(&mut self, own: Version) -> Option<News> {
         let was = Version::parse(&std::mem::replace(&mut self.ran, own.to_string()));
         match std::mem::take(&mut self.failed) {
-            f if !f.is_empty() => Some(News::Failed(f)),
-            _ => was.filter(|w| *w < own).map(|_| News::Updated),
+            f if !f.is_empty() => {
+                self.rolled_back = f.clone();
+                Some(News::Failed(f))
+            }
+            _ => {
+                if Version::parse(&self.rolled_back).is_some_and(|f| own >= f) { self.rolled_back.clear(); }
+                was.filter(|w| *w < own).map(|_| News::Updated)
+            }
         }
+    }
+    pub fn auto_allowed(&self, version: Version) -> bool {
+        Version::parse(&self.rolled_back) != Some(version) && Version::parse(&self.failed) != Some(version)
     }
     /// Whether this version is still news. It is only once.
     pub fn tell(&mut self, v: Version) -> bool {
@@ -154,7 +287,7 @@ impl Memory {
 mod tests {
     use super::*;
 
-    fn answer(change: impl Fn(&mut Value)) -> Option<Release> {
+    fn fixture(change: impl Fn(&mut Value)) -> String {
         let mut v = serde_json::json!({
             "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v0.3.0",
             "body": "## New\r\n\r\n- **Updates** from the [program](https://x.y/z) itself,\r\n  with `notes`\r\n* Second\r\n\r\nThanks!\r\n",
@@ -165,8 +298,9 @@ mod tests {
             }],
         });
         change(&mut v);
-        read(&v.to_string())
+        v.to_string()
     }
+    fn answer(change: impl Fn(&mut Value)) -> Option<Release> { read(&fixture(change)) }
 
     #[test]
     fn versions() {
@@ -195,8 +329,88 @@ mod tests {
         assert_eq!(answer(|v| v["assets"][0]["size"] = (1u64 << 40).into()), None);
         assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/ZZEFIRKA/Smooth-zfr-shell/releases/download/v0.3.0/smooth.exe".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "http://github.com/ZZEFIRKA/Smooth-zfr/releases/download/v0.3.0/smooth.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["browser_download_url"] = "https://github.com/ZZEFIRKA/Smooth-zfr/releases/download/v9.9.9/smooth.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["url"] = "https://api.github.com/repos/ZZEFIRKA/Smooth-zfr/releases/assets/../other".into()), None);
+        assert_eq!(answer(|v| v["html_url"] = "https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v0.3.0?redirect=other".into()), None);
         assert_eq!(read(r#"{"message": "Not Found"}"#), None);
     }
+    #[test]
+    fn successful_etag_cache_and_rate_limit_failure_survive_restart_without_false_latest() {
+        let now = 1_800_000_000;
+        let mut cache = CheckCache::default();
+        let metadata = fixture(|_| {});
+        let ok = HttpMeta { code: 200, etag: Some(r#"W/"abc""#.into()), ..Default::default() };
+        let release = cache.apply(now, &ok, &metadata).unwrap();
+        assert_eq!(cache.checked_at, Some(now));
+        assert_eq!(cache.wait_seconds(now + 5), 55);
+        assert_eq!(cache.conditional_etag(), Some(r#"W/"abc""#));
+        let reset = now + 1800;
+        let forbidden = HttpMeta { code: 403, rate_remaining: Some(0), rate_reset: Some(reset), retry_after: Some("120".into()), ..Default::default() };
+        assert_eq!(cache.apply(now + 60, &forbidden, r#"{"message":"API rate limit exceeded"}"#), Err(CheckIssue::RateLimited));
+        assert_eq!(cache.retry_at, reset + 1);
+        assert_eq!(cache.checked_at, Some(now), "403 did not confirm latest");
+        assert_eq!(cache.cached(), Some(release.clone()));
+        let mut cold: CheckCache = serde_json::from_str(&serde_json::to_string(&cache).unwrap()).unwrap();
+        assert_eq!(cold.wait_seconds(reset - 1), 2);
+        assert_eq!(cold.issue, Some(CheckIssue::RateLimited));
+        assert_eq!(cold.conditional_etag(), Some(r#"W/"abc""#));
+        // A later actual 304 revalidates the cached document, not a failed response.
+        let unchanged = HttpMeta { code: 304, ..Default::default() };
+        assert_eq!(cold.apply(reset + 1, &unchanged, "").unwrap(), release);
+        assert_eq!(cold.checked_at, Some(reset + 1));
+        assert!(cold.issue.is_none());
+        assert_eq!(cold.wait_seconds(reset + 1), CHECK_COOLDOWN);
+    }
+
+    #[test]
+    fn secondary_retry_after_http_date_and_error_classes_are_distinct() {
+        let mut cache = CheckCache::default();
+        let secondary = HttpMeta { code: 429, retry_after: Some("120".into()), ..Default::default() };
+        assert_eq!(cache.apply(100, &secondary, "rate limited"), Err(CheckIssue::RateLimited));
+        assert_eq!(cache.retry_at, 221);
+        let date = HttpMeta { code: 403, retry_after: Some("Thu, 01 Jan 1970 00:10:00 GMT".into()), ..Default::default() };
+        assert_eq!(cache.apply(221, &date, "secondary limit"), Err(CheckIssue::RateLimited));
+        assert_eq!(cache.retry_at, 601);
+        let permission = HttpMeta { code: 403, ..Default::default() };
+        assert_eq!(cache.apply(601, &permission, "Forbidden"), Err(CheckIssue::Unavailable));
+        let missing = HttpMeta { code: 404, ..Default::default() };
+        assert_eq!(cache.apply(8000, &missing, "{}"), Err(CheckIssue::NoVerifiedRelease));
+        let invalid = HttpMeta { code: 200, ..Default::default() };
+        assert_eq!(cache.apply(20000, &invalid, &fixture(|v| v["assets"][0]["digest"] = Value::Null)), Err(CheckIssue::NoVerifiedRelease));
+        assert_eq!(cache.checked_at, None);
+        assert_eq!(cache.cached(), None);
+        assert_eq!(cache.network_error(50000), CheckIssue::Network);
+        let not_modified = HttpMeta { code: 304, ..Default::default() };
+        assert_eq!(cache.apply(80000, &not_modified, ""), Err(CheckIssue::Unavailable));
+        assert_eq!(cache.checked_at, None);
+        assert!(cache.wait_seconds(80000) > 0);
+    }
+
+    #[test]
+    fn malformed_cached_validator_and_document_do_not_bypass_verification() {
+        let mut cache = CheckCache { json: fixture(|_| {}), etag: "W/\"x\"\r\nAuthorization: unexpected".into(), ..Default::default() };
+        assert!(cache.conditional_etag().is_none());
+        cache.etag = r#""valid""#.into();
+        cache.json = fixture(|v| v["assets"][0]["digest"] = "sha256:broken".into());
+        assert!(cache.cached().is_none());
+        assert!(cache.conditional_etag().is_none());
+    }
+
+    #[test]
+    fn rollback_failure_notice_does_not_erase_automatic_quarantine() {
+        let installed = Version(1, 1, 4);
+        let bad = Version(1, 1, 5);
+        let mut m = Memory { failed: bad.to_string(), ran: installed.to_string(), ..Default::default() };
+        assert_eq!(m.begin(installed), Some(News::Failed(bad.to_string())));
+        assert!(!m.auto_allowed(bad));
+        let mut cold: Memory = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(cold.begin(installed), None);
+        assert!(!cold.auto_allowed(bad));
+        assert!(cold.auto_allowed(Version(1, 1, 6)));
+        cold.begin(bad);
+        assert!(cold.rolled_back.is_empty());
+    }
+
     #[test]
     fn told_once() {
         let mut m = Memory::default();

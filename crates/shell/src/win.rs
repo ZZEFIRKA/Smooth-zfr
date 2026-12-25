@@ -569,9 +569,9 @@ pub fn caret(h: isize, x: i32, y: i32, height: i32) {
     }
 }
 
-/// Whether an instance is running and has come far enough to be spoken to.
-pub fn there() -> bool {
-    unsafe { FindWindowW(HOST, &home()).is_ok() }
+/// Whether this exact process has come far enough to be spoken to.
+pub fn there_as(pid: u32) -> bool {
+    unsafe { FindWindowW(HOST, &home()).is_ok_and(|h| pid != 0 && smooth_platform::wins::pid(h) == pid) }
 }
 /// Send a request to the instance that is already running.
 pub fn call(c: Call) -> Option<u32> {

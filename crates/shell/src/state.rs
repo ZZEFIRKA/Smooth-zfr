@@ -476,6 +476,8 @@ pub struct Update {
     pub stage: Stage,
     /// When GitHub answered last, in local time.
     pub looked: Option<i64>,
+    /// A manual request may join (but never duplicate) an automatic check.
+    pub check_requested: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Stage {
@@ -486,15 +488,44 @@ pub enum Stage {
     /// In place; this copy is about to end.
     Ready,
     Failed(String),
+    CheckFailed(String),
 }
 impl Update {
     /// A version newer than this one.
     pub fn newer(&self) -> Option<&Release> {
+        if matches!(self.stage, Stage::CheckFailed(_)) { return None; }
         self.release.as_ref().filter(|r| r.version > Version::own())
     }
-    pub fn busy(&self) -> bool {
+    pub fn installing(&self) -> bool {
         matches!(self.stage, Stage::Fetching(_) | Stage::Ready)
     }
+    /// Manual clicks during an automatic check join its single request.
+    pub fn can_begin_check(&mut self, asked: bool) -> bool {
+        if self.stage == Stage::Looking {
+            self.check_requested |= asked;
+            return false;
+        }
+        !self.installing()
+    }
+    pub fn busy(&self) -> bool {
+        self.installing() || self.stage == Stage::Looking
+    }
+}
+
+#[test]
+fn manual_check_joins_existing_request_without_launching_another() {
+    let mut update = Update::default();
+    assert!(update.can_begin_check(false));
+    update.stage = Stage::Looking;
+    assert!(!update.can_begin_check(false));
+    assert!(!update.check_requested);
+    assert!(!update.can_begin_check(true));
+    assert!(update.check_requested);
+    assert!(!update.can_begin_check(true));
+    update.stage = Stage::Fetching(0.5);
+    assert!(!update.can_begin_check(true));
+    update.stage = Stage::Rest;
+    assert!(update.can_begin_check(true));
 }
 
 #[derive(Clone, Debug, PartialEq)]
