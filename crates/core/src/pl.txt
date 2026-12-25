@@ -215,6 +215,7 @@ Normal = Normalny
 Large = Duży
 Larger = Większy
 Clock = Zegar
+Show seconds = Pokazuj sekundy
 Week starts on Monday = Tydzień zaczyna się w poniedziałek
 Start with Windows = Uruchamiaj razem z Windows
 Replace the taskbar = Zastąp pasek zadań

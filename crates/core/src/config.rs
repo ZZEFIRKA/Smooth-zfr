@@ -153,6 +153,8 @@ pub struct General {
     /// Win+V opens our list of copied things.
     pub clips_key: bool,
     pub clock: Clock,
+    /// Draw real seconds on current-time clocks, independently of agenda times.
+    pub clock_seconds: bool,
     pub week_starts_monday: bool,
     pub welcomed: bool,
     /// Ask GitHub for new versions.
@@ -373,6 +375,7 @@ impl Default for General {
             media_keys: true,
             clips_key: true,
             clock: Clock::Auto,
+            clock_seconds: false,
             week_starts_monday: true,
             welcomed: false,
             updates: true,
@@ -942,6 +945,22 @@ mod tests {
         let c = Config::parse("[general]\nelevated_input=false\n");
         assert!(!c.general.elevated_input);
         assert!(!Config::parse(&toml::to_string_pretty(&c).unwrap()).general.elevated_input);
+    }
+    #[test]
+    fn seconds_on_current_clock_is_opt_in_and_round_trips_without_changing_hour_format() {
+        assert!(!Config::default().general.clock_seconds);
+        for (choice, hour_format) in [("auto", Clock::Auto), ("h24", Clock::H24), ("h12", Clock::H12)] {
+            let old = Config::parse(&format!("[general]\nclock=\"{choice}\"\n"));
+            assert!(!old.general.clock_seconds);
+            assert_eq!(old.general.clock, hour_format);
+            let mut enabled = old;
+            enabled.general.clock_seconds = true;
+            let loaded = Config::parse(&toml::to_string_pretty(&enabled).unwrap());
+            assert!(loaded.general.clock_seconds);
+            assert_eq!(loaded.general.clock, hour_format);
+        }
+        assert!(!Config::parse("[general]\nclock_seconds=false\n").general.clock_seconds);
+        assert!(!Config::parse("[general]\nclock_seconds=\"invalid\"\n").general.clock_seconds);
     }
     #[test]
     fn headset_battery_selection_is_opt_in_and_persists() {

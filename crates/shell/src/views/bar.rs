@@ -411,6 +411,35 @@ pub fn level_color(c: &Palette, level: u8) -> Color {
     }
 }
 
+/// Reserve the widest possible digit/suffix sample at this font size, even
+/// with a custom face that does not support tabular figures. Measuring the
+/// actual text too prevents clipping without changing the disabled layout.
+pub(super) fn current_clock_width(st: &State, sh: &Shared, text: &str, size: f32, weight: u16) -> f32 {
+    let width = |text: &str| sh.measure(text, size, weight, None).0;
+    let mut widest = width(text);
+    if st.cfg.general.clock_seconds {
+        for d in '0'..='9' {
+            let sample = format!("{d}{d}:{d}{d}:{d}{d}");
+            if st.h24() { widest = widest.max(width(&sample)); }
+            else {
+                widest = widest.max(width(&format!("{sample} AM"))).max(width(&format!("{sample} PM")));
+            }
+        }
+    }
+    widest
+}
+
+/// The clock can be a status control or moved to its own background group.
+pub fn clock_island(st: &State, island: Island) -> bool {
+    let bar = &st.cfg.bar;
+    match island {
+        Island::Status => control_visible(bar, "control:clock", None),
+        Island::TrayGroup(id) => control_visible(bar, "control:clock", Some("control:clock")) &&
+            bar.tray_group(id).is_some_and(|group| group.icons.iter().any(|key| key == "control:clock")),
+        _ => false,
+    }
+}
+
 fn control_visible(bar:&smooth_core::config::Bar,key:&str,only:Option<&str>)->bool {
     !bar.hidden_controls.iter().any(|k| k==key) && match only {
         Some(k)=>k==key,
@@ -499,11 +528,17 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>) {
             if st.cfg.bar.split_controls || only.is_some() || !control_visible(&st.cfg.bar,"control:network",None) {
                 chunk("control:sound", f, tr("Sound"), percent(st.sound.volume), Act::Toggle(What::Quick(Quick::Sound)), &mut |f| f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text }));
             }
-            let now = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
+            let clock = st.current_clock();
+            let now = smooth_core::i18n::long_date(day) + ", " + &clock;
             chunk("control:clock", f, tr("Calendar"), now, Act::Toggle(if st.cfg.bar.classic_home { What::Home } else { What::Calendar }), &mut |f| {
                 f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
                 f.gap(7.0);
-                f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
+                if st.cfg.general.clock_seconds {
+                    let w = current_clock_width(st, f.sh, &clock, 13.5, 600).ceil() + 1.0;
+                    f.add(w, |ui, r| ui.text(&clock, r, 13.5, 600, c.text));
+                } else {
+                    f.sized(&clock, &st.clock(20 * 60), 13.5, 600, c.text);
+                }
             });
 }
 fn background_apps(f: &mut Flow, st: &State, id: u16) {
@@ -858,6 +893,107 @@ mod tests {
     use smooth_core::stash::{Picture, StashKind};
     use smooth_platform::{media::Track, util::SystemLook};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn seconds_only_refresh_actual_clock_island_or_current_time_header() {
+        use crate::views::{live_topics, topic};
+        use smooth_core::config::{Clock, Lang};
+        let mut st = State::new(Default::default(), SystemLook { dark: true, transparency: true, animations: false, h24: true, language: Lang::En });
+        st.now = 13 * 3600 + 5 * 60 + 7;
+        st.cfg.general.clock = Clock::Auto;
+        assert_eq!(st.current_clock(), "13:05");
+        st.cfg.general.clock_seconds = true;
+        assert_eq!(st.current_clock(), "13:05:07");
+        assert_eq!(st.clock(13 * 60 + 5), "13:05", "event formatter never gains seconds");
+        st.look.h24 = false;
+        assert_eq!(st.current_clock(), "1:05:07 PM");
+        st.cfg.general.clock = Clock::H24;
+        assert_eq!(st.current_clock(), "13:05:07");
+        let seconds = |st: &State, what| live_topics(st, &what) & topic::CLOCK_SECONDS != 0;
+        assert!(seconds(&st, What::Island(Island::Status)));
+        assert!(seconds(&st, What::Home));
+        assert!(seconds(&st, What::Calendar));
+        assert!(!seconds(&st, What::Island(Island::Pill)));
+        assert!(!seconds(&st, What::Clips));
+        assert!(!seconds(&st, What::Island(Island::Ai)));
+        let clock = st.cfg.bar.place_tray_icon("control:clock".into(), None, None).unwrap();
+        let unrelated = st.cfg.bar.place_tray_icon("control:layout".into(), None, None).unwrap();
+        assert!(!seconds(&st, What::Island(Island::Status)));
+        assert!(seconds(&st, What::Island(Island::TrayGroup(clock))));
+        assert!(!seconds(&st, What::Island(Island::TrayGroup(unrelated))));
+        st.cfg.bar.hidden_controls.push("control:clock".into());
+        assert!(!seconds(&st, What::Island(Island::TrayGroup(clock))));
+    }
+
+    #[test]
+    #[ignore = "Windows native offscreen rendering; run alone"]
+    fn seconds_clock_status_detached_and_setting_fit_every_locale_and_dpi() -> windows::core::Result<()> {
+        use smooth_core::config::{Clock, Lang};
+        use windows::Win32::System::WinRT::*;
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_STA
+        })? };
+        let gfx = smooth_compose::Gfx::new()?;
+        for language in [Lang::En, Lang::Ru, Lang::Pl] {
+            smooth_core::i18n::set_language(language);
+            let mut st = State::new(Default::default(), SystemLook { dark: true, transparency: true, animations: false, h24: true, language });
+            for mode in [Clock::H24, Clock::H12] {
+                st.cfg.general.clock = mode;
+                for detached in [false, true] {
+                    let group = detached.then(|| st.cfg.bar.place_tray_icon("control:clock".into(), None, None).unwrap());
+                    let island = group.map_or(Island::Status, Island::TrayGroup);
+                    let ctx = Ctx { apps: 0, monitor: 2, w: 880.0, h: 620.0 };
+                    st.cfg.general.clock_seconds = false;
+                    st.now = 13 * 3600 + 5 * 60 + 7;
+                    let baseline = size(&st, &gfx.shared, ctx, island).0;
+                    st.cfg.general.clock_seconds = true;
+                    let expected = size(&st, &gfx.shared, ctx, island).0;
+                    assert!(expected > baseline);
+                    for now in [0, 9 * 3600 + 9 * 60 + 9, 12 * 3600, 13 * 3600 + 5 * 60 + 7, 86_399] {
+                        st.now = now;
+                        let (w, h) = size(&st, &gfx.shared, ctx, island);
+                        assert!((w - expected).abs() <= 1.0, "clock width jitter {language:?} {mode:?} {detached} {now}");
+                        assert!(w > 0.0 && w < ctx.w);
+                        for scale in [1.0f32, 1.5, 2.0] {
+                            gfx.offscreen((w * scale).ceil() as u32, (h * scale).ceil() as u32, scale, |p| {
+                                let mut ui = Ui::new(p, &st, ctx);
+                                draw(&mut ui, island);
+                                let clock = ui.out.spots.iter().find(|s| s.drag.as_deref() == Some("control:clock")).unwrap();
+                                assert!(matches!(clock.act, Act::Toggle(What::Home | What::Calendar)));
+                                assert!(clock.detail.ends_with(&st.current_clock()));
+                                assert!(clock.r.w >= current_clock_width(&st, &gfx.shared, &st.current_clock(), 13.5, 600));
+                                assert!(clock.r.x >= 0.0 && clock.r.right() <= w + 0.1 && clock.r.h > 15.0);
+                            })?;
+                        }
+                    }
+                    if let Some(id) = group { st.cfg.bar.remove_tray_group(id); }
+                }
+                // In a compact Settings render the actual toggle persists the
+                // same General option; the translated label and hit target fit.
+                for enabled in [false, true] {
+                    st.cfg.general.clock_seconds = enabled;
+                    let (w,h) = (308.0f32, 1300.0f32);
+                    let ctx = Ctx { apps: 0, monitor: 2, w: 440.0, h: 380.0 };
+                    gfx.offscreen((w * 1.5) as u32, (h * 1.5) as u32, 1.5, |p| {
+                        let mut ui = Ui::new(p, &st, ctx);
+                        crate::views::settings::body(&mut ui, Page::General);
+                        let toggle = ui.out.spots.iter().find(|s| s.label == tr("Show seconds")).expect("localized seconds toggle");
+                        assert_eq!(toggle.role, Role::Toggle(enabled));
+                        assert!(toggle.r.w > 15.0 && toggle.r.x >= 0.0 && toggle.r.right() <= w + 0.1);
+                        let Act::Set(set) = &toggle.act else { panic!("seconds setting missing config action") };
+                        let mut cfg = st.cfg.clone();
+                        set(&mut cfg);
+                        assert_eq!(cfg.general.clock_seconds, !enabled);
+                        assert_eq!(cfg.general.clock, mode);
+                    })?;
+                }
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);
+        Ok(())
+    }
 
     #[test]
     fn clock_can_detach_dock_and_return() {

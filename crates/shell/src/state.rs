@@ -841,6 +841,10 @@ impl State {
     pub fn clock(&self, minutes: i64) -> String {
         smooth_core::date::clock(minutes, self.h24())
     }
+    /// Only the live clock uses the seconds preference; event times use clock().
+    pub fn current_clock(&self) -> String {
+        smooth_core::date::wall_clock(self.now, self.h24(), self.cfg.general.clock_seconds)
+    }
     pub fn draft(&self, f: Field) -> &str {
         self.drafts.get(&f).map_or("", |t| t.text.as_str())
     }

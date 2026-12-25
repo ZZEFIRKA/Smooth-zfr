@@ -44,6 +44,8 @@ pub mod topic {
     pub const UPDATE: u32 = 1 << 23;
     /// Pointer-only selection in the clipboard; its list pictures are unchanged.
     pub const CLIP_SELECTION: u32 = 1 << 24;
+    /// A live wall-clock second, not a minute/calendar or timer refresh.
+    pub const CLOCK_SECONDS: u32 = 1 << 25;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -78,12 +80,12 @@ pub fn topics(w: &What) -> u32 {
     use topic::*;
     match w {
         What::Music => MEDIA | ICONS | VIEW | EDIT | SOUND,
-        What::Calendar => AGENDA | CLOCK | EDIT | VIEW,
+        What::Calendar => AGENDA | CLOCK | CLOCK_SECONDS | EDIT | VIEW,
         What::Island(I::Clipboard) => LISTS | VIEW,
         What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
-        What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY | TRAY,
+        What::Island(I::Status) => CLOCK | CLOCK_SECONDS | NET | SOUND | POWER | WEATHER | PRIVACY | TRAY,
         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
-        What::Island(I::TrayGroup(_)) => TRAY | ICONS | VIEW | CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY,
+        What::Island(I::TrayGroup(_)) => TRAY | ICONS | VIEW | CLOCK | CLOCK_SECONDS | NET | SOUND | POWER | WEATHER | PRIVACY,
         What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
         What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS,
         What::Island(I::Ai) | What::Widget(I::Ai) => LIMITS | CLOCK,
@@ -91,7 +93,7 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
         What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
         What::Widget(_) => VIEW,
-        What::Home => MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE,
+        What::Home => MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | CLOCK_SECONDS | LISTS | EDIT | VIEW | UPDATE,
         What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
         What::Code => PILL | VIEW,
         What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK | CLIP_SELECTION,
@@ -105,6 +107,14 @@ pub fn topics(w: &What) -> u32 {
         What::Tip(_) => 0,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE,
     }
+}
+
+/// Do not repaint unrelated status/tray islands on each second just because
+/// one of their siblings contains the actual clock.
+pub fn live_topics(st: &State, what: &What) -> u32 {
+    let all = topics(what);
+    if matches!(what, What::Island(i) if !bar::clock_island(st, *i)) { all & !topic::CLOCK_SECONDS }
+    else { all }
 }
 
 /// While this stays the same a change is painted in place; when it differs, the content cross-fades.

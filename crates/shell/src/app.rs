@@ -37,6 +37,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum Tick {DragRestore,
     Outside,
     Minute,
+    /// Live wall-clock seconds, separate from timer/music and minute workers.
+    ClockSecond,
     Spotify,
     LostTrack,
     CacheArtwork,
@@ -91,6 +93,38 @@ pub enum Tick {DragRestore,
     Trim,
     /// The second click of a double click on a tray icon did not come.
     TrayClick,
+}
+
+/// A current-time panel may be floating near the bar, centered, or grown
+/// from an island. Use the same placement rules as Overlay and require the
+/// exact rendered panel on the intended monitor, not merely an occupied slot.
+fn clock_panel_visible<'a>(panel: &Panel, monitor: isize, surface: impl FnOnce(Slot) -> Option<&'a What>) -> bool {
+    if panel.monitor != monitor || !matches!(panel.what, What::Home | What::Calendar) { return false; }
+    let slot = crate::overlay::grows_from(&panel.what).map(Slot::Bar)
+        .unwrap_or(if in_the_middle(&panel.what) { Slot::Sheet } else { Slot::Pop });
+    surface(slot) == Some(&panel.what)
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn actual_floating_clock_panel_keeps_seconds_when_status_clock_is_hidden() {
+        for what in [What::Home, What::Calendar] {
+            let panel = Panel { what: what.clone(), monitor: 12, from: Rect::default() };
+            // No bar-clock surfaces are present. A live matching Pop alone
+            // enables seconds, but a Sheet/replaced panel cannot stand in.
+            assert!(clock_panel_visible(&panel, 12, |slot| (slot == Slot::Pop).then_some(&what)));
+            assert!(!clock_panel_visible(&panel, 12, |slot| (slot == Slot::Sheet).then_some(&what)));
+            let other = What::Start;
+            assert!(!clock_panel_visible(&panel, 12, |slot| (slot == Slot::Pop).then_some(&other)));
+            assert!(!clock_panel_visible(&panel, 13, |slot| (slot == Slot::Pop).then_some(&what)));
+            assert!(!clock_panel_visible(&panel, 12, |_| None));
+        }
+        let no_clock = Panel { what: What::Start, monitor: 12, from: Rect::default() };
+        assert!(!clock_panel_visible(&no_clock, 12, |_| Some(&no_clock.what)));
+    }
 }
 
 /// After this many failures the taskbar comes back while we keep trying.
@@ -796,8 +830,31 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         crate::uia::publish(self);
     }
 
+    /// Per-monitor visibility, rather than the global fullscreen/game flag:
+    /// an exposed second monitor can still have a visible detached clock.
+    fn clock_seconds_visible(&self) -> bool {
+        if !self.st.cfg.general.clock_seconds || !self.visible || self.run.trial || self.run.hands_off {
+            return false;
+        }
+        let panel = self.shown.panel.as_ref().is_some_and(|p| self.screens.iter().any(|s|
+            clock_panel_visible(p, s.m.id, |slot| s.surface(slot).map(|surface| &surface.what))));
+        panel || self.screens.iter().filter(|s| s.side == Side::Here).any(|s|
+            self.st.cfg.bar.order.iter().copied().any(|island|
+                crate::views::bar::clock_island(&self.st, island) &&
+                s.surface(Slot::Bar(island)).is_some_and(|surface| surface.what == What::Island(island))))
+    }
+
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
+        if self.clock_seconds_visible() {
+            if !self.waiting(Tick::ClockSecond) {
+                // Refresh immediately after enabling or revealing a clock.
+                // The tick itself then aligns to the next real wall-clock boundary.
+                self.after(Tick::ClockSecond, 0);
+            }
+        } else {
+            self.cancel(Tick::ClockSecond);
+        }
         let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
         let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
             Some(What::Widget(i)) => Some(*i),
@@ -898,6 +955,23 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     let _ = self.to.net.send(net::Cmd::BluetoothDevices);
                 }
                 self.after(Tick::Minute, (60 - self.st.now.rem_euclid(60)) as u64 * 1000 + 20);
+            }
+            Tick::ClockSecond => {
+                if self.clock_seconds_visible() {
+                    // One wall-time sample drives both the displayed second and
+                    // the next boundary. Do not sample either side of a rollover.
+                    let sampled = Instant::now();
+                    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    let latest = util::to_local(wall.as_secs() as i64);
+                    if self.st.now != latest {
+                        self.st.now = latest;
+                        self.dirty |= topic::CLOCK_SECONDS;
+                    }
+                    if let Some(ms) = smooth_core::date::wall_clock_delay(self.st.cfg.general.clock_seconds, true, wall.subsec_millis()) {
+                        self.at(Tick::ClockSecond, sampled + Duration::from_millis(ms));
+                    }
+                }
             }
             Tick::Second => {
                 if self.st.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
@@ -3161,6 +3235,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if was.general.clock_seconds != now.general.clock_seconds {
+            self.st.now = util::local_now();
+            self.cancel(Tick::ClockSecond);
+        }
         if was.bar.headsetcontrol != now.bar.headsetcontrol {
             self.configure_headsetcontrol();
         }

@@ -929,8 +929,8 @@ impl Surface {
             let was = std::mem::replace(&mut self.page, next);
             was.leave(out)?;
             self.old.push((was, Instant::now() + out));
-        } else if sized || other || dirty & views::topics(what) != 0 {
-            let only_selection = matches!(what, What::Clips) && !sized && !other && dirty & views::topics(what) == views::topic::CLIP_SELECTION;
+        } else if sized || other || dirty & views::live_topics(cx.st, what) != 0 {
+            let only_selection = matches!(what, What::Clips) && !sized && !other && dirty & views::live_topics(cx.st, what) == views::topic::CLIP_SELECTION;
             self.page.paint_with_body(cx, &self.glass, what, r, !only_selection)?;
         }
         self.rect = r;

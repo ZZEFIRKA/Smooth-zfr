@@ -93,6 +93,26 @@ pub fn clock(minutes: i64, h24: bool) -> String {
     }
 }
 
+/// Current wall-clock time. Leave the minute-only formatter unchanged for
+/// event timestamps, and for installations that did not opt into seconds.
+pub fn wall_clock(secs: i64, h24: bool, show_seconds: bool) -> String {
+    if !show_seconds { return clock(minutes(secs), h24); }
+    let t = secs.rem_euclid(DAY);
+    let (h, m, s) = (t / 3600, t / 60 % 60, t % 60);
+    if h24 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{}:{m:02}:{s:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
+    }
+}
+
+/// Delay from the sampled wall-clock subsecond phase to the next boundary.
+/// A small allowance avoids repainting the previous second on coarse Windows
+/// timers; hidden and minute-only clocks have no recurring second appointment.
+pub fn wall_clock_delay(show_seconds: bool, visible: bool, millis: u32) -> Option<u64> {
+    (show_seconds && visible).then(|| u64::from(1000 - millis.min(999)) + 5)
+}
+
 /// `1:05`, `1:02:03`.
 pub fn countdown(secs: i64) -> String {
     let s = secs.max(0);
@@ -143,6 +163,35 @@ mod tests {
         assert_eq!(Date::new(2026, 12, 24).week_start(false), Date::new(2026, 12, 20));
         assert_eq!(Date::new(2026, 1, 31).add_months(1), Date::new(2026, 2, 28));
         assert_eq!(Date::new(2026, 1, 15).add_months(-1), Date::new(2025, 12, 15));
+    }
+    #[test]
+    fn wall_clock_seconds_preserve_midnight_noon_and_minute_only_event_format() {
+        for (time, h24, h12) in [
+            (0, "00:00:00", "12:00:00 AM"),
+            (1, "00:00:01", "12:00:01 AM"),
+            (6 * 3600 + 9 * 60 + 4, "06:09:04", "6:09:04 AM"),
+            (12 * 3600, "12:00:00", "12:00:00 PM"),
+            (13 * 3600 + 5 * 60 + 7, "13:05:07", "1:05:07 PM"),
+            (DAY - 1, "23:59:59", "11:59:59 PM"),
+            (DAY, "00:00:00", "12:00:00 AM"),
+            (-1, "23:59:59", "11:59:59 PM"),
+        ] {
+            assert_eq!(wall_clock(time, true, true), h24);
+            assert_eq!(wall_clock(time, false, true), h12);
+            for mode in [false, true] {
+                assert_eq!(wall_clock(time, mode, false), clock(minutes(time), mode));
+            }
+        }
+    }
+    #[test]
+    fn wall_clock_tick_is_disabled_or_aligned_without_busy_loop() {
+        assert_eq!(wall_clock_delay(false, true, 0), None);
+        assert_eq!(wall_clock_delay(true, false, 999), None);
+        assert_eq!(wall_clock_delay(false, false, 999), None);
+        for millis in 0..1000 {
+            assert_eq!(wall_clock_delay(true, true, millis), Some(1005 - u64::from(millis)));
+        }
+        assert_eq!(wall_clock_delay(true, true, 1001), Some(6));
     }
     #[test]
     fn formats() {

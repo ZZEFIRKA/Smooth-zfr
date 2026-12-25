@@ -215,6 +215,7 @@ Normal = Обычный
 Large = Большой
 Larger = Увеличенный
 Clock = Часы
+Show seconds = Показывать секунды
 Week starts on Monday = Неделя начинается с понедельника
 Start with Windows = Запускать вместе с Windows
 Replace the taskbar = Заменять панель задач

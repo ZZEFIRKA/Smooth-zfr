@@ -58,6 +58,26 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     (W, y.min(ctx.h - 24.0))
 }
 
+/// Keep the live time fully visible without taking the settings button or
+/// all the greeting/date space on a narrow panel. The old minute-only layout
+/// stays byte-for-byte equivalent when the preference is disabled.
+fn clock_header(ui: &mut Ui, head: &mut Rect, preferred: f32, padding: f32) {
+    let st = ui.st;
+    let time = st.current_clock();
+    let mut size = preferred;
+    let measure = |font_size| super::bar::current_clock_width(st, ui.p.shared(), &time, font_size, 600);
+    let mut width = measure(size) + padding;
+    if st.cfg.general.clock_seconds {
+        let budget = (head.w - 86.0).max(head.w * 0.56).min(head.w).max(1.0);
+        if width > budget {
+            size *= ((budget - padding).max(1.0) / (width - padding).max(1.0)).min(1.0);
+            width = measure(size) + padding;
+        }
+        width = width.min(head.w.max(0.0));
+    }
+    ui.right(&time, head.cut_right(width), size, 600, ui.c.text);
+}
+
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let h = &st.cfg.home;
@@ -73,9 +93,7 @@ pub fn draw(ui: &mut Ui) {
         ui.spot(b, &tr("Update to {}").replace("{}", &r.version.to_string()), 15.0, Act::Open(What::Update));
         head.cut_right(8.0);
     }
-    let time = st.clock(minutes(st.now));
-    let w = ui.p.measure(&time, 30.0, 600) + 6.0;
-    ui.right(&time, head.cut_right(w), 30.0, 600, c.text);
+    clock_header(ui, &mut head, 30.0, 6.0);
     head.cut_right(10.0);
     ui.text(&greeting(st), rect(head.x, head.y + 2.0, head.w, 26.0), 19.0, 600, c.text);
     ui.text(&capital(&long_date(st.today())), rect(head.x, head.y + 28.0, head.w, 18.0), 12.5, 400, c.dim);
@@ -411,9 +429,7 @@ pub fn date(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
     let mut head = a.cut_top(50.0);
-    let now = st.clock(minutes(st.now));
-    let w = ui.p.measure(&now, 28.0, 600) + 10.0;
-    ui.right(&now, head.cut_right(w), 28.0, 600, c.text);
+    clock_header(ui, &mut head, 28.0, 10.0);
     ui.text(&capital(&long_date(st.today())), head, 16.0, 600, c.text);
     ui.spot(head, tr("Date and time settings"), 10.0, Act::Url("ms-settings:dateandtime".into()));
     a.cut_top(12.0);
