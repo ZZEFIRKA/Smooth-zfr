@@ -2,6 +2,12 @@
 
 For full notes, see the linked releases and [revision handoff](docs/REVISION.md). Smooth-zfr is based on [Smooth 0.4.1](https://github.com/fursonek/smooth/releases/tag/v0.4.1) and [upstream fix be7aef9](https://github.com/fursonek/smooth/commit/be7aef9).
 
+## [1.1.4](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.1.4) - 2026-12-25
+
+- Fix Win and Smooth Start in elevated fullscreen games using an on-demand, UAC-approved input helper. The interface and ordinary app launches stay unelevated; the helper exits with Smooth.
+- Fix app and window activation from a second monitor while an elevated fullscreen app is in front.
+- Preserve explicit Start removals and re-pins across Windows refresh, app identity changes and restart.
+
 ## [1.1.3](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.1.3) - 2026-12-25
 
 - Keep the Windows taskbars hidden across fullscreen and monitor changes; improve bare Win handling without taking ordinary Windows shortcuts.
