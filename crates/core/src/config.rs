@@ -208,11 +208,17 @@ pub struct Bar {
     pub reserve_space: bool,
     pub magnify: bool,
     pub labels: bool,
-    /// App ids. `None` until the first change: then the taskbar's own pins are used.
+    /// Explicit custom dock app IDs. Native Windows taskbar following is opt-in.
     pub pins: Option<Vec<String>>,
     pub hidden_apps: Vec<String>,
     pub icons: BTreeMap<String, String>,
     pub start_pins: Option<Vec<String>>,
+    /// Follow the two native Windows layouts independently; local edits remain a fallback.
+    pub native_start_pins: bool,
+    pub native_taskbar_pins: bool,
+    /// Deliberate edits made in Smooth, distinct from the observed native list.
+    pub start_local_added: Vec<String>,
+    pub start_local_hidden: Vec<String>,
     /// Project explicit Start app pins onto the Smooth bar; never write to Windows.
     pub follow_start_pins: bool,
     pub pin_policy_version:u8,
@@ -483,8 +489,12 @@ impl Default for Bar {
             hidden_apps: vec![],
             icons: BTreeMap::new(),
             start_pins: None,
+            native_start_pins: true,
+            native_taskbar_pins: false,
+            start_local_added: vec![],
+            start_local_hidden: vec![],
             follow_start_pins: false,
-            pin_policy_version:1,
+            pin_policy_version: 1,
             folders: BTreeMap::new(),
             avatar: String::new(),
             account_photo: true,
@@ -703,11 +713,11 @@ impl Config {
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
         };
-        // 1.1.1 wrote follow_start_pins=true even when the user never opted in.
-        // Keep independent bar pins and honour an explicit opt-in from this version on.
-        if t.get("bar").and_then(|b|b.get("pin_policy_version")).is_none() {
-            c.bar.follow_start_pins=false;
-            c.bar.pin_policy_version=1;
+        // Native Start can be followed without turning Windows or Start into dock pins.
+        // Legacy 1.1.1 defaulted to flattening its Start; 1.1.2 explicitly broke that migration.
+        if t.get("bar").and_then(|b| b.get("pin_policy_version")).is_none() {
+            c.bar.follow_start_pins = false;
+            c.bar.pin_policy_version = 1;
         }
         c.repair();
         c
@@ -808,17 +818,43 @@ mod tests {
     }
 
     #[test]
-    fn older_profiles_keep_start_separate_from_the_bar() {
-        let c = Config::parse("[bar]\npins = ['native']\nstart_pins = ['custom']\n");
+    fn older_profiles_preserve_custom_dock_and_stop_legacy_flattening() {
+        let c = Config::parse("[bar]\npins = ['native']\nstart_pins = ['custom']\nfollow_start_pins = true\n");
         assert!(!c.bar.follow_start_pins);
+        assert!(c.bar.native_start_pins);
+        assert!(!c.bar.native_taskbar_pins, "an old explicit dock remains custom");
         assert_eq!(c.bar.pins.as_deref(), Some(&["native".to_string()][..]));
         assert_eq!(c.bar.start_pins.as_deref(), Some(&["custom".to_string()][..]));
         let mut c = c;
         c.bar.follow_start_pins = true;
         let roundtrip = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert!(roundtrip.bar.follow_start_pins);
+        assert!(!roundtrip.bar.native_taskbar_pins);
         assert_eq!(roundtrip.bar.pins, c.bar.pins);
         assert_eq!(roundtrip.bar.start_pins, c.bar.start_pins);
+    }
+    #[test]
+    fn smooth_start_local_pin_overrides_are_persisted() {
+        let mut c = Config::default();
+        c.bar.start_local_added = vec!["local".into()];
+        c.bar.start_local_hidden = vec!["native".into()];
+        c.bar.start_pins = Some(vec!["local".into()]);
+        let restored = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(restored.bar.start_local_added, c.bar.start_local_added);
+        assert_eq!(restored.bar.start_local_hidden, c.bar.start_local_hidden);
+        assert_eq!(restored.bar.start_pins, c.bar.start_pins);
+        assert!(restored.bar.native_start_pins);
+        assert!(!restored.bar.native_taskbar_pins);
+    }
+    #[test]
+    fn new_profiles_follow_native_and_explicit_opt_in_survives_migration() {
+        assert!(!Config::default().bar.native_taskbar_pins);
+        assert!(!Config::parse("[bar]\nstart_pins = ['local']\n").bar.native_taskbar_pins);
+        let c = Config::parse("[bar]\npins = ['custom']\nnative_taskbar_pins = true\nnative_start_pins = false\nfollow_start_pins = true\npin_policy_version = 1\n");
+        assert!(c.bar.native_taskbar_pins);
+        assert!(!c.bar.native_start_pins);
+        assert!(c.bar.follow_start_pins, "an explicit setting in the new source schema is retained");
+        assert_eq!(c.bar.pins.unwrap(), ["custom"]);
     }
     #[test]
     fn private_folders_survive_restart_and_unpin() {

@@ -69,6 +69,7 @@ pub enum Tick {DragRestore,
     Files,
     Towns,
     Rescan,
+    Pins,
     Weather,
     Calendars,
     Github,
@@ -237,6 +238,11 @@ pub struct App {
     /// Bring what is selected into view after the next painting.
     pub reveal: bool,
     apps_at: Option<Instant>,
+    pins_pending: bool,
+    pins_at: Option<Instant>,
+    start_pending: bool,
+    start_read_at: Option<Instant>,
+    start_stamp: Vec<(u64, Option<std::time::SystemTime>)>,
     /// About updates, from one run to the next.
     memory: Memory,
     /// The pins the order of the apps was made for.
@@ -436,6 +442,11 @@ impl App {
             taking: None,drag_target:None,settings_y:None,
             reveal: false,
             apps_at: None,
+            pins_pending: false,
+            pins_at: None,
+            start_pending: false,
+            start_read_at: None,
+            start_stamp: vec![],
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
             quit: false,
@@ -449,7 +460,7 @@ impl App {
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
         a.refresh_apps();
-        if !a.run.hands_off && a.st.cfg.bar.start_pins.is_none() { jobs::import_start(&a.link,false); }
+        a.after(Tick::Pins, 0);
         a.wallpaper();
         a.power();
         let now = Instant::now();
@@ -775,6 +786,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if q.chars().count() >= 2 {
                     jobs::towns(&self.link, &q);
                 }
+            }
+            Tick::Pins => {
+                self.poll_pin_snapshot(false);
+                self.after(Tick::Pins, if self.panel() == Some(&What::Start) { 5_000 } else { 10_000 });
             }
             Tick::Rescan => {
                 let cmd = match self.panel() {
@@ -1190,28 +1205,17 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
                 self.dirty |= topic::ICONS;
             }
-            Msg::StartPins(pins,manual) => {
-                if manual || st.cfg.bar.start_pins.is_none() {
-                    let mut all=st.cfg.bar.start_pins.clone().unwrap_or_default();
-                    let old=all.len();
-                    for id in &pins {
-                        if !id.trim().is_empty() && !all.iter().any(|p|p.eq_ignore_ascii_case(id)) {all.push(id.clone());}
-                    }
-                    st.import_status=if pins.is_empty(){tr("Windows returned no pins").into()}else{format!("{} {}",all.len()-old,tr("apps added"))};
-                    if all.len()>old {
-                        self.set(|c|c.bar.start_pins=Some(all));
-                        self.mend_pins();
-                    }
-                    self.dirty|=topic::VIEW|topic::APPS;
-                }
-            }
             Msg::Apps(v) => {
-                st.apps = v;
+                // A failed catalog enumeration cannot replace established launcher
+                // identities with an empty list during a native pin refresh.
+                if !v.is_empty() || st.apps.is_empty() { st.apps = v; }
                 if st.browsing {
                     st.results = crate::search::results(st, st.draft(Field::Search));
                     st.selected = 0;
                 }
                 self.mend_pins();
+                self.st.rebuild_native_start();
+                self.st.rebuild_native_taskbar();
                 self.windows();
                 self.dirty |= topic::APPS | topic::SEARCH;
                 if self.panel() == Some(&What::Settings(Page::Bar)) {
@@ -1221,31 +1225,54 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Msg::Uninstalled(_, name, Err(e)) => self.say(&format!("{}: {name}", tr("That did not work")), &e),
             Msg::Uninstalled(id, name, Ok(())) => {
                 let start = st.cfg.bar.start_pins.clone().filter(|v| v.contains(&id));
-                let bar = Some(st.pins().to_vec()).filter(|v| v.contains(&id));
-                if start.is_some() || bar.is_some() {
+                let bar = st.cfg.bar.pins.clone().filter(|v| v.contains(&id));
+                if start.is_some() || bar.is_some() || st.cfg.bar.start_local_added.iter().any(|p| p.eq_ignore_ascii_case(&id)) {
                     let without = |v: Vec<String>| v.into_iter().filter(|p| *p != id).collect::<Vec<_>>();
                     let (start, bar) = (start.map(without), bar.map(without));
                     self.set(|c| {
                         c.bar.start_pins = start.or(c.bar.start_pins.take());
                         c.bar.pins = bar.or(c.bar.pins.take());
+                        c.bar.start_local_added.retain(|p| !p.eq_ignore_ascii_case(&id));
+                        c.bar.start_local_hidden.retain(|p| !p.eq_ignore_ascii_case(&id));
                     });
                 }
                 self.apps_at = None;
                 self.refresh_apps();
+                self.refresh_pin_snapshot();
                 // Its shortcut may go a moment later, so Start has another look when it opens.
                 self.apps_at = None;
                 self.say(&tr("{} is uninstalled").replace("{}", &name), "");
             }
             Msg::Pins(v, status) => {
-                use smooth_core::pins::ReadStatus;
-                st.native_pin_status = status;
-                if status != ReadStatus::Unavailable && st.shortcuts != v {
-                    st.taskbar_pins = v.iter().map(|p| p.0.clone()).collect();
-                    st.shortcuts = v;
-                    self.mend_pins();
+                self.pins_pending = false;
+                let had_pins = st.taskbar_pins.clone();
+                let had_effective = st.effective_pins();
+                let task_status = st.native_pin_status;
+                st.accept_native_taskbar(v, status);
+                let changed = had_pins != st.taskbar_pins || had_effective != st.effective_pins();
+                if changed {
                     self.windows();
+                    self.dirty |= topic::APPS | topic::SEARCH;
                 }
-                if self.panel() == Some(&What::Settings(Page::Bar)) {
+                if self.panel() == Some(&What::Settings(Page::Bar)) && (changed || task_status != self.st.native_pin_status) {
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Msg::NativeStart(snapshot, status) => {
+                self.start_pending = false;
+                let had_start = st.start_layout();
+                let start_status = st.native_start_status;
+                st.accept_native_start(snapshot, status);
+                let changed = had_start != st.start_layout();
+                if changed {
+                    self.dirty |= topic::APPS | topic::SEARCH;
+                    if self.apps_at.is_some_and(|t| t.elapsed().as_secs() >= 5) {
+                        self.apps_at = None;
+                        self.refresh_apps();
+                    }
+                }
+                if (changed || start_status != self.st.native_start_status)
+                    && matches!(self.panel(), Some(What::Settings(Page::Bar | Page::Search) | What::Start)) {
                     self.dirty |= topic::VIEW;
                 }
             }
@@ -1517,12 +1544,35 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     pub fn refresh_pin_snapshot(&mut self) {
+        self.poll_pin_snapshot(true);
+    }
+    fn poll_pin_snapshot(&mut self, force: bool) {
         use smooth_core::pins::ReadStatus;
-        if self.st.native_pin_status != ReadStatus::Reading {
-            self.st.native_pin_status = ReadStatus::Reading;
-            self.dirty |= topic::VIEW;
+        if self.run.hands_off { return; }
+        let stamp = os::apps::start_pin_stamp();
+        let changed = self.start_stamp != stamp;
+        let retry = self.st.native_start_status != ReadStatus::Read
+            && self.start_read_at.is_none_or(|t| t.elapsed().as_secs() >= 15);
+        let read_start = force || self.st.cfg.bar.native_start_pins && (
+            self.start_read_at.is_none_or(|t| t.elapsed().as_secs() >= 45) || changed || retry);
+        if !self.start_pending && read_start {
+            self.start_stamp = stamp;
+            self.start_read_at = Some(Instant::now());
+            if force || self.st.native_start_status == ReadStatus::Unread {
+                self.st.native_start_status = ReadStatus::Reading;
+            }
+            self.start_pending = true;
+            jobs::refresh_start_snapshot(&self.link);
+        }
+        // Independent, less frequent comparison: Taskband can be slow and is
+        // never needed in order to accept the native Start list.
+        if !self.pins_pending && (force || self.pins_at.is_none_or(|t| t.elapsed().as_secs() >= 15)) {
+            if force || self.st.native_pin_status == ReadStatus::Unread { self.st.native_pin_status = ReadStatus::Reading; }
+            self.pins_at = Some(Instant::now());
+            self.pins_pending = true;
             jobs::refresh_pin_snapshot(&self.link);
         }
+        if force { self.dirty |= topic::VIEW; }
     }
 
     pub fn refresh_apps(&mut self) {
@@ -1535,14 +1585,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// Exchange pins that cannot be started for the apps they stand for.
     fn mend_pins(&mut self) {
         let st = &mut self.st;
+        // The pre-existing manual layout repair is only for fully custom mode. Native
+        // following must not rewrite either saved fallback as a side effect of a read.
+        if st.cfg.bar.native_start_pins || st.cfg.bar.native_taskbar_pins { return; }
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let mend = |v: &[String]| smooth_core::tasks::mend(v, &st.shortcuts, &apps);
         let (bar, start) = (st.cfg.bar.pins.as_deref().map(mend), st.cfg.bar.start_pins.as_deref().map(mend));
-        st.taskbar_pins = mend(&st.taskbar_pins);
         let mut folders = st.cfg.bar.folders.clone();
-        for v in folders.values_mut() {
-            *v = mend(v);
-        }
+        for v in folders.values_mut() { *v = mend(v); }
         self.set(|c| (c.bar.pins, c.bar.start_pins, c.bar.folders) = (bar, start, folders));
     }
 
@@ -1929,6 +1979,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 (self.st.results, self.st.selected) = (vec![], 0);
                 self.set_field(Some(Field::Search));
                 self.refresh_apps();
+                let stale = self.st.cfg.bar.native_start_pins && self.start_read_at.is_none_or(|t| t.elapsed().as_secs() >= 3);
+                self.poll_pin_snapshot(stale);
                 if self.st.cfg.search.recent {
                     jobs::recent(&self.link);
                 }
@@ -2384,14 +2436,20 @@ self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|
             self.st.github.clear();
             self.later(Tick::Github, 0);
         }
-        if was.bar.pins != now.bar.pins || was.bar.hidden_apps != now.bar.hidden_apps
-            || was.bar.follow_start_pins != now.bar.follow_start_pins
-            || was.bar.start_pins != now.bar.start_pins {
-            self.windows();
+        let source_changed = was.bar.native_start_pins != now.bar.native_start_pins || was.bar.native_taskbar_pins != now.bar.native_taskbar_pins;
+        let local_start_changed = was.bar.folders != now.bar.folders || was.bar.start_pins != now.bar.start_pins
+            || was.bar.start_local_added != now.bar.start_local_added || was.bar.start_local_hidden != now.bar.start_local_hidden;
+        let pins_changed = source_changed || was.bar.pins != now.bar.pins || local_start_changed || was.bar.follow_start_pins != now.bar.follow_start_pins;
+        if source_changed || local_start_changed {
+            self.st.rebuild_native_start();
         }
-        if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins || was.bar.follow_start_pins != now.bar.follow_start_pins {
-            self.dirty |= topic::SEARCH;
+        if was.bar.native_taskbar_pins != now.bar.native_taskbar_pins {
+            let pins = self.st.effective_pins();
+            smooth_core::tasks::pins_first(&mut self.st.order, &pins);
         }
+        if source_changed && (self.st.cfg.bar.native_start_pins || self.st.cfg.bar.native_taskbar_pins) { self.refresh_pin_snapshot(); }
+        if pins_changed || was.bar.hidden_apps != now.bar.hidden_apps { self.windows(); }
+        if pins_changed { self.dirty |= topic::VIEW | topic::SEARCH; }
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify {
             self.after(Tick::Restyle, 0);
         }

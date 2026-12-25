@@ -389,7 +389,6 @@ pub enum Act {
     Plan(u128),
     Tray(usize),
     TrayMenu(usize),
-    ImportStart,
     SaveTheme,
     AdvancedLook,
     TrayPin(String),
@@ -561,6 +560,11 @@ pub struct State {
     pub order: Vec<String>,
     pub taskbar_pins: Vec<String>,
     pub native_pin_status: smooth_core::pins::ReadStatus,
+    /// A bad refresh cannot erase the last complete native layout.
+    pub native_taskbar_loaded: bool,
+    pub native_start_status: smooth_core::pins::ReadStatus,
+    pub native_start: Option<smooth_core::pins::NativeStart>,
+    pub native_start_view: Option<smooth_core::pins::StartLayout>,
     /// The same pins as Windows keeps them: the id and the program.
     pub shortcuts: Vec<(String, String)>,
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
@@ -595,7 +599,6 @@ pub struct State {
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
     pub tray: Vec<os::tray::Icon>,
-    pub import_status:String,
     pub tray_paths:Vec<String>,
     pub tray_keys: smooth_core::tray_keys::Keys,
 
@@ -688,6 +691,10 @@ impl State {
             order: vec![],
             taskbar_pins: vec![],
             native_pin_status: Default::default(),
+            native_taskbar_loaded: false,
+            native_start_status: Default::default(),
+            native_start: None,
+            native_start_view: None,
             shortcuts: vec![],
             icons: Default::default(),
             wanted: Default::default(),
@@ -716,7 +723,6 @@ impl State {
             shot: None,
             volume_until: None,
             tray: vec![],
-            import_status:String::new(),
             tray_paths:vec![],
             tray_keys: Default::default(),
             weather: None,
@@ -819,17 +825,107 @@ impl State {
         self.apps.iter().find(|a| a.id == id)
     }
     pub fn pins(&self) -> &[String] {
-        self.cfg.bar.pins.as_deref().unwrap_or_default()
+        if self.cfg.bar.native_taskbar_pins && self.native_taskbar_loaded {
+            &self.taskbar_pins
+        } else {
+            self.cfg.bar.pins.as_deref().unwrap_or_default()
+        }
     }
-    /// Derived view only: never copy Start-derived items into the independent pin source.
+    /// Legacy projection is only a custom Smooth bar option. A native taskbar never receives
+    /// Start pins (nor the installed catalog), even while waiting for a refreshed snapshot.
     pub fn effective_pins(&self) -> Vec<String> {
         let known: Vec<_> = self.apps.iter().map(|a| a.id.as_str()).collect();
-        smooth_core::pins::project(self.pins(), self.cfg.bar.start_pins.as_deref(), &known, self.cfg.bar.follow_start_pins)
+        smooth_core::pins::project(self.pins(), self.cfg.bar.start_pins.as_deref(), &known,
+            !self.cfg.bar.native_taskbar_pins && !self.cfg.bar.native_start_pins && self.cfg.bar.follow_start_pins)
     }
     pub fn following_start_pin(&self, id: &str) -> bool {
-        self.cfg.bar.follow_start_pins
+        !self.cfg.bar.native_taskbar_pins && !self.cfg.bar.native_start_pins && self.cfg.bar.follow_start_pins
             && self.cfg.bar.start_pins.as_ref().is_some_and(|pins| pins.iter().any(|pin| pin.eq_ignore_ascii_case(id)))
             && self.apps.iter().any(|app| app.id.eq_ignore_ascii_case(id))
+    }
+    pub fn uses_native_start(&self) -> bool {
+        self.cfg.bar.native_start_pins && self.native_start_view.is_some()
+    }
+    pub fn start_layout(&self) -> smooth_core::pins::StartLayout {
+        if self.cfg.bar.native_start_pins {
+            if let Some(layout) = &self.native_start_view { return layout.clone(); }
+        }
+        smooth_core::pins::StartLayout {
+            pins: self.cfg.bar.start_pins.clone().unwrap_or_default(),
+            folders: self.cfg.bar.folders.clone(),
+        }
+    }
+    pub fn local_start_folders(&self) -> bool {
+        !self.uses_native_start() || self.native_start.as_ref().is_none_or(|s| s.folders.is_none())
+    }
+    /// All exact aliases of a visible native pin, so local folder moves do not leave
+    /// another copy behind under the original .lnk identifier.
+    pub fn start_aliases(&self, id: &str) -> Vec<String> {
+        if self.uses_native_start() {
+            let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
+            if let Some(source) = &self.native_start {
+                if let Some((_, aliases)) = source.resolved(&apps).into_iter().find(|(key, aliases)| key.eq_ignore_ascii_case(id) || aliases.iter().any(|a| a.eq_ignore_ascii_case(id))) { return aliases; }
+            }
+        }
+        vec![id.to_owned()]
+    }
+    pub fn native_start_pin_key(&self, id: &str) -> Option<String> {
+        let source = self.native_start.as_ref()?;
+        let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
+        let (_, aliases) = source.resolved(&apps).into_iter().find(|(key, aliases)|
+            key.eq_ignore_ascii_case(id) || aliases.iter().any(|a| a.eq_ignore_ascii_case(id)))?;
+        source.pins.iter().find(|pin| aliases.iter().any(|a| a.eq_ignore_ascii_case(&pin.id))).map(|pin| pin.id.clone())
+    }
+    pub fn change_start_pin(&self, cfg: &mut smooth_core::config::Config, id: &str, on: bool) {
+        let aliases = self.start_aliases(id);
+        let native_key = self.native_start_pin_key(id);
+        // Manual fallback is never seeded with the entire live Windows layout.
+        let mut pins = cfg.bar.start_pins.take().unwrap_or_default();
+        smooth_core::pins::change_local_start(&mut pins, &mut cfg.bar.start_local_added,
+            &mut cfg.bar.start_local_hidden, id, &aliases, on, cfg.bar.native_start_pins,
+            native_key.as_deref().or_else(|| (!on && self.native_start.is_none()).then_some(id)));
+        cfg.bar.start_pins = Some(pins);
+        if !on {
+            for members in cfg.bar.folders.values_mut() {
+                members.retain(|p| !p.eq_ignore_ascii_case(id) && !aliases.iter().any(|a| a.eq_ignore_ascii_case(p)));
+            }
+        }
+    }
+    pub fn rebuild_native_start(&mut self) {
+        // The shell initially receives native pins and the app catalog on different workers.
+        // Never briefly flatten an established group while waiting to resolve launcher IDs.
+        if self.apps.is_empty() && !self.cfg.bar.folders.is_empty() { return; }
+        let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
+        self.native_start_view = self.native_start.as_ref().map(|layout| layout.layout_with_local_overrides(&apps, &self.cfg.bar.folders, &self.cfg.bar.start_local_added, &self.cfg.bar.start_local_hidden));
+        if self.uses_native_start() && self.folder.as_ref().is_some_and(|name| !self.native_start_view.as_ref().unwrap().folders.contains_key(name)) {
+            self.folder = None;
+            self.naming = None;
+        }
+    }
+    /// Preserve the last complete read, including an intentionally empty layout.
+    pub fn accept_native_start(&mut self, snapshot: Option<smooth_core::pins::NativeStart>, status: smooth_core::pins::ReadStatus) {
+        self.native_start_status = status;
+        if status == smooth_core::pins::ReadStatus::Read {
+            if let Some(snapshot) = snapshot { self.native_start = Some(snapshot); }
+        }
+        self.rebuild_native_start();
+    }
+    pub fn accept_native_taskbar(&mut self, pins: Vec<(String, String)>, status: smooth_core::pins::ReadStatus) {
+        self.native_pin_status = status;
+        if status == smooth_core::pins::ReadStatus::Read {
+            self.native_taskbar_loaded = true;
+            self.shortcuts = pins;
+            self.rebuild_native_taskbar();
+        }
+    }
+    pub fn rebuild_native_taskbar(&mut self) {
+        if !self.native_taskbar_loaded { return; }
+        let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
+        let source = smooth_core::pins::NativeStart {
+            pins: self.shortcuts.iter().map(|(id, target)| smooth_core::pins::NativePin { id: id.clone(), target: target.clone(), ..Default::default() }).collect(),
+            folders: None,
+        };
+        self.taskbar_pins = source.resolved(&apps).into_iter().map(|(id, _)| id).collect();
     }
     pub fn external_media(&self) -> bool {
         !self.cfg.bar.spotify_only && self.track.as_ref().is_some_and(|t| !os::media::spotify_source(&t.app))

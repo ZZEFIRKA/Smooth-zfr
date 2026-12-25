@@ -213,63 +213,57 @@ impl List<'_, '_, '_> {
     }
 }
 
-/// Windows owns its own pins. The review is advisory and never changes them.
+/// Separate, read-only Windows sources. Keep custom pin/folder data available as fallback.
 fn native_pin_review(l: &mut List) {
-    use smooth_core::pins::{compare, Match, ReadStatus};
+    use smooth_core::pins::ReadStatus;
     let st = l.ui.st;
     l.section(tr("Start and Windows taskbar pins"));
-    l.toggle(tr("Follow Smooth Start pins"), tr("Add explicit Start apps to the Smooth bar"), st.cfg.bar.follow_start_pins, |c| c.bar.follow_start_pins ^= true);
-    l.note(tr("Start-only apps are added individually. Removing a Start pin removes its contribution, not any independent bar pin. Folders remain groups in Start; hidden apps stay hidden."));
-    let status = match st.native_pin_status {
+    let start_copy = st.start_layout().pins;
+    l.switch(tr("Follow Windows Start pins"), tr("Use the native Start app order"), st.cfg.bar.native_start_pins, Act::Set(Rc::new(move |c| {
+        c.bar.native_start_pins ^= true;
+        if !c.bar.native_start_pins {
+            if c.bar.start_pins.is_none() { c.bar.start_pins = Some(start_copy.clone()); }
+            c.bar.follow_start_pins = false;
+        }
+    })));
+    let bar_copy = st.pins().to_vec();
+    l.switch(tr("Follow Windows taskbar pins"), tr("Use the native taskbar order, separately from Start"), st.cfg.bar.native_taskbar_pins, Act::Set(Rc::new(move |c| {
+        c.bar.native_taskbar_pins ^= true;
+        if !c.bar.native_taskbar_pins {
+            if c.bar.pins.is_none() { c.bar.pins = Some(bar_copy.clone()); }
+            c.bar.follow_start_pins = false;
+        }
+    })));
+    if !st.cfg.bar.native_start_pins && !st.cfg.bar.native_taskbar_pins {
+        l.toggle(tr("Follow Smooth Start pins"), tr("Add explicit Start apps to the Smooth bar"), st.cfg.bar.follow_start_pins, |c| c.bar.follow_start_pins ^= true);
+    }
+    l.note(tr("Start and taskbar pins are independent. Installing an app does not pin it. Turn off either Windows source to return to your custom Smooth pins."));
+    let status = |read| match read {
         ReadStatus::Unread => tr("Windows snapshot not read yet"),
         ReadStatus::Reading => tr("Reading Windows pins..."),
         ReadStatus::Read => tr("Recognized Windows entries"),
         ReadStatus::Partial => tr("Windows snapshot is incomplete"),
         ReadStatus::Unavailable => tr("Unavailable; may show earlier entries"),
     };
-    l.button(tr("Windows taskbar comparison"), status, tr("Refresh"), Act::RefreshPinSnapshot);
-    l.note(tr("Read-only comparison. Smooth does not automatically modify native Windows pins. A missing app here is not proof that Windows has unpinned it."));
-    if !l.query.is_empty() && st.settings_choice!=Some(SettingsChoice::PinReview) {return;}
-    let known: Vec<_> = st.apps.iter().map(|a| a.id.as_str()).collect();
-    let report = compare(st.cfg.bar.start_pins.as_deref(), &st.taskbar_pins, &known, &st.cfg.bar.folders);
-    if !report.explicit {
-        l.note(tr("Import Windows Start pins under Start and search to compare them here."));
-        return;
+    let start = st.native_start_view.as_ref().map_or(0, |layout| layout.pins.len());
+    let native_start = format!("{} · {}", status(st.native_start_status), tr("{count} pinned apps").replace("{count}", &start.to_string()));
+    l.button(tr("Windows Start"), &native_start, tr("Refresh"), Act::RefreshPinSnapshot);
+    if st.native_start.as_ref().is_none_or(|layout| layout.folders.is_none()) {
+        l.note(tr("Windows exports the app order but not folder names or membership. Smooth keeps your known local folders; new pins stay separate until you group them. Native folder edits cannot be detected."));
     }
-    if report.entries.is_empty() {
-        l.note(tr("The explicit Start pin list is empty."));
+    if st.cfg.bar.native_start_pins && st.native_start_status != ReadStatus::Read {
+        l.note(tr("A failed or incomplete read keeps the last complete list, or your saved local layout."));
     }
-    l.note(tr("To change Windows pins, quit Smooth from Settings > About, then use Windows Start search or the native taskbar. Right-click an app and choose Pin to taskbar, if offered, or Unpin from taskbar. Restart Smooth and refresh to check. Not all apps are eligible."));
-    for (id, status) in report.entries {
-        let fresh = matches!(st.native_pin_status, ReadStatus::Read | ReadStatus::Partial);
-        let native = match (status, fresh) {
-            (Match::Detected, true) => tr("Detected in Windows"),
-            (Match::Detected, false) => tr("Earlier Windows pin"),
-            (_, false) => tr("Windows check pending/unavailable"),
-            (Match::NotDetected, true) => tr("Not detected in Windows"),
-            (Match::Unresolved, true) => tr("App not recognized"),
-        };
-        let smooth = if st.cfg.bar.hidden_apps.iter().any(|p| p.eq_ignore_ascii_case(&id)) {
-            tr("Hidden on bar")
-        } else if st.pins().iter().any(|p| p.eq_ignore_ascii_case(&id)) {
-            tr("Independent bar pin")
-        } else if st.following_start_pin(&id) {
-            tr("Followed from Start")
-        } else {
-            tr("Not on bar from Start")
-        };
-        let _ = l.row(&st.app_name(&id), &format!("{native} · {smooth}"), 0.0);
+    let native_bar = format!("{} · {}", status(st.native_pin_status), tr("{count} pinned apps").replace("{count}", &st.taskbar_pins.len().to_string()));
+    l.button(tr("Windows taskbar comparison"), &native_bar, tr("Refresh"), Act::RefreshPinSnapshot);
+    l.note(tr("Windows pins are read-only. Changes made in Windows appear here automatically; Pin to Smooth Start edits only this menu. Refresh checks for new native pins."));
+    if !l.query.is_empty() && st.settings_choice != Some(SettingsChoice::PinReview) { return; }
+    for (name, apps) in st.start_layout().folders {
+        let _ = l.row(&name, &tr("Start folder · {count} pinned apps").replace("{count}", &apps.len().to_string()), 0.0);
     }
-    if !report.folders.is_empty() {
-        l.note(tr("Smooth Start groups cannot be mirrored as Windows taskbar folders; review their individual apps instead."));
-        for (name, count) in report.folders {
-            let _ = l.row(&name, &tr("Start folder · {count} pinned apps").replace("{count}", &count.to_string()), 0.0);
-        }
-    }
-    if !report.windows_only.is_empty() {
-        l.note(tr("Detected Windows pins outside your explicit Start list. They may be intentional; nothing is automatically removed."));
-        for id in report.windows_only {
-            let _ = l.row(&st.app_name(&id), tr("Outside explicit Smooth Start pins"), 0.0);
+    if !st.cfg.bar.native_taskbar_pins && st.native_taskbar_loaded {
+        for id in &st.taskbar_pins {
+            let _ = l.row(&st.app_name(id), tr("Detected in Windows"), 0.0);
         }
     }
 }
@@ -508,7 +502,19 @@ fn page_rows(l: &mut List, p: Page) {
             l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
         }
         Page::Search => {
-            l.button(tr("Windows Start pins"),if st.import_status.is_empty(){tr("Add missing apps and keep your folders")}else{&st.import_status},tr("Import"),Act::ImportStart);
+            let fallback = st.start_layout().pins;
+            l.switch(tr("Follow Windows Start pins"), tr("Use the native Start app order"), st.cfg.bar.native_start_pins, Act::Set(Rc::new(move |c| {
+                c.bar.native_start_pins ^= true;
+                if !c.bar.native_start_pins {
+                    if c.bar.start_pins.is_none() { c.bar.start_pins = Some(fallback.clone()); }
+                    c.bar.follow_start_pins = false;
+                }
+            })));
+            l.button(tr("Windows Start pins"), tr("Refresh native pins without changing your folders"), tr("Refresh"), Act::RefreshPinSnapshot);
+            l.button(tr("Reset Smooth Start pin overrides"), tr("Keep only native Windows pins and known folders"), tr("Reset"), Act::Set(Rc::new(|c| {
+                c.bar.start_local_added.clear();
+                c.bar.start_local_hidden.clear();
+            })));
             l.section(tr("Search"));
             l.pick(
                 tr("Search the web with"),
