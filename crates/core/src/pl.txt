@@ -596,3 +596,6 @@ The input helper needs your UAC approval for elevated apps. If declined, Windows
 Previous Smooth removals stay hidden. New Windows pins appear after the initial sync; reset overrides to show the full native list. = Aplikacje wcześniej odpięte w Smooth pozostają ukryte. Nowe przypięcia Windows pojawiają się po pierwszej synchronizacji; zresetuj lokalne zmiany, aby wyświetlić całą listę Windows.
 Awaiting refresh = Oczekiwanie na odświeżenie
 measured usage decreased = zmierzone użycie spadło
+Windows could not read the app's previous outputs. No changes were attempted. = System Windows nie mógł odczytać poprzednich wyjść aplikacji. Nie podjęto próby zmiany.
+Windows rejected the app output change. Previous settings were restored. = System Windows odrzucił zmianę wyjścia aplikacji. Poprzednie ustawienia zostały przywrócone.
+Some app audio routes may still be changed. Check the app's output in Windows sound settings. = Niektóre wyjścia dźwięku aplikacji mogły pozostać zmienione. Sprawdź wyjście aplikacji w ustawieniach dźwięku systemu Windows.

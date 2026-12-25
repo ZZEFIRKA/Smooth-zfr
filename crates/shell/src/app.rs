@@ -1385,13 +1385,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Msg::Sound(s) => {
                 // While a slider is being dragged it knows better.
                 let mine = matches!(&self.grab, crate::input::Grab::Slide(Slide::Volume | Slide::Mic | Slide::App(_), ..));
+                // The warning belongs to an explicit routing action, not to the
+                // slider snapshot: even a locally-owned value must not hide it.
+                let error = st.sound.accept_route_notice(&s);
                 if !mine && st.sound != s {
-                    let error = s.route_error.as_ref().filter(|error| st.sound.route_error.as_ref() != Some(*error)).map(|(_, text)| text.clone());
                     st.sound = s;
                     self.dirty |= topic::SOUND;
-                    if let Some(error) = error {
-                        self.say(tr("App output"), &error);
-                    }
+                }
+                if let Some(error) = error {
+                    self.say(tr("App output"), &error);
                 }
             }
             Msg::Net(n) => {

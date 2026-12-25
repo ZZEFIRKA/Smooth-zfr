@@ -858,3 +858,6 @@ The input helper needs your UAC approval for elevated apps. If declined, Windows
 Previous Smooth removals stay hidden. New Windows pins appear after the initial sync; reset overrides to show the full native list. = Ранее откреплённые в Smooth приложения остаются скрытыми. Новые закрепления Windows появятся после первой синхронизации. Чтобы показать весь список Windows, сбросьте локальные исключения.
 Awaiting refresh = Ожидаются свежие данные
 measured usage decreased = измеренное использование снизилось
+Windows could not read the app's previous outputs. No changes were attempted. = Windows не удалось прочитать прежние настройки вывода приложения. Изменения не выполнялись.
+Windows rejected the app output change. Previous settings were restored. = Windows отклонила изменение вывода приложения. Прежние настройки восстановлены.
+Some app audio routes may still be changed. Check the app's output in Windows sound settings. = Некоторые маршруты звука приложения могли остаться изменёнными. Проверьте вывод приложения в настройках звука Windows.
