@@ -312,10 +312,15 @@ pub fn reconcile_start_history(
 
 /// A user action made while the v2 restoration queue awaits its first complete
 /// source. The catalogue ID is retained if no exact native raw ID is known.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StartRestoreEdit {
     pub key: String,
     pub on: bool,
+    /// Optional exact unique catalogue launch evidence, retained locally
+    /// only until the pending import consumes the user action.
+    pub target: String,
+    pub arguments: String,
 }
 
 fn unique_observation<'a>(mut matching: impl Iterator<Item = &'a NativePinObservation>) -> Option<&'a NativePinObservation> {
@@ -337,6 +342,17 @@ fn restored_key<'a>(current: &'a [NativePinObservation], former: &[NativePinObse
         unique_observation(current.iter().filter(|n| n.names(key)))
     };
     matched.map(|n| n.raw.as_str())
+}
+
+fn edited_key<'a>(current: &'a [NativePinObservation], former: &[NativePinObservation], edit: &StartRestoreEdit) -> Option<&'a str> {
+    restored_key(current, former, &edit.key).or_else(|| {
+        if edit.target.is_empty() { return None; }
+        let launch = |pin: &NativePinObservation| pin.target.eq_ignore_ascii_case(&edit.target) && pin.arguments == edit.arguments;
+        // A shared old or current launch pair cannot prove which shortcut was
+        // edited. Use only the unique exact pair, never display-name similarity.
+        if former.iter().filter(|pin| launch(pin)).take(2).count() > 1 { return None; }
+        unique_observation(current.iter().filter(|pin| launch(pin))).map(|pin| pin.raw.as_str())
+    })
 }
 
 /// Map recent unpins with exactly the regular exclusion identity rules. Unmatched
@@ -373,11 +389,15 @@ pub fn restore_v2_start_once(
     // including aliases which a stale pre-upgrade observation could not resolve.
     for edit in std::mem::take(edits) {
         if edit.on {
-            if let Some(raw) = restored_key(current, former, &edit.key) {
+            if let Some(raw) = edited_key(current, former, &edit) {
                 hidden.retain(|id| !id.eq_ignore_ascii_case(raw));
             }
         } else {
-            for raw in present_exclusions(current, former, vec![edit.key]) {
+            let mut keys = present_exclusions(current, former, vec![edit.key.clone()]);
+            if keys.is_empty() {
+                if let Some(raw) = edited_key(current, former, &edit) { keys.push(raw.to_owned()); }
+            }
+            for raw in keys {
                 if !contains(hidden, &raw) { hidden.push(raw); }
             }
         }
@@ -681,9 +701,9 @@ mod tests {
         assert!(pending.is_none());
         let mut pending = Some(ids(&["oldRaw"]));
         let mut edits = vec![
-            StartRestoreEdit { key: "oldRaw".into(), on: false },
-            StartRestoreEdit { key: "newCanonical".into(), on: true },
-            StartRestoreEdit { key: "absentLocalOnly".into(), on: false },
+            StartRestoreEdit { key: "oldRaw".into(), on: false, ..Default::default() },
+            StartRestoreEdit { key: "newCanonical".into(), on: true, ..Default::default() },
+            StartRestoreEdit { key: "absentLocalOnly".into(), on: false, ..Default::default() },
         ];
         restore_v2_start_once(&current, Some(&former), &mut hidden, &previous_hidden, &mut pending, &mut edits);
         assert!(hidden.is_empty(), "latest explicit repin wins; absent local-only edit isn't future exclusion");

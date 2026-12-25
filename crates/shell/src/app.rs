@@ -1457,10 +1457,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 // A successfully removed app can remain in an old exported Start
                 // link. Record the same explicit local deletion as any Unpin action.
                 let mut cfg = st.cfg.clone();
-                if st.start_layout().pins.iter().any(|p| p.eq_ignore_ascii_case(&id))
-                    || cfg.bar.start_pins.as_ref().is_some_and(|p| p.iter().any(|p| p.eq_ignore_ascii_case(&id))) {
-                    st.change_start_pin(&mut cfg, &id, false);
-                }
+                st.note_uninstalled_start(&mut cfg, &id);
                 if let Some(pins) = &mut cfg.bar.pins { pins.retain(|p| !p.eq_ignore_ascii_case(&id)); }
                 self.set(|c| *c = cfg);
                 self.apps_at = None;

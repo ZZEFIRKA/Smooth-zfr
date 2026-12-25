@@ -893,9 +893,11 @@ fn v2_restore_cannot_undo_post_upgrade_unpin_of_renamed_launcher_before_export()
     let act = |st: &mut State, on: bool| {
         let (_, _, Act::StartPin(id, action)) = crate::search::start_pin_action(st, "newCanonical") else { panic!("missing pin action") };
         assert_eq!(action,on);
-        let mut cfg = st.cfg.clone();
-        st.change_start_pin(&mut cfg, &id, action);
-        st.cfg = cfg;
+        // Use the same config transaction closure as the production menu's
+        // App::set call, including its repair step (not a direct State clone).
+        let edit = crate::acts::start_pin_edit(st, &id, action);
+        edit(&mut st.cfg);
+        st.cfg.repair();
         st.rebuild_native_start();
     };
     act(&mut st,true);
@@ -907,11 +909,64 @@ fn v2_restore_cannot_undo_post_upgrade_unpin_of_renamed_launcher_before_export()
     st.cfg.save(&path).unwrap();
     let saved = Config::load(&path);
     std::fs::remove_file(&path).unwrap();
-    let mut restarted = State::new(saved, look);
-    restarted.apps = st.apps;
+    let mut restarted = State::new(saved.clone(), look);
+    restarted.apps = st.apps.clone();
     restarted.cfg.bar.native_start_pins = true;
     restarted.accept_native_start(Some(fresh), ReadStatus::Read);
     restarted.cfg = restarted.reconciled_start_config().unwrap();
     restarted.rebuild_native_start();
     assert!(pinned(&restarted).is_empty(), "late one-time restore revived a post-upgrade unpin");
+
+    // The installed app can also be renamed a second time, or uninstalled
+    // before the complete export. Only its unique exact launch evidence can
+    // still connect the explicit edit to the stale native shortcut.
+    let mut renamed_again = State::new(saved, look);
+    renamed_again.apps = st.apps;
+    renamed_again.apps[0].id = "finalCanonical".into();
+    renamed_again.cfg.bar.native_start_pins = true;
+    renamed_again.accept_native_start(Some(launcher("finalRaw")), ReadStatus::Read);
+    renamed_again.cfg = renamed_again.reconciled_start_config().unwrap();
+    renamed_again.rebuild_native_start();
+    assert!(pinned(&renamed_again).is_empty(), "second catalogue identity churn revived prior unpin");
+    assert!(renamed_again.cfg.bar.start_restore_v2_edits.is_empty());
+}
+
+#[test]
+fn hidden_pending_uninstall_and_real_group_delete_commit_migration_intent() {
+    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+    let native = NativeStart { pins: ["hidden", "memberOne", "memberTwo"].iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None };
+    let catalogue = ["hidden", "memberOne", "memberTwo"].iter().map(|id| smooth_platform::apps::App { id: (*id).into(), ..Default::default() }).collect::<Vec<_>>();
+    let mut cfg = Config::default();
+    cfg.bar.start_native_seen = Some(native.observations(&[]));
+    cfg.bar.start_local_hidden = vec!["hidden".into()];
+    cfg.bar.start_restore_v2_once = Some(vec!["hidden".into()]);
+    let mut st = State::new(cfg, look);
+    st.apps = catalogue.clone();
+    let mut edited = st.cfg.clone();
+    st.note_uninstalled_start(&mut edited, "hidden");
+    assert!(edited.bar.start_pins.is_none(), "hidden search uninstall can't seed manual pins");
+    assert!(edited.bar.start_restore_v2_once.as_ref().unwrap().is_empty());
+    assert_eq!(edited.bar.start_restore_v2_edits[0].key, "hidden");
+    assert!(!edited.bar.start_restore_v2_edits[0].on);
+    st.cfg = edited;
+    st.cfg.bar.start_pins = Some(vec!["memberOne".into(), "memberTwo".into()]);
+    st.cfg.bar.folders.insert("Tools".into(), vec!["memberOne".into(), "memberTwo".into()]);
+    st.cfg.bar.pins = Some(vec!["dock".into()]);
+    st.rebuild_native_start();
+    let delete_group = crate::acts::remove_start_group_edit(&st, "Tools");
+    delete_group(&mut st.cfg);
+    st.cfg.repair();
+    assert!(st.cfg.bar.folders.is_empty());
+    assert_eq!(st.cfg.bar.start_restore_v2_edits.len(), 3);
+    assert!(st.cfg.bar.start_restore_v2_edits.iter().all(|edit| !edit.on));
+    let mut restarted = State::new(st.cfg, look);
+    restarted.apps = catalogue;
+    restarted.accept_native_start(Some(native), ReadStatus::Read);
+    restarted.cfg = restarted.reconciled_start_config().unwrap();
+    restarted.rebuild_native_start();
+    assert!(pinned(&restarted).is_empty());
+    assert_eq!(restarted.effective_pins(), ["dock"]);
+    assert!(restarted.cfg.bar.start_restore_v2_once.is_none());
+    assert!(restarted.cfg.bar.start_restore_v2_edits.is_empty());
 }

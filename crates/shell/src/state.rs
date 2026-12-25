@@ -922,21 +922,7 @@ impl State {
         // Raw native history identifies an exclusion; explicit Pin is stored
         // independently regardless of whether a last native read was positive.
         let native_key = self.native_start_pin_key(id);
-        if let Some(pending) = &mut cfg.bar.start_restore_v2_once {
-            // A post-upgrade action is new user intent, even if Windows has
-            // not yet returned a complete read. Never undo it in migration.
-            let same = |x: &str| x.eq_ignore_ascii_case(id)
-                || aliases.iter().any(|alias| alias.eq_ignore_ascii_case(x))
-                || native_key.as_ref().is_some_and(|key| key.eq_ignore_ascii_case(x));
-            pending.retain(|x| !same(x));
-            // Alias churn may conceal a pending-era edit from the old history.
-            // Preserve its latest exact action across restart, and resolve it
-            // against the first complete new observation instead of guessing.
-            cfg.bar.start_restore_v2_edits.retain(|edit| !same(&edit.key));
-            cfg.bar.start_restore_v2_edits.push(smooth_core::pins::StartRestoreEdit {
-                key: native_key.clone().unwrap_or_else(|| id.to_owned()), on,
-            });
-        }
+        self.record_start_restore_edit(cfg, id, &aliases, native_key.as_deref(), on);
         // Manual fallback is never seeded with the entire live Windows layout.
         let mut pins = cfg.bar.start_pins.take().unwrap_or_default();
         smooth_core::pins::change_local_start(&mut pins, &mut cfg.bar.start_local_added,
@@ -949,6 +935,41 @@ impl State {
             }
         }
     }
+    fn record_start_restore_edit(&self, cfg: &mut Config, id: &str, aliases: &[String], native_key: Option<&str>, on: bool) {
+        if let Some(pending) = &mut cfg.bar.start_restore_v2_once {
+            // A post-upgrade action is new user intent, even if Windows has
+            // not yet returned a complete read. Never undo it in migration.
+            let same = |x: &str| x.eq_ignore_ascii_case(id)
+                || aliases.iter().any(|alias| alias.eq_ignore_ascii_case(x))
+                || native_key.is_some_and(|key| key.eq_ignore_ascii_case(x));
+            pending.retain(|x| !same(x));
+            // Alias churn may conceal a pending-era edit from the old history.
+            // Preserve its latest exact action across restart, and resolve it
+            // against the first complete new observation instead of guessing.
+            cfg.bar.start_restore_v2_edits.retain(|edit| !same(&edit.key));
+            let launch = self.apps.iter().find(|app| app.id.eq_ignore_ascii_case(id)).map(|app| app.pin_identity())
+                .filter(|pin| !pin.target.is_empty() && self.apps.iter().map(|app| app.pin_identity())
+                    .filter(|other| other.target.eq_ignore_ascii_case(&pin.target) && other.arguments == pin.arguments).take(2).count() == 1);
+            let (target, arguments) = launch.map(|pin| (pin.target, pin.arguments)).unwrap_or_default();
+            cfg.bar.start_restore_v2_edits.push(smooth_core::pins::StartRestoreEdit {
+                key: native_key.unwrap_or(id).to_owned(), on, target, arguments,
+            });
+        }
+    }
+
+    /// A successful uninstall is explicit user intent even when a stale native
+    /// link is still hidden in a pending restoration queue.
+    pub fn note_uninstalled_start(&self, cfg: &mut Config, id: &str) {
+        if self.start_layout().pins.iter().any(|p| p.eq_ignore_ascii_case(id))
+            || cfg.bar.start_pins.as_ref().is_some_and(|p| p.iter().any(|p| p.eq_ignore_ascii_case(id))) {
+            self.change_start_pin(cfg, id, false);
+        } else if cfg.bar.start_restore_v2_once.is_some() {
+            // Do not create/seed a manual layout for an unpinned search result.
+            self.record_start_restore_edit(cfg, id, &self.start_aliases(id),
+                self.native_start_pin_key(id).as_deref(), false);
+        }
+    }
+
     /// Derive the persisted history update only from a complete ordered native
     /// read and the installed catalog. App applies it via the normal save path.
     pub fn reconciled_start_config(&self) -> Option<smooth_core::config::Config> {
