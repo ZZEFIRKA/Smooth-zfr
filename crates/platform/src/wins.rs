@@ -47,7 +47,7 @@ pub struct Lister {
     sizes: RefCell<HashMap<isize, (i32, i32)>>,
 }
 
-fn class(h: HWND) -> String {
+pub(crate) fn class(h: HWND) -> String {
     let mut b = [0u16; 128];
     let n = unsafe { GetClassNameW(h, &mut b) };
     String::from_utf16_lossy(&b[..n.max(0) as usize])
@@ -187,11 +187,103 @@ pub fn pid(h: HWND) -> u32 {
 pub fn exists(h: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(h))).as_bool() }
 }
+/// Outcome of one attempt to give a selected window the foreground.
+/// A successful API call alone is not proof that an asynchronous restore or focus completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    Focused,
+    Pending,
+    Unavailable,
+}
+
+fn visible_target(w: HWND) -> bool {
+    unsafe { IsWindow(Some(w)).as_bool() && IsWindowVisible(w).as_bool() && !cloaked(w) }
+}
+
+/// A popup with its own taskbar entry is a separately selectable window, not
+/// the root window's substitute, unless that root is disabled by a modal dialog.
+fn owned_dialog(w: HWND, popup: HWND) -> bool {
+    popup != w && visible_target(popup) && unsafe {
+        GetAncestor(popup, GA_ROOTOWNER) == GetAncestor(w, GA_ROOTOWNER)
+            && (!on_taskbar(popup) || WINDOW_STYLE(GetWindowLongW(w, GWL_STYLE) as u32).contains(WS_DISABLED))
+    }
+}
+
+/// Prefer the selected window's visible owned popup (for example, a modal dialog).
+/// A stale, hidden or cloaked last-active popup must not intercept the request.
+fn activation_target(w: HWND) -> Option<HWND> {
+    if !visible_target(w) {
+        return None;
+    }
+    let popup = unsafe { GetLastActivePopup(w) };
+    Some(if owned_dialog(w, popup) { popup } else { w })
+}
+
+fn observed_activation(eligible: bool, restored: bool, focused: bool) -> Activation {
+    match (eligible, restored, focused) {
+        (false, _, _) => Activation::Unavailable,
+        (true, true, true) => Activation::Focused,
+        _ => Activation::Pending,
+    }
+}
+
+/// Read-only check: the chosen window or its visible dialog actually owns the foreground.
+pub fn activation_status(h: isize) -> Activation {
+    let w = hwnd(h);
+    let Some(target) = activation_target(w) else { return Activation::Unavailable };
+    unsafe {
+        let front = GetForegroundWindow();
+        // Accept an owned dialog of the selected root, but not an unrelated foreground app.
+        let selected = front == w || front == target
+            || (!front.is_invalid() && GetAncestor(front, GA_ROOTOWNER) == w && owned_dialog(w, front));
+        observed_activation(true, !IsIconic(w).as_bool() && (!selected || visible_target(front) && !IsIconic(front).as_bool()), selected)
+    }
+}
+
+fn compatibility_retry(initial: bool, status: Activation, accepted: bool, restore_requested: bool) -> bool {
+    initial && status == Activation::Pending && (!accepted || !restore_requested)
+}
+
+/// One bounded explicit activation attempt. Initial commands may reuse the shell's existing
+/// foreground hint and compatibility switch; timer retries only request the standard Win32
+/// restore and foreground operations. No sleep, cross-thread input attachment or unbounded
+/// message wait here, and no synthetic input once the explicit gesture has passed.
+pub fn activate_attempt(h: isize, initial: bool) -> Activation {
+    let status = activation_status(h);
+    if status != Activation::Pending {
+        return status;
+    }
+    let w = hwnd(h);
+    unsafe {
+        let restore_requested = !IsIconic(w).as_bool() || ShowWindowAsync(w, SW_RESTORE).as_bool();
+        let Some(target) = activation_target(w) else { return Activation::Unavailable };
+        let accepted = SetForegroundWindow(target).as_bool();
+        let status = activation_status(h);
+        if !compatibility_retry(initial, status, accepted, restore_requested) {
+            return status;
+        }
+        // With explicit user intent only, retry permissions after a rejected foreground request.
+        // The first call often succeeds on a real bar click; don't inject input unnecessarily.
+        crate::util::earn_foreground();
+        let Some(target) = activation_target(w) else { return Activation::Unavailable };
+        let accepted = SetForegroundWindow(target).as_bool();
+        let status = activation_status(h);
+        if compatibility_retry(initial, status, accepted, restore_requested) {
+            // Existing compatibility path, now also covering a denied non-minimized activation.
+            // Never use it on timeout/background retries or when the target has disappeared.
+            if let Some(target) = activation_target(w) {
+                SwitchToThisWindow(target, true);
+            }
+        }
+    }
+    activation_status(h)
+}
+
 pub fn activate(h: isize) {
+    // Keep the legacy behavior for incidental callers such as a drag-hover or focus return.
+    // The broader compatibility fallback is reserved for an explicit window selection.
     unsafe {
         let w = hwnd(h);
-        // Windows refuses this for programs that run as administrator, but lets us switch to them,
-        // which brings them back as well.
         if IsIconic(w).as_bool() && !ShowWindowAsync(w, SW_RESTORE).as_bool() {
             crate::util::earn_foreground();
             SwitchToThisWindow(w, true);
@@ -199,20 +291,55 @@ pub fn activate(h: isize) {
     }
     front(h);
 }
-/// Give it the keyboard, whatever state it is in.
+/// Give it the keyboard without restoring a minimized window just to return from a popup.
 pub fn front(h: isize) {
-    crate::util::earn_foreground();
+    let w = hwnd(h);
+    let Some(target) = activation_target(w) else { return };
     unsafe {
-        // Bring its open dialog, if there is one.
-        let _ = SetForegroundWindow(GetLastActivePopup(hwnd(h)));
+        if GetForegroundWindow() != target && !SetForegroundWindow(target).as_bool() {
+            crate::util::earn_foreground();
+            if let Some(target) = activation_target(w) {
+                let _ = SetForegroundWindow(target);
+            }
+        }
     }
 }
 
 /// Let whoever wants to come to the front, as far as this is ours to give.
 pub fn let_forward() {
+    unsafe { let _ = AllowSetForegroundWindow(ASFW_ANY); }
+}
+
+/// A user explicitly clicked a launch action in the passive dock.
+pub fn let_forward_from_click() {
     unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        // A pointer-only dock doesn't automatically become the foreground process.
+        if AllowSetForegroundWindow(ASFW_ANY).is_err() {
+            crate::util::earn_foreground();
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+        }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn activation_requires_a_live_restored_foreground() {
+    assert_eq!(observed_activation(false, true, true), Activation::Unavailable);
+    assert_eq!(observed_activation(true, false, true), Activation::Pending);
+    assert_eq!(observed_activation(true, true, false), Activation::Pending);
+    assert_eq!(observed_activation(true, true, true), Activation::Focused);
+    // A queued restore or activation may take time. Don't send synthetic input merely
+    // because a successful request has not yet finished, or on timer retries.
+    assert!(!compatibility_retry(true, Activation::Pending, true, true));
+    assert!(compatibility_retry(true, Activation::Pending, false, true));
+    assert!(compatibility_retry(true, Activation::Pending, true, false));
+    assert!(!compatibility_retry(false, Activation::Pending, false, false));
+    assert!(!compatibility_retry(true, Activation::Unavailable, false, false));
+    assert!(!compatibility_retry(true, Activation::Focused, false, false));
+    // A destroyed/missing handle is rejected before any request or input.
+    assert_eq!(activation_status(0), Activation::Unavailable);
+    assert_eq!(activate_attempt(0, true), Activation::Unavailable);
+    assert_eq!(activate_attempt(0, false), Activation::Unavailable);
 }
 
 /// Where a window ends up when it is dropped somewhere.
@@ -429,8 +556,6 @@ pub enum Change {
     List,
     /// The window in front moved or changed size; only with `FOLLOW`.
     Moved,
-    /// A taskbar window of Explorer was shown.
-    Taskbar,
 }
 
 /// Report `Change::Moved` as well.
@@ -442,13 +567,15 @@ thread_local! {
     static POST: RefCell<Option<Post<Change>>> = const { RefCell::new(None) };
     static FOLLOWED: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
     static MOVED: Cell<Option<Instant>> = const { Cell::new(None) };
-    static SHOWN: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// Watch for what the shell hook does not report. Runs on its own thread; costs nothing while nothing happens.
 pub fn watch(post: Post<Change>) {
     unsafe extern "system" fn hook(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
         if obj != OBJID_WINDOW.0 || child != 0 || h.is_invalid() {
+            return;
+        }
+        if matches!(ev, EVENT_OBJECT_SHOW | EVENT_OBJECT_UNCLOAKED) && crate::taskbar::cover_shown(h) {
             return;
         }
         let what = match ev {
@@ -463,18 +590,7 @@ pub fn watch(post: Post<Change>) {
                 MOVED.set(Some(now));
                 Change::Moved
             }
-            EVENT_OBJECT_SHOW => {
-                if !matches!(class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
-                    return;
-                }
-                // Explorer may show it as often as we hide it. Whoever hears of it looks again a little later.
-                let now = Instant::now();
-                if SHOWN.get().is_some_and(|t| now - t < MOVES) {
-                    return;
-                }
-                SHOWN.set(Some(now));
-                Change::Taskbar
-            }
+            EVENT_OBJECT_SHOW => return,
             _ => Change::List,
         };
         POST.with_borrow(|p| {

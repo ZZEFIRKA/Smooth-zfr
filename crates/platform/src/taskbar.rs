@@ -4,15 +4,15 @@
 //! exists the taskbar is ours to restore: on exit, by the guard process, or on the next start.
 use crate::util::data_dir;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::System::Threading::{GetCurrentProcessId, CREATE_NO_WINDOW};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -35,12 +35,11 @@ fn note() -> PathBuf {
 pub fn explorer_bars() -> Vec<HWND> {
     let mut out = vec![];
     unsafe {
+        let shell = shell_pid();
         for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
             let mut after = None;
             while let Ok(h) = FindWindowExW(None, after, class, None) {
-                let mut pid = 0;
-                GetWindowThreadProcessId(h, Some(&mut pid));
-                if pid != GetCurrentProcessId() && crate::util::process_path(pid).is_some_and(|p| p.to_lowercase().ends_with("\\explorer.exe")) {
+                if explorer_owned(h, shell) {
                     out.push(h);
                 }
                 after = Some(h);
@@ -48,6 +47,39 @@ pub fn explorer_bars() -> Vec<HWND> {
         }
     }
     out
+}
+
+fn shell_pid() -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid)) };
+    if explorer_process(pid) { pid } else { 0 }
+}
+
+fn explorer_process(pid: u32) -> bool {
+    if pid == 0 { return false; }
+    static EXE: OnceLock<Option<String>> = OnceLock::new();
+    let exe = EXE.get_or_init(|| {
+        let mut buf = [0; 260];
+        let n = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+        (0 < n && n < buf.len()).then(|| format!("{}\\explorer.exe", String::from_utf16_lossy(&buf[..n]).trim_end_matches('\\')))
+    });
+    exe.as_ref().is_some_and(|exe| crate::util::process_path(pid).is_some_and(|p| p.eq_ignore_ascii_case(exe)))
+}
+
+fn explorer_owned(h: HWND, shell: u32) -> bool {
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        pid != 0 && pid != GetCurrentProcessId() && (pid == shell || explorer_process(pid))
+    }
+}
+
+/// A new Explorer can reuse a handle. Also record its owning PID for appbar registration.
+pub fn primary_identity() -> Option<(isize, u32)> {
+    let h = *explorer_bars().first()?;
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    (pid != 0).then_some((crate::util::id(h), pid))
 }
 
 fn data(h: HWND) -> APPBARDATA {
@@ -92,22 +124,58 @@ pub fn finish(time: Duration) -> bool {
     }
 }
 
-/// It is being given back, so nobody may hide it again.
-static RETURNED: AtomicBool = AtomicBool::new(false);
+/// The recovery file survives a crash and is not permission to hide anything. Only the current
+/// takeover, after the recovery state is saved, can post a hide. Revoking this synchronously
+/// prevents window events from racing a pending restore (including a stalled Explorer).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase { Released, Pending, Ready }
+
+struct Ownership {
+    epoch: u64,
+    phase: Phase,
+}
+impl Ownership {
+    const fn new() -> Self { Self { epoch: 0, phase: Phase::Released } }
+    fn request(&mut self) -> u64 {
+        if self.phase == Phase::Released {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.phase = Phase::Pending;
+        }
+        self.epoch
+    }
+    fn current(&self, epoch: u64) -> bool { self.epoch == epoch && self.phase != Phase::Released }
+    fn ready(&mut self, epoch: u64) -> bool {
+        if !self.current(epoch) { return false; }
+        self.phase = Phase::Ready;
+        true
+    }
+    fn release(&mut self) { self.phase = Phase::Released; }
+}
+static OWNERSHIP: Mutex<Ownership> = Mutex::new(Ownership::new());
+
+fn ownership() -> std::sync::MutexGuard<'static, Ownership> {
+    OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn covering() -> bool { ownership().phase == Phase::Ready }
+
+pub fn replacing() -> bool { ownership().phase != Phase::Released }
 
 pub fn hidden() -> bool {
     note().exists()
 }
 pub fn hide() {
-    ask(|| {
+    let epoch = ownership().request();
+    ask(move || {
+        if !ownership().current(epoch) { return; }
         let state = (!hidden()).then(|| unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32);
         if state.is_some_and(|s| smooth_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
             return;
         }
-        RETURNED.store(false, SeqCst);
+        if !ownership().ready(epoch) { return; }
         // Out of sight first: that needs no answer.
         cover();
-        if state.is_some() {
+        if state.is_some() && ownership().current(epoch) {
             set_state(ABS_AUTOHIDE);
             cover();
         }
@@ -115,23 +183,53 @@ pub fn hide() {
 }
 /// Hide what Explorer has shown again.
 pub fn cover() {
-    if RETURNED.load(SeqCst) || !hidden() {
-        return;
-    }
+    if !covering() { return; }
     for h in explorer_bars() {
-        unsafe {
-            if IsWindowVisible(h).as_bool() {
-                // Not waiting: if Explorer hangs, the bar must not hang with it.
-                let _ = ShowWindowAsync(h, SW_HIDE);
-            }
+        cover_verified(h);
+    }
+}
+
+/// The WinEvent thread can hide the exact bar Explorer just showed, without waiting for the
+/// UI or dropping a secondary bar's notification during a burst on the primary display.
+pub(crate) fn cover_shown(h: HWND) -> bool {
+    if !covering() || !bar_class(h) || !explorer_owned(h, shell_pid()) { return false; }
+    cover_verified(h);
+    true
+}
+
+fn bar_class(h: HWND) -> bool {
+    matches!(crate::wins::class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
+fn cover_verified(h: HWND) {
+    cover_with(&OWNERSHIP, &note(), h, bar_class);
+}
+
+fn cover_with(owner: &Mutex<Ownership>, marker: &Path, h: HWND, target: impl FnOnce(HWND) -> bool) {
+    // `smooth --restore` can be run by a separate process. It revokes our durable lease by
+    // removing the note before its final ShowWindow, even if the old process is still running.
+    if !marker.exists() || !target(h) { return; }
+    // Hold only for the async request, never while talking to Explorer's AppBar API. A restore
+    // revokes ownership before it queues its show, so every earlier hide stays ahead of it.
+    let state = owner.lock().unwrap_or_else(|e| e.into_inner());
+    if state.phase == Phase::Ready {
+        hide_visible(h);
+    }
+}
+
+fn hide_visible(h: HWND) {
+    unsafe {
+        if IsWindowVisible(h).as_bool() {
+            let _ = ShowWindowAsync(h, SW_HIDE);
         }
     }
 }
 /// After Explorer restarted: its new taskbar knows nothing of the old one.
 pub fn cover_again() {
+    let epoch = match &*ownership() { state if state.phase == Phase::Ready => state.epoch, _ => return };
     cover();
-    ask(|| {
-        if !RETURNED.load(SeqCst) && hidden() {
+    ask(move || {
+        if ownership().current(epoch) && hidden() {
             set_state(ABS_AUTOHIDE);
             cover();
         }
@@ -139,20 +237,25 @@ pub fn cover_again() {
 }
 /// Put everything back, without waiting for Explorer longer than that. The guard does what is not done by then.
 pub fn give_back(time: Duration) {
-    ask(restore);
+    ownership().release();
+    ask(restore_saved);
     if !time.is_zero() {
         finish(time);
     }
 }
 /// Put everything back. Safe to call at any time, from any process, but it waits for Explorer.
 pub fn restore() {
+    ownership().release();
+    restore_saved();
+}
+
+fn restore_saved() {
     let Ok(t) = std::fs::read_to_string(note()) else { return };
     let bars = explorer_bars();
     if bars.is_empty() {
         // Explorer is not running; it will start with a visible taskbar and the note stays for later.
         return;
     }
-    RETURNED.store(true, SeqCst);
     let show = || {
         for h in &bars {
             unsafe {
@@ -252,6 +355,94 @@ pub fn place(args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delayed_takeover_cannot_rehide_after_returning_the_bar() {
+        let mut owner = Ownership::new();
+        let first = owner.request();
+        assert!(owner.phase == Phase::Pending);
+        assert_eq!(first, owner.request(), "duplicate requests are the same takeover");
+        owner.release();
+        assert!(!owner.ready(first), "the delayed state capture is obsolete");
+        let second = owner.request();
+        assert_ne!(first, second);
+        assert!(!owner.ready(first), "an earlier request cannot activate a newer one");
+        assert!(owner.ready(second));
+        assert!(owner.phase == Phase::Ready);
+        owner.release();
+        assert!(!owner.ready(second));
+    }
+
+    // Manual/CI smoke fixture. Never use the input desktop, real Explorer HWNDs, profiles or
+    // system AppBar settings. The target predicate and recovery marker belong entirely to QA.
+    #[test]
+    #[ignore = "needs permission to create a private Windows desktop"]
+    fn native_cover_hides_two_fixture_bars_and_respects_external_restore() {
+        use std::ffi::c_void;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn CreateDesktopW(name: PCWSTR, device: PCWSTR, mode: *const c_void, flags: u32, access: u32, attributes: *const c_void) -> HANDLE;
+            fn SetThreadDesktop(desktop: HANDLE) -> BOOL;
+            fn CloseDesktop(desktop: HANDLE) -> BOOL;
+        }
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = format!("Smooth-QA-{}-{}-{}", std::process::id(), crate::util::now(), SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let marker = std::env::temp_dir().join(format!("{name}.txt"));
+        let name = HSTRING::from(name);
+        let desktop = unsafe { CreateDesktopW(PCWSTR(name.as_ptr()), PCWSTR::null(), std::ptr::null(), 0, 0x000f, std::ptr::null()) };
+        assert!(!desktop.is_invalid(), "CreateDesktopW: {}", Error::from_thread());
+        let handle = desktop.0 as usize;
+        let temp = marker.clone();
+        let tested = std::thread::spawn(move || unsafe {
+            assert!(SetThreadDesktop(HANDLE(handle as *mut c_void)).as_bool(), "SetThreadDesktop: {}", Error::from_thread());
+            let make = || CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), w!("Smooth taskbar visibility fixture"), WS_POPUP, 0, 0, 100, 30, None, None, None, None).unwrap();
+            let (main, second, unrelated) = (make(), make(), make());
+            let targets = |h| h == main || h == second;
+            let owner = Mutex::new(Ownership::new());
+            let epoch = owner.lock().unwrap().request();
+            let expose = |h| { let _ = ShowWindow(h, SW_SHOWNA); };
+            let shown = |h| IsWindowVisible(h).as_bool();
+            let wait_hidden = |a, b| {
+                let until = Instant::now() + Duration::from_secs(2);
+                let mut msg = MSG::default();
+                while (shown(a) || shown(b)) && Instant::now() < until {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&msg); }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(!shown(a) && !shown(b));
+            };
+            for h in [main, second, unrelated] { expose(h); }
+            std::fs::write(&temp, b"0").unwrap();
+            cover_with(&owner, &temp, main, targets);
+            assert!(shown(main), "pending takeover does not hide an Explorer window");
+            assert!(owner.lock().unwrap().ready(epoch));
+            for _ in 0..16 {
+                for h in [main, second, unrelated] {
+                    expose(h);
+                    cover_with(&owner, &temp, h, targets);
+                }
+                wait_hidden(main, second);
+                assert!(shown(unrelated));
+            }
+            // An external recovery helper removes the marker; this in-process phase remains Ready.
+            std::fs::remove_file(&temp).unwrap();
+            for h in [main, second] {
+                expose(h);
+                cover_with(&owner, &temp, h, targets);
+                assert!(shown(h), "removed recovery marker makes a stale owner harmless");
+            }
+            std::fs::write(&temp, b"0").unwrap();
+            owner.lock().unwrap().release();
+            for h in [main, second] {
+                cover_with(&owner, &temp, h, targets);
+                assert!(shown(h), "released owner cannot re-hide during restoration");
+            }
+            for h in [main, second, unrelated] { let _ = DestroyWindow(h); }
+        }).join();
+        let _ = std::fs::remove_file(marker);
+        assert!(unsafe { CloseDesktop(desktop) }.as_bool(), "CloseDesktop: {}", Error::from_thread());
+        tested.unwrap();
+    }
+
     #[test]
     fn nobody_waits_for_an_explorer_that_does_not_answer() {
         let (tx, rx) = channel::<()>();

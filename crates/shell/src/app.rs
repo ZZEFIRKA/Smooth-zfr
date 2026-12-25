@@ -54,6 +54,7 @@ pub enum Tick {DragRestore,
     Unhover,
     /// Nothing has come of what was started.
     Passing,
+    FocusRequest,
     /// Put what was chosen where the user was writing.
     Paste,
     /// The picture of a screenshot reaches the pill.
@@ -103,8 +104,8 @@ fn takes_keyboard(what: &What, keyboard: bool) -> bool {
 
 /// In a game, the input HWND is deliberately hidden on every screen with no requested panel.
 /// Only a keyboard request for a panel or menu on this monitor may reveal it early.
-fn keyboard_input_allowed(game: bool, monitor: isize, panel: Option<isize>, menu: Option<isize>) -> bool {
-    !game || panel == Some(monitor) || menu == Some(monitor)
+fn game_input_hidden(game: bool, covered: bool, panel: bool, menu: bool, cargo: bool) -> bool {
+    game && covered && !panel && !menu && !cargo
 }
 
 /// Settings are intentionally left open when the user switches apps.
@@ -142,6 +143,37 @@ struct Passing {
     before: isize,
     /// The windows that were open then.
     known: Vec<isize>,
+}
+
+/// A recent *explicit* user request, separate from a generic URL/file launch. In particular,
+/// an unsolicited dialog from another process cannot consume this request or get the focus.
+struct FocusRequest {
+    serial: u64,
+    holder: isize,
+    previous: isize,
+    target: FocusTarget,
+    until: Instant,
+    attempts: u8,
+}
+
+enum FocusTarget {
+    Window { handle: isize, pid: u32 },
+    App { id: String, known: Vec<isize>, flashed: Option<isize> },
+}
+
+impl FocusRequest {
+    fn still_ours(&self, foreground: isize) -> bool {
+        foreground != 0 && (foreground == self.holder || foreground == self.previous)
+    }
+
+    fn focused_holder(&self, foreground: isize) -> Option<isize> {
+        (foreground != 0 && self.holder == foreground).then_some(foreground)
+    }
+}
+
+fn launched_window_matches(id: &str, known: &[isize], flashed: Option<isize>, handle: isize, owner: &str, aumid: &str, exe: &str) -> bool {
+    (flashed == Some(handle) || !known.contains(&handle))
+        && [owner, aumid, exe].into_iter().any(|identity| !identity.is_empty() && id.eq_ignore_ascii_case(identity))
 }
 
 pub struct Services {
@@ -201,11 +233,13 @@ pub struct App {
     pub soft: bool,
     /// Whose keyboard it was before a panel took it.
     before: isize,
-    explorer_bar:Option<isize>,
+    explorer_bar: Option<(isize, u32)>,
     active: bool,
     pub last_ime:Option<(isize,i32,i32,i32)>,
     outside_buttons: u8,
     passing: Option<Passing>,
+    focus_request: Option<FocusRequest>,
+    focus_serial: u64,
     // The world outside.
     /// Screens covered by something that is full screen, and those where a window reaches the bar.
     pub covered: Vec<isize>,
@@ -285,12 +319,34 @@ fn pointer_popups_are_passive_but_keyboard_and_text_still_activate() {
 }
 #[test]
 fn fullscreen_keyboard_requests_reveal_only_the_requested_screen() {
-    assert!(keyboard_input_allowed(false, 1, None, None));
-    // Win alone opens Start on the covered display; opening another monitor does not wake this one.
-    assert!(keyboard_input_allowed(true, 1, Some(1), None));
-    assert!(!keyboard_input_allowed(true, 2, Some(1), None));
-    assert!(keyboard_input_allowed(true, 2, Some(1), Some(2)));
-    assert!(!keyboard_input_allowed(true, 1, None, None));
+    assert!(game_input_hidden(true, true, false, false, false));
+    assert!(!game_input_hidden(true, false, false, false, false), "the uncovered dock stays clickable");
+    assert!(!game_input_hidden(true, true, true, false, false), "explicit Start may wake its display");
+    assert!(!game_input_hidden(true, true, false, true, false));
+    assert!(!game_input_hidden(true, true, false, false, true));
+    assert!(!game_input_hidden(false, true, false, false, false));
+}
+
+#[test]
+fn a_launch_can_follow_its_own_window_only_while_the_user_has_not_switched_away() {
+    let r = FocusRequest {
+        serial: 1, holder: 11, previous: 12, target: FocusTarget::Window { handle: 21, pid: 30 },
+        until: Instant::now(), attempts: 0,
+    };
+    assert!(r.still_ours(11));
+    assert!(r.still_ours(12), "closing Smooth may briefly hand back to the fullscreen app");
+    assert!(!r.still_ours(13));
+    assert!(!r.still_ours(0));
+    assert_eq!(r.focused_holder(11), Some(11), "keep only the actual holder during async handoff");
+    assert_ne!(r.focused_holder(11), Some(22), "don't reveal another covered monitor");
+    assert_eq!(r.focused_holder(12), None, "permit hiding again after the holder loses focus");
+    let candidate = |h, flash, owner, aumid, exe| launched_window_matches("Requested", &[22], flash, h, owner, aumid, exe);
+    assert!(candidate(21, None, "requested", "", ""));
+    assert!(candidate(21, None, "", "requested", ""));
+    assert!(!candidate(22, None, "requested", "", ""), "do not switch to a stale old window");
+    assert!(candidate(22, Some(22), "requested", "", ""), "a matching process may reuse an existing window");
+    assert!(!candidate(22, Some(22), "different", "", ""), "unrelated flash cannot consume a launch");
+    assert!(!candidate(21, None, "different", "", ""), "even if created first");
 }
 
 #[test]
@@ -412,7 +468,9 @@ impl App {
             soft: false,
             before: 0,
             passing: None,
-            explorer_bar:None,
+            focus_request: None,
+            focus_serial: 0,
+            explorer_bar: None,
             active: false,
             last_ime:None,
             outside_buttons: 0,
@@ -738,15 +796,25 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     }
                 }
             }
+            Tick::FocusRequest => {
+                if self.focus_request.as_ref().is_some_and(|p| matches!(p.target, FocusTarget::App { .. })) {
+                    self.windows();
+                }
+                self.try_focus_request(false);
+            }
             Tick::Haul => self.haul(),
             Tick::Look => {
                 self.look_around();
+                if self.failed < GIVE_BACK && keys::needs_start() {
+                    self.take_keys();
+                }
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => {
-                taskbar::cover();
-                if self.st.cfg.general.replace_taskbar && !self.run.trial && !self.covered.is_empty() {
-                    // Explorer can re-show its bar after a fullscreen activation.
+                if !self.run.trial && taskbar::replacing() {
+                    // Foreground changes also happen while the fullscreen window is temporarily
+                    // inactive or reclassified; the native bar still belongs to this takeover.
+                    taskbar::cover();
                     self.after(Tick::Cover, 500);
                 }
             }
@@ -893,6 +961,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Ev::Display => self.after(Tick::Display, 400),
             Ev::Resumed => {
                 self.after(Tick::Display, 800);
+                self.after(Tick::Cover, 0);
                 self.after(Tick::Minute, 0);
                 for t in [Tick::Weather, Tick::Calendars, Tick::Github] {
                     self.later(t, 8000);
@@ -902,15 +971,22 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Ev::Visible(on) => {
                 self.screen_time();
                 self.visible = on;
+                if on { self.after(Tick::Cover, 0); }
+                else {
+                    self.focus_request = None;
+                    self.cancel(Tick::FocusRequest);
+                }
                 self.dirty |= topic::CLOCK;
             }
             Ev::Power => self.power(),
             Ev::Explorer => {
                 // Our own tray also broadcasts TaskbarCreated, once per top-level
                 // window. Do not remove and re-register a healthy appbar each time.
-                let current=taskbar::explorer_bars().first().copied().map(util::id);
-                if current.is_some() && current==self.explorer_bar {return;}
-                self.explorer_bar=current;
+                // Explorer can also recreate a secondary tray without changing the primary.
+                self.after(Tick::Cover, 0);
+                let current = taskbar::primary_identity();
+                if current == self.explorer_bar { return; }
+                self.explorer_bar = current;
                 // A new taskbar knows nothing about the old one, nor about our strips.
                 if !self.run.trial {
                     taskbar::cover_again();
@@ -919,7 +995,6 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     s.forget_strip();
                 }
                 self.reserve();
-                self.after(Tick::Cover, 1500);
             }
             Ev::Ending => {
                 self.screen_time();
@@ -937,8 +1012,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn shell(&mut self, code: u32, h: isize) {
         const ACTIVATED: [u32; 2] = [4, 0x8004];
         const FLASH: u32 = 0x8006;
-        if code == FLASH && self.pass_to(h) {
-            return;
+        if code == FLASH {
+            if let Some(FocusRequest { target: FocusTarget::App { flashed, .. }, .. }) = self.focus_request.as_mut() {
+                *flashed = Some(h);
+                self.after(Tick::FocusRequest, 0);
+            }
+            if self.pass_to(h) { return; }
         }
         if code == FLASH {
             if h != self.st.active && self.st.attention.insert(h) {
@@ -959,6 +1038,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Something is about to be started: its window is to have the keyboard.
     pub fn expect(&mut self) {
+        self.focus_request = None;
         let known = self.st.wins.iter().filter(|w| !w.minimized).map(|w| w.hwnd).collect();
         let holder = wins::foreground();
         self.passing = Some(Passing { holder, before: self.before, known });
@@ -977,6 +1057,108 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             wins::activate(h);
         }
         still
+    }
+
+    fn begin_focus_request(&mut self, target: FocusTarget, lifetime: Duration) -> u64 {
+        let holder = wins::root_owner(wins::foreground());
+        let previous = if self.has_keyboard() { wins::root_owner(self.before) } else { holder };
+        self.passing = None;
+        self.cancel(Tick::Passing);
+        self.cancel(Tick::FocusRequest);
+        self.focus_serial = self.focus_serial.wrapping_add(1);
+        self.focus_request = Some(FocusRequest { serial: self.focus_serial, holder, previous, target, until: Instant::now() + lifetime, attempts: 0 });
+        self.focus_serial
+    }
+
+    /// A click on the dock, Start result, thumbnail or completed switcher is explicit consent to
+    /// focus this one target. If restore is still queued, try again without emulating more input.
+    pub fn select_window(&mut self, handle: isize, monitor: isize) {
+        if self.run.hands_off { return; }
+        let pid = wins::pid(util::hwnd(handle));
+        if handle == 0 || pid == 0 { return; }
+        let serial = self.begin_focus_request(FocusTarget::Window { handle, pid }, Duration::from_millis(900));
+        self.close(false);
+        self.try_focus_request(true);
+        let front = wins::root_owner(wins::foreground());
+        if self.focus_request.as_ref().is_some_and(|p| p.serial == serial && p.still_ours(front)) {
+            if let Some(previous) = self.borrow_fullscreen_focus(monitor) {
+                let own = wins::root_owner(wins::foreground());
+                if let Some(p) = self.focus_request.as_mut() {
+                    p.holder = own;
+                    p.previous = wins::root_owner(previous);
+                }
+                self.before = 0;
+                self.try_focus_request(false);
+            }
+        }
+    }
+
+    fn borrow_fullscreen_focus(&mut self, monitor: isize) -> Option<isize> {
+        // This is called only by an explicit app/window action, not by hover or window events.
+        let front = wins::foreground();
+        if self.has_keyboard() || wins::fullscreen(front).is_none() { return None; }
+        let screen = self.screens.iter_mut().find(|s| s.m.id == monitor)?;
+        screen.vanish(false);
+        if !win::focus_now(screen.input) { return None; }
+        self.before = front;
+        self.active = true;
+        Some(front)
+    }
+
+    pub fn launch_requested(&mut self, id: String, admin: bool, monitor: isize) {
+        if self.run.hands_off { return; }
+        // Windows can grant the newly launched process focus when we hold it from this click.
+        let _ = self.borrow_fullscreen_focus(monitor);
+        let known = self.st.wins.iter().map(|w| w.hwnd).collect();
+        let serial = self.begin_focus_request(FocusTarget::App { id: id.clone(), known, flashed: None }, Duration::from_secs(5));
+        wins::let_forward_from_click();
+        self.close(false);
+        self.starts(&id);
+        let link = self.link.clone();
+        util::thread("launch", move || link.send(Msg::Launched(serial, smooth_platform::apps::launch(&id, admin))));
+        self.after(Tick::FocusRequest, 100);
+    }
+
+    fn finish_focus_request(&mut self, request: &FocusRequest) {
+        if self.has_keyboard() && wins::root_owner(wins::foreground()) == request.holder
+            && request.previous != request.holder && wins::exists(request.previous) {
+            wins::front(request.previous);
+        }
+    }
+
+    fn try_focus_request(&mut self, initial: bool) {
+        use wins::Activation;
+        let Some(mut request) = self.focus_request.take() else { return; };
+        let front = wins::root_owner(wins::foreground());
+        if !request.still_ours(front) && front != 0 { return; }
+        if Instant::now() >= request.until || request.attempts >= 6 {
+            self.finish_focus_request(&request);
+            return;
+        }
+        if let FocusTarget::App { id, known, flashed } = &request.target {
+            if let Some(w) = self.st.wins.iter().find(|w| !w.minimized && launched_window_matches(
+                id, known, *flashed, w.hwnd, self.st.owner.get(&w.hwnd).map_or("", String::as_str), &w.aumid, &w.exe,
+            )) {
+                let pid = wins::pid(util::hwnd(w.hwnd));
+                if pid != 0 { request.target = FocusTarget::Window { handle: w.hwnd, pid }; }
+            }
+        }
+        if let FocusTarget::Window { handle, pid } = request.target {
+            if wins::pid(util::hwnd(handle)) != pid {
+                self.finish_focus_request(&request);
+                return;
+            }
+            if front != 0 {
+                request.attempts += 1;
+                match wins::activate_attempt(handle, initial) {
+                    Activation::Focused => return,
+                    Activation::Unavailable => { self.finish_focus_request(&request); return; }
+                    Activation::Pending => {}
+                }
+            }
+        }
+        self.focus_request = Some(request);
+        self.after(Tick::FocusRequest, 100);
     }
     /// Let the icon of an app feel something, wherever it can be seen.
     pub fn poke(&mut self, id: &str, p: Poke) {
@@ -1014,6 +1196,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// Another window came to the front.
     fn activated(&mut self) {
         let h = wins::root_owner(wins::foreground());
+        if h != 0 && self.focus_request.as_ref().is_some_and(|p| !p.still_ours(h)) {
+            // The chosen app may have focused itself, or the user switched away. Either way,
+            // an old click must not reclaim the foreground when a delayed window finally shows.
+            self.focus_request = None;
+            self.cancel(Tick::FocusRequest);
+        }
         if self.screens.iter().any(|s| s.input == h) || h == 0 {
             return;
         }
@@ -1049,6 +1237,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let st = &mut self.st;
         match m {
             Msg::Key(k) => self.key(k),
+            Msg::Launched(serial, ok) => {
+                if self.focus_request.as_ref().is_some_and(|p| p.serial == serial) {
+                    if ok {
+                        self.after(Tick::FocusRequest, 0);
+                    } else if let Some(p) = self.focus_request.take() {
+                        self.cancel(Tick::FocusRequest);
+                        self.finish_focus_request(&p);
+                        let detail = match &p.target { FocusTarget::App { id, .. } => self.st.app_name(id), _ => String::new() };
+                        self.say(tr("That did not work"), &detail);
+                    }
+                }
+            }
             Msg::SpotifyLogin(result) => {
                 self.dirty |= topic::VIEW;
                 match result {
@@ -1151,12 +1351,6 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => self.after(Tick::Windows, 40),
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
-            Msg::Windows(wins::Change::Taskbar) => {
-                if !self.run.trial {
-                    taskbar::cover();
-                    self.after(Tick::Cover, 300);
-                }
-            }
             Msg::Stats(s, top) => {
                 st.cpu.push_back(s.cpu);
                 st.traffic.push_back((s.down as f32, s.up as f32));
@@ -1438,6 +1632,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let _ = self.to.light.send(power::Cmd::Refresh);
     }
     pub fn start_over(&mut self) {
+        self.focus_request = None;
+        self.cancel(Tick::FocusRequest);
         self.return_keyboard();
         self.before = 0;
         self.active = false;
@@ -1496,7 +1692,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.after(Tick::Cover, 500);
             // Better before there is a tray host of ours in between, but not at any price.
             taskbar::finish(Duration::from_millis(300));
-            self.explorer_bar=taskbar::explorer_bars().first().copied().map(util::id);
+            self.explorer_bar = taskbar::primary_identity();
             tray::start(self.link.post(Msg::Tray));
         } else if on {
             tray::stop();
@@ -1632,8 +1828,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         };
         if game != self.game {
             self.game = game;
-            if game {
+            if game && self.shown.panel.as_ref().is_some_and(|p| covered.contains(&p.monitor)) {
                 self.close(false);
+            } else if game && self.shown.menu.as_ref().is_some_and(|p| covered.contains(&p.monitor)) {
+                self.close_menu();
             }
             self.take_keys();
             self.dirty |= topic::CLOCK;
@@ -1656,6 +1854,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
+        let handoff = self.focus_request.as_ref().and_then(|r| r.focused_holder(wins::foreground()));
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = self.covered.contains(&id);
@@ -1687,7 +1886,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
                 self.dirty |= topic::CLOCK;
             }
-            self.screens[n].vanish(self.game && panel.is_none() && !menu && !cargo);
+            // Closing Start must not hide the HWND that is lending focus to a launch or an
+            // asynchronous restore. It stays input-empty on the covered monitor; no dock appears.
+            let holding = handoff == Some(self.screens[n].input);
+            self.screens[n].vanish(game_input_hidden(self.game, full, panel.is_some() || holding, menu, cargo));
             if pointed {
                 self.after(Tick::Look, 400);
             }
@@ -1797,6 +1999,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let was = std::mem::take(&mut self.soft);
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
         self.passing = None;
+        self.focus_request = None;
+        self.cancel(Tick::FocusRequest);
         self.shown.tip = None;
         self.st.monitor = monitor;
         self.focus = None;
@@ -1848,7 +2052,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         let Some(i) = self.screens.iter().position(|s| s.input == h) else { return };
         let monitor = self.screens[i].m.id;
-        if !keyboard_input_allowed(self.game, monitor, self.shown.panel.as_ref().map(|p| p.monitor), self.shown.menu.as_ref().map(|p| p.monitor)) {
+        if game_input_hidden(self.game, self.covered.contains(&monitor), self.shown.panel.as_ref().is_some_and(|p| p.monitor == monitor),
+            self.shown.menu.as_ref().is_some_and(|p| p.monitor == monitor), false) {
             return;
         }
         self.remember_foreground();
@@ -2042,6 +2247,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.open_menu_with_keyboard(what, monitor, x, y, false);
     }
     pub fn open_menu_with_keyboard(&mut self, what: What, monitor: isize, x: f32, y: f32, keyboard: bool) {
+        self.focus_request = None;
+        self.cancel(Tick::FocusRequest);
         self.shown.tip = None;
         self.cancel(Tick::Tip);
         self.cancel(Tick::Unhover);

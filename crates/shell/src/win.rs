@@ -322,10 +322,22 @@ pub fn capture(h: Option<isize>) {
 }
 /// Take the keyboard.
 pub fn focus(h: isize) {
-    unsafe {
+    if !focus_now(h) {
         smooth_platform::util::earn_foreground();
+        focus_now(h);
+    }
+}
+
+/// Do not synthesize input simply to carry an explicit dock click over to the requested app.
+pub fn focus_now(h: isize) -> bool {
+    unsafe {
         let _ = SetForegroundWindow(hwnd(h));
-        let _ = SetFocus(Some(hwnd(h)));
+        if GetForegroundWindow() == hwnd(h) {
+            let _ = SetFocus(Some(hwnd(h)));
+            true
+        } else {
+            false
+        }
     }
 }
 /// Current mouse buttons, without consuming the process-wide low bit of GetAsyncKeyState.

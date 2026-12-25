@@ -11,7 +11,7 @@ use smooth_core::removal::Remove;
 use smooth_core::stash::StashKind;
 use smooth_core::store::{OwnEvent, Todo};
 use smooth_core::{quickadd, Rect};
-use smooth_platform::{apps, audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
+use smooth_platform::{audio, clipboard, media, net, notify, power, taskbar, tray, util, wallpaper, wins};
 use std::time::{Duration, Instant};
 
 /// Where an action was started.
@@ -84,12 +84,11 @@ impl App {
             }
             Act::Close => self.close(true),
 
-            Act::App(id) => self.app(&id),
-            Act::FocusApp(id) => self.focus_app(id),
+            Act::App(id) => self.app(&id, at.monitor),
+            Act::FocusApp(id) => self.focus_app(id, at.monitor),
             Act::Windows(id) => self.open_with_keyboard(What::Windows(id), Some(at.monitor), Some(at.from), at.keyboard),
-            Act::Launch(id) => self.launch(id, false),
-            Act::Admin(id) => self.launch(id, true),
-            Act::NewWindow(id) => self.launch(id, false),
+            Act::Launch(id) | Act::NewWindow(id) => self.launch_requested(id, false, at.monitor),
+            Act::Admin(id) => self.launch_requested(id, true, at.monitor),
             Act::RefreshPinSnapshot => self.refresh_pin_snapshot(),
             Act::Pin(id) => {
                 let mut v = self.st.pins().to_vec();
@@ -190,10 +189,7 @@ impl App {
                     self.say(tr("Windows did not allow it"), "");
                 }
             }
-            Act::Window(h) => {
-                self.close(false);
-                wins::activate(h);
-            }
+            Act::Window(h) => self.select_window(h, at.monitor),
             Act::CloseWindow(h) => {
                 if self.panel() == Some(&What::Switcher) {
                     self.st.switch.retain(|x| *x != h);
@@ -313,14 +309,14 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                 if let Some(link) = smooth_platform::agents::root().and_then(|r| smooth_platform::agents::link(&r, &id)) {
                     self.act(Act::Url(link), at);
                 } else if let Some(id) = self.st.t3().map(|a| a.id.clone()) {
-                    self.focus_app(id);
+                    self.focus_app(id, at.monitor);
                 }
             }
             Act::NoteOpen(id) => {
                 let note = self.st.notes.iter().find(|n| n.id == id).or_else(|| self.st.toast.as_ref().map(|t| &t.note).filter(|n| n.id == id)).cloned();
                 self.dismiss(id);
                 if let Some(n) = note.filter(|n| !n.aumid.is_empty()) {
-                    self.focus_app(self.st.sender(&n));
+                    self.focus_app(self.st.sender(&n), at.monitor);
                 }
             }
             Act::NoteDismiss(id) => self.dismiss(id),
@@ -595,15 +591,14 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         }
     }
 
-    fn focus_app(&mut self, id: String) {
+    fn focus_app(&mut self, id: String, monitor: isize) {
         if id.is_empty() || self.run.hands_off {
             return;
         }
         if let Some(h) = self.st.focus_app_window(&id).filter(|h| wins::exists(*h)) {
-            self.close(false);
-            wins::activate(h);
+            self.select_window(h, monitor);
         } else {
-            self.launch(id, false);
+            self.launch_requested(id, false, monitor);
         }
     }
 
@@ -611,12 +606,15 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         self.st.tasks.iter().find(|t| t.id == id).map(|t| t.windows.clone()).unwrap_or_default()
     }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
-    fn app(&mut self, id: &str) {
+    fn app(&mut self, id: &str, monitor: isize) {
+        if self.run.hands_off { return; }
         let w = self.windows_of(id);
-        let front = w.iter().position(|h| *h == self.st.active);
+        let current = wins::root_owner(wins::foreground());
+        let external = if self.screens.iter().any(|s| s.input == current) { wins::root_owner(self.before()) } else { current };
+        let front = w.iter().position(|h| *h == external);
         let away = front.is_some_and(|i| self.st.wins.iter().any(|x| x.hwnd == w[i] && x.minimized));
         let Some(first) = w.first().copied() else {
-            return self.launch(id.to_string(), false);
+            return self.launch_requested(id.to_string(), false, monitor);
         };
         match front.filter(|_| !away) {
             Some(i) if w.len() == 1 => {
@@ -625,25 +623,15 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 wins::minimize(w[i]);
             }
             Some(_) => {
-                self.close(false);
                 self.poke(id, Poke::Hop(STEP));
                 // The one at the very back comes next, so clicking again goes through all of them.
-                wins::activate(*w.last().unwrap());
+                self.select_window(*w.last().unwrap(), monitor);
             }
             None => {
-                self.close(false);
                 self.poke(id, Poke::Hop(STEP));
-                wins::activate(first);
+                self.select_window(first, monitor);
             }
         }
-    }
-    fn launch(&mut self, id: String, admin: bool) {
-        self.expect();
-        self.close(false);
-        self.starts(&id);
-        util::thread("launch", move || {
-            apps::launch(&id, admin);
-        });
     }
     fn timer(&mut self, secs: i64, focus: bool) {
         self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus });

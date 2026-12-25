@@ -1284,18 +1284,12 @@ let _=self.to.media.send(cmd);
         match k {
             Key::Win => {
                 if self.st.cfg.general.replace_taskbar && !self.run.trial {
+                    smooth_platform::taskbar::cover();
                     self.after(Tick::Cover, 0);
                 }
                 if self.shown.panel.is_some() && !self.soft && self.panel() != Some(&What::Start) {
                     self.close(true)
                 } else {
-                    if self.game && self.panel() != Some(&What::Start) {
-                        let m = self.here();
-                        if let Some(s) = self.screens.iter_mut().find(|s| s.m.id == m) {
-                            // Focus the input window only after making the explicitly invoked Start reachable again.
-                            s.vanish(false);
-                        }
-                    }
                     toggle(self, What::Start)
                 }
             }
@@ -1336,7 +1330,7 @@ let _=self.to.media.send(cmd);
                 let to = self.st.switch.get(self.st.selected).copied();
                 self.end_switch();
                 if let Some(h) = to {
-                    wins::activate(h);
+                    self.select_window(h, self.here());
                 }
             }
         }
