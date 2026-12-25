@@ -435,6 +435,55 @@ fn rows(l:&mut List,p:Page) {
     if top==l.a.y && !l.dry {l.ui.center(tr("No results"),l.a.cut_top(60.),14.,400,l.ui.c.dim);}
 }
 
+fn headsetcontrol(l: &mut List) {
+    use crate::headsetcontrol::Status;
+    let st = l.ui.st;
+    let title = tr("HeadsetControl adapter");
+    l.section(tr("Optional USB headset batteries"));
+    if st.headsetcontrol_status == Status::PreviewDisabled {
+        l.note(tr("HeadsetControl is disabled in preview mode."));
+        return;
+    }
+    if st.cfg.bar.headsetcontrol.is_some() {
+        let status = match &st.headsetcontrol_status {
+            Status::Verified { version } => tr("Verified release {version}").replace("{version}", version),
+            Status::Invalid => tr("File unavailable or no longer verified").into(),
+            _ => tr("Checking approved file").into(),
+        };
+        l.button(title, &status, tr("Disable adapter"), Act::RemoveHeadsetControl);
+        if let Some(cfg) = &st.cfg.bar.headsetcontrol {
+            l.note(&format!("HeadsetControl: {}", cfg.path));
+        }
+        l.note(tr("HeadsetControl only queries battery levels for supported connected devices. Verified does not mean a device is reporting a level. Disabling removes approval, not the file."));
+        l.note(tr("Smooth requests HeadsetControl battery reads only while the wireless devices panel is open or a receiver battery is pinned."));
+        if matches!(st.headsetcontrol_status, Status::Invalid) {
+            l.note(tr("HeadsetControl requires a normal, non-administrator Smooth process. To select another file, remove this approval first."));
+        }
+        return;
+    }
+    match &st.headsetcontrol_status {
+        Status::PreviewDisabled => {},
+        Status::Choosing => l.note(tr("Choose the official portable HeadsetControl executable in the Windows file picker.")),
+        Status::Candidate { version, path } => {
+            l.note(&tr("HeadsetControl {version}: verified official portable file. Allow Smooth to run this file periodically only to read battery levels?").replace("{version}", version));
+            l.note(&format!("HeadsetControl: {path}"));
+            l.note(tr("Smooth requests HeadsetControl battery reads only while the wireless devices panel is open or a receiver battery is pinned."));
+            l.button(title, "", tr("Enable battery queries"), Act::ApproveHeadsetControl);
+            l.button(tr("HeadsetControl selection"), "", tr("Cancel"), Act::RemoveHeadsetControl);
+        }
+        Status::Invalid | Status::PickerFailed | Status::Disabled | Status::Checking | Status::Verified { .. } => {
+            let detail = match st.headsetcontrol_status {
+                Status::Invalid => tr("Unsupported or changed file"),
+                Status::PickerFailed => tr("File picker unavailable"),
+                _ => tr("Off by default"),
+            };
+            l.button(title, detail, tr("Choose"), Act::ChooseHeadsetControl);
+            l.note(tr("HeadsetControl is optional. Select the official Windows x64 portable release 4.3.0 or 4.4.0. Smooth verifies it before asking permission; nothing is downloaded or installed."));
+            l.button(tr("HeadsetControl official release"), "4.4.0", tr("Open"), Act::Url("https://github.com/Sapd/HeadsetControl/releases/tag/4.4.0".into()));
+        }
+    }
+}
+
 fn page_rows(l: &mut List, p: Page) {
     let st = l.ui.st;
     let cfg = &st.cfg;
@@ -574,13 +623,15 @@ fn page_rows(l: &mut List, p: Page) {
                     })),
                 ]);
             }
-            l.section(tr("Islands"));
-            l.note(tr("Drag islands along the bar to arrange them."));
+            l.section(tr("Device battery"));
             if let Some(device) = &cfg.bar.headset_battery {
                 l.button(tr("Device battery"), device, tr("Hide"), Act::Set(Rc::new(|c| { c.bar.headset_battery = None; c.bar.headset_battery_id = None; })));
             } else {
                 l.button(tr("Device battery"), tr("Pin a Bluetooth or wireless USB device's battery"), tr("Choose"), Act::Open(What::Quick(Quick::Bluetooth)));
             }
+            headsetcontrol(l);
+            l.section(tr("Islands"));
+            l.note(tr("Drag islands along the bar to arrange them."));
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed()) {
                 let on = cfg.bar.order.contains(&i);
                 l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
@@ -1051,6 +1102,51 @@ mod tests {
         smooth_core::i18n::set_language(Lang::En);
         let long = "Ask for Windows permission only when needed; ordinary apps still launch normally";
         assert!(wrapped_height(&gfx.shared, long, 12.0, 165.0) > 18.0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Windows native offscreen rendering; run alone"]
+    fn private_headsetcontrol_settings_requires_explicit_consent_in_every_locale() -> windows::core::Result<()> {
+        use crate::headsetcontrol::Status;
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+        let gfx = Gfx::new()?;
+        let path = r"C:\Preview\headsetcontrol-windows-x86_64.exe".to_owned();
+        let approved = smooth_core::config::HeadsetControlApproval { path: path.clone(), sha256: "synthetic-no-executable".into() };
+        for language in [Lang::En, Lang::Ru, Lang::Pl] {
+            smooth_core::i18n::set_language(language);
+            let mut st = State::new(Config::default(), SystemLook { dark: true, transparency: true, animations: false, h24: true, language });
+            st.drafts.insert(Field::SettingsSearch, smooth_core::edit::TextBox::new("HeadsetControl"));
+            let ctx = Ctx { apps: 0, monitor: 2, w: 640.0, h: 460.0 };
+            for (status, configured, expected) in [
+                (Status::Disabled, false, (true, false, false)),
+                (Status::PreviewDisabled, false, (false, false, false)),
+                (Status::PreviewDisabled, true, (false, false, false)),
+                (Status::Choosing, false, (false, false, false)),
+                (Status::Invalid, false, (true, false, false)),
+                (Status::PickerFailed, false, (true, false, false)),
+                (Status::Candidate { version: "4.4.0", path: path.clone() }, false, (false, true, true)),
+                (Status::Checking, true, (false, false, true)),
+                (Status::Verified { version: "4.4.0" }, true, (false, false, true)),
+                (Status::Invalid, true, (false, false, true)),
+            ] {
+                st.headsetcontrol_status = status;
+                st.cfg.bar.headsetcontrol = configured.then(|| approved.clone());
+                for w in [410, 612] {
+                    gfx.offscreen(w, 1100, 1.0, |p| {
+                        let mut ui = Ui::new(p, &st, ctx);
+                        body(&mut ui, Page::Bar);
+                        let choose = ui.out.spots.iter().any(|s| matches!(s.act, Act::ChooseHeadsetControl));
+                        let approve = ui.out.spots.iter().any(|s| matches!(s.act, Act::ApproveHeadsetControl));
+                        let remove = ui.out.spots.iter().any(|s| matches!(s.act, Act::RemoveHeadsetControl));
+                        assert_eq!((choose, approve, remove), expected, "{language:?} {:?}", st.headsetcontrol_status);
+                        assert!(ui.out.spots.iter().all(|s| s.r.w > 0.0 && s.r.x >= 0.0 && s.r.right() <= w as f32 + 0.1));
+                    })?;
+                }
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);
         Ok(())
     }
 

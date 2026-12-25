@@ -5,7 +5,7 @@ use smooth_core::color::Color;
 use smooth_core::i18n::tr;
 use smooth_core::{Rect, rect};
 use smooth_platform::net::Bluetooth;
-use smooth_platform::radio_battery::{Device, Kind};
+use smooth_platform::radio_battery::{Device, Kind, Source};
 use std::rc::Rc;
 
 pub fn receiver_id(id: &str) -> bool {
@@ -86,6 +86,7 @@ impl<'a> Row<'a> {
             Self::Receiver(d) if d.charging == Some(true) => tr("Charging"),
             Self::Receiver(d) if receiver_charge(d).is_none() => tr("Battery level unavailable"),
             Self::Receiver(d) if d.estimated => tr("Estimate"),
+            Self::Receiver(d) if d.source == Source::HeadsetControl => "HeadsetControl",
             Self::Receiver(_) => tr("USB"),
             Self::MissingReceiver { .. } => tr("Device unavailable"),
             Self::Bluetooth(d) if !d.connected => tr("Paired"),
@@ -94,13 +95,18 @@ impl<'a> Row<'a> {
         }
     }
 
+    pub fn source(self) -> Option<Source> {
+        match self { Self::Receiver(d) => Some(d.source), _ => None }
+    }
+
     pub fn detail(self) -> String {
+        let provider = if self.source() == Some(Source::HeadsetControl) && self.status() != "HeadsetControl" { " · HeadsetControl" } else { "" };
         let value = self.charge().map(Charge::text);
         if let Some(value) = value {
             let status = if self.charge().is_some_and(|c| c.estimated && !c.charging) { tr("Estimated battery level") } else { self.status() };
-            return format!("{}: {value} · {status}", self.name());
+            return format!("{}: {value} · {status}{provider}", self.name());
         }
-        format!("{}: {}", self.name(), self.status())
+        format!("{}: {}{provider}", self.name(), self.status())
     }
 }
 
@@ -165,10 +171,12 @@ pub struct Badge<'a> {
     pub kind: Kind,
     pub radio: bool,
     pub charge: Option<Charge>,
+    pub source: Option<Source>,
 }
 
 impl Badge<'_> {
     pub fn detail(&self) -> String {
+        let provider = if self.source == Some(Source::HeadsetControl) { " · HeadsetControl" } else { "" };
         match self.charge {
             Some(charge) => {
                 let mut detail = format!("{}: {}", self.name, charge.text());
@@ -178,9 +186,10 @@ impl Badge<'_> {
                 if charge.estimated {
                     detail += &format!(" · {}", tr("Estimated battery level"));
                 }
+                detail += provider;
                 detail
             }
-            None => format!("{}: {}", self.name, tr("Battery level unavailable")),
+            None => format!("{}: {}{provider}", self.name, tr("Battery level unavailable")),
         }
     }
 }
@@ -200,18 +209,18 @@ pub fn pinned(st: &State) -> Option<Badge<'_>> {
     let bluetooth_on = st.net.bluetooth == Some(true);
     if let Some(id) = id.filter(|id| receiver_id(id)) {
         let found = only(radios(st).iter().filter(|d| d.id == id));
-        return Some(found.map_or(Badge { name, kind: Kind::Other, radio: true, charge: None }, |d| {
+        return Some(found.map_or(Badge { name, kind: Kind::Other, radio: true, charge: None, source: None }, |d| {
             let choice = other_bluetooth(st, d).map_or(Row::Receiver(d), |b| preferred(bluetooth_on, d, b));
-            Badge { name: &d.name, kind: d.kind, radio: true, charge: choice.charge() }
+            Badge { name: &d.name, kind: d.kind, radio: true, charge: choice.charge(), source: choice.source() }
         }));
     }
     let bluetooth = st.net.selected_bluetooth(id, name);
     let container = id.or_else(|| bluetooth.map(|d| d.id.as_str()));
     if let Some(radio) = container.and_then(|id| linked_radio(st, id)) {
         let choice = bluetooth.map_or(Row::Receiver(radio), |d| preferred(bluetooth_on, radio, d));
-        return Some(Badge { name: &radio.name, kind: radio.kind, radio: true, charge: choice.charge() });
+        return Some(Badge { name: &radio.name, kind: radio.kind, radio: true, charge: choice.charge(), source: choice.source() });
     }
-    Some(Badge { name: bluetooth.map_or(name, |d| d.name.as_str()), kind: Kind::Headset, radio: false, charge: bluetooth.filter(|_| bluetooth_on).and_then(bluetooth_charge) })
+    Some(Badge { name: bluetooth.map_or(name, |d| d.name.as_str()), kind: Kind::Headset, radio: false, charge: bluetooth.filter(|_| bluetooth_on).and_then(bluetooth_charge), source: None })
 }
 
 pub fn row_pinned(st: &State, row: Row<'_>) -> bool {
@@ -356,6 +365,27 @@ mod tests {
         let (r, b) = rows(&st);
         assert_eq!((r.len(), b.len()), (2, 1), "a shared receiver container does not identify one physical battery");
         assert!(!track_pinned_receiver(&st), "ambiguous receiver identities must not keep probing for a Bluetooth-only pin");
+    }
+
+    #[test]
+    fn adapter_readings_keep_source_and_pin_becomes_unavailable_when_recalled() {
+        let mut st = state();
+        st.net.bluetooth = Some(false);
+        let mut h = device("headset", None, Some(58));
+        h.kind = Kind::Headset;
+        h.source = Source::HeadsetControl;
+        h.estimated = true;
+        st.cfg.bar.headset_battery = Some(h.name.clone());
+        st.cfg.bar.headset_battery_id = Some(h.id.clone());
+        st.radio_devices = Some(vec![h, device("native", None, Some(44))]);
+        let (receiver, _) = rows(&st);
+        assert!(receiver[0].detail().contains("HeadsetControl"));
+        assert_eq!(pinned(&st).unwrap().source, Some(Source::HeadsetControl));
+        assert!(pinned(&st).unwrap().detail().contains("HeadsetControl"));
+        crate::headsetcontrol::strip_adapter_rows(st.radio_devices.as_mut().unwrap());
+        assert!(pinned(&st).unwrap().charge.is_none());
+        assert_eq!(st.radio_devices.as_ref().unwrap().len(), 1);
+        assert!(rows(&st).0.iter().any(|r| matches!(r, Row::MissingReceiver { .. })));
     }
 
     #[test]

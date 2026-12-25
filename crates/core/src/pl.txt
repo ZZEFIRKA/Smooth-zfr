@@ -618,3 +618,25 @@ Show Desktop = Pokaż pulpit
 Press Win+D to show the desktop. = Naciśnij Win+D, aby pokazać pulpit.
 
 Result actions = Akcje wyniku
+
+Choose official HeadsetControl executable = Wybierz oficjalny plik programu HeadsetControl
+HeadsetControl adapter = Adapter HeadsetControl
+Optional USB headset batteries = Baterie zestawów słuchawkowych USB (opcjonalnie)
+Verified release {version} = Zweryfikowana wersja {version}
+File unavailable or no longer verified = Plik niedostępny lub nie przeszedł weryfikacji
+Checking approved file = Sprawdzanie zatwierdzonego pliku
+Disable adapter = Wyłącz adapter
+HeadsetControl only queries battery levels for supported connected devices. Verified does not mean a device is reporting a level. Disabling removes approval, not the file. = HeadsetControl odczytuje tylko poziom baterii obsługiwanych podłączonych urządzeń. Weryfikacja pliku nie oznacza, że urządzenie raportuje poziom baterii. Wyłączenie usuwa zgodę, nie plik.
+HeadsetControl requires a normal, non-administrator Smooth process. To select another file, remove this approval first. = HeadsetControl wymaga zwykłego procesu Smooth bez uprawnień administratora. Aby wybrać inny plik, najpierw usuń to zatwierdzenie.
+Choose the official portable HeadsetControl executable in the Windows file picker. = Wybierz oficjalny przenośny plik HeadsetControl w oknie wyboru pliku systemu Windows.
+HeadsetControl {version}: verified official portable file. Allow Smooth to run this file periodically only to read battery levels? = HeadsetControl {version}: zweryfikowano oficjalny plik przenośny. Zezwolić Smooth na okresowe uruchamianie tego pliku wyłącznie w celu odczytu poziomu baterii?
+Enable battery queries = Zezwól na odczyt baterii
+HeadsetControl selection = Wybrany plik HeadsetControl
+Unsupported or changed file = Nieobsługiwany lub zmieniony plik
+File picker unavailable = Okno wyboru pliku niedostępne
+Off by default = Domyślnie wyłączone
+HeadsetControl is optional. Select the official Windows x64 portable release 4.3.0 or 4.4.0. Smooth verifies it before asking permission; nothing is downloaded or installed. = HeadsetControl jest opcjonalny. Wybierz oficjalne przenośne wydanie 4.3.0 lub 4.4.0 dla Windows x64. Smooth zweryfikuje je przed zapytaniem o zgodę; niczego nie pobiera ani nie instaluje.
+Battery sources = Źródła baterii
+HeadsetControl official release = Oficjalne wydanie HeadsetControl
+HeadsetControl is disabled in preview mode. = HeadsetControl jest wyłączony w trybie podglądu.
+Smooth requests HeadsetControl battery reads only while the wireless devices panel is open or a receiver battery is pinned. = Smooth odczytuje baterie przez HeadsetControl tylko wtedy, gdy panel urządzeń bezprzewodowych jest otwarty lub przypięto wskaźnik baterii odbiornika.

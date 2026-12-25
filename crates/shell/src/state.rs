@@ -409,6 +409,10 @@ pub enum Act {
     SettingsColour(ColourSetting, String),
     SettingsHue(ColourSetting),
     SettingsGrip,
+    HeadsetControlSettings,
+    ChooseHeadsetControl,
+    ApproveHeadsetControl,
+    RemoveHeadsetControl,
     Autostart(bool),
     ClaudeSetup,
     /// Ask for a new version now.
@@ -593,6 +597,7 @@ pub struct State {
     pub net: os::net::Net,
     /// None until the first receiver scan (or after its readings expire).
     pub radio_devices: Option<Vec<os::radio_battery::Device>>,
+    pub headsetcontrol_status: crate::headsetcontrol::Status,
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
     pub mode: Option<os::power::Mode>,
@@ -732,6 +737,7 @@ impl State {
             app_output_menu: None,
             net: Default::default(),
             radio_devices: None,
+            headsetcontrol_status: Default::default(),
             battery: None,
             screens: vec![],
             mode: None,
