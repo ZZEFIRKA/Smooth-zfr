@@ -645,11 +645,13 @@ pub struct State {
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
     pub sort: Sort,
-    /// Which of them, in search, in that list and in the switcher.
+    /// Which of them, in search or the clipboard list.
     pub selected: usize,
     pub screen_day: i64,
     pub wifi_ask: Option<String>,
     pub switch: Vec<isize>,
+    /// Independent Alt+Tab selection; no-selection is valid while the gesture stays open.
+    pub switch_selected: usize,
     pub monitor: isize,
     pub claude_ready: bool,
     pub autostart: bool,
@@ -770,6 +772,7 @@ impl State {
             screen_day: 0,
             wifi_ask: None,
             switch: vec![],
+            switch_selected: crate::switch_session::NO_SELECTION,
             monitor: 0,
             claude_ready: false,
             autostart: false,

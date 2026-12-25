@@ -89,7 +89,7 @@ pub fn draw(ui: &mut Ui) {
         let Some(win) = st.wins.iter().find(|x| x.hwnd == *hwnd) else { continue };
         let id = st.owner.get(hwnd).cloned().unwrap_or_default();
         let r = rect(left + (i % cols) as f32 * w, a.y + (i / cols) as f32 * h, w, h).inset(4.0, 4.0);
-        let on = i == st.selected;
+        let on = i == st.switch_selected;
         if on {
             ui.out.ring = Some((r, 16.0));
         }

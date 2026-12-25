@@ -284,7 +284,7 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
             ("pill-volume", Some(v)) => st.sound.volume = v,
             ("pill-timer", Some(v)) => st.timer = Some(Timer { total: 600, ends: Instant::now(), paused: None, focus: false }).map(|t| Timer { ends: t.ends + Duration::from_secs_f32(v), ..t }),
             ("switcher", Some(v)) => {
-                st.selected = v as usize;
+                st.switch_selected = v as usize;
                 st.switch.truncate(6);
             }
             ("search", _) if !value.is_empty() => {
@@ -543,6 +543,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.active = 21;
     st.attention.insert(61);
     st.switch = st.wins.iter().map(|w| w.hwnd).collect();
+    st.switch_selected = 1;
     st.selected = 1;
     let mut cover = vec![];
     for y in 0..96u32 {

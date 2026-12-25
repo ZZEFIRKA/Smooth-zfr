@@ -203,13 +203,18 @@ impl App {
                     self.say(tr("Windows did not allow it"), "");
                 }
             }
-            Act::Window(h) => self.select_window(h, at.monitor),
+            Act::Window(h) => {
+                if at.slot == Slot::Sheet && self.panel() == Some(&What::Switcher) {
+                    if let Some(target) = self.live_switch_target(h) { self.select_window_for_pid(h, at.monitor, Some(target.pid)); }
+                } else { self.select_window(h, at.monitor); }
+            }
             Act::CloseWindow(h) => {
-                if self.panel() == Some(&What::Switcher) {
-                    self.remove_switch_window(h);
+                if at.slot == Slot::Sheet && self.panel() == Some(&What::Switcher) {
+                    self.close_switch_window(h);
+                } else {
+                    wins::close(h);
+                    self.after(Tick::Windows, 200);
                 }
-                wins::close(h);
-                self.after(Tick::Windows, 200);
             }
 
             Act::SpotifyLogin => {
@@ -614,6 +619,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str, monitor: isize) {
         if self.run.hands_off { return; }
+        self.cancel_switch_for_action();
         let w = self.windows_of(id);
         let current = wins::root_owner(wins::foreground());
         let external = if self.screens.iter().any(|s| s.input == current) { wins::root_owner(self.before()) } else { current };

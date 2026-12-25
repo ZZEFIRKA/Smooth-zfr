@@ -1317,17 +1317,21 @@ let _=self.to.media.send(cmd);
                 self.volume_shown();
             }
             Key::Switch(back) => {
-                if self.st.switch.is_empty() {
+                if self.switch_session.needs_seed() {
                     let foreground = wins::foreground();
                     let owner = wins::root_owner(foreground);
                     let fallback = self.screens.iter().any(|s| s.input == foreground || s.input == owner)
                         .then_some(self.st.active);
                     self.windows();
+                    let targets: Vec<_> = self.st.wins.iter().filter_map(|w| {
+                        let pid = wins::pid(util::hwnd(w.hwnd));
+                        (pid != 0).then_some(crate::switch_session::Target { hwnd: w.hwnd, pid })
+                    }).collect();
                     let (order, selected) = crate::views::switcher::seed_switch(
-                        self.st.wins.iter().map(|w| w.hwnd).collect(), foreground, owner, fallback, back);
-                    self.switch_all = order;
-                    self.st.switch = self.switch_all.clone();
-                    self.st.selected = selected;
+                        targets.iter().map(|w| w.hwnd).collect(), foreground, owner, fallback, back);
+                    self.switch_session.begin(order.iter().filter_map(|h| targets.iter().find(|t| t.hwnd == *h).copied()).collect());
+                    self.st.switch = order;
+                    self.st.switch_selected = selected;
                     self.st.drafts.remove(&Field::Filter);
                     self.dirty |= topic::VIEW;
                     // A quick press switches at once, without showing anything.
@@ -1338,25 +1342,24 @@ let _=self.to.media.send(cmd);
             }
             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
             Key::SwitchDone => {
-                let to = self.st.switch.get(self.st.selected).copied();
+                // Capture the actual chosen identity before refreshing, so a
+                // disappearing selection cannot become a different target.
+                let to = self.st.switch.get(self.st.switch_selected).copied().and_then(|h| self.live_switch_target(h));
                 let monitor = self.shown.panel.as_ref().filter(|p| p.what == What::Switcher)
                     .map(|p| p.monitor).unwrap_or_else(|| self.here());
                 self.end_switch();
-                if let Some(h) = to {
-                    self.select_window(h, monitor);
+                if let Some(target) = to {
+                    self.select_window_for_pid(target.hwnd, monitor, Some(target.pid));
                 }
             }
         }
     }
     fn choose(&mut self, by: isize) {
-        let n = self.st.switch.len();
-        if n > 0 {
-            self.st.selected = (self.st.selected as isize + by).rem_euclid(n as isize) as usize;
-            self.dirty |= topic::VIEW;
-        }
+        let next = crate::switch_session::cycle(self.st.switch_selected,self.st.switch.len(),by);
+        if next != self.st.switch_selected { self.st.switch_selected = next; self.dirty |= topic::VIEW; }
     }
     pub fn open_switcher(&mut self) {
-        if keys::SWITCHING.load(Relaxed) && !self.switch_all.is_empty() {
+        if keys::SWITCHING.load(Relaxed) && self.switch_session.has_targets() {
             self.open(What::Switcher, Some(self.here()), None);
         }
     }
@@ -1364,23 +1367,42 @@ let _=self.to.media.send(cmd);
         self.cancel(Tick::Switcher);
         keys::SWITCHING.store(false, Relaxed);
         self.st.switch.clear();
-        self.switch_all.clear();
+        self.st.switch_selected = crate::switch_session::NO_SELECTION;
+        self.switch_session.end();
         if self.panel() == Some(&What::Switcher) {
             self.close(false);
         }
     }
     pub fn remove_switch_window(&mut self, h: isize) {
-        self.st.selected = crate::views::switcher::remove_switch_window(&mut self.st.switch, self.st.selected, h);
-        self.switch_all.retain(|x| *x != h);
+        if self.st.switch_selected == crate::switch_session::NO_SELECTION {
+            self.st.switch.retain(|x| *x != h);
+        } else {
+            self.st.switch_selected = crate::views::switcher::remove_switch_window(&mut self.st.switch, self.st.switch_selected, h);
+        }
+        self.switch_session.remove(h);
         self.dirty |= topic::VIEW;
+    }
+    pub(crate) fn live_switch_target(&mut self, h: isize) -> Option<crate::switch_session::Target> {
+        let target = self.switch_session.target(h).filter(|_| self.st.switch.contains(&h))?;
+        self.refresh_switch_targets_only();
+        (self.switch_session.target(h) == Some(target) && self.st.switch.contains(&h)
+            && wins::pid(util::hwnd(h)) == target.pid).then_some(target)
+    }
+    pub(crate) fn close_switch_window(&mut self, h: isize) {
+        if let Some(target) = self.live_switch_target(h) {
+            self.remove_switch_window(h);
+            if wins::pid(util::hwnd(h)) == target.pid { wins::close(h); }
+            self.after(Tick::Windows, 200);
+        }
     }
     /// An explicit app action wins over a still-held Alt or a queued switcher popup.
     pub fn cancel_switch_for_action(&mut self) {
-        if keys::SWITCHING.load(Relaxed) || !self.switch_all.is_empty() || self.panel() == Some(&What::Switcher) {
+        if keys::SWITCHING.load(Relaxed) || self.switch_session.active() || self.panel() == Some(&What::Switcher) {
             self.end_switch();
         }
     }
     fn switch_key(&mut self, k: VIRTUAL_KEY) {
+        if !self.switch_session.active() { return; }
         let filter = !self.st.draft(Field::Filter).is_empty();
         match k {
             VK_ESCAPE => return self.end_switch(),
@@ -1388,9 +1410,8 @@ let _=self.to.media.send(cmd);
             VK_RIGHT => return self.choose(1),
             VK_UP | VK_DOWN => return self.go_switcher(if k == VK_UP { -1.0 } else { 1.0 }),
             VK_DELETE => {
-                if let Some(h) = self.st.switch.get(self.st.selected).copied() {
-                    wins::close(h);
-                    self.remove_switch_window(h);
+                if let Some(h) = self.st.switch.get(self.st.switch_selected).copied() {
+                    self.close_switch_window(h);
                 }
                 return;
             }
@@ -1398,7 +1419,7 @@ let _=self.to.media.send(cmd);
             VIRTUAL_KEY(0x31..=0x39) if !filter => {
                 let i = (k.0 - VK_1.0) as usize;
                 if i < self.st.switch.len() {
-                    self.st.selected = i;
+                    self.st.switch_selected = i;
                     self.key(keys::Key::SwitchDone);
                 }
                 return;
@@ -1414,12 +1435,13 @@ let _=self.to.media.send(cmd);
     }
     /// One row up or down.
     fn go_switcher(&mut self, dy: f32) {
+        if self.st.switch_selected >= self.st.switch.len() { self.choose(if dy < 0.0 { -1 } else { 1 }); return; }
         let Some((n, slot)) = self.front() else { return };
         let Some(s) = self.screens[n].surface(slot) else { return };
-        let best = crate::views::switcher::vertical_neighbor(&self.st.switch, self.st.selected,
+        let best = crate::views::switcher::vertical_neighbor(&self.st.switch, self.st.switch_selected,
             s.page.out.spots.iter().map(|spot| (&spot.act, spot.r)), dy);
         if let Some(i) = best {
-            self.st.selected = i;
+            self.st.switch_selected = i;
             self.dirty |= topic::VIEW;
         }
     }
@@ -1431,9 +1453,9 @@ let _=self.to.media.send(cmd);
             let app = st.owner.get(h).map(|o| st.app_name(o)).unwrap_or_default();
             q.is_empty() || smooth_core::search::score(&q, &app).max(smooth_core::search::score(&q, &w.title)).is_some()
         };
-        let v: Vec<isize> = self.switch_all.iter().filter(|h| fits(h)).copied().collect();
+        let v: Vec<isize> = self.switch_session.handles().filter(|h| fits(h)).collect();
+        self.st.switch_selected = crate::switch_session::select_filtered(&self.st.switch, self.st.switch_selected, &v);
         self.st.switch = v;
-        self.st.selected = 0;
         self.dirty |= topic::VIEW | topic::EDIT;
         if self.waiting(Tick::Switcher) {
             self.later(Tick::Switcher, 0);

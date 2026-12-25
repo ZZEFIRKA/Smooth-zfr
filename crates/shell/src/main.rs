@@ -19,6 +19,7 @@ mod spotify_volume;
 mod spotify_web;
 mod state;
 mod surface;
+mod switch_session;
 mod take;
 mod ui;
 mod uia;

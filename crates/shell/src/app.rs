@@ -267,7 +267,7 @@ pub struct App {
     pub tray_click: Option<(usize, Instant)>,
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
-    pub switch_all: Vec<isize>,
+    pub(crate) switch_session: crate::switch_session::SwitchSession,
     // What was copied; see `clips`.
     pub pasting: Option<crate::clips::Pasting>,
     pub flight: Option<crate::clips::Flight>,
@@ -507,7 +507,7 @@ impl App {
             last_tray_open:None,
             tray_click: None,
             starting: vec![],
-            switch_all: vec![],
+            switch_session: Default::default(),
             pasting: None,
             flight: None,
             shot_at: None,
@@ -1125,10 +1125,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// A click on the dock, Start result, thumbnail or completed switcher is explicit consent to
     /// focus this one target. If restore is still queued, try again without emulating more input.
     pub fn select_window(&mut self, handle: isize, monitor: isize) {
+        self.select_window_for_pid(handle, monitor, None);
+    }
+    pub(crate) fn select_window_for_pid(&mut self, handle: isize, monitor: isize, expected: Option<u32>) {
         if self.run.hands_off { return; }
-        self.cancel_switch_for_action();
         let pid = wins::pid(util::hwnd(handle));
-        if handle == 0 || pid == 0 { return; }
+        if handle == 0 || pid == 0 || expected.is_some_and(|p| p != pid) { return; }
+        self.cancel_switch_for_action();
         self.accept_click_activation();
         os::shell_trace::note("choose.window", [handle as i64, pid as i64, monitor as i64, wins::foreground() as i64, 0]);
         let serial = self.begin_focus_request(FocusTarget::Window { handle, pid }, Duration::from_millis(900));
@@ -1942,6 +1945,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.set(|c| (c.bar.pins, c.bar.start_pins, c.bar.folders) = (bar, start, folders));
     }
 
+    /// A switcher action validates against an actual current enumeration without
+    /// running the unrelated window-arrival/focus bookkeeping in windows().
+    pub(crate) fn refresh_switch_targets_only(&mut self) {
+        if !self.switch_session.active() { return; }
+        let list = self.lister.list();
+        let live = list.iter().filter_map(|w| {
+            let pid = wins::pid(util::hwnd(w.hwnd));
+            (pid != 0).then_some(crate::switch_session::Target { hwnd: w.hwnd, pid })
+        });
+        if self.switch_session.retain_live(live,&mut self.st.switch,&mut self.st.switch_selected) { self.dirty |= topic::VIEW; }
+    }
+
     /// Read the list of windows and match them with apps.
     pub fn windows(&mut self) {
         let list = self.lister.list();
@@ -1993,6 +2008,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             if window.is_none() && when.elapsed().as_secs()<4 && list.iter().any(|w|w.pid==*pid && w.hwnd==front && !w.minimized) {*window=Some(front);}
         }
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        if self.switch_session.active() {
+            let live = st.wins.iter().filter_map(|w| {
+                // A Store app's listed pid can belong to its hosted content;
+                // compare the actual HWND owner PID in both snapshots.
+                let pid = wins::pid(util::hwnd(w.hwnd));
+                (pid != 0).then_some(crate::switch_session::Target { hwnd: w.hwnd, pid })
+            });
+            if self.switch_session.retain_live(live, &mut st.switch, &mut st.switch_selected) { self.dirty |= topic::VIEW; }
+        }
         if counted {
             self.unsaved.opens = true;
             self.after(Tick::Save, 1500);
@@ -2184,7 +2208,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// keyboard later; this avoids wallpaper engines seeing our monitor-sized input HWND as
     /// a foreground fullscreen application just because a volume slider or a menu opened.
     pub fn open_with_keyboard(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, keyboard: bool) {
-        if what != What::Switcher && self.panel() == Some(&What::Switcher) {
+        if what != What::Switcher && (self.switch_session.active() || self.panel() == Some(&What::Switcher)) {
             self.end_switch();
         }
         self.clear_menu();
