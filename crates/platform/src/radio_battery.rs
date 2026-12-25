@@ -26,7 +26,7 @@ pub use headsetcontrol::ApprovedHeadsetControl;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Kind { Mouse, Keyboard, Headset, #[default] Other }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub enum Source { #[default] WindowsProperty, HidBattery, Hidpp, Vendor }
+pub enum Source { #[default] WindowsProperty, HidBattery, Hidpp, Vendor, HeadsetControl }
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Device {
     pub id: String,
@@ -498,7 +498,7 @@ fn vendor_status()->Vec<Device>{
     parse_vendor(&bytes)
 }
 fn confidence(d:&Device)->u8{
-    let base=match d.source{Source::HidBattery=>4,Source::Hidpp=>3,Source::WindowsProperty=>2,Source::Vendor=>1};
+    let base=match d.source{Source::HidBattery=>4,Source::Hidpp=>3,Source::WindowsProperty=>2,Source::Vendor|Source::HeadsetControl=>1};
     (if d.battery.is_some(){8}else{0})+(if !d.estimated{4}else{0})+base
 }
 /// Merge verified identities only. Conflicting generic battery reports within one
@@ -531,8 +531,8 @@ impl SnapshotRows {
         }
         // Strongest measurement first. Charging is preferred for the same verified
         // HID++ unit seen over cable as well as radio; stable metadata breaks ties.
-        fn rank(d:&Device)->(u8,u8,bool,&str,Option<&str>){
-            (confidence(d),match d.charging{Some(true)=>2,Some(false)=>1,None=>0},d.kind!=Kind::Other,&d.name,d.container.as_deref())
+        fn rank(d:&Device)->(u8,u8,bool,bool,&str,Option<&str>){
+            (confidence(d),match d.charging{Some(true)=>2,Some(false)=>1,None=>0},d.kind!=Kind::Other,d.source==Source::HeadsetControl,&d.name,d.container.as_deref())
         }
         match self.rows.entry(id){
             std::collections::btree_map::Entry::Vacant(v)=>{v.insert(d);}
@@ -669,6 +669,16 @@ mod tests{
             for i in order{set.merge(consistent[i].clone());}
             let rows=set.finish();assert_eq!(rows["receiver:fixture"].battery,Some(70));
             assert_eq!(rows["receiver:fixture"].kind,Kind::Mouse);assert_eq!(rows["receiver:fixture"].source,Source::HidBattery);
+        }
+    }
+    #[test]
+    fn same_confidence_external_sources_keep_deterministic_provenance(){
+        let row=|source,battery|Device{id:"receiver:fixture".into(),name:"Fixture headset".into(),kind:Kind::Headset,battery:Some(battery),source,..Default::default()};
+        let vendor=row(Source::Vendor,50);let headset=row(Source::HeadsetControl,60);
+        assert_eq!(confidence(&vendor),confidence(&headset));
+        for (first,second) in [(&vendor,&headset),(&headset,&vendor)]{
+            let mut rows=SnapshotRows::new();rows.merge(first.clone());rows.merge(second.clone());
+            let result=rows.finish();assert_eq!(result["receiver:fixture"].source,Source::HeadsetControl);assert_eq!(result["receiver:fixture"].battery,Some(60));
         }
     }
     #[test]

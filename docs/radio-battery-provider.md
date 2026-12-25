@@ -11,7 +11,7 @@ HeadsetControl executable explicitly and explain that Smooth will periodically
 launch it for battery reads. `ApprovedHeadsetControl::inspect(path)` checks that
 file without running it; persist its canonical `path()` and `sha256()` only after
 the user approves. Restore with `ApprovedHeadsetControl::restore(...)` once per selected configuration (keep and clone the resulting approved object across worker scans so the validated private image is reused), and retain
-an obvious disable/remove control. Pass this optional config only to the existing
+an obvious disable/remove control. Use `available()` for the read-only selection/integrity check (no launch). On opt-out, replacement or shutdown call `revoke()` on the retained approval before dropping it: every clone shares permanent cancellation; the worker stops its owned child promptly and does not initiate another query. Always discard stale generation results, since a physical read already in flight cannot be unsent. Re-enable only with a fresh approval object. Pass this optional config only to the existing
 background battery worker, never to the elevated input helper. Invalid, missing,
 changed or unsupported files silently fail closed; surface an optional status to
 the user rather than searching PATH or installing anything automatically.
@@ -53,7 +53,7 @@ USB HID metadata and exactly one present physical USB parent are required using
 The same container/node must remain unique after the read. Model names alone are
 not used as identities. No device instance ID or serial is logged; the existing
 hashed `receiver:` namespace/container key is used to merge native and adapter
-rows. No broad probing occurs on unknown USB IDs or Bluetooth peripherals.
+rows. The adapter uses distinct `Source::HeadsetControl` provenance, so disabling it can remove only its cached readings while keeping native/other vendor rows. No broad probing occurs on unknown USB IDs or Bluetooth peripherals.
 
 The selected executable must be absolute, canonical, on a fixed local drive,
 with a reviewed official digest, checked under a retained read-only file handle
