@@ -864,3 +864,6 @@ No newer version at last check = На момент последней прове
 Not checked yet = Обновления ещё не проверялись
 Restart Smooth normally to install an update. = Для установки обновления перезапустите Smooth без прав администратора.
 The elevated input helper is still closing. Try again after it exits. = Помощник ввода с повышенными правами ещё закрывается. Повторите после его выхода.
+Smooth cannot verify its running process = Smooth не может проверить свой работающий процесс
+An existing update staging or backup file was left untouched. = Существующий временный или резервный файл обновления не изменён.
+Smooth cannot verify its own file = Smooth не может проверить свой файл

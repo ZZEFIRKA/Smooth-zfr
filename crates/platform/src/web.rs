@@ -27,10 +27,6 @@ const LIMIT: usize = 8 << 20;
 pub fn get(url: &str) -> Result<String> {
     fetch(url, LIMIT, |_| {}).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
-/// The server has answered that there is no such thing.
-pub fn missing(e: &Error) -> bool {
-    e.code() == status(404)
-}
 fn status(code: u32) -> HRESULT {
     HRESULT(0x8019_0000u32 as i32 | code as i32)
 }

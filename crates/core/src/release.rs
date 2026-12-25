@@ -235,6 +235,28 @@ impl CheckCache {
     }
 }
 
+/// Local ownership evidence for exactly one updater transaction, kept next to
+/// the update memory. The executable path is native UTF-16, not a lossy path
+/// or a caller-provided path to delete. Never send these records off the PC.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactIdentity {
+    pub volume: u64,
+    pub file_id: [u8; 16],
+    pub size: u64,
+    pub digest: String,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateArtifacts {
+    pub executable: Vec<u16>,
+    pub previous_version: String,
+    pub candidate_version: String,
+    pub parent_pid: u32,
+    pub parent_created: u64,
+    pub handover_started: bool,
+    pub previous: ArtifactIdentity,
+    pub candidate: ArtifactIdentity,
+}
+
 /// Kept in `update.json`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

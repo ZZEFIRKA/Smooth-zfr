@@ -4,17 +4,22 @@
 use crate::jobs::{Link, Msg};
 use crate::{guard, win};
 use smooth_core::i18n::tr;
-use smooth_core::release::{self, CheckCache, CheckIssue, HttpMeta, Memory, Release, LARGEST, REPO};
+use smooth_core::release::{self, ArtifactIdentity, CheckCache, CheckIssue, Memory, Release, UpdateArtifacts, LARGEST, REPO};
 use smooth_core::store;
 use smooth_platform::util::{sha256, thread};
 use smooth_platform::web;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, HANDLE};
+use windows::Win32::Storage::FileSystem::{self, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_RENAME_INFO, FILE_SHARE_READ, FileDispositionInfo, FileIdInfo, FileRenameInfo};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
+use windows::Win32::System::Threading::{CreateMutexW, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
 
 /// What came of looking for a new version.
 pub struct Answer {
@@ -40,26 +45,24 @@ pub fn memory_file() -> PathBuf {
 fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
 }
-/// The files next to the program that updating needs: the one to come and the one before.
+/// A distinct reserved namespace avoids mistaking leftovers from the legacy
+/// updater (smooth.old.exe/smooth.new.exe) for owned artifacts.
 fn new(exe: &Path) -> PathBuf {
-    exe.with_extension("new.exe")
+    exe.with_extension("update-owned-new.exe")
 }
 fn old(exe: &Path) -> PathBuf {
-    exe.with_extension("old.exe")
+    exe.with_extension("update-owned-old.exe")
 }
-/// Once nobody needs them any more.
+fn artifacts_file() -> PathBuf { crate::app::file("update-artifacts.json") }
+fn path_key(path: &Path) -> Vec<u16> { path.as_os_str().encode_wide().collect() }
+
+/// Clean only our own transaction's exact old/new file objects, never any
+/// user's preexisting reserved name or an unrelated replacement.
 pub fn clean() {
     if !smooth_platform::elevated_input::medium_process() { return; }
-    for f in [new(&exe()), old(&exe())] {
-        let _ = std::fs::remove_file(f);
-    }
-}
-
-/// GitHub shows a private repository only to those who have signed in, and `gh` has, if it is there.
-/// Smooth itself never sees a password or a token.
-fn gh(args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("gh").arg("api").args(args).env("GH_PROMPT_DISABLED", "1").stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).output().ok()?;
-    out.status.success().then_some(out.stdout)
+    let path = exe();
+    let record: UpdateArtifacts = store::load(&artifacts_file());
+    clean_owned(&path, &record, release::Version::own());
 }
 
 pub fn look(link: &Link, mut cache: CheckCache) {
@@ -68,19 +71,9 @@ pub fn look(link: &Link, mut cache: CheckCache) {
         let path = format!("repos/{REPO}/releases/latest");
         let headers = cache.conditional_etag().map_or_else(String::new, |etag| format!("If-None-Match: {etag}\r\n"));
         let result = match web::response(&format!("https://api.github.com/{path}"), release::RELEASE_METADATA_LIMIT, &headers) {
-            Ok(reply) => {
-                let now = smooth_platform::util::now();
-                // Preserve the existing signed-in CLI path for a private
-                // repository, never as a workaround for rate limiting.
-                let signed_in = if reply.meta.code == 404 && reply.meta.rate_remaining != Some(0)
-                    && reply.meta.retry_after.is_none() { gh(&[&path]) } else { None };
-                if let Some(bytes) = signed_in.filter(|b| b.len() <= release::RELEASE_METADATA_LIMIT) {
-                    let doc = String::from_utf8_lossy(&bytes);
-                    cache.apply(now, &HttpMeta { code: 200, ..Default::default() }, &doc)
-                } else {
-                    cache.apply(now, &reply.meta, &String::from_utf8_lossy(&reply.body))
-                }
-            }
+            // Releases are public. A 404 is an unavailable verified release,
+            // never permission to launch a PATH-resolved external CLI.
+            Ok(reply) => cache.apply(smooth_platform::util::now(), &reply.meta, &String::from_utf8_lossy(&reply.body)),
             Err(_) => Err(cache.network_error(smooth_platform::util::now())),
         };
         link.send(Msg::Release(Answer { cache, result }));
@@ -119,13 +112,7 @@ fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
             link.send(Msg::Fetched(p as f32 / 100.0));
         }
     };
-    let b = match web::fetch(&r.url, LARGEST as usize, part) {
-        Err(e) if web::missing(&e) => {
-            let path = r.api.strip_prefix("https://api.github.com/").unwrap_or(&r.api);
-            gh(&["-H", "Accept: application/octet-stream", path]).ok_or(e.message())?
-        }
-        b => b.map_err(|e| e.message())?,
-    };
+    let b = web::fetch(&r.url, LARGEST as usize, part).map_err(|e| e.message())?;
     if !verified_bytes(&b, r) {
         return Err(tr("What arrived is not what was published").into());
     }
@@ -136,29 +123,118 @@ fn verified_bytes(bytes: &[u8], r: &Release) -> bool {
     (1..=LARGEST).contains(&r.size) && bytes.len() as u64 == r.size && sha256(bytes) == r.sum
 }
 
-fn write_stage(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn vacant(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Rename the already-verified file object, with ReplaceIfExists=false.
+/// A competing source or destination path mutation cannot turn our operation
+/// into movement or replacement of an unowned object.
+fn move_owned(from: &Path, to: &Path, identity: &ArtifactIdentity) -> std::io::Result<()> {
+    let (locked, actual) = read_artifact(from, true).ok_or_else(|| std::io::Error::other(tr("Smooth cannot verify its own file")))?;
+    if actual != *identity || !to.is_absolute() {
+        return Err(std::io::Error::other(tr("Smooth cannot verify its own file")));
+    }
+    let name = path_key(to);
+    let name_bytes = name.len().checked_mul(size_of::<u16>()).and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| std::io::Error::other(tr("Smooth cannot verify its own file")))?;
+    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let bytes = (offset + name_bytes as usize + size_of::<u16>()).max(size_of::<FILE_RENAME_INFO>());
+    // The variable-length Win32 structure needs native alignment and a
+    // zeroed trailing terminator. RootDirectory and ReplaceIfExists stay 0.
+    let mut storage = vec![0u64; bytes.div_ceil(size_of::<u64>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        (*info).FileNameLength = name_bytes;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(), name.len());
+        FileSystem::SetFileInformationByHandle(HANDLE(locked.as_raw_handle()), FileRenameInfo, info.cast(), bytes as u32)
+            .map_err(std::io::Error::other)
+    }
+}
+
+fn file_identity(f: &std::fs::File, digest: String) -> Option<ArtifactIdentity> {
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || !(1..=LARGEST).contains(&meta.len()) || digest.len() != 64 { return None; }
+    let handle = HANDLE(f.as_raw_handle());
+    let mut id = FILE_ID_INFO::default();
+    let mut legacy = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe {
+        FileSystem::GetFileInformationByHandleEx(handle, FileIdInfo, (&mut id as *mut FILE_ID_INFO).cast(),
+            size_of::<FILE_ID_INFO>() as u32).ok()?;
+        FileSystem::GetFileInformationByHandle(handle, &mut legacy).ok()?;
+    }
+    // Reject aliases/hardlinks and volumes that provide no reliable ID.
+    if legacy.nNumberOfLinks != 1 || id.FileId.Identifier == [0; 16] { return None; }
+    // Creation time is deliberately not an identity: NTFS filename
+    // tunneling can change it when the same file object takes an old name.
+    Some(ArtifactIdentity { volume: id.VolumeSerialNumber, file_id: id.FileId.Identifier,
+        size: meta.len(), digest })
+}
+
+fn delete_handle(file: &std::fs::File) -> bool {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    unsafe { FileSystem::SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileDispositionInfo,
+        (&info as *const FILE_DISPOSITION_INFO).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32).is_ok() }
+}
+
+fn write_stage(path: &Path, bytes: &[u8]) -> std::io::Result<ArtifactIdentity> {
     use std::io::Write;
-    // Never follow/overwrite an existing staging link or file.
+    // Create only; the exact new handle owns any subsequent error cleanup.
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true)
-        .share_mode(FILE_SHARE_READ.0).open(path)?;
-    let result = f.write_all(bytes).and_then(|_| f.sync_all());
-    drop(f);
-    if result.is_err() { let _ = std::fs::remove_file(path); }
+        .access_mode(GENERIC_WRITE.0 | DELETE.0).share_mode(FILE_SHARE_READ.0).open(path)?;
+    let result = f.write_all(bytes).and_then(|_| f.sync_all()).and_then(|_| {
+        file_identity(&f, sha256(bytes)).ok_or_else(|| std::io::Error::other(tr("Smooth cannot verify its own file")))
+    });
+    if result.is_err() { let _ = delete_handle(&f); }
     result
+}
+
+/// An open, verified, non-reparse regular file. For deletion, request DELETE
+/// access in advance, then mark the actual matched file handle (not its path).
+fn read_artifact(path: &Path, for_delete: bool) -> Option<(std::fs::File, ArtifactIdentity)> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).share_mode(FILE_SHARE_READ.0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    if for_delete { options.access_mode(GENERIC_READ.0 | DELETE.0); }
+    let mut f = options.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || !(1..=LARGEST).contains(&meta.len()) { return None; }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    (&mut f).take(meta.len() + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != meta.len() { return None; }
+    let proof = file_identity(&f, sha256(&bytes))?;
+    Some((f, proof))
+}
+
+fn artifact_matches(path: &Path, identity: &ArtifactIdentity) -> bool {
+    read_artifact(path, false).is_some_and(|(_, proof)| proof == *identity)
+}
+
+fn delete_owned(path: &Path, identity: &ArtifactIdentity) -> bool {
+    read_artifact(path, true).is_some_and(|(locked, proof)| proof == *identity && delete_handle(&locked))
+}
+
+fn clean_owned(exe: &Path, record: &UpdateArtifacts, own: release::Version) {
+    if record.executable != path_key(exe) { return; }
+    let Some((_, current)) = read_artifact(exe, false) else { return };
+    let booted_previous = current == record.previous && release::Version::parse(&record.previous_version) == Some(own);
+    let booted_candidate = current == record.candidate && release::Version::parse(&record.candidate_version) == Some(own);
+    if !booted_previous && !booted_candidate { return; }
+    // A still-running handover may need its backup for startup rollback.
+    let Some(_claim) = HandoverClaim::lock(record) else { return };
+    // These path->identity checks cannot remove an unknown reserved sibling.
+    let _ = delete_owned(&old(exe), &record.previous);
+    let _ = delete_owned(&new(exe), &record.candidate);
 }
 
 /// Refuse a reparse point and keep the verified staged executable locked
 /// without share-write/delete throughout its version probe.
+#[cfg(test)]
 fn lock_verified_stage(path: &Path, r: &Release) -> Option<std::fs::File> {
-    use std::io::Read;
-    let mut f = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path).ok()?;
-    let meta = f.metadata().ok()?;
-    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-        || meta.len() != r.size || !(1..=LARGEST).contains(&r.size) { return None; }
-    let mut bytes = Vec::with_capacity(r.size as usize);
-    (&mut f).take(r.size + 1).read_to_end(&mut bytes).ok()?;
-    verified_bytes(&bytes, r).then_some(f)
+    let (f, proof) = read_artifact(path, false)?;
+    (proof.size == r.size && proof.digest == r.sum).then_some(f)
 }
 
 fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), String> {
@@ -168,112 +244,238 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
     if r.version <= release::Version::own() || !verified_bytes(bytes, r) {
         return Err(tr("What arrived is not what was published").into());
     }
+    let parent_created = guard::current_creation().ok_or_else(|| tr("Smooth cannot verify its running process").to_owned())?;
     let (new, old) = (new(exe), old(exe));
-    write_stage(&new, bytes).map_err(|e| format!("{} {e}", tr("Smooth cannot change its own file:")))?;
-    let Some(lock) = lock_verified_stage(&new, r) else {
-        let _ = std::fs::remove_file(&new);
+    let earlier: UpdateArtifacts = store::load(&artifacts_file());
+    clean_owned(exe, &earlier, release::Version::own());
+    if !vacant(&new) || !vacant(&old) {
+        return Err(tr("An existing update staging or backup file was left untouched.").into());
+    }
+    let (_, previous) = read_artifact(exe, false).ok_or_else(|| tr("Smooth cannot verify its own file").to_owned())?;
+    let candidate = write_stage(&new, bytes).map_err(|e| format!("{} {e}", tr("Smooth cannot change its own file:")))?;
+    let Some((lock, actual)) = read_artifact(&new, false) else {
+        let _ = delete_owned(&new, &candidate);
         return Err(tr("What arrived is not what was published").into());
     };
-    let starts = says(&new).as_deref() == Some(&format!("{} {}", smooth_core::APP, r.version));
+    let starts = actual == candidate && actual.size == r.size && actual.digest == r.sum
+        && says(&new).as_deref() == Some(&format!("{} {}", smooth_core::APP, r.version));
     drop(lock);
     if !starts {
-        let _ = std::fs::remove_file(&new);
+        let _ = delete_owned(&new, &candidate);
         return Err(tr("The new version does not start on this computer").into());
     }
-    let _ = std::fs::remove_file(&old);
-    // Windows lets a program that is running be renamed, but not overwritten.
-    let swapped = std::fs::rename(exe, &old).and_then(|_| std::fs::rename(&new, exe).inspect_err(|_| drop(std::fs::rename(&old, exe))));
-    swapped.map_err(|e| format!("{} {e}", tr("Smooth cannot change its own file:")))?;
+    let record = UpdateArtifacts { executable: path_key(exe), previous_version: release::Version::own().to_string(),
+        candidate_version: r.version.to_string(), parent_pid: std::process::id(), parent_created,
+        handover_started: false, previous, candidate };
+    if let Err(e) = store::save(&artifacts_file(), &record) {
+        let _ = delete_owned(&new, &record.candidate);
+        return Err(format!("{} {e}", tr("Smooth cannot change its own file:")));
+    }
+    if !artifact_matches(exe, &record.previous) || !artifact_matches(&new, &record.candidate) {
+        return Err(tr("What arrived is not what was published").into());
+    }
+    // Running Windows images may be renamed. Destinations must remain empty;
+    // no overwrite or deletion of an unexpected file even in a race.
+    move_owned(exe, &old, &record.previous).map_err(|e| format!("{} {e}", tr("Smooth cannot change its own file:")))?;
+    if !artifact_matches(&old, &record.previous) {
+        let _ = move_owned(&old, exe, &record.previous);
+        return Err(tr("Smooth cannot verify its own file").into());
+    }
+    if let Err(e) = move_owned(&new, exe, &record.candidate) {
+        if artifact_matches(&old, &record.previous) { let _ = move_owned(&old, exe, &record.previous); }
+        return Err(format!("{} {e}", tr("Smooth cannot change its own file:")));
+    }
+    // The stage was unlocked for rename: validate the exact now-installed
+    // image identity and digest again before any handover launch.
+    let Some((installed_lock, installed)) = read_artifact(exe, false) else {
+        let _ = restore_previous(exe, &old, &record);
+        return Err(tr("What arrived is not what was published").into());
+    };
+    if installed != record.candidate {
+        drop(installed_lock);
+        let _ = restore_previous(exe, &old, &record);
+        return Err(tr("What arrived is not what was published").into());
+    }
+    let Some((backup_lock, backup)) = read_artifact(&old, false) else {
+        drop(installed_lock);
+        let _ = restore_previous(exe, &old, &record);
+        return Err(tr("Smooth cannot verify its own file").into());
+    };
+    if backup != record.previous {
+        drop(backup_lock); drop(installed_lock);
+        let _ = restore_previous(exe, &old, &record);
+        return Err(tr("Smooth cannot verify its own file").into());
+    }
     let mut c = Command::new(&old);
-    c.args(["--handover", &std::process::id().to_string(), &r.version.to_string()]).args(trial.then_some("--try"));
-    c.creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn().map(drop).map_err(|e| {
-        let _ = restore_previous(exe, &old);
+    c.args(["--handover", &std::process::id().to_string(), &parent_created.to_string(), &r.version.to_string()])
+        .args(trial.then_some("--try"));
+    let child = c.creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
+    drop(backup_lock); drop(installed_lock);
+    child.map(drop).map_err(|e| {
+        let _ = restore_previous(exe, &old, &record);
         e.to_string()
     })
 }
-/// What a program answers to `--version`, if it does so within a moment.
-fn says(exe: &Path) -> Option<String> {
-    let mut p = Command::new(exe).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn().ok()?;
-    // Whoever looks for viruses wants to see a new program first, and may take a while.
-    let end = wait(&mut p, Duration::from_secs(20));
-    if end.is_none() {
-        let _ = p.kill();
+
+/// Stop only the child we own, and bound even the final wait.
+fn stop_child(child: &mut Child) {
+    let _ = child.kill();
+    let at = Instant::now();
+    while at.elapsed() < Duration::from_secs(1) {
+        if child.try_wait().is_ok_and(|s| s.is_some()) { break; }
+        std::thread::sleep(Duration::from_millis(10));
     }
-    let out = p.wait_with_output().ok()?;
-    end.filter(|ok| *ok).map(|_| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
-/// `Some(true)`: it has ended well. `None`: it is still running after that time.
-fn wait(p: &mut Child, time: Duration) -> Option<bool> {
-    let since = Instant::now();
+
+/// Drain the owned child pipe during its run. Never wait for output EOF
+/// after the child exits: a descendant could retain an inherited pipe.
+fn capture_bounded(mut child: Child, limit: usize, timeout: Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use windows::Win32::System::Pipes::PeekNamedPipe;
+    let Some(mut pipe) = child.stdout.take() else { stop_child(&mut child); return None; };
+    let at = Instant::now();
+    let mut out = Vec::new();
     loop {
-        if let Ok(Some(s)) = p.try_wait() {
-            return Some(s.success());
+        let mut available = 0u32;
+        let peek = unsafe { PeekNamedPipe(HANDLE(pipe.as_raw_handle()), None, 0, None, Some(&mut available), None) };
+        if peek.is_ok() && available > 0 {
+            if available as usize > limit.saturating_sub(out.len()) {
+                stop_child(&mut child);
+                return None;
+            }
+            let mut bytes = vec![0; available as usize];
+            if pipe.read_exact(&mut bytes).is_err() { stop_child(&mut child); return None; }
+            out.extend_from_slice(&bytes);
         }
-        if since.elapsed() > time {
-            return None;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // Drain a single already-buffered tail without waiting for
+                // any writer/descendant to close its last pipe handle.
+                let mut tail = 0u32;
+                if unsafe { PeekNamedPipe(HANDLE(pipe.as_raw_handle()), None, 0, None, Some(&mut tail), None) }.is_ok() && tail > 0 {
+                    if tail as usize > limit.saturating_sub(out.len()) { return None; }
+                    let mut bytes = vec![0; tail as usize];
+                    pipe.read_exact(&mut bytes).ok()?;
+                    out.extend_from_slice(&bytes);
+                }
+                return status.success().then_some(out);
+            }
+            Err(_) => { stop_child(&mut child); return None; }
+            _ if at.elapsed() >= timeout => { stop_child(&mut child); return None; }
+            _ => std::thread::sleep(Duration::from_millis(10)),
         }
-        std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// What the verified program answers to `--version`, within a bounded
+/// deadline and byte count. No implicit external command or PATH search.
+fn says(exe: &Path) -> Option<String> {
+    let p = Command::new(exe).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn().ok()?;
+    capture_bounded(p, 4096, Duration::from_secs(20))
+        .and_then(|out| String::from_utf8(out).ok()).map(|s| s.trim().to_owned())
+}
+
+/// Only a matching transaction can own this handover; the mutex serializes
+/// claims, and its persisted one-shot marker prevents a later duplicate
+/// invocation from rolling back an already-launched candidate.
+struct HandoverClaim(HANDLE);
+impl HandoverClaim {
+    fn lock(record: &UpdateArtifacts) -> Option<Self> {
+        let name = HSTRING::from(format!("Local\\SmoothUpdate-{}-{}", record.parent_pid, record.parent_created));
+        let h = unsafe { CreateMutexW(None, false, &name).ok()? };
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let _ = unsafe { CloseHandle(h) };
+            None
+        } else { Some(Self(h)) }
+    }
+}
+impl Drop for HandoverClaim {
+    fn drop(&mut self) { let _ = unsafe { CloseHandle(self.0) }; }
+}
+fn matches_handover(record: &UpdateArtifacts, exe: &Path, pid: u32, created: u64, version: &str) -> bool {
+    !record.handover_started && pid != 0 && created != 0
+        && record.parent_pid == pid && record.parent_created == created
+        && record.executable == path_key(exe) && record.candidate_version == version
+        && release::Version::parse(&record.previous_version) == Some(release::Version::own())
+        && release::Version::parse(version).is_some_and(|v| v > release::Version::own())
 }
 
 /// The old program, started under its new name: wait for the running copy to end, start the new one,
 /// and take its place again if it ends badly or never gets anywhere.
-pub fn hand_over(pid: u32, version: &str, args: &[String]) {
-    if !smooth_platform::elevated_input::medium_process() || pid == 0 || release::Version::parse(version).is_none()
+pub fn hand_over(pid: u32, parent_created: u64, version: &str, args: &[String]) {
+    if !smooth_platform::elevated_input::medium_process() || pid == 0 || parent_created == 0 || release::Version::parse(version).is_none()
         || !(args.is_empty() || args == ["--try"]) { return; }
     let me = exe();
-    // smooth.old.exe → smooth.exe
+    // smooth.update-owned-old.exe -> smooth.exe
     let exe = me.with_extension("").with_extension("exe");
     if exe == me || me != old(&exe) { return; }
-    if !guard::ended(pid, Duration::from_secs(30)) {
-        // The old caller did not end. Do not kill an arbitrary PID; leave
-        // its running process alone and recover the old file if possible.
-        rollback_files(&exe, &me, version);
+    let file = artifacts_file();
+    let initial: UpdateArtifacts = store::load(&file);
+    if !matches_handover(&initial, &exe, pid, parent_created, version)
+        || !artifact_matches(&me, &initial.previous) { return; }
+    let Some(_claim) = HandoverClaim::lock(&initial) else { return };
+    // Re-read after the exclusive claim. Never accept a superseded marker.
+    let mut record: UpdateArtifacts = store::load(&file);
+    if record != initial || !matches_handover(&record, &exe, pid, parent_created, version)
+        || !artifact_matches(&me, &record.previous) { return; }
+    record.handover_started = true;
+    if store::save(&file, &record).is_err() { return; }
+    if !guard::ended_exact(pid, Some(parent_created), Duration::from_secs(30)) {
+        // Never forcibly terminate the old parent PID. Restore only the exact
+        // proven files; an inaccessible process is not considered exited.
+        rollback_files(&exe, &me, &record);
         return;
     }
-    let start = || Command::new(&exe).args(args).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
-    let ok = start().is_ok_and(|mut p| {
+    let start_verified = |identity: &ArtifactIdentity| {
+        let (locked, actual) = read_artifact(&exe, false)?;
+        if actual != *identity { return None; }
+        let started = Command::new(&exe).args(args).creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn().ok();
+        drop(locked);
+        started
+    };
+    let ok = start_verified(&record.candidate).is_some_and(|mut p| {
         let at = Instant::now();
         let mut seen = false;
         loop {
-            // A window from any other process cannot acknowledge this launch.
-            seen |= win::there_as(p.id());
             match p.try_wait() {
                 Ok(Some(status)) => break seen && status.success(),
-                Ok(None) if at.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(50)),
-                _ => {
-                    if seen && p.try_wait().is_ok_and(|s| s.is_none()) { break true; }
-                    // Only the child created just above, never the parent PID.
-                    let _ = p.kill();
-                    let _ = p.wait();
-                    break false;
+                Ok(None) => {
+                    // Only acknowledge a host owned by the still-running
+                    // child, not a window appearing after PID reuse.
+                    seen |= win::there_as(p.id());
+                    if at.elapsed() >= Duration::from_secs(20) {
+                        if seen { break true; }
+                        stop_child(&mut p);
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
                 }
+                Err(_) => { stop_child(&mut p); break false; }
             }
         }
     });
-    if ok {
-        return;
-    }
-    // Its guard may still be busy with the taskbar, so the file can be renamed but not deleted.
-    if rollback_files(&exe, &me, version) { let _ = start(); }
+    if ok { return; }
+    if rollback_files(&exe, &me, &record) { let _ = start_verified(&record.previous); }
 }
 
-fn restore_previous(exe: &Path, old: &Path) -> bool {
+fn restore_previous(exe: &Path, old: &Path, record: &UpdateArtifacts) -> bool {
     let failed = new(exe);
-    // Never clobber another artifact (including a dangling reparse link).
-    if !std::fs::symlink_metadata(&failed).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        || std::fs::rename(exe, &failed).is_err() { return false; }
-    if std::fs::rename(old, exe).is_err() {
-        let _ = std::fs::rename(&failed, exe);
+    if !vacant(&failed) || !artifact_matches(exe, &record.candidate) || !artifact_matches(old, &record.previous)
+        || move_owned(exe, &failed, &record.candidate).is_err() { return false; }
+    if !artifact_matches(&failed, &record.candidate) || !artifact_matches(old, &record.previous)
+        || move_owned(old, exe, &record.previous).is_err() {
+        // The destination may now be occupied. Preserve both actual files
+        // rather than replacing anything unexpected.
+        if artifact_matches(&failed, &record.candidate) { let _ = move_owned(&failed, exe, &record.candidate); }
         return false;
     }
-    true
+    artifact_matches(exe, &record.previous)
 }
 
-fn rollback_files(exe: &Path, old: &Path, version: &str) -> bool {
-    if !restore_previous(exe, old) { return false; }
+fn rollback_files(exe: &Path, old: &Path, record: &UpdateArtifacts) -> bool {
+    if !restore_previous(exe, old, record) { return false; }
     let mut m: Memory = store::load(&memory_file());
-    m.failed = version.into();
+    m.failed = record.candidate_version.clone();
     let _ = store::save(&memory_file(), &m);
     true
 }
@@ -284,7 +486,7 @@ mod tests {
     #[test]
     fn names_of_the_files() {
         let exe = Path::new(r"C:\Some.folder\smooth.exe");
-        assert_eq!(new(exe), Path::new(r"C:\Some.folder\smooth.new.exe"));
+        assert_eq!(new(exe), Path::new(r"C:\Some.folder\smooth.update-owned-new.exe"));
         assert_eq!(old(exe).with_extension("").with_extension("exe"), exe);
     }
     #[test]
@@ -292,7 +494,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("smooth-stage-fixture-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let victim = dir.join("original-data");
-        let stage = dir.join("smooth.new.exe");
+        let stage = new(&dir.join("smooth.exe"));
         std::fs::write(&victim, "do not overwrite").unwrap();
         std::fs::hard_link(&victim, &stage).unwrap();
         assert!(write_stage(&stage, b"payload").is_err());
@@ -322,17 +524,193 @@ mod tests {
         std::fs::write(&exe, b"new").unwrap();
         std::fs::write(&backup, b"previous").unwrap();
         std::fs::write(&failed, b"preserve this").unwrap();
-        assert!(!restore_previous(&exe, &backup));
+        let record = fixture_record(&exe, &backup, &exe);
+        assert!(!restore_previous(&exe, &backup, &record));
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         assert_eq!(std::fs::read(&backup).unwrap(), b"previous");
         assert_eq!(std::fs::read(&failed).unwrap(), b"preserve this");
         std::fs::remove_file(&failed).unwrap();
-        assert!(restore_previous(&exe, &backup));
+        assert!(restore_previous(&exe, &backup, &record));
         assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
         assert_eq!(std::fs::read(&failed).unwrap(), b"new");
         assert!(!backup.exists());
         std::fs::remove_file(&failed).unwrap();
         std::fs::remove_file(&exe).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    fn fixture_record(path: &Path, previous: &Path, candidate: &Path) -> UpdateArtifacts {
+        UpdateArtifacts { executable: path_key(path), previous_version: "1.1.3".into(),
+            candidate_version: release::Version::own().to_string(),
+            parent_pid: std::process::id(), parent_created: guard::current_creation().unwrap().wrapping_add(1), handover_started: false,
+            previous: read_artifact(previous, false).unwrap().1,
+            candidate: read_artifact(candidate, false).unwrap().1 }
+    }
+
+    #[test]
+    fn rename_is_no_replace_even_when_destination_appears_after_check() {
+        let dir = std::env::temp_dir().join(format!("smooth-rename-fixture-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let from = dir.join("source");
+        let to = dir.join("destination");
+        std::fs::write(&from, b"ours").unwrap();
+        assert!(vacant(&to));
+        // Simulate another writer winning the race after the preflight.
+        std::fs::write(&to, b"unrelated").unwrap();
+        let proof = read_artifact(&from, false).unwrap().1;
+        assert!(move_owned(&from, &to, &proof).is_err());
+        assert_eq!(std::fs::read(&from).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&to).unwrap(), b"unrelated");
+        std::fs::remove_file(&to).unwrap();
+        move_owned(&from, &to, &proof).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"ours");
+        assert!(vacant(&from));
+        std::fs::remove_file(&to).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_updater_leftovers_do_not_block_next_owned_transaction() {
+        let dir = std::env::temp_dir().join(format!("smooth-legacy-update-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("smooth.exe");
+        let legacy_old = exe.with_extension("old.exe");
+        let legacy_new = exe.with_extension("new.exe");
+        std::fs::write(&exe, b"current").unwrap();
+        std::fs::write(&legacy_old, b"legacy backup").unwrap();
+        std::fs::write(&legacy_new, b"legacy stage").unwrap();
+        clean_owned(&exe, &UpdateArtifacts::default(), release::Version::own());
+        assert!(vacant(&old(&exe)) && vacant(&new(&exe)));
+        let candidate = write_stage(&new(&exe), b"next").unwrap();
+        let original = read_artifact(&exe, false).unwrap().1;
+        move_owned(&exe, &old(&exe), &original).unwrap();
+        move_owned(&new(&exe), &exe, &candidate).unwrap();
+        assert!(artifact_matches(&exe, &candidate) && artifact_matches(&old(&exe), &original), "synthetic expected candidate {:?}, actual {:?}; original {:?}, actual {:?}", candidate, read_artifact(&exe, false).map(|(_, p)| p), original, read_artifact(&old(&exe), false).map(|(_, p)| p));
+        assert_eq!(std::fs::read(&legacy_old).unwrap(), b"legacy backup");
+        assert_eq!(std::fs::read(&legacy_new).unwrap(), b"legacy stage");
+        for file in [exe.clone(), old(&exe), legacy_old, legacy_new] {
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn handover_is_bound_to_transaction_and_claimed_once() {
+        let exe = Path::new(r"C:\synthetic\smooth.exe");
+        let pid = std::process::id();
+        let created = guard::current_creation().unwrap();
+        let v = release::Version(99, 99, 99).to_string();
+        let mut record = UpdateArtifacts { executable: path_key(exe),
+            previous_version: release::Version::own().to_string(), candidate_version: v.clone(),
+            parent_pid: pid, parent_created: created, ..Default::default() };
+        assert!(matches_handover(&record, exe, pid, created, &v));
+        assert!(!matches_handover(&record, exe, pid.wrapping_add(1), created, &v));
+        assert!(!matches_handover(&record, exe, pid, created+1, &v));
+        assert!(!matches_handover(&record, exe, pid, created, "99.98.99"));
+        let claim = HandoverClaim::lock(&record).unwrap();
+        assert!(HandoverClaim::lock(&record).is_none());
+        drop(claim);
+        record.handover_started = true;
+        let saved = serde_json::to_string(&record).unwrap();
+        let restored: UpdateArtifacts = serde_json::from_str(&saved).unwrap();
+        assert!(!matches_handover(&restored, exe, pid, created, &v));
+    }
+
+    #[test]
+    fn cleanup_matches_file_objects_not_names_or_even_identical_content() {
+        let dir = std::env::temp_dir().join(format!("smooth-owned-fixture-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("smooth.exe");
+        let backup = old(&exe);
+        let stage = new(&exe);
+        let other = dir.join("replacement");
+        std::fs::write(&exe, b"candidate").unwrap();
+        std::fs::write(&backup, b"previous").unwrap();
+        std::fs::write(&other, b"previous").unwrap();
+        std::fs::write(&stage, b"unknown stage").unwrap();
+        let record = fixture_record(&exe, &backup, &exe);
+        let replacement = read_artifact(&other, false).unwrap().1;
+        assert_ne!(replacement.file_id, record.previous.file_id);
+        assert_eq!(replacement.digest, record.previous.digest);
+        // Exact owned backup not cleaned while current version is unknown.
+        clean_owned(&exe, &record, release::Version(99, 99, 99));
+        assert!(backup.exists());
+        std::fs::remove_file(&backup).unwrap();
+        move_owned(&other, &backup, &replacement).unwrap();
+        clean_owned(&exe, &record, release::Version::own());
+        assert_eq!(std::fs::read(&backup).unwrap(), b"previous");
+        assert_eq!(std::fs::read(&stage).unwrap(), b"unknown stage");
+        assert!(!delete_owned(&backup, &record.previous));
+        assert!(move_owned(&backup, &other, &record.previous).is_err(), "must not move an unowned file");
+        assert!(delete_owned(&backup, &replacement));
+        assert!(vacant(&backup));
+        std::fs::write(&backup, b"previous").unwrap();
+        let record = fixture_record(&exe, &backup, &exe);
+        let claim = HandoverClaim::lock(&record).unwrap();
+        clean_owned(&exe, &record, release::Version::own());
+        assert!(backup.exists(), "the handover can still need its backup");
+        drop(claim);
+        clean_owned(&exe, &record, release::Version::own());
+        assert!(vacant(&backup));
+        assert_eq!(std::fs::read(&stage).unwrap(), b"unknown stage");
+        std::fs::remove_file(&stage).unwrap();
+        std::fs::remove_file(&exe).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    fn test_child(script: &str) -> Child {
+        let exe = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows directory"))
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        Command::new(exe).args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW.0).spawn().unwrap()
+    }
+
+    #[test]
+    fn owned_version_pipe_is_drained_during_execution_and_bounded() {
+        let child = test_child("[Console]::Write('exact version')");
+        assert_eq!(capture_bounded(child, 4096, Duration::from_secs(10)).as_deref(), Some(&b"exact version"[..]));
+        let at = Instant::now();
+        let child = test_child("[Console]::Write(('x' * 65536))");
+        assert!(capture_bounded(child, 4096, Duration::from_secs(10)).is_none());
+        assert!(at.elapsed() < Duration::from_secs(12));
+        let at = Instant::now();
+        let child = test_child("Start-Sleep -Seconds 15");
+        assert!(capture_bounded(child, 4096, Duration::from_millis(250)).is_none());
+        assert!(at.elapsed() < Duration::from_secs(3), "timeout plus bounded child stop");
+    }
+
+    #[test]
+    #[ignore = "child of the disposable mapped-image fixture; never runs the shell"]
+    fn hold_disposable_image() {
+        assert_eq!(std::env::var("SMOOTH_QA_HOLD_IMAGE").as_deref(), Ok("1"));
+        std::thread::sleep(Duration::from_secs(15));
+    }
+
+    #[test]
+    fn exact_file_can_be_renamed_while_its_disposable_image_is_running() {
+        let dir = std::env::temp_dir().join(format!("smooth-mapped-fixture-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let image = dir.join("smooth.exe");
+        let backup = old(&image);
+        // A copied Rust test harness runs only the ignored sleep test above,
+        // not the actual shell, updater, guard, or user profile.
+        std::fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
+        let proof = read_artifact(&image, false).unwrap().1;
+        let mut child = Command::new(&image)
+            .args(["--ignored", "--exact", "update::tests::hold_disposable_image"])
+            .env("SMOOTH_QA_HOLD_IMAGE", "1")
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW.0).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let alive = child.try_wait().is_ok_and(|r| r.is_none());
+        let moved = move_owned(&image, &backup, &proof);
+        let still_alive = child.try_wait().is_ok_and(|r| r.is_none());
+        stop_child(&mut child);
+        assert!(alive && still_alive, "disposable process was alive throughout rename");
+        moved.expect("same exact running image may be renamed");
+        assert!(artifact_matches(&backup, &proof) && vacant(&image));
+        assert!(delete_owned(&backup, &proof));
         std::fs::remove_dir(dir).unwrap();
     }
 

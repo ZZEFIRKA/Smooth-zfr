@@ -602,3 +602,6 @@ No newer version at last check = Przy ostatnim sprawdzeniu nie było nowszej wer
 Not checked yet = Nie sprawdzono jeszcze aktualizacji
 Restart Smooth normally to install an update. = Uruchom ponownie Smooth bez uprawnień administratora, aby zainstalować aktualizację.
 The elevated input helper is still closing. Try again after it exits. = Pomocnik wejścia z podwyższonymi uprawnieniami nadal się zamyka. Spróbuj ponownie po jego zakończeniu.
+Smooth cannot verify its running process = Smooth nie może zweryfikować swojego uruchomionego procesu
+An existing update staging or backup file was left untouched. = Istniejący plik tymczasowy lub kopia zapasowa aktualizacji pozostały bez zmian.
+Smooth cannot verify its own file = Smooth nie może zweryfikować własnego pliku
