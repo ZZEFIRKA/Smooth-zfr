@@ -429,10 +429,6 @@ fn page_rows(l: &mut List, p: Page) {
             l.slider(tr("Hover delay"), tr("Time before a preview appears"), SettingSlider::PreviewDelay);
             l.toggle(tr("Magnify icons"), "", cfg.bar.magnify, |c| c.bar.magnify ^= true);
             l.toggle(tr("Show names while pointing"), "", cfg.bar.labels, |c| c.bar.labels ^= true);
-            for id in &cfg.bar.hidden_apps {
-                let k = id.clone();
-                l.button(&st.app_name(id), tr("Hidden from the bar"), tr("Show again"), Act::Set(Rc::new(move |c| c.bar.hidden_apps.retain(|x| *x != k))));
-            }
             let show=st.settings_choice==Some(SettingsChoice::PinReview);
             l.button(tr("Windows taskbar comparison"),"",if show{tr("Hide")}else{tr("Show")},Act::SettingsChoice(SettingsChoice::PinReview));
             if show || !st.draft(Field::SettingsSearch).trim().is_empty(){native_pin_review(l);}

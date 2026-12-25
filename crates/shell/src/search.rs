@@ -59,17 +59,33 @@ pub fn place(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
     };
     Some((g::FOLDER, tr("Open file location"), act))
 }
-/// Distinguish permanent bar pins from items that appear only because Start is followed.
+/// Pin and unpin the visible Smooth bar, independent of Start. Native-follow
+/// mode can locally unpin/restore an existing Windows pin without writing Windows.
 pub fn bar_pin_action(st: &State, id: &str) -> (char, &'static str, Act) {
-    if st.cfg.bar.native_taskbar_pins { return (g::SETTINGS, tr("Windows taskbar pin settings"), Act::Open(What::Settings(Page::Bar))); }
     let base = st.pins().iter().any(|pin| pin.eq_ignore_ascii_case(id));
-    let followed = st.following_start_pin(id);
-    match (base, followed) {
-        (true, true) => (g::UNPIN, tr("Unpin independent bar pin"), Act::Unpin(id.into())),
-        (false, true) => (g::PIN, tr("Keep independently on the bar"), Act::Pin(id.into())),
-        (true, false) => (g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.into())),
-        (false, false) => (g::PIN, tr("Pin to the bar"), Act::Pin(id.into())),
+    let excluded = st.dock_pin_excluded(id);
+    if st.cfg.bar.native_taskbar_pins {
+        return if base {
+            if excluded { (g::PIN, tr("Pin to Smooth bar"), Act::Pin(id.into())) }
+            else { (g::UNPIN, tr("Unpin from Smooth bar"), Act::Unpin(id.into())) }
+        } else {
+            (g::SETTINGS, tr("Windows taskbar pin settings"), Act::Open(What::Settings(Page::Bar)))
+        };
     }
+    if !excluded && (base || st.following_start_pin(id)) {
+        (g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.into()))
+    } else {
+        (g::PIN, tr("Pin to the bar"), Act::Pin(id.into()))
+    }
+}
+
+/// Optional legacy projection can still keep an app independently of Start;
+/// the ordinary unpin action always removes the idle dock pin, not the Start pin.
+pub fn bar_keep_action(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
+    (st.following_start_pin(id)
+        && !st.dock_pin_excluded(id)
+        && !st.pins().iter().any(|pin| pin.eq_ignore_ascii_case(id)))
+        .then(|| (g::PIN, tr("Keep independently on the bar"), Act::Pin(id.into())))
 }
 /// Make the destination unambiguous in native-following mode: the command edits
 /// the visible Smooth Start immediately without writing Windows shell settings.
@@ -95,6 +111,7 @@ pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
     let mut v = vec![];
     v.push(start_pin_action(st, id));
     v.push(bar_pin_action(st, id));
+    v.extend(bar_keep_action(st, id));
     let gone = match st.app(id).map_or(&Remove::No, |a| &a.remove) {
         Remove::No => vec![],
         // Steam asks by itself, and the list of Windows has a button of its own.
@@ -283,6 +300,41 @@ mod tests {
         assert!(results(&st, "  ").is_empty());
     }
     #[test]
+    fn dock_exclusions_offer_normal_pin_actions_without_changing_start() {
+        let mut st = state();
+        st.cfg.bar.pins = Some(vec!["steam".into()]);
+        let original_start = st.cfg.bar.start_pins.clone();
+        st.cfg.bar.exclude_dock_pin("STEAM".into());
+        st.cfg.bar.exclude_dock_pin("steam".into());
+        assert_eq!(st.cfg.bar.dock_unpinned.len(), 1);
+        assert!(matches!(bar_pin_action(&st, "steam").2, Act::Unpin(id) if id == "steam"), "manual pin ignores old imported override");
+        assert!(st.active_dock_unpins().is_empty());
+        let apply = |st: &mut State, id: &str, on: bool| {
+            let mut cfg = st.cfg.clone();
+            assert!(st.change_dock_pin(&mut cfg, id, on));
+            st.cfg = cfg;
+        };
+        apply(&mut st, "steam", false);
+        assert!(st.pins().is_empty());
+        apply(&mut st, "steam", true);
+        assert!(st.cfg.bar.dock_unpinned.is_empty());
+        st.cfg.bar.native_taskbar_pins = true;
+        st.native_taskbar_loaded = true;
+        st.taskbar_pins = vec!["notepad".into()];
+        assert!(matches!(bar_pin_action(&st, "notepad").2, Act::Unpin(id) if id == "notepad"));
+        apply(&mut st, "notepad", false);
+        assert!(matches!(bar_pin_action(&st, "notepad").2, Act::Pin(id) if id == "notepad"));
+        assert_eq!(st.active_dock_unpins(), ["notepad"]);
+        apply(&mut st, "notepad", true);
+        assert!(st.active_dock_unpins().is_empty());
+        assert!(matches!(bar_pin_action(&st, "steam").2, Act::Open(What::Settings(Page::Bar))));
+        let mut cfg = st.cfg.clone();
+        assert!(!st.change_dock_pin(&mut cfg, "steam", true));
+        assert_eq!(cfg, st.cfg, "cannot pin an unrelated app to Windows through native mode");
+        assert_eq!(st.cfg.bar.start_pins, original_start, "dock exclusions never edit Start");
+        assert_eq!(st.cfg.bar.pins.as_deref().unwrap(), ["steam"], "native-following preserves custom fallback");
+    }
+    #[test]
     fn followed_start_pins_remain_independent_of_manual_and_native_pins() {
         let mut st = state();
         st.taskbar_pins = vec!["steam".into()];
@@ -293,13 +345,35 @@ mod tests {
         st.cfg.bar.follow_start_pins=true;
         assert_eq!(st.pins(), &["steam".to_string()]);
         assert_eq!(st.effective_pins(), vec!["steam", "notepad"]);
-        assert!(matches!(bar_pin_action(&st, "notepad").2, Act::Pin(id) if id == "notepad"));
+        assert!(matches!(bar_pin_action(&st, "notepad").2, Act::Unpin(id) if id == "notepad"));
+        assert!(matches!(bar_keep_action(&st, "notepad"), Some((_, _, Act::Pin(id))) if id == "notepad"));
         assert!(matches!(bar_pin_action(&st, "steam").2, Act::Unpin(id) if id == "steam"));
+        let mut cfg = st.cfg.clone();
+        assert!(st.change_dock_pin(&mut cfg, "notepad", false));
+        st.cfg = cfg;
+        assert!(matches!(bar_pin_action(&st, "notepad").2, Act::Pin(id) if id == "notepad"));
+        assert_eq!(st.active_dock_unpins(), ["notepad"]);
+        assert_eq!(st.cfg.bar.start_pins.as_deref().unwrap(), ["notepad", "missing"]);
+        let mut order = vec![];
+        let off = smooth_core::tasks::arrange(&mut order, &st.effective_pins(), &[], &st.active_dock_unpins());
+        assert!(off.iter().all(|t| t.id != "notepad"));
+        let on = smooth_core::tasks::arrange(&mut order, &st.effective_pins(), &[(9, "notepad".into())], &st.active_dock_unpins());
+        assert!(on.iter().any(|t| t.id == "notepad" && !t.pinned && t.windows == [9]));
+        let mut cfg = st.cfg.clone();
+        assert!(st.change_dock_pin(&mut cfg, "notepad", true));
+        st.cfg = cfg;
+        assert_eq!(st.pins(), ["steam", "notepad"]);
+        assert!(st.active_dock_unpins().is_empty());
         let mut order = vec![];
         let tasks = smooth_core::tasks::arrange(&mut order, &st.effective_pins(), &[], &[]);
         assert!(tasks.iter().any(|t| t.id == "notepad" && t.pinned));
         st.cfg.bar.start_pins = Some(vec![]);
         let tasks = smooth_core::tasks::arrange(&mut order, &st.effective_pins(), &[], &[]);
+        assert!(tasks.iter().any(|t| t.id == "notepad" && t.pinned), "explicit repin keeps it independently of Start");
+        let mut cfg = st.cfg.clone();
+        assert!(st.change_dock_pin(&mut cfg, "notepad", false));
+        st.cfg = cfg;
+        let tasks = smooth_core::tasks::arrange(&mut order, &st.effective_pins(), &[], &st.active_dock_unpins());
         assert!(tasks.iter().all(|t| t.id != "notepad"));
         // Keeping a followed item manually survives deletion from Start.
         st.cfg.bar.pins = Some(vec!["steam".into(), "notepad".into()]);

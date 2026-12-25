@@ -212,7 +212,9 @@ pub struct Bar {
     pub labels: bool,
     /// Explicit custom dock app IDs. Native Windows taskbar following is opt-in.
     pub pins: Option<Vec<String>>,
-    pub hidden_apps: Vec<String>,
+    /// Local unpins of imported dock pins. These do not hide running windows.
+    /// Ordinary custom pins are simply removed from `pins`.
+    pub dock_unpinned: Vec<String>,
     pub icons: BTreeMap<String, String>,
     pub start_pins: Option<Vec<String>>,
     /// Follow the two native Windows layouts independently; local edits remain a fallback.
@@ -493,7 +495,7 @@ impl Default for Bar {
             magnify: true,
             labels: true,
             pins: None,
-            hidden_apps: vec![],
+            dock_unpinned: vec![],
             icons: BTreeMap::new(),
             start_pins: None,
             native_start_pins: true,
@@ -539,6 +541,16 @@ impl Default for Bar {
     }
 }
 impl Bar {
+    pub fn dock_pin_excluded(&self, id: &str) -> bool {
+        self.dock_unpinned.iter().any(|h| h.eq_ignore_ascii_case(id))
+    }
+    pub fn exclude_dock_pin(&mut self, id: String) {
+        if !self.dock_pin_excluded(&id) { self.dock_unpinned.push(id); }
+    }
+    pub fn allow_dock_pin(&mut self, id: &str) {
+        self.dock_unpinned.retain(|h| !h.eq_ignore_ascii_case(id));
+    }
+
     pub fn anchor(&self, island: Island) -> IslandAnchor {
         self.positions.iter().find(|p| p.island == island).map_or(IslandAnchor::Center, |p| p.anchor)
     }
@@ -726,6 +738,28 @@ impl Config {
         // Legacy 1.1.1 defaulted to flattening its Start; 1.1.2 explicitly broke that migration.
         let policy = t.get("bar").and_then(|b| b.get("pin_policy_version")).and_then(toml::Value::as_integer).unwrap_or(0);
         if policy == 0 { c.bar.follow_start_pins = false; }
+        // Retire the old fully-hidden-app list. On a custom bar, an excluded
+        // stored pin becomes an ordinary unpin. If following an external pin
+        // source, retain local pin exclusions only for that imported layout.
+        // Never touch Start pins or groups as part of this dock migration.
+        if let Some(old) = t.get("bar").and_then(|b| b.get("hidden_apps")).and_then(toml::Value::as_array) {
+            let legacy: Vec<&str> = old.iter().filter_map(toml::Value::as_str).filter(|s| !s.is_empty()).collect();
+            if let Some(pins) = &mut c.bar.pins {
+                pins.retain(|id| !legacy.iter().any(|h| h.eq_ignore_ascii_case(id)));
+            }
+            if c.bar.native_taskbar_pins {
+                // Native pins are read asynchronously, not written or guessed.
+                // Preserve a conservative local idle-unpin override until the
+                // user explicitly restores that pin.
+                for h in legacy { c.bar.exclude_dock_pin(h.to_owned()); }
+            } else if !c.bar.native_start_pins && c.bar.follow_start_pins {
+                // We already know the saved projection source: only old
+                // exclusions actually in that source need a local override.
+                let projected: Vec<_> = c.bar.start_pins.as_deref().unwrap_or_default().iter()
+                    .filter(|id| legacy.iter().any(|h| h.eq_ignore_ascii_case(id))).cloned().collect();
+                for id in projected { c.bar.exclude_dock_pin(id); }
+            }
+        }
         if policy < 2 {
             c.bar.start_protect_legacy = c.bar.start_pins.is_some() && c.bar.start_native_seen.is_none();
             c.bar.pin_policy_version = 2;
@@ -734,6 +768,8 @@ impl Config {
         c
     }
     pub fn repair(&mut self) {
+        let mut unpinned = std::collections::HashSet::new();
+        self.bar.dock_unpinned.retain(|id| !id.is_empty() && unpinned.insert(id.to_ascii_lowercase()));
         let (mut ids, mut icons) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         self.bar.tray_groups.retain_mut(|g| {
             if g.id == 0 || !ids.insert(g.id) {
@@ -788,6 +824,11 @@ impl Config {
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
     }
     pub fn load(path: &Path) -> Config {
+        Self::load_for_startup(path).0
+    }
+    /// Return whether a valid old profile still contains the retired dock key.
+    /// The real shell may save this migration; read-only callers just use load.
+    pub fn load_for_startup(path: &Path) -> (Config, bool) {
         let Some(t) = crate::store::read(path) else {
             let mut c=Config::default();
             if let Some(id)=c.bar.place_tray_icon("control:headset".into(),None,None) {
@@ -797,13 +838,17 @@ impl Config {
                 let status=c.bar.order.iter().position(|i|*i==Island::Status).unwrap_or(c.bar.order.len());
                 c.bar.order.insert(status,group);
             }
-            return c;
+            return (c, false);
         };
-        if t.parse::<toml::Table>().is_err() {
-            // A slip made by hand would otherwise be lost for good with the next change.
-            let _ = std::fs::copy(path, path.with_extension("broken.toml"));
-        }
-        Config::parse(&t)
+        let old_dock = match t.parse::<toml::Table>() {
+            Ok(table) => table.get("bar").and_then(|b| b.get("hidden_apps")).is_some(),
+            Err(_) => {
+                // A slip made by hand would otherwise be lost for good with the next change.
+                let _ = std::fs::copy(path, path.with_extension("broken.toml"));
+                false
+            }
+        };
+        (Config::parse(&t), old_dock)
     }
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
@@ -814,6 +859,42 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_hidden_list_is_retired_and_only_imported_pin_overrides_remain() {
+        let text = "[bar]\npin_policy_version=2\npins=['Keep','Old']\nhidden_apps=['OLD','other','OTHER','neverProjected']\nstart_pins=['Keep','Old','other']\n[bar.folders]\nGroup=['Old','other']\n";
+        let manual = Config::parse(text);
+        assert_eq!(manual.bar.pins.as_deref().unwrap(), ["Keep"]);
+        assert!(manual.bar.dock_unpinned.is_empty());
+        assert_eq!(manual.bar.start_pins.as_deref().unwrap(), ["Keep", "Old", "other"]);
+        assert_eq!(manual.bar.folders["Group"], ["Old", "other"]);
+        let saved = toml::to_string_pretty(&manual).unwrap();
+        assert!(!saved.contains("hidden_apps"));
+        assert_eq!(manual, Config::parse(&saved));
+        for (source, expected, after) in [
+            ("native_taskbar_pins=true\n", vec!["OLD", "other", "neverProjected"], vec!["other", "neverProjected"]),
+            ("native_start_pins=false\nfollow_start_pins=true\n", vec!["Old", "other"], vec!["other"]),
+        ] {
+            let source_cfg = text.replacen("[bar]\n", &format!("[bar]\n{source}"), 1);
+            let mut imported = Config::parse(&source_cfg);
+            assert_eq!(imported.bar.pins.as_deref().unwrap(), ["Keep"]);
+            assert_eq!(imported.bar.dock_unpinned, expected);
+            imported.bar.allow_dock_pin("old");
+            let restored = Config::parse(&toml::to_string_pretty(&imported).unwrap());
+            assert_eq!(restored.bar.dock_unpinned, after);
+            assert_eq!(restored.bar.folders, manual.bar.folders);
+        }
+        assert_eq!(Config::parse("[bar]\ndock_unpinned=['one','ONE','']\n").bar.dock_unpinned, ["one"]);
+        // Only the running shell persists a migration, not a read-only caller.
+        let p = std::env::temp_dir().join(format!("smooth-retired-dock-{}.toml", std::process::id()));
+        std::fs::write(&p, text).unwrap();
+        let (loaded, needs_save) = Config::load_for_startup(&p);
+        assert!(needs_save);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        loaded.save(&p).unwrap();
+        assert!(!Config::load_for_startup(&p).1);
+        std::fs::remove_file(p).unwrap();
+    }
+
     #[test]
     fn elevated_input_is_available_on_existing_profiles_but_opt_out_is_persistent() {
         assert!(Config::default().general.elevated_input);
