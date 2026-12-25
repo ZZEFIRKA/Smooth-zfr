@@ -1,6 +1,6 @@
 # Receiver battery UI review
 
-Open **Settings > Panels > Device battery > Choose** (or **Sound > Wireless devices**). The sheet lists USB receivers separately from Bluetooth and still works with Bluetooth disabled. Pin one device to the existing status slot; ordinary stored Bluetooth selections and existing WirelessBattery.exe tray symbols are unchanged.
+Open **Settings > Panels > Device battery > Choose** (or **Sound > Wireless devices**). The sheet lists wireless USB devices separately from Bluetooth and still works with Bluetooth disabled. A supported wireless accessory may report over its USB charging cable or an active receiver; the UI does not infer which transport is active. Pin one device to the existing status slot; ordinary stored Bluetooth selections and existing WirelessBattery.exe tray symbols are unchanged.
 
 A receiver uses its stable backend identity, model symbol and measured percentage. Calibrated estimates display **≈**; unavailable values have no percentage. Charging is indicated only when reported. Unplugging a pinned device keeps its explicit selection and an unavailable row, so it can reconnect or be unpinned. A new scan replaces the old result; a hung scan cannot retain a numeric badge indefinitely. A unique verified physical container can combine Bluetooth and receiver observations, never a shared product name or an ambiguous container.
 

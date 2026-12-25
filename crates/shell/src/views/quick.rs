@@ -343,14 +343,14 @@ fn radio_row(ui: &mut Ui, mut r: Rect, d: BatteryRow<'_>, peers: &[BatteryRow<'_
 fn wireless_device_rows(ui: &mut Ui, mut a: Rect) {
     let (receiver, bluetooth) = device_battery::rows(ui.st);
     let c = ui.c;
-    let receiver_status = if ui.st.radio_devices.is_none() { tr("Checking USB receivers…") } else { tr("No supported USB receiver devices found") };
+    let receiver_status = if ui.st.radio_devices.is_none() { tr("Checking USB devices…") } else { tr("No supported wireless USB devices found") };
     let bluetooth_status = match ui.st.net.bluetooth {
         None => tr("Bluetooth unavailable"),
         Some(false) => tr("Bluetooth is off"),
-        Some(true) if !ui.st.net.devices.is_empty() => tr("Listed with USB receiver devices"),
+        Some(true) if !ui.st.net.devices.is_empty() => tr("Listed with wireless USB devices"),
         Some(true) => tr("No paired devices"),
     };
-    for (i, (heading, rows, empty)) in [(tr("USB receiver devices"), receiver, receiver_status), ("Bluetooth", bluetooth, bluetooth_status)].into_iter().enumerate() {
+    for (i, (heading, rows, empty)) in [(tr("Wireless USB devices"), receiver, receiver_status), ("Bluetooth", bluetooth, bluetooth_status)].into_iter().enumerate() {
         let mut h = a.cut_top(DEVICE_HEADING).inset(4.0, 0.0);
         if let Some(on) = ui.st.net.bluetooth.filter(|_| i == 1) {
             ui.toggle(h.cut_right(46.0), on, "Bluetooth", Act::Bluetooth(!on));

@@ -86,7 +86,7 @@ impl<'a> Row<'a> {
             Self::Receiver(d) if d.charging == Some(true) => tr("Charging"),
             Self::Receiver(d) if receiver_charge(d).is_none() => tr("Battery level unavailable"),
             Self::Receiver(d) if d.estimated => tr("Estimate"),
-            Self::Receiver(_) => tr("USB receiver"),
+            Self::Receiver(_) => tr("USB"),
             Self::MissingReceiver { .. } => tr("Device unavailable"),
             Self::Bluetooth(d) if !d.connected => tr("Paired"),
             Self::Bluetooth(d) if bluetooth_charge(d).is_none() => tr("Connected · battery unavailable"),

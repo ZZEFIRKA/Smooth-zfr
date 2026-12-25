@@ -465,7 +465,7 @@ fn page_rows(l: &mut List, p: Page) {
             if let Some(device) = &cfg.bar.headset_battery {
                 l.button(tr("Device battery"), device, tr("Hide"), Act::Set(Rc::new(|c| { c.bar.headset_battery = None; c.bar.headset_battery_id = None; })));
             } else {
-                l.button(tr("Device battery"), tr("Pin a Bluetooth or USB receiver device's battery"), tr("Choose"), Act::Open(What::Quick(Quick::Bluetooth)));
+                l.button(tr("Device battery"), tr("Pin a Bluetooth or wireless USB device's battery"), tr("Choose"), Act::Open(What::Quick(Quick::Bluetooth)));
             }
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed()) {
                 let on = cfg.bar.order.contains(&i);
