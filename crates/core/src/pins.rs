@@ -129,12 +129,18 @@ impl NativeStart {
     /// different native shortcuts would collapse to one catalog ID, keep both original
     /// launchers. Never use a model shared by multiple source shortcuts as a folder alias.
     pub fn resolved(&self, apps: &[NativePin]) -> Vec<(String, Vec<String>)> {
+        self.resolved_rows(apps).into_iter().map(|(_, id, aliases)| (id, aliases)).collect()
+    }
+
+    // Keep the raw source index with the canonical identity. Raw IDs omitted
+    // from a competing alias set must still identify their own observation.
+    fn resolved_rows(&self, apps: &[NativePin]) -> Vec<(usize, String, Vec<String>)> {
         let resolved: Vec<_> = self.pins.iter().map(|pin| resolve_native(pin, apps)).collect();
-        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let mut out: Vec<(usize, String, Vec<String>)> = Vec::new();
         for (i, pin) in self.pins.iter().enumerate() {
             let collision = self.pins.iter().enumerate().any(|(j, other)| j != i && !other.id.eq_ignore_ascii_case(&pin.id) && resolved[j].eq_ignore_ascii_case(&resolved[i]));
             let id = if collision { pin.id.clone() } else { resolved[i].clone() };
-            if out.iter().any(|(other, _)| other.eq_ignore_ascii_case(&id)) { continue; }
+            if out.iter().any(|(_, other, _)| other.eq_ignore_ascii_case(&id)) { continue; }
             let mut aliases = vec![id.clone()];
             for alias in [&pin.id, &pin.shortcut, &pin.model] {
                 if alias.is_empty() || contains(&aliases, alias) { continue; }
@@ -143,16 +149,15 @@ impl NativeStart {
                 let model_without_launch_evidence = alias == &pin.model && !pin.arguments.is_empty() && !resolved[i].eq_ignore_ascii_case(alias);
                 if !ambiguous && !model_without_launch_evidence && !collision { aliases.push(alias.clone()); }
             }
-            out.push((id, aliases));
+            out.push((i, id, aliases));
         }
         out
     }
     /// Record exact native identity alongside the resolver's unique alias evidence.
     pub fn observations(&self, apps: &[NativePin]) -> Vec<NativePinObservation> {
-        self.resolved(apps).into_iter().filter_map(|(id, mut aliases)| {
-            let pin = self.pins.iter().find(|pin| contains(&aliases, &pin.id))?;
-            if !contains(&aliases, &id) { aliases.push(id); }
-            Some(NativePinObservation { raw: pin.id.clone(), aliases, target: pin.target.clone(), arguments: pin.arguments.clone() })
+        self.resolved_rows(apps).into_iter().map(|(i, _, aliases)| {
+            let pin = &self.pins[i];
+            NativePinObservation { raw: pin.id.clone(), aliases, target: pin.target.clone(), arguments: pin.arguments.clone() }
         }).collect()
     }
 
@@ -167,34 +172,65 @@ impl NativeStart {
     /// alias. Never copy the native snapshot to local override lists.
     pub fn layout_with_local_overrides(&self, apps: &[NativePin], local_folders: &BTreeMap<String, Vec<String>>,
         added: &[String], hidden: &[String]) -> StartLayout {
-        let resolved = self.resolved(apps);
-        let mut result = StartLayout::default();
-        let folders = self.folders.as_ref().unwrap_or(local_folders);
-        let mut insert = |id: String, aliases: Vec<String>| {
-            if contains(&result.pins, &id) || hidden.iter().any(|x| contains(&aliases, x)) { return; }
-            result.pins.push(id.clone());
-            if let Some((name, _)) = folders.iter().find(|(_, members)| members.iter().any(|m| contains(&aliases, m))) {
-                result.folders.entry(name.clone()).or_default().push(id);
-            }
-        };
-        for (id, aliases) in &resolved {
-            insert(id.clone(), aliases.clone());
-        }
-        for added in added {
-            if resolved.iter().any(|(_, aliases)| contains(aliases, added)) { continue; }
-            insert(added.clone(), vec![added.clone()]);
-        }
-        result
+        let rows: Vec<_> = self.resolved_rows(apps).into_iter()
+            .map(|(i, id, aliases)| (self.pins[i].id.clone(), id, aliases)).collect();
+        resolved_start_layout(&rows, self.folders.as_ref().unwrap_or(local_folders), added, hidden)
     }
 }
 
+/// The last complete observation already contains the ordered canonical IDs
+/// and their exact aliases. Reuse it when the native exporter is pending or
+/// unavailable; this is not a fresh native read and never updates history.
+/// Current overrides/folders are applied, not a stale previously rendered UI.
+pub fn observed_start_layout(
+    seen: &[NativePinObservation], folders: &BTreeMap<String, Vec<String>>,
+    added: &[String], hidden: &[String],
+) -> StartLayout {
+    let resolved: Vec<_> = seen.iter().filter_map(|pin| {
+        let id = pin.aliases.first().filter(|id| !id.is_empty()).unwrap_or(&pin.raw);
+        (!id.is_empty()).then(|| {
+            let aliases = if contains(&pin.aliases, id) { pin.aliases.clone() } else { vec![id.clone()] };
+            (pin.raw.clone(), id.clone(), aliases)
+        })
+    }).collect();
+    resolved_start_layout(&resolved, folders, added, hidden)
+}
+
+fn resolved_start_layout(
+    resolved: &[(String, String, Vec<String>)], folders: &BTreeMap<String, Vec<String>>,
+    added: &[String], hidden: &[String],
+) -> StartLayout {
+    let mut result = StartLayout::default();
+    let mut insert = |id: String, aliases: Vec<String>| {
+        if contains(&result.pins, &id) { return; }
+        result.pins.push(id.clone());
+        if let Some((name, _)) = folders.iter().find(|(_, members)| members.iter().any(|m| contains(&aliases, m))) {
+            result.folders.entry(name.clone()).or_default().push(id);
+        }
+    };
+    // A raw tombstone is stronger than a competing alias. In particular,
+    // a raw ID omitted from an ambiguous alias set is still its own pin.
+    let (raw_hidden, alias_hidden): (Vec<_>, Vec<_>) = hidden.iter().partition(|key|
+        resolved.iter().any(|(raw, _, _)| raw.eq_ignore_ascii_case(key)));
+    for (raw, id, aliases) in resolved {
+        if !contains(&raw_hidden, raw) && !alias_hidden.iter().any(|key| contains(aliases, key)) {
+            insert(id.clone(), aliases.clone());
+        }
+    }
+    for added in added {
+        if resolved.iter().any(|(_, _, aliases)| contains(aliases, added)) || contains(hidden, added) { continue; }
+        insert(added.clone(), vec![added.clone()]);
+    }
+    result
+}
+
 /// Reconcile a complete native snapshot against history and explicit local edits.
-/// Old releases did not store removal evidence. Preserve legacy saved Start as
-/// explicit user intent: native-only apps already present at migration are
-/// excluded, rather than guessing that they are newly pinned. A fresh profile
-/// has no legacy guard. After this baseline, newly observed native pins follow
-/// Windows. A confirmed native absence retires a matching old exclusion, so an
-/// observed remove/re-pin sequence can appear; failed reads never enter here.
+/// Preserve explicit removals and older local-only pins. Initial import cannot
+/// infer unpins from a legacy saved layout's omissions: older releases showed
+/// native-only entries without adding them to that list. After the baseline,
+/// all new native pins follow Windows. A confirmed native absence retires a
+/// matching old exclusion, so an observed remove/re-pin sequence can appear;
+/// failed reads never enter here.
 pub fn reconcile_start_history(
     current: Vec<NativePinObservation>, manual: &[String], added: &mut Vec<String>,
     hidden: &mut Vec<String>, previous: &mut Option<Vec<NativePinObservation>>, protect_legacy: &mut bool,
@@ -261,10 +297,9 @@ pub fn reconcile_start_history(
     *added = normalized;
 
     if *protect_legacy && previous.is_none() {
-        for now in &current {
-            if !manual.iter().chain(added.iter()).any(|id| now.names(id)) { hide(&now.raw); }
-        }
-        // Explicit older manual pins absent from native Start remain local pins.
+        // A direct upgrade imports unknown native-only entries once. Unlike
+        // v2, never infer a deletion solely from the old manual list. Distinct
+        // explicit exclusions were handled above; older manual-only pins stay.
         for id in manual {
             if !current.iter().any(|n| n.names(id)) && !contains(added, id) { added.push(id.clone()); }
         }
@@ -275,14 +310,50 @@ pub fn reconcile_start_history(
     local_alias_changes
 }
 
+/// Consume one v2 restoration list only after a complete native observation.
+/// The old v2 list did not distinguish inferred legacy exclusions from explicit
+/// removals. Restore only present raw IDs or unique compatible identity evidence.
+/// Ambiguous replacement shortcuts are not a reason to restore unrelated pins.
+/// Explicit user edits in the meantime revoke their eligibility in the action path.
+pub fn restore_v2_start_once(
+    current: &[NativePinObservation], former: Option<&[NativePinObservation]>,
+    hidden: &mut Vec<String>, pending: &mut Option<Vec<String>>,
+) {
+    let Some(candidates) = pending.take() else { return };
+    let former = former.unwrap_or_default();
+    fn unique<'a>(mut matching: impl Iterator<Item = &'a NativePinObservation>) -> Option<&'a NativePinObservation> {
+        let first = matching.next()?;
+        matching.next().is_none().then_some(first)
+    }
+    let restored: Vec<_> = candidates.iter().filter_map(|key| {
+        if let Some(exact) = current.iter().find(|n| n.raw.eq_ignore_ascii_case(key)) { return Some(exact.raw.as_str()); }
+        let old = former.iter().find(|n| n.raw.eq_ignore_ascii_case(key))
+            .or_else(|| unique(former.iter().filter(|n| n.names(key))));
+        let matched = if let Some(old) = old {
+            current.iter().find(|n| n.raw.eq_ignore_ascii_case(&old.raw)).or_else(|| {
+                unique(current.iter().filter(|n| old.compatible(n)
+                    && !former.iter().any(|p| !p.raw.eq_ignore_ascii_case(&old.raw)
+                        && p.raw.eq_ignore_ascii_case(&n.raw))))
+            })
+        } else {
+            unique(current.iter().filter(|n| n.names(key)))
+        };
+        matched.map(|n| n.raw.as_str())
+    }).collect();
+    // Actual exclusions are already normalized by reconciliation. No-longer-
+    // present, unmatched or ambiguous tombstones aren't part of the restore.
+    hidden.retain(|id| !contains(&restored, id));
+}
+
 /// Explicit Smooth-only change to a synchronized Start; both override lists and
 /// the saved manual fallback are updated. An unpin cannot mutate Windows.
 pub fn change_local_start(pins: &mut Vec<String>, added: &mut Vec<String>, hidden: &mut Vec<String>,
     id: &str, aliases: &[String], on: bool, native_key: Option<&str>) {
     let matches = |x: &String| x.eq_ignore_ascii_case(id) || contains(aliases, x);
+    let matches_hidden = |x: &String| matches(x) || native_key.is_some_and(|key| key.eq_ignore_ascii_case(x));
     if on {
         coalesce_local_alias(pins, id, aliases);
-        hidden.retain(|x| !matches(x));
+        hidden.retain(|x| !matches_hidden(x));
         // Pin to Smooth Start is an explicit local intent even if the last
         // native snapshot also contains this app. The native view deduplicates
         // it while present and a later Windows-only unpin cannot erase it.
@@ -290,7 +361,7 @@ pub fn change_local_start(pins: &mut Vec<String>, added: &mut Vec<String>, hidde
     } else {
         pins.retain(|x| !matches(x));
         added.retain(|x| !matches(x));
-        hidden.retain(|x| !matches(x));
+        hidden.retain(|x| !matches_hidden(x));
         // Store the immutable raw native identity, not a transient catalog
         // canonical ID. Keep this edit even in manual mode.
         if let Some(key) = native_key { hidden.push(key.to_owned()); }
@@ -473,28 +544,89 @@ mod tests {
     }
 
     #[test]
-    fn legacy_migration_keeps_three_removed_apps_away_and_accepts_later_native_pins() {
+    fn initial_import_preserves_three_known_removals_and_accepts_native_pins() {
         let start = |xs: &[&str]| NativeStart { pins: xs.iter().map(|id| pin(id)).collect(), folders: None };
         let manual = ids(&["present", "localOnly"]);
-        let mut native = start(&["present", "removed0", "removed1", "removed2"]);
-        let (mut added, mut hidden, mut seen, mut protect) = (vec![], vec![], None, true);
+        let mut native = start(&["present", "removed0", "imported", "removed1", "removed2"]);
+        let (mut added, mut hidden, mut seen, mut protect) = (vec![], ids(&["removed0", "removed1", "removed2"]), None, true);
         let migrate = |n: &NativeStart, a: &mut Vec<String>, h: &mut Vec<String>, s: &mut Option<Vec<NativePinObservation>>, p: &mut bool|
             reconcile_start_history(n.observations(&[]), &manual, a, h, s, p);
         migrate(&native, &mut added, &mut hidden, &mut seen, &mut protect);
         assert_eq!(hidden, ids(&["removed0", "removed1", "removed2"]));
         assert_eq!(added, ids(&["localOnly"]));
         assert!(!protect);
-        assert_eq!(native.layout_with_local_overrides(&[], &BTreeMap::new(), &added, &hidden).pins, manual);
+        assert_eq!(native.layout_with_local_overrides(&[], &BTreeMap::new(), &added, &hidden).pins, ids(&["present", "imported", "localOnly"]));
         native.pins.insert(0, pin("newNative"));
         migrate(&native, &mut added, &mut hidden, &mut seen, &mut protect);
-        assert_eq!(native.layout_with_local_overrides(&[], &BTreeMap::new(), &added, &hidden).pins, ids(&["newNative", "present", "localOnly"]));
+        assert_eq!(native.layout_with_local_overrides(&[], &BTreeMap::new(), &added, &hidden).pins, ids(&["newNative", "present", "imported", "localOnly"]));
         migrate(&native, &mut added, &mut hidden, &mut seen, &mut protect);
         assert_eq!(hidden, ids(&["removed0", "removed1", "removed2"]));
         // Other profiles do not inherit this user's known exclusions.
         let (mut other_added, mut other_hidden, mut other_seen, mut other_protect) = (vec![], vec![], None, false);
         reconcile_start_history(native.observations(&[]), &[], &mut other_added, &mut other_hidden, &mut other_seen, &mut other_protect);
         assert!(other_hidden.is_empty());
-        assert_eq!(native.layout_with_local_overrides(&[], &BTreeMap::new(), &other_added, &other_hidden).pins.len(), 5);
+        assert_eq!(native.layout_with_local_overrides(&[], &BTreeMap::new(), &other_added, &other_hidden).pins.len(), 6);
+    }
+
+    #[test]
+    fn cached_order_and_raw_exclusions_match_live_when_aliases_are_ambiguous() {
+        let native = NativeStart {
+            pins: vec![
+                NativePin { id: "rawA".into(), target: "targetA".into(), ..Default::default() },
+                NativePin { id: "rawB".into(), model: "rawA".into(), target: "targetB".into(), ..Default::default() },
+            ],
+            folders: None,
+        };
+        let apps = [
+            NativePin { id: "canonicalA".into(), target: "targetA".into(), ..Default::default() },
+            NativePin { id: "canonicalB".into(), target: "targetB".into(), ..Default::default() },
+        ];
+        let seen = native.observations(&apps);
+        assert_eq!(seen.iter().map(|p| p.raw.as_str()).collect::<Vec<_>>(), ["rawA", "rawB"]);
+        assert_eq!(seen[0].aliases, ["canonicalA"], "ambiguous raw alias isn't shared");
+        let folder = BTreeMap::from([("Known".into(), ids(&["canonicalA", "canonicalB"]))]);
+        let hidden = ids(&["rawA"]);
+        let live = native.layout_with_local_overrides(&apps, &folder, &[], &hidden);
+        assert_eq!(live.pins, ["canonicalB"]);
+        assert_eq!(observed_start_layout(&seen, &folder, &[], &hidden), live);
+        let mut pins = ids(&["canonicalA", "canonicalB"]);
+        let mut hidden = hidden;
+        let mut added = vec![];
+        change_local_start(&mut pins, &mut added, &mut hidden, "canonicalA", &seen[0].aliases, true, Some("rawA"));
+        assert!(hidden.is_empty());
+        assert_eq!(observed_start_layout(&seen, &folder, &added, &hidden).pins, ["canonicalA", "canonicalB"]);
+    }
+
+    #[test]
+    fn one_time_restore_normalizes_exact_renamed_raw_id_without_restoring_other_or_absent_exclusions() {
+        let launcher = |raw: &str| NativePin { id: raw.into(), target: "sameApp".into(), arguments: "--mode".into(), ..Default::default() };
+        let before = NativeStart { pins: vec![launcher("oldRaw"), launcher("distinctRaw")], folders: None }.observations(&[]);
+        let after = NativeStart { pins: vec![launcher("distinctRaw"), launcher("renamedRaw")], folders: None }.observations(&[]);
+        let mut hidden = ids(&["oldRaw", "distinctRaw", "absent"]);
+        let mut previous = Some(before.clone());
+        let mut added = vec![];
+        let mut protect = false;
+        let mut pending = Some(ids(&["oldRaw", "absent"]));
+        reconcile_start_history(after.clone(), &[], &mut added, &mut hidden, &mut previous, &mut protect);
+        restore_v2_start_once(&after, Some(&before), &mut hidden, &mut pending);
+        assert!(pending.is_none());
+        assert_eq!(hidden, ids(&["distinctRaw", "absent"]));
+        assert_eq!(observed_start_layout(&after, &BTreeMap::new(), &[], &hidden).pins, ["renamedRaw"]);
+        hidden.push("renamedRaw".into());
+        restore_v2_start_once(&after, Some(&after), &mut hidden, &mut pending);
+        assert!(observed_start_layout(&after, &BTreeMap::new(), &[], &hidden).pins.is_empty());
+    }
+
+    #[test]
+    fn pending_restore_does_not_choose_between_ambiguous_new_shortcuts() {
+        let launcher = |raw: &str| NativePin { id: raw.into(), target: "sameApp".into(), arguments: "--same".into(), ..Default::default() };
+        let former = NativeStart { pins: vec![launcher("old")], folders: None }.observations(&[]);
+        let current = NativeStart { pins: vec![launcher("newOne"), launcher("newTwo")], folders: None }.observations(&[]);
+        let mut hidden = ids(&["newOne", "newTwo"]);
+        let mut pending = Some(ids(&["old"]));
+        restore_v2_start_once(&current, Some(&former), &mut hidden, &mut pending);
+        assert_eq!(hidden, ids(&["newOne", "newTwo"]));
+        assert!(pending.is_none());
     }
 
     #[test]
