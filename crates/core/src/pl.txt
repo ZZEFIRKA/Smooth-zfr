@@ -608,3 +608,5 @@ Device unavailable = Urządzenie niedostępne
 Listed with wireless USB devices = Widoczne wśród bezprzewodowych urządzeń USB
 Estimated battery level = Szacowany poziom naładowania
 Estimate = Szacunkowo
+Earlier Windows pins = Poprzednie przypięcia Windows
+Previously hidden Windows pins will be imported once after a complete refresh. = Wcześniej ukryte przypięcia Windows zostaną zaimportowane jeden raz po pełnym odświeżeniu.

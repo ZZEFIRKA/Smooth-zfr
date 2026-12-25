@@ -148,7 +148,9 @@ pub fn body(ui: &mut Ui) {
     } else {
         let source = if st.cfg.bar.native_start_pins {
             Some(if st.uses_native_start() {
-                if st.native_start_status == smooth_core::pins::ReadStatus::Partial || st.native_start_status == smooth_core::pins::ReadStatus::Unavailable { tr("Earlier Windows pins · Local folders") }
+                if st.using_cached_start() || st.native_start_status != smooth_core::pins::ReadStatus::Read {
+                    if st.local_start_folders() { tr("Earlier Windows pins · Local folders") } else { tr("Earlier Windows pins") }
+                }
                 else if st.local_start_folders() { tr("Windows order · Local folders") } else { tr("Windows Start") }
             } else { tr("Local fallback · Windows pins pending") })
         } else { None };
@@ -442,22 +444,22 @@ fn pin_to_start_action_updates_visible_tiles_and_menu_even_during_native_sync() 
 }
 
 #[test]
-fn legacy_start_never_flashes_deleted_apps_and_exclusions_survive_failed_reads_restart_and_repin() {
+fn initial_import_never_flashes_known_deleted_apps_and_exclusions_survive_failed_reads_restart_and_repin() {
     use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
-    let cfg = Config::parse("[bar]\npin_policy_version=1\nstart_pins=['keep','folderOne','folderTwo']\npins=['dock']\n[bar.folders]\nTools=['folderOne','folderTwo']\n");
+    let cfg = Config::parse("[bar]\npin_policy_version=1\nstart_pins=['keep','folderOne','folderTwo']\nstart_local_hidden=['removed1','removed2','removed3']\npins=['dock']\n[bar.folders]\nTools=['folderOne','folderTwo']\n");
     let mut st = State::new(cfg, smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
     let native = |ids: &[&str]| NativeStart { pins: ids.iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None };
-    let snapshot = native(&["removed1", "folderTwo", "folderOne", "keep", "removed2", "removed3"]);
+    let snapshot = native(&["removed1", "folderTwo", "imported", "folderOne", "keep", "removed2", "removed3"]);
     st.accept_native_start(Some(snapshot.clone()), ReadStatus::Read);
     assert!(st.reconciled_start_config().is_none(), "wait until launch identities have arrived");
     assert_eq!(pinned(&st), ["keep", "folderOne", "folderTwo"]);
-    st.apps = ["removed1", "removed2", "removed3", "folderOne", "folderTwo", "keep", "future", "dock"].iter().map(|s| smooth_platform::apps::App { id: (*s).into(), name: (*s).into(), ..Default::default() }).collect();
+    st.apps = ["removed1", "removed2", "removed3", "folderOne", "folderTwo", "keep", "imported", "future", "dock"].iter().map(|s| smooth_platform::apps::App { id: (*s).into(), name: (*s).into(), ..Default::default() }).collect();
     let apply = |st: &mut State| {
         if let Some(cfg) = st.reconciled_start_config() { st.cfg = cfg; st.rebuild_native_start(); }
     };
     apply(&mut st);
-    assert_eq!(pinned(&st), ["folderTwo", "folderOne", "keep"]);
-    assert_eq!(tiles(&st), [("Tools".into(), true), ("keep".into(), false)]);
+    assert_eq!(pinned(&st), ["folderTwo", "imported", "folderOne", "keep"]);
+    assert_eq!(tiles(&st), [("Tools".into(), true), ("imported".into(), false), ("keep".into(), false)]);
     assert_eq!(st.cfg.bar.start_local_hidden.len(), 3);
     assert_eq!(st.effective_pins(), ["dock"]);
     st.accept_native_start(None, ReadStatus::Partial);
@@ -467,12 +469,12 @@ fn legacy_start_never_flashes_deleted_apps_and_exclusions_survive_failed_reads_r
     reopened.apps = st.apps.clone();
     reopened.accept_native_start(Some(snapshot), ReadStatus::Read);
     apply(&mut reopened);
-    assert_eq!(pinned(&reopened), ["folderTwo", "folderOne", "keep"]);
+    assert_eq!(pinned(&reopened), ["folderTwo", "imported", "folderOne", "keep"]);
 
     // Genuine native additions after the baseline appear in native order.
-    reopened.accept_native_start(Some(native(&["future", "removed1", "folderTwo", "folderOne", "keep", "removed2", "removed3"])), ReadStatus::Read);
+    reopened.accept_native_start(Some(native(&["future", "removed1", "folderTwo", "imported", "folderOne", "keep", "removed2", "removed3"])), ReadStatus::Read);
     apply(&mut reopened);
-    assert_eq!(pinned(&reopened), ["future", "folderTwo", "folderOne", "keep"]);
+    assert_eq!(pinned(&reopened), ["future", "folderTwo", "imported", "folderOne", "keep"]);
 
     // Pin to Start from Smooth explicitly restores an excluded entry, instead of
     // promising a Windows metadata change.
@@ -515,7 +517,7 @@ fn explicit_smooth_repin_while_native_history_is_stale_survives_the_fresh_snapsh
     st.change_start_pin(&mut cfg, &id, true);
     st.cfg = cfg;
     st.rebuild_native_start();
-    assert_eq!(pinned(&st), ["other", "desired"]);
+    assert_eq!(pinned(&st), ["desired", "other"], "cached order remains authoritative until fresh news");
 
     // The app was unpinned natively while Smooth was closed: seeing an
     // old positive ID must not erase this new deliberate Smooth pin.
@@ -658,4 +660,313 @@ fn windows_native_pin_snapshot_read_only() {
         println!("explicit expected exclusions verified={}", expected.len());
     }
     if let (Some(path), Some(before)) = (path, original) { assert!(std::fs::read(path).unwrap() == before, "QA profile changed"); }
+}
+
+#[test]
+fn observed_windows_pins_survive_cold_restart_and_failed_export_without_reviving_exclusions() {
+    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
+    let cfg = Config::parse("[bar]\npin_policy_version=1\nstart_pins=['keep','folderOne','folderTwo']\nstart_local_hidden=['removed']\npins=['dock']\n[bar.folders]\nTools=['folderOne','folderTwo']\n");
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+    let native = |ids: &[&str]| NativeStart {
+        pins: ids.iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None
+    };
+    let app_list = ["removed", "folderOne", "folderTwo", "keep", "future", "localNew", "dock"].iter()
+        .map(|id| smooth_platform::apps::App { id: (*id).into(), name: (*id).into(), ..Default::default() }).collect::<Vec<_>>();
+    let apply = |st: &mut State| {
+        if let Some(cfg) = st.reconciled_start_config() { st.cfg = cfg; st.rebuild_native_start(); }
+    };
+    let click = |st: &mut State, id: &str, expected_on: bool| {
+        let (_, _, Act::StartPin(id, on)) = crate::search::start_pin_action(st, id) else { panic!("missing Start action") };
+        assert_eq!(on, expected_on);
+        let mut cfg = st.cfg.clone();
+        st.change_start_pin(&mut cfg, &id, on);
+        cfg.repair();
+        st.cfg = cfg;
+        st.rebuild_native_start();
+    };
+    let path = std::env::temp_dir().join(format!("smooth-start-cache-fixture-{}.toml", std::process::id()));
+    let roundtrip = |cfg: &Config| {
+        cfg.save(&path).unwrap();
+        let result = Config::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        result
+    };
+
+    let mut st = State::new(cfg, look);
+    st.apps = app_list.clone();
+    st.accept_native_start(Some(native(&["removed", "folderTwo", "folderOne", "keep"])), ReadStatus::Read);
+    apply(&mut st);
+    st.accept_native_start(Some(native(&["future", "removed", "folderTwo", "folderOne", "keep"])), ReadStatus::Read);
+    apply(&mut st);
+    assert_eq!(pinned(&st), ["future", "folderTwo", "folderOne", "keep"]);
+    assert_eq!(st.cfg.bar.start_pins.as_deref().unwrap(), ["keep", "folderOne", "folderTwo"]);
+    let saved = roundtrip(&st.cfg);
+
+    // Native-only pins observed after migration must not disappear while the
+    // next process waits for a fresh export (or if that export fails).
+    let mut reopened = State::new(saved, look);
+    assert_eq!(pinned(&reopened), ["future", "folderTwo", "folderOne", "keep"]);
+    assert_eq!(tiles(&reopened), [("future".into(), false), ("Tools".into(), true), ("keep".into(), false)]);
+    assert!(reopened.uses_native_start());
+    assert_ne!(reopened.native_start_status, ReadStatus::Read, "cache isn't a fresh read");
+    reopened.apps = app_list.clone();
+    reopened.accept_native_start(None, ReadStatus::Unavailable);
+    assert_eq!(pinned(&reopened), ["future", "folderTwo", "folderOne", "keep"]);
+    assert!(reopened.reconciled_start_config().is_none(), "failure cannot write history");
+    reopened.accept_native_start(None, ReadStatus::Partial);
+    assert_eq!(pinned(&reopened), ["future", "folderTwo", "folderOne", "keep"]);
+    click(&mut reopened, "future", false);
+    click(&mut reopened, "localNew", true);
+    assert_eq!(pinned(&reopened), ["folderTwo", "folderOne", "keep", "localNew"]);
+    assert_eq!(reopened.effective_pins(), ["dock"]);
+    assert!(reopened.cfg.bar.start_local_hidden.contains(&"future".into()));
+    let mut restarted = State::new(roundtrip(&reopened.cfg), look);
+    assert_eq!(pinned(&restarted), ["folderTwo", "folderOne", "keep", "localNew"]);
+    restarted.apps = app_list;
+    restarted.accept_native_start(Some(native(&["future", "removed", "folderTwo", "folderOne", "keep"])), ReadStatus::Read);
+    apply(&mut restarted);
+    assert_eq!(pinned(&restarted), ["folderTwo", "folderOne", "keep", "localNew"]);
+    click(&mut restarted, "future", true);
+    assert_eq!(pinned(&restarted), ["future", "folderTwo", "folderOne", "keep", "localNew"]);
+    assert!(!pinned(&restarted).contains(&"removed".into()));
+    restarted.accept_native_start(Some(native(&["keep"])), ReadStatus::Read);
+    apply(&mut restarted);
+    assert_eq!(pinned(&restarted), ["keep", "localNew", "future"]);
+    let mut manual = State::new(roundtrip(&restarted.cfg), look);
+    let fallback = manual.cfg.bar.start_pins.clone().unwrap();
+    manual.cfg.bar.native_start_pins = false;
+    manual.rebuild_native_start();
+    assert_eq!(pinned(&manual), fallback);
+}
+
+#[test]
+fn v2_upgrade_restores_only_one_complete_native_import_and_protects_new_edits() {
+    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
+    let native = |ids: &[&str]| NativeStart {
+        pins: ids.iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None
+    };
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+    let app_list = ["restore", "protectNew", "alreadyVisible", "folderOne", "folderTwo", "manualOnly", "later", "dock", "missingOther"].iter()
+        .map(|id| smooth_platform::apps::App { id: (*id).into(), name: (*id).into(), ..Default::default() }).collect::<Vec<_>>();
+    let path = std::env::temp_dir().join(format!("smooth-start-v2-restore-fixture-{}.toml", std::process::id()));
+    let roundtrip = |cfg: &Config| {
+        cfg.save(&path).unwrap();
+        let result = Config::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        result
+    };
+    let click = |st: &mut State, name: &str, expected_on: bool| {
+        let (_, _, Act::StartPin(id, on)) = crate::search::start_pin_action(st, name) else { panic!("missing Start action") };
+        assert_eq!(on, expected_on);
+        let mut cfg = st.cfg.clone();
+        st.change_start_pin(&mut cfg, &id, on);
+        cfg.repair();
+        st.cfg = cfg;
+        st.rebuild_native_start();
+    };
+    let former = native(&["restore", "protectNew", "alreadyVisible", "folderTwo", "folderOne"]);
+    let mut old = Config::default();
+    old.bar.pin_policy_version = 2;
+    old.bar.start_pins = Some(vec!["folderOne".into(), "folderTwo".into(), "manualOnly".into()]);
+    old.bar.folders.insert("Tools".into(), vec!["folderOne".into(), "folderTwo".into()]);
+    old.bar.pins = Some(vec!["dock".into()]);
+    old.bar.start_local_added = vec!["manualOnly".into()];
+    old.bar.start_native_seen = Some(former.observations(&[]));
+    old.bar.start_local_hidden = vec!["restore".into(), "protectNew".into(), "missingOther".into()];
+    let mut st = State::new(roundtrip(&old), look);
+    assert_eq!(st.cfg.bar.pin_policy_version, 3);
+    assert_eq!(st.cfg.bar.start_restore_v2_once.as_deref().unwrap(), ["restore", "protectNew", "missingOther"]);
+    assert_eq!(pinned(&st), ["alreadyVisible", "folderTwo", "folderOne", "manualOnly"]);
+    // A failed/partial exporter, or a source without the catalogue, cannot
+    // consume the pending list or restore hidden applications.
+    st.accept_native_start(None, ReadStatus::Partial);
+    assert!(st.reconciled_start_config().is_none());
+    st.accept_native_start(None, ReadStatus::Unavailable);
+    assert_eq!(pinned(&st), ["alreadyVisible", "folderTwo", "folderOne", "manualOnly"]);
+    st.accept_native_start(Some(former.clone()), ReadStatus::Read);
+    assert!(st.reconciled_start_config().is_none(), "wait for catalogue");
+    assert_eq!(pinned(&st), ["alreadyVisible", "folderTwo", "folderOne", "manualOnly"]);
+    // Deliberate new actions during the pending period cannot be undone by
+    // the one-time restore, whether the app was an eligible hidden candidate
+    // or visible in the earlier native cache.
+    click(&mut st, "protectNew", true);
+    click(&mut st, "protectNew", false);
+    click(&mut st, "alreadyVisible", false);
+    let fallback_after_edits = st.cfg.bar.start_pins.clone();
+    let mut saved = roundtrip(&st.cfg);
+    assert_eq!(saved.bar.start_restore_v2_once.as_deref().unwrap(), ["restore", "missingOther"]);
+    saved.bar.native_start_pins = false;
+    let mut manual = State::new(roundtrip(&saved), look);
+    manual.apps = app_list.clone();
+    let fresh = native(&["folderTwo", "restore", "protectNew", "alreadyVisible", "folderOne", "later"]);
+    manual.accept_native_start(Some(fresh.clone()), ReadStatus::Read);
+    assert!(manual.reconciled_start_config().is_none(), "manual mode doesn't migrate");
+    assert_eq!(pinned(&manual), fallback_after_edits.clone().unwrap());
+    assert!(manual.cfg.bar.start_restore_v2_once.is_some());
+    manual.cfg.bar.native_start_pins = true;
+    manual.rebuild_native_start();
+    manual.cfg = manual.reconciled_start_config().unwrap();
+    manual.rebuild_native_start();
+    assert_eq!(pinned(&manual), ["folderTwo", "restore", "folderOne", "later", "manualOnly"]);
+    assert_eq!(tiles(&manual), [("Tools".into(), true), ("restore".into(), false), ("later".into(), false), ("manualOnly".into(), false)]);
+    assert_eq!(manual.cfg.bar.start_pins, fallback_after_edits);
+    assert_eq!(manual.cfg.bar.folders, old.bar.folders);
+    assert_eq!(manual.cfg.bar.start_local_added, old.bar.start_local_added);
+    assert_eq!(manual.effective_pins(), ["dock"]);
+    assert!(manual.cfg.bar.start_restore_v2_once.is_none());
+    assert!(manual.cfg.bar.start_local_hidden.contains(&"missingOther".into()), "absent exclusion isn't restored");
+    assert!(manual.cfg.bar.start_local_hidden.contains(&"protectNew".into()));
+    assert!(manual.cfg.bar.start_local_hidden.contains(&"alreadyVisible".into()));
+    click(&mut manual, "restore", false);
+    let mut restarted = State::new(roundtrip(&manual.cfg), look);
+    assert_eq!(pinned(&restarted), ["folderTwo", "folderOne", "later", "manualOnly"]);
+    restarted.apps = app_list;
+    restarted.accept_native_start(None, ReadStatus::Unavailable);
+    assert_eq!(pinned(&restarted), ["folderTwo", "folderOne", "later", "manualOnly"]);
+    restarted.accept_native_start(Some(fresh), ReadStatus::Read);
+    assert!(restarted.reconciled_start_config().is_none(), "same complete read doesn't rearm migration");
+    assert_eq!(pinned(&restarted), ["folderTwo", "folderOne", "later", "manualOnly"]);
+    assert!(restarted.cfg.bar.start_restore_v2_once.is_none());
+}
+
+#[test]
+fn cached_native_folder_evidence_survives_restart_and_only_complete_sources_replace_it() {
+    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+    let mut cfg = Config::default();
+    cfg.bar.start_pins = Some(vec!["saved".into()]);
+    cfg.bar.pins = Some(vec!["dock".into()]);
+    cfg.bar.folders.insert("Local".into(), vec!["saved".into()]);
+    let mut st = State::new(cfg, look);
+    st.apps = ["canonical", "other", "saved"].iter().map(|id| smooth_platform::apps::App { id: (*id).into(), ..Default::default() }).collect();
+    let source = NativeStart {
+        pins: ["other", "canonical"].iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(),
+        folders: Some(std::collections::BTreeMap::from([("Native".into(), vec!["canonical".into(), "other".into()])])),
+    };
+    st.accept_native_start(Some(source.clone()), ReadStatus::Read);
+    st.cfg = st.reconciled_start_config().unwrap();
+    st.rebuild_native_start();
+    assert_eq!(pinned(&st), ["other", "canonical"]);
+    let mut cold = State::new(st.cfg.clone(), look);
+    assert_eq!(tiles(&cold), [("Native".into(), true)]);
+    assert!(!cold.local_start_folders());
+    cold.accept_native_start(None, ReadStatus::Partial);
+    assert_eq!(tiles(&cold), [("Native".into(), true)]);
+    assert_eq!(cold.cfg.bar.start_native_folders_seen, source.folders);
+    let empty = NativeStart { pins: Vec::new(), folders: None };
+    cold.accept_native_start(Some(empty), ReadStatus::Read);
+    assert_eq!(tiles(&cold), [("Native".into(), true)], "before catalogue cache is still earlier");
+    cold.apps = st.apps.clone();
+    cold.cfg = cold.reconciled_start_config().unwrap();
+    cold.rebuild_native_start();
+    assert!(pinned(&cold).is_empty());
+    assert!(cold.cfg.bar.start_native_folders_seen.is_none());
+    let next = State::new(cold.cfg, look);
+    assert!(pinned(&next).is_empty(), "intentionally empty native cache is not missing history");
+    assert_eq!(next.cfg.bar.start_pins.unwrap(), ["saved"]);
+}
+
+#[test]
+fn v2_restore_cannot_undo_post_upgrade_unpin_of_renamed_launcher_before_export() {
+    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+    let launcher = |raw: &str| NativeStart {
+        pins: vec![NativePin { id: raw.into(), target: r"C:\Example\same.exe".into(), arguments: "--same".into(), ..Default::default() }],
+        folders: None,
+    };
+    let former = launcher("oldRaw");
+    let fresh = launcher("newRaw");
+    let old_app = [NativePin { id: "oldCanonical".into(), target: r"C:\Example\same.exe".into(), arguments: "--same".into(), ..Default::default() }];
+    let mut cfg = Config::default();
+    cfg.bar.start_pins = Some(Vec::new());
+    cfg.bar.native_start_pins = false;
+    cfg.bar.start_native_seen = Some(former.observations(&old_app));
+    cfg.bar.start_local_hidden = vec!["oldRaw".into()];
+    cfg.bar.start_restore_v2_once = Some(vec!["oldRaw".into()]);
+    let mut st = State::new(cfg, look);
+    // The new installed catalogue has a different canonical launcher identity
+    // before Windows has exported its renamed native shortcut.
+    st.apps = vec![smooth_platform::apps::App {
+        id: "newCanonical".into(), name: "New name".into(), target: r"C:\Example\same.exe".into(),
+        native: NativePin { arguments: "--same".into(), ..Default::default() }, ..Default::default()
+    }];
+    let act = |st: &mut State, on: bool| {
+        let (_, _, Act::StartPin(id, action)) = crate::search::start_pin_action(st, "newCanonical") else { panic!("missing pin action") };
+        assert_eq!(action,on);
+        // Use the same config transaction closure as the production menu's
+        // App::set call, including its repair step (not a direct State clone).
+        let edit = crate::acts::start_pin_edit(st, &id, action);
+        edit(&mut st.cfg);
+        st.cfg.repair();
+        st.rebuild_native_start();
+    };
+    act(&mut st,true);
+    act(&mut st,false);
+    assert!(pinned(&st).is_empty());
+    // The new policy has not consumed the old, unrelated-by-name queue before
+    // this action. Its later launch evidence must not override that new unpin.
+    let path = std::env::temp_dir().join(format!("smooth-start-restore-rename-{}.toml", std::process::id()));
+    st.cfg.save(&path).unwrap();
+    let saved = Config::load(&path);
+    std::fs::remove_file(&path).unwrap();
+    let mut restarted = State::new(saved.clone(), look);
+    restarted.apps = st.apps.clone();
+    restarted.cfg.bar.native_start_pins = true;
+    restarted.accept_native_start(Some(fresh), ReadStatus::Read);
+    restarted.cfg = restarted.reconciled_start_config().unwrap();
+    restarted.rebuild_native_start();
+    assert!(pinned(&restarted).is_empty(), "late one-time restore revived a post-upgrade unpin");
+
+    // The installed app can also be renamed a second time, or uninstalled
+    // before the complete export. Only its unique exact launch evidence can
+    // still connect the explicit edit to the stale native shortcut.
+    let mut renamed_again = State::new(saved, look);
+    renamed_again.apps = st.apps;
+    renamed_again.apps[0].id = "finalCanonical".into();
+    renamed_again.cfg.bar.native_start_pins = true;
+    renamed_again.accept_native_start(Some(launcher("finalRaw")), ReadStatus::Read);
+    renamed_again.cfg = renamed_again.reconciled_start_config().unwrap();
+    renamed_again.rebuild_native_start();
+    assert!(pinned(&renamed_again).is_empty(), "second catalogue identity churn revived prior unpin");
+    assert!(renamed_again.cfg.bar.start_restore_v2_edits.is_empty());
+}
+
+#[test]
+fn hidden_pending_uninstall_and_real_group_delete_commit_migration_intent() {
+    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+    let native = NativeStart { pins: ["hidden", "memberOne", "memberTwo"].iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None };
+    let catalogue = ["hidden", "memberOne", "memberTwo"].iter().map(|id| smooth_platform::apps::App { id: (*id).into(), ..Default::default() }).collect::<Vec<_>>();
+    let mut cfg = Config::default();
+    cfg.bar.start_native_seen = Some(native.observations(&[]));
+    cfg.bar.start_local_hidden = vec!["hidden".into()];
+    cfg.bar.start_restore_v2_once = Some(vec!["hidden".into()]);
+    let mut st = State::new(cfg, look);
+    st.apps = catalogue.clone();
+    let mut edited = st.cfg.clone();
+    st.note_uninstalled_start(&mut edited, "hidden");
+    assert!(edited.bar.start_pins.is_none(), "hidden search uninstall can't seed manual pins");
+    assert!(edited.bar.start_restore_v2_once.as_ref().unwrap().is_empty());
+    assert_eq!(edited.bar.start_restore_v2_edits[0].key, "hidden");
+    assert!(!edited.bar.start_restore_v2_edits[0].on);
+    st.cfg = edited;
+    st.cfg.bar.start_pins = Some(vec!["memberOne".into(), "memberTwo".into()]);
+    st.cfg.bar.folders.insert("Tools".into(), vec!["memberOne".into(), "memberTwo".into()]);
+    st.cfg.bar.pins = Some(vec!["dock".into()]);
+    st.rebuild_native_start();
+    let delete_group = crate::acts::remove_start_group_edit(&st, "Tools");
+    delete_group(&mut st.cfg);
+    st.cfg.repair();
+    assert!(st.cfg.bar.folders.is_empty());
+    assert_eq!(st.cfg.bar.start_restore_v2_edits.len(), 3);
+    assert!(st.cfg.bar.start_restore_v2_edits.iter().all(|edit| !edit.on));
+    let mut restarted = State::new(st.cfg, look);
+    restarted.apps = catalogue;
+    restarted.accept_native_start(Some(native), ReadStatus::Read);
+    restarted.cfg = restarted.reconciled_start_config().unwrap();
+    restarted.rebuild_native_start();
+    assert!(pinned(&restarted).is_empty());
+    assert_eq!(restarted.effective_pins(), ["dock"]);
+    assert!(restarted.cfg.bar.start_restore_v2_once.is_none());
+    assert!(restarted.cfg.bar.start_restore_v2_edits.is_empty());
 }

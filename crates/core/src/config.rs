@@ -221,9 +221,18 @@ pub struct Bar {
     /// Deliberate edits made in Smooth, distinct from the observed native list.
     pub start_local_added: Vec<String>,
     pub start_local_hidden: Vec<String>,
-    /// Last complete native observation to distinguish a genuine new pin from
-    /// an existing excluded pin or a renamed shortcut.
+    /// Last complete native observation: ordered fallback on cold restart,
+    /// and evidence of a genuine new pin versus an old excluded/renamed pin.
     pub start_native_seen: Option<Vec<crate::pins::NativePinObservation>>,
+    /// Native folder evidence only when the complete export itself supplied it.
+    /// None means the export is flat; current known local folders still apply.
+    pub start_native_folders_seen: Option<BTreeMap<String, Vec<String>>>,
+    /// One-time v2 upgrade candidates. Captured only from the already-migrated
+    /// profile; edits while an export is pending remove a candidate immediately.
+    pub start_restore_v2_once: Option<Vec<String>>,
+    /// New policy-3 user actions while the one-time import is still pending.
+    /// Retain even when an older observation cannot identify a renamed pin.
+    pub start_restore_v2_edits: Vec<crate::pins::StartRestoreEdit>,
     pub start_protect_legacy: bool,
     /// Project explicit Start app pins onto the Smooth bar; never write to Windows.
     pub follow_start_pins: bool,
@@ -501,9 +510,12 @@ impl Default for Bar {
             start_local_added: vec![],
             start_local_hidden: vec![],
             start_native_seen: None,
+            start_native_folders_seen: None,
+            start_restore_v2_once: None,
+            start_restore_v2_edits: vec![],
             start_protect_legacy: false,
             follow_start_pins: false,
-            pin_policy_version: 2,
+            pin_policy_version: 3,
             folders: BTreeMap::new(),
             avatar: String::new(),
             account_photo: true,
@@ -726,14 +738,32 @@ impl Config {
         // Legacy 1.1.1 defaulted to flattening its Start; 1.1.2 explicitly broke that migration.
         let policy = t.get("bar").and_then(|b| b.get("pin_policy_version")).and_then(toml::Value::as_integer).unwrap_or(0);
         if policy == 0 { c.bar.follow_start_pins = false; }
-        if policy < 2 {
-            c.bar.start_protect_legacy = c.bar.start_pins.is_some() && c.bar.start_native_seen.is_none();
-            c.bar.pin_policy_version = 2;
+        if policy < 3 && c.bar.start_native_seen.is_none() {
+            // Keep an older local list visible until the initial full import.
+            // Its explicit unpins remain exclusions, but omission alone isn't
+            // a deletion record when the older version imported native pins.
+            c.bar.start_protect_legacy = c.bar.start_pins.is_some();
         }
+        // v2 merged earlier inferred exclusions with explicit unpins, without
+        // recording which was which. Restore that already-migrated profile's
+        // present native candidates once, after an actual complete export.
+        // Profiles skipping v2 retain their distinguishable explicit removals.
+        if policy == 2 && c.bar.start_native_seen.is_some() && !c.bar.start_local_hidden.is_empty() {
+            c.bar.start_restore_v2_once = Some(c.bar.start_local_hidden.clone());
+        }
+        if policy < 3 { c.bar.pin_policy_version = 3; }
         c.repair();
         c
     }
     pub fn repair(&mut self) {
+        if self.bar.start_restore_v2_once.is_none() {
+            self.bar.start_restore_v2_edits.clear();
+        } else {
+            let mut latest = std::collections::HashSet::new();
+            self.bar.start_restore_v2_edits.reverse();
+            self.bar.start_restore_v2_edits.retain(|edit| !edit.key.is_empty() && latest.insert(edit.key.to_ascii_lowercase()));
+            self.bar.start_restore_v2_edits.reverse();
+        }
         let (mut ids, mut icons) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         self.bar.tray_groups.retain_mut(|g| {
             if g.id == 0 || !ids.insert(g.id) {
@@ -856,7 +886,7 @@ mod tests {
     fn legacy_profile_and_observed_exclusions_migrate_only_once_and_per_profile() {
         let old = "[bar]\npin_policy_version=1\nstart_pins=['keep']\npins=['dock']\n";
         let mut c = Config::parse(old);
-        assert_eq!(c.bar.pin_policy_version, 2);
+        assert_eq!(c.bar.pin_policy_version, 3);
         assert!(c.bar.start_protect_legacy);
         assert!(c.bar.start_native_seen.is_none());
         let obs = crate::pins::NativePinObservation { raw: "oldLink".into(), aliases: vec!["oldLink".into(), "gone".into()], target: "oldApp".into(), arguments: "--x".into() };
@@ -873,7 +903,33 @@ mod tests {
         assert!(!other.bar.start_protect_legacy);
         assert!(other.bar.start_local_hidden.is_empty());
         let empty = Config::parse("[bar]\nstart_pins=[]\n");
-        assert!(empty.bar.start_protect_legacy, "a deliberately emptied old Start is an explicit preference");
+        assert!(empty.bar.start_protect_legacy, "an older empty layout is the fallback until the complete import");
+    }
+    #[test]
+    fn policy3_only_queues_completed_v2_exclusions_and_persists_pending_once() {
+        let older = Config::parse("[bar]\npin_policy_version=1\nstart_pins=['keep']\nstart_local_hidden=['explicit']\n");
+        assert!(older.bar.start_protect_legacy);
+        assert!(older.bar.start_restore_v2_once.is_none());
+        assert_eq!(older.bar.start_local_hidden, ["explicit"]);
+        let unfinished = Config::parse("[bar]\npin_policy_version=2\nstart_pins=['keep']\nstart_local_hidden=['explicit']\n");
+        assert!(unfinished.bar.start_protect_legacy);
+        assert!(unfinished.bar.start_restore_v2_once.is_none());
+        let mut old = Config::default();
+        old.bar.pin_policy_version = 2;
+        old.bar.start_native_seen = Some(vec![]);
+        old.bar.start_local_hidden = vec!["ambiguous".into()];
+        let mut imported = Config::parse(&toml::to_string_pretty(&old).unwrap());
+        assert_eq!(imported.bar.pin_policy_version, 3);
+        assert_eq!(imported.bar.start_restore_v2_once, Some(vec!["ambiguous".into()]));
+        let restarted = Config::parse(&toml::to_string_pretty(&imported).unwrap());
+        assert_eq!(restarted.bar.start_restore_v2_once, imported.bar.start_restore_v2_once);
+        imported.bar.start_restore_v2_once = None;
+        imported.bar.start_local_hidden = vec!["newUnpin".into()];
+        imported.bar.start_native_folders_seen = Some(BTreeMap::from([("Known".into(), vec!["p".into()])]));
+        let after = Config::parse(&toml::to_string_pretty(&imported).unwrap());
+        assert!(after.bar.start_restore_v2_once.is_none());
+        assert_eq!(after.bar.start_local_hidden, ["newUnpin"]);
+        assert_eq!(after.bar.start_native_folders_seen, imported.bar.start_native_folders_seen);
     }
     #[test]
     fn smooth_start_local_pin_overrides_are_persisted() {

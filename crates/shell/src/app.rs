@@ -1515,10 +1515,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 // A successfully removed app can remain in an old exported Start
                 // link. Record the same explicit local deletion as any Unpin action.
                 let mut cfg = st.cfg.clone();
-                if st.start_layout().pins.iter().any(|p| p.eq_ignore_ascii_case(&id))
-                    || cfg.bar.start_pins.as_ref().is_some_and(|p| p.iter().any(|p| p.eq_ignore_ascii_case(&id))) {
-                    st.change_start_pin(&mut cfg, &id, false);
-                }
+                st.note_uninstalled_start(&mut cfg, &id);
                 if let Some(pins) = &mut cfg.bar.pins { pins.retain(|p| !p.eq_ignore_ascii_case(&id)); }
                 self.set(|c| *c = cfg);
                 self.apps_at = None;
@@ -2903,7 +2900,10 @@ self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|
         let source_changed = was.bar.native_start_pins != now.bar.native_start_pins || was.bar.native_taskbar_pins != now.bar.native_taskbar_pins;
         let local_start_changed = was.bar.folders != now.bar.folders || was.bar.start_pins != now.bar.start_pins
             || was.bar.start_local_added != now.bar.start_local_added || was.bar.start_local_hidden != now.bar.start_local_hidden
-            || was.bar.start_protect_legacy != now.bar.start_protect_legacy || was.bar.start_native_seen != now.bar.start_native_seen;
+            || was.bar.start_protect_legacy != now.bar.start_protect_legacy || was.bar.start_native_seen != now.bar.start_native_seen
+            || was.bar.start_native_folders_seen != now.bar.start_native_folders_seen
+            || was.bar.start_restore_v2_once != now.bar.start_restore_v2_once
+            || was.bar.start_restore_v2_edits != now.bar.start_restore_v2_edits;
         let pins_changed = source_changed || was.bar.pins != now.bar.pins || local_start_changed || was.bar.follow_start_pins != now.bar.follow_start_pins;
         if source_changed || local_start_changed {
             self.st.rebuild_native_start();

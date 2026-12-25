@@ -26,6 +26,29 @@ pub struct At {
     pub keyboard: bool,
 }
 
+/// Convert the menu action to the exact config transaction consumed by App::set.
+/// Kept separate so the production commit path can be regression-tested without a live shell.
+pub(crate) fn start_pin_edit(st: &State, id: &str, on: bool) -> impl FnOnce(&mut smooth_core::config::Config) + use<> {
+    let mut cfg = st.cfg.clone();
+    st.change_start_pin(&mut cfg, id, on);
+    // Commit the entire transaction, including migration evidence added by
+    // change_start_pin; a hand-picked list of fields silently lost new edits.
+    move |c| *c = cfg
+}
+
+pub(crate) fn remove_start_group_edit(st: &State, name: &str) -> impl FnOnce(&mut smooth_core::config::Config) + use<> {
+    let mut cfg = st.cfg.clone();
+    // Use saved membership too: every explicitly removed folder member must
+    // leave the manual fallback and future native view.
+    let mut ids = cfg.bar.folders.get(name).cloned().unwrap_or_default();
+    if let Some(members) = st.start_layout().folders.get(name) {
+        for id in members { if !ids.contains(id) { ids.push(id.clone()); } }
+    }
+    for id in ids { st.change_start_pin(&mut cfg, &id, false); }
+    cfg.bar.folders.remove(name);
+    move |c| *c = cfg
+}
+
 impl App {
     pub fn act(&mut self, a: Act, at: At) {
         // A menu is gone once something was chosen from it.
@@ -127,16 +150,8 @@ impl App {
             Act::MoveTo(id, name) => self.move_pin(id, name),
             Act::RemoveGroup(name) => {
                 if !self.st.local_start_folders() { return; }
-                let mut cfg = self.st.cfg.clone();
-                // Use saved membership too: every explicitly removed folder
-                // member must leave the manual fallback and future native view.
-                let mut ids = cfg.bar.folders.get(&name).cloned().unwrap_or_default();
-                if let Some(members) = self.st.start_layout().folders.get(&name) {
-                    for id in members { if !ids.contains(id) { ids.push(id.clone()); } }
-                }
-                for id in ids { self.st.change_start_pin(&mut cfg, &id, false); }
-                cfg.bar.folders.remove(&name);
-                self.set(|c| *c = cfg);
+                let edit = remove_start_group_edit(&self.st, &name);
+                self.set(edit);
                 self.show_folder(None);
             }
             Act::Ungroup(name) => {
@@ -147,14 +162,8 @@ impl App {
                 self.show_folder(None);
             }
             Act::StartPin(id, on) => {
-                let mut cfg = self.st.cfg.clone();
-                self.st.change_start_pin(&mut cfg, &id, on);
-                self.set(|c| {
-                    c.bar.start_pins = cfg.bar.start_pins;
-                    c.bar.start_local_added = cfg.bar.start_local_added;
-                    c.bar.start_local_hidden = cfg.bar.start_local_hidden;
-                    c.bar.folders = cfg.bar.folders;
-                });
+                let edit = start_pin_edit(&self.st, &id, on);
+                self.set(edit);
                 self.dirty |= topic::VIEW | topic::SEARCH;
                 if self.st.folder.as_ref().is_some_and(|n| !self.st.cfg.bar.folders.contains_key(n)) {
                     self.show_folder(None);
