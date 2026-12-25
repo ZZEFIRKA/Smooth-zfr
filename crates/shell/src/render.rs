@@ -39,6 +39,10 @@ pub fn run(args: &[String]) -> Result<()> {
         smooth_core::i18n::set_language(language);
         let gfx = Gfx::new()?;
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
+        let viewport = val("viewport").and_then(|s| s.split_once('x')).and_then(|(w, h)| {
+            let (w, h) = (w.parse::<f32>().ok()?, h.parse::<f32>().ok()?);
+            ((320.0..=4096.0).contains(&w) && (240.0..=2160.0).contains(&h)).then_some((w, h))
+        }).unwrap_or((1920.0, 1080.0));
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
         st.cfg.general.language = language;
         if has("language-menu") { st.settings_choice = Some(SettingsChoice::Language); }
@@ -48,6 +52,12 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         if has("device-batteries") {
             device_batteries(&mut st, !has("bluetooth-off"));
+        }
+        if has("dense-pins") {
+            for (i, name) in ["Project workspace", "Development environment", "Long application name", "Системные инструменты", "Резервное копирование", "Dodatkowe narzędzia"].into_iter().cycle().take(18).enumerate() {
+                st.apps.push(os::apps::App { id: format!("preview-app-{i}"), name: format!("{name} {}", i + 1), ..Default::default() });
+            }
+            st.cfg.bar.start_pins = Some(st.apps.iter().map(|a| a.id.clone()).collect());
         }
         if has("app-output") {
             st.app_output_menu = st.sound.sessions.first().map(|s| s.exe.clone());
@@ -90,7 +100,7 @@ pub fn run(args: &[String]) -> Result<()> {
         let out = args.get(1).cloned().unwrap_or("out.png".into());
         // The first pass finds out which pictures are needed.
         for _ in 0..2 {
-            let (w, h, px) = paint(&gfx, &st, &list, scale)?;
+            let (w, h, px) = paint(&gfx, &st, &list, scale, viewport)?;
             let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
             for k in wanted {
                 let i = crate::icons::load(&k).map(|p| Bitmap::new(p.w, p.h, p.bgra));
@@ -448,11 +458,11 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
     });
     out
 }
-fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
+fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f32)) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
-    let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
+    let mut ctx = Ctx { apps: 10, monitor: 1, w: viewport.0, h: viewport.1 };
     let (w, h) = match list.first() {
-        None => (1920.0, 130.0),
+        None => (viewport.0, 130.0),
         Some(x) => {
             let s = views::size(st, sh, ctx, x);
             (s.0 + 80.0, s.1 + 80.0)
