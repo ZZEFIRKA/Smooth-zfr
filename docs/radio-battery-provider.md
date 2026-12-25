@@ -53,7 +53,7 @@ USB HID metadata and exactly one present physical USB parent are required using
 The same container/node must remain unique after the read. Model names alone are
 not used as identities. No device instance ID or serial is logged; the existing
 hashed `receiver:` namespace/container key is used to merge native and adapter
-rows. No broad probing occurs on unknown USB IDs or Bluetooth peripherals.
+rows. The adapter uses distinct `Source::HeadsetControl` provenance, so disabling it can remove only its cached readings while keeping native/other vendor rows. No broad probing occurs on unknown USB IDs or Bluetooth peripherals.
 
 The selected executable must be absolute, canonical, on a fixed local drive,
 with a reviewed official digest, checked under a retained read-only file handle

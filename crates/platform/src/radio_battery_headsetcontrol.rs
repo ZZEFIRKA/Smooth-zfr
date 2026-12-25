@@ -653,7 +653,7 @@ pub(super) fn scan(config: &ApprovedHeadsetControl, collections: &[Collection]) 
                 kind: Kind::Headset,
                 battery: r.battery,
                 charging: r.charging,
-                source: Source::Vendor,
+                source: Source::HeadsetControl,
                 container: c.container.clone(),
                 estimated: m.estimated,
             })
