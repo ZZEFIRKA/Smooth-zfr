@@ -29,5 +29,14 @@ fn private_live_material() -> windows::core::Result<()> {
     light.solid = rgb(0xf0f2f8);
     glass.bar_style(&style, &light)?;
     glass.outline(1.8)?;
+    // Exercise repeated theme and colour changes without touching the user's desktop.
+    for i in 0..60 {
+        use smooth_core::{config::{Appearance,Theme},color::Color};
+        let a=Appearance::preset(i%6+1);
+        let mut palette=Palette::new(a.look.theme==Theme::Dark,Color::parse(&a.look.accent).unwrap(),a.look.tint);
+        palette.solid=Color::parse(&a.panel_color).unwrap();
+        glass.bar_style(&style,&palette)?;
+        glass.style(&style,&palette)?;
+    }
     Ok(())
 }

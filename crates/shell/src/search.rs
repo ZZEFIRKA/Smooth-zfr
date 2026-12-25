@@ -37,12 +37,15 @@ fn hit(title: &str, sub: &str, icon: IconRef, kind: &'static str, act: Act, scor
     Hit { title: title.into(), sub: sub.into(), icon, act, kind, more: vec![], score }
 }
 
-pub fn app_hit(st: &State, id: &str, score: i32) -> Hit {
-    let key = st.cfg.bar.icons.get(id).cloned().unwrap_or(id.into());
-    let game = id.starts_with("steam:");
-    let mut h = hit(&st.app_name(id), "", IconRef::App(key), if game { tr("Game") } else { tr("App") }, Act::Launch(id.into()), score);
-    h.more = with_app(st, id).concat();
-    h
+fn app_hit(st:&State,app:&smooth_platform::apps::App,score:i32)->Hit {
+    let id=&app.id;
+    let key=st.cfg.bar.icons.get(id).unwrap_or(id).clone();
+    hit(&app.name,"",IconRef::App(key),if id.starts_with("steam:"){tr("Game")}else{tr("App")},Act::Launch(id.clone()),score)
+}
+
+/// Generate only the selected result's actions. They always reflect current pins.
+pub fn actions(st:&State,h:&Hit)->Vec<(char,&'static str,Act)> {
+    if let Act::Launch(id)=&h.act { with_app(st,id).concat() } else { h.more.clone() }
 }
 /// Where the program of an app is.
 pub fn place(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
@@ -78,7 +81,7 @@ pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
         run.push((g::SETTINGS, tr("App settings"), Act::Url(format!("ms-settings:appsfeatures-app?{family}"))));
     }
     let mut v = vec![];
-    let start = st.cfg.bar.start_pins.as_deref().unwrap_or_else(|| st.pins()).iter().any(|p| p.eq_ignore_ascii_case(id));
+    let start = st.cfg.bar.start_pins.as_deref().unwrap_or_default().iter().any(|p| p.eq_ignore_ascii_case(id));
     v.push(if start { (g::UNPIN, tr("Unpin from Start"), Act::StartPin(id.into(), false)) } else { (g::PIN, tr("Pin to Start"), Act::StartPin(id.into(), true)) });
     v.push(bar_pin_action(st, id));
     let gone = match st.app(id).map_or(&Remove::No, |a| &a.remove) {
@@ -89,13 +92,6 @@ pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
         Remove::Package(_) | Remove::Entry(_) => vec![(g::DELETE, tr("Uninstall…"), Act::Open(What::Menu(Menu::Uninstall(id.into()))))],
     };
     [run, v, gone]
-}
-/// After something was pinned or unpinned, with the results still on the screen.
-pub fn pins_changed(st: &mut State) {
-    let more: Vec<_> = st.results.iter().map(|h| if let Act::Launch(id) = &h.act { Some(with_app(st, id).concat()) } else { None }).collect();
-    for (h, more) in st.results.iter_mut().zip(more) {
-        h.more = more.unwrap_or(std::mem::take(&mut h.more));
-    }
 }
 pub fn file_hit(f: &smooth_platform::files::Hit) -> Hit {
     let dir = std::path::Path::new(&f.path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
@@ -135,7 +131,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         return apps
             .into_iter()
             .map(|(a, _, score, _)| {
-                let mut h = app_hit(st, &a.id, score);
+                let mut h = app_hit(st, a, score);
                 h.sub = match st.rank {
                     Rank::Newest if a.installed_at > 0 => smooth_core::date::Date::of(a.installed_at).key(),
                     Rank::Frequent => match st.opens.get(&a.id).copied().unwrap_or(0) {
@@ -170,7 +166,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         if let Some(s) = search::score(q, &a.name) {
             // Something already open or pinned is more likely to be meant.
             let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
-            v.push(app_hit(st, &a.id, s + known));
+            v.push(app_hit(st, a, s + known));
         }
     }
     let commands: [(&'static str, char, Act); 13] = [
@@ -231,6 +227,21 @@ mod tests {
         st
     }
     #[test]
+    #[ignore="reads installed application catalogue without launching applications"]
+    fn installed_search_timing() {
+        unsafe { windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_SINGLETHREADED).unwrap(); }
+        let mut st=state();
+        st.browsing=true;
+        st.apps=smooth_platform::apps::installed();
+        let start=std::time::Instant::now();
+        for _ in 0..30 {
+            for q in ["","s","sp","spo","spot","spotif","spotify"]{
+                std::hint::black_box(results(&st,q));
+            }
+        }
+        println!("{} apps, 210 queries in {:?}",st.apps.len(),start.elapsed());
+    }
+    #[test]
     fn private_search_sorts_and_filters() {
         let mut st = state();
         st.browsing = true;
@@ -262,6 +273,10 @@ mod tests {
         let mut st = state();
         st.taskbar_pins = vec!["steam".into()];
         st.cfg.bar.start_pins = Some(vec!["notepad".into(), "missing".into()]);
+        assert!(st.pins().is_empty());
+        assert!(st.effective_pins().is_empty());
+        st.cfg.bar.pins=Some(vec!["steam".into()]);
+        st.cfg.bar.follow_start_pins=true;
         assert_eq!(st.pins(), &["steam".to_string()]);
         assert_eq!(st.effective_pins(), vec!["steam", "notepad"]);
         assert!(matches!(bar_pin_action(&st, "notepad").2, Act::Pin(id) if id == "notepad"));
@@ -288,10 +303,9 @@ mod tests {
     fn pinning_from_the_results_can_be_taken_back() {
         let mut st = state();
         st.results = results(&st, "notep");
-        let can = |st: &State, on: bool| st.results[0].more.iter().any(|m| matches!(&m.2, Act::StartPin(id, x) if id == "notepad" && *x == on));
+        let can = |st: &State, on: bool| actions(st,&st.results[0]).iter().any(|m| matches!(&m.2, Act::StartPin(id, x) if id == "notepad" && *x == on));
         assert!(can(&st, true) && !can(&st, false));
         st.cfg.bar.start_pins = Some(vec!["notepad".into()]);
-        pins_changed(&mut st);
         assert!(can(&st, false) && !can(&st, true));
         assert!(st.results.iter().filter(|h| !matches!(h.act, Act::Launch(_))).all(|h| h.more.is_empty()));
     }

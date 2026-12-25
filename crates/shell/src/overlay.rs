@@ -160,6 +160,7 @@ pub struct Overlay {
     alone: bool,
     /// What was out of sight goes to its new place unseen.
     unseen: bool,
+    warm_until:Instant,
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
     game_input_hidden: bool,
@@ -234,6 +235,7 @@ impl Overlay {
             side: Side::Here,
             alone: false,
             unseen: false,
+            warm_until:Instant::now()+Duration::from_millis(850),
             kept_off: false,
             game_input_hidden: false,
             hide_at: None,
@@ -280,11 +282,12 @@ impl Overlay {
         Ok(())
     }
 
-    fn style_base(&self, st: &State) -> Result<()> {
+    pub fn style_base(&self, st: &State) -> Result<()> {
         use smooth_compose::glass::{live_blur, ui_color};
         let c = &self.gfx.compositor;
         let cfg = &st.cfg.bar;
-        let col = st.bar_colour().alpha(f32::from(cfg.background_opacity) / 100.0);
+        let col = st.bar_colour();
+        self.base.SetOpacity(f32::from(cfg.background_opacity) / 100.0)?;
         let fade = |color: Color| -> Result<CompositionLinearGradientBrush> {
             let g = c.CreateLinearGradientBrush()?;
             let (edge, away) = match cfg.edge { Edge::Bottom => (1.0, 0.0), Edge::Top => (0.0, 1.0) };
@@ -320,6 +323,10 @@ impl Overlay {
             self.base_blur.SetBrush(None::<&CompositionBrush>)?;
         }
         Ok(())
+    }
+
+    pub fn tint_opacity(&self, percent:u8) {
+        let _=self.base.SetOpacity(f32::from(percent)/100.);
     }
 
     /// Keep maximised windows off the bar.
@@ -366,7 +373,8 @@ impl Overlay {
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         let size = (self.m.w as f32, self.m.h as f32);
         let first = self.bar.is_empty();
-        let unseen = std::mem::take(&mut self.unseen);
+        let warming=Instant::now()<self.warm_until && panel.is_none() && held_island.is_none();
+        let unseen = std::mem::take(&mut self.unseen) || warming;
 
         let mut old = std::mem::take(&mut self.bar);
         for (i, r) in &places {
@@ -400,8 +408,8 @@ impl Overlay {
                     let s = Surface::new(&cx, &self.style, size, &what, *r, edge)?;
                     let c = Carrier::new(&self.gfx, &s.glass)?;
                     self.bars.Children()?.InsertAtTop(&c.visual)?;
-                    if first || !self.side.shows(*i) {
-                        c.stow()?;
+                    if first || warming || !self.side.shows(*i) {
+                        if !self.side.shows(*i) { c.stow()?; }
                         s.glass.show()?;
                     } else {
                         s.glass.pop_in(px(*r, self.scale).center_point(), motion.popover())?;
@@ -418,7 +426,10 @@ impl Overlay {
         }
 
         if first {
-            self.carry(st, motion, None, |i| self.side.shows(i).then_some(true));
+            // Tray registrations and window discovery arrive in bursts. Reveal one
+            // composed row instead of launching a spring per newly registered icon.
+            let delay=if motion.reduced {Duration::ZERO} else {Duration::from_millis(125)};
+            smooth_compose::glass::fade(&self.bars,Some(0.),1.,motion.content_in(),delay)?;
         }
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
 

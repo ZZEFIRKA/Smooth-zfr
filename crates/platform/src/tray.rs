@@ -118,7 +118,9 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             false
         }),
         ADD | MODIFY => {
-            if r.what == MODIFY && at.is_none() {
+            // A late, self-contained update can recover an ADD sent to Explorer during startup.
+            let complete = NIF_MESSAGE.0 | NIF_ICON.0;
+            if r.what == MODIFY && at.is_none() && (r.hwnd==0 || r.flags & complete != complete || r.callback==0 || r.hicon==0) {
                 return None;
             }
             let i = at.unwrap_or_else(|| {
@@ -367,6 +369,14 @@ mod tests {
         assert_eq!(go(&mut l, wire(MODIFY, 7, 4, "Zażółć")), Some(false), "same tip, nothing to redraw");
         assert_eq!(go(&mut l, wire(DELETE, 7, 0, "")), Some(true));
         assert!(l.is_empty());
+    }
+    #[test]
+    fn recover_complete_update_only() {
+        let mut icons=vec![];
+        let mut req=parse(&wire(MODIFY,7,7,"App")).unwrap();
+        req.hicon=1;
+        assert_eq!(apply(&mut icons,&req,|_|None),Some(true));
+        assert_eq!(icons.len(),1);
     }
     /// As Proton VPN does it: the window comes with the icon and is left out afterwards.
     #[test]

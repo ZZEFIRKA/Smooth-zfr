@@ -81,6 +81,7 @@ pub enum Page {
     General,
     Look,
     Bar,
+    Panels,
     Home,
     Search,
     Alerts,
@@ -91,7 +92,7 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 12] = [Page::General, Page::Look, Page::Bar, Page::Panels, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -111,6 +112,8 @@ pub enum Rank {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
+    SettingsSearch,
+    ThemeName,
     SpotifyClient,
     Search,
     MusicFilter,
@@ -135,12 +138,16 @@ pub enum Field {
 /// Which settings popover is expanded within the settings panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsChoice {
+    TrayApps,
+    PinReview,
+    Themes,
     Language,
     Colour(ColourSetting),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColourSetting {
+    Panel,
     Glass,
     Accent,
     Shadow,
@@ -155,6 +162,7 @@ impl ColourSetting {
             Self::Accent => &c.look.accent,
             Self::Shadow => &c.look.shadow_color,
             Self::Outline => &c.look.outline_color,
+            Self::Panel=>&c.bar.panel_color,
             Self::Bar => &c.bar.background,
         }
     }
@@ -164,6 +172,7 @@ impl ColourSetting {
             Self::Accent => &mut c.look.accent,
             Self::Shadow => &mut c.look.shadow_color,
             Self::Outline => &mut c.look.outline_color,
+            Self::Panel=>&mut c.bar.panel_color,
             Self::Bar => &mut c.bar.background,
         } = v;
     }
@@ -173,6 +182,7 @@ impl ColourSetting {
             Self::Accent => s.accent,
             Self::Shadow => Color::BLACK,
             Self::Outline => s.pal.rim.alpha(1.0),
+            Self::Panel=>if s.cfg.bar.flat_bar {s.bar_colour()} else {s.pal.solid},
             Self::Bar => s.bar_colour_default(),
         }
     }
@@ -197,7 +207,7 @@ pub enum SettingSlider {
     ShadowOpacity,
     OutlineOpacity,
     OutlineWidth,
-    BarOpacity,
+    BarTransparency,
     BarBlur,
     EdgeOffset,
     IconSize,
@@ -213,7 +223,7 @@ impl SettingSlider {
         match self {
             Self::Scale => (80, 140, "%"),
             Self::Blur | Self::BarBlur => (0, 30, " px"),
-            Self::GlassOpacity | Self::ShadowOpacity | Self::OutlineOpacity | Self::BarOpacity => (0, 100, "%"),
+            Self::GlassOpacity | Self::ShadowOpacity | Self::OutlineOpacity | Self::BarTransparency => (0, 100, "%"),
             Self::OutlineWidth => (1, 5, " px"),
             Self::EdgeOffset => (0, 36, " px"),
             Self::IconSize => (20, 30, " px"),
@@ -233,7 +243,7 @@ impl SettingSlider {
             Self::ShadowOpacity => c.look.shadow_opacity.into(),
             Self::OutlineOpacity => c.look.outline_opacity.into(),
             Self::OutlineWidth => c.look.outline_width.into(),
-            Self::BarOpacity => c.bar.background_opacity.into(),
+            Self::BarTransparency => 100-u16::from(c.bar.background_opacity.min(100)),
             Self::BarBlur => c.bar.background_blur.into(),
             Self::EdgeOffset => c.bar.edge_offset.into(),
             Self::IconSize => c.bar.icon_size,
@@ -253,7 +263,7 @@ impl SettingSlider {
             Self::ShadowOpacity => c.look.shadow_opacity = small,
             Self::OutlineOpacity => c.look.outline_opacity = small,
             Self::OutlineWidth => c.look.outline_width = small,
-            Self::BarOpacity => c.bar.background_opacity = small,
+            Self::BarTransparency => c.bar.background_opacity = 100-small.min(100),
             Self::BarBlur => c.bar.background_blur = small,
             Self::EdgeOffset => c.bar.edge_offset = small,
             Self::IconSize => c.bar.icon_size = n,
@@ -294,6 +304,7 @@ pub type Change = Rc<dyn Fn(&mut Config)>;
 /// What happens when something is clicked.
 #[derive(Clone)]
 pub enum Act {
+    SwitchLayout,
     None,
     Open(What),
     Toggle(What),
@@ -378,6 +389,9 @@ pub enum Act {
     Plan(u128),
     Tray(usize),
     TrayMenu(usize),
+    ImportStart,
+    SaveTheme,
+    AdvancedLook,
     TrayPin(String),
     TrayUnpin(u16, String),
     TraySplit(u16),
@@ -517,10 +531,12 @@ pub enum Pill {
 
 pub struct State {
     pub cfg: Config,
+    pub layout_code:String,
     pub look: os::util::SystemLook,
     pub pal: Palette,
     /// Taken from the wallpaper.
     pub accent: Color,
+    pub advanced_look:bool,
     pub settings_choice: Option<SettingsChoice>,
     pub settings_scale: Option<u16>,
     /// Centre of the moved settings panel as a fraction of its monitor.
@@ -579,6 +595,8 @@ pub struct State {
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
     pub tray: Vec<os::tray::Icon>,
+    pub import_status:String,
+    pub tray_paths:Vec<String>,
     pub tray_keys: smooth_core::tray_keys::Keys,
 
     pub weather: Option<Weather>,
@@ -631,10 +649,9 @@ impl State {
         Color::parse(&self.cfg.bar.background).unwrap_or_else(|| self.bar_colour_default())
     }
     pub fn island_palette(&self) -> Palette {
-        if !self.cfg.bar.flat_bar {
-            return self.pal;
-        }
-        let base = self.bar_colour();
+        let custom=Color::parse(&self.cfg.bar.panel_color);
+        if !self.cfg.bar.flat_bar && custom.is_none() {return self.pal;}
+        let base=custom.unwrap_or_else(||self.bar_colour());
         let dark = base.contrast(Color::WHITE) >= base.contrast(Color::BLACK);
         let mut p = Palette::new(dark, self.pal.accent, self.cfg.look.tint);
         p.solid = base;
@@ -645,10 +662,12 @@ impl State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
         State {
+            layout_code:os::util::layout_code(),
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
             look,
             accent,
+            advanced_look:false,
             settings_choice: None,
             settings_scale: None,
             settings_at: None,
@@ -697,6 +716,8 @@ impl State {
             shot: None,
             volume_until: None,
             tray: vec![],
+            import_status:String::new(),
+            tray_paths:vec![],
             tray_keys: Default::default(),
             weather: None,
             towns: vec![],
@@ -798,7 +819,7 @@ impl State {
         self.apps.iter().find(|a| a.id == id)
     }
     pub fn pins(&self) -> &[String] {
-        self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)
+        self.cfg.bar.pins.as_deref().unwrap_or_default()
     }
     /// Derived view only: never copy Start-derived items into the independent pin source.
     pub fn effective_pins(&self) -> Vec<String> {
@@ -944,6 +965,15 @@ mod tests {
         st.wins.pop();
         assert_eq!(st.focus_app_window("codex"), Some(12));
         assert_eq!(st.focus_app_window("missing-app"), None);
+    }
+    #[test]
+    fn transparent_tint_keeps_independent_blur() {
+        let mut c=Config::default();
+        SettingSlider::BarBlur.put(&mut c,18);
+        SettingSlider::BarTransparency.put(&mut c,100);
+        assert_eq!((c.bar.background_opacity,c.bar.background_blur),(0,18));
+        SettingSlider::BarBlur.put(&mut c,0);
+        assert_eq!(c.bar.background_opacity,0);
     }
     #[test]
     fn a_holiday_lasts_all_day() {

@@ -12,13 +12,72 @@ const PAD: f32 = 16.0;
 const TRAY_COLS: usize = 8;
 
 pub fn tray(st: &State) -> Vec<usize> {
-    let mut v: Vec<_> = st.tray.iter().enumerate().filter(|(_, i)| !i.hidden && !i.of_windows() && i.image.is_some()).map(|(i, _)| i).collect();
+    let mut v: Vec<_> = st.tray.iter().enumerate().filter(|(_, i)| (!i.hidden || st.cfg.bar.show_hidden_tray) && !i.of_windows()).map(|(i, _)| i).collect();
     if !st.cfg.bar.tray_order.is_empty() {
         v.sort_by_cached_key(|i| {
             st.tray_keys.get(*i).map_or(usize::MAX, |key| st.tray_keys.order_index(&st.cfg.bar, key))
         });
     }
     v
+}
+fn device(tip:&str)->Option<(bool,u8)> {
+    let (before,_)=tip.rsplit_once('%')?;
+    let level=before.trim_end().rsplit(|c:char|!c.is_ascii_digit()).next()?.parse::<u8>().ok()?;
+    if level>100 {return None;}
+    let model=before.to_lowercase();
+    let mouse=["mouse","мыш","mysz","g pro x","g703","g502","viper","deathadder"].iter().any(|s|model.contains(s));
+    Some((mouse,level))
+}
+
+pub fn wireless_headset(st:&State)->Option<(usize,u8)> {
+    if !st.cfg.bar.wireless_icons {return None;}
+    st.tray_paths.iter().enumerate().find_map(|(n,path)|{
+        if !path.to_ascii_lowercase().ends_with(r"\wirelessbattery.exe"){return None;}
+        let key=st.tray_keys.get(n)?;
+        if st.tray_keys.group_of(&st.cfg.bar,key).is_some(){return None;}
+        let tip=&st.tray.get(n)?.tip;
+        let (mouse,level)=device(tip)?;
+        let name=tip.to_lowercase();
+        (!mouse && ["headphone","headset","науш","гарнитур","buds","airpods","wh-","wf-","arctis","cloud","barracuda","blackshark","słuchaw"].iter().any(|k|name.contains(k))).then_some((n,level))
+    })
+}
+
+pub fn tray_art(ui:&Ui,n:usize,q:Rect) {
+    let st=ui.st;
+    let t=&st.tray[n];
+    let path=st.tray_paths.get(n).map(String::as_str).unwrap_or("");
+    let wireless=std::path::Path::new(path).file_name().is_some_and(|f|f.eq_ignore_ascii_case("WirelessBattery.exe"));
+    if wireless && st.cfg.bar.wireless_icons {
+        if let Some((mouse,level))=device(&t.tip) {
+            let (x,y)=(q.cx(),q.cy()-2.);
+            if mouse {
+                ui.p.stroke(rect(x-6.,y-9.,12.,18.),6.,1.6,ui.c.text);
+                ui.p.fill(rect(x-1.,y-6.,2.,5.),1.,ui.c.text);
+            } else {
+                ui.p.icon(g::HEADPHONES,rect(x-11.,y-11.,22.,22.),18.,ui.c.text);
+            }
+            let color=match level {0..=15=>ui.c.bad,16..=30=>ui.c.warn,_=>ui.c.good};
+            ui.p.fill(rect(x-10.,y+12.,20.,2.5),1.25,ui.c.track);
+            ui.p.fill(rect(x-10.,y+12.,level as f32/5.,2.5),1.25,color);
+            return;
+        }
+    }
+    let r=q.center(23.,23.);
+    if !path.is_empty() && (t.image.is_none() || (st.cfg.bar.sharp_tray && !wireless && t.image.as_ref().is_some_and(|p|p.w<24))) {
+        if let Some(b)=st.icon(path) {ui.p.image_fit(&b,r,1.);return;}
+    }
+    if t.image.is_none(){ui.p.icon(g::APPS,r,17.,ui.c.dim);}
+    else {ui.picture(&IconRef::File(format!("tray:{n}")),r);}
+}
+
+#[cfg(test)]
+mod device_tests {
+    #[test]
+    fn battery_tips_use_percentage_after_model_numbers(){
+        assert_eq!(super::device("Headset 720\n80%"),Some((false,80)));
+        assert_eq!(super::device("Wireless Gaming Mouse\n12%"),Some((true,12)));
+        assert_eq!(super::device("Unknown"),None);
+    }
 }
 fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
     st.screens.iter().find(|s| s.monitor == ctx.monitor).or(st.screens.first())
@@ -446,7 +505,7 @@ fn draw_tray(ui: &mut Ui, mut a: Rect) {
     if icons.is_empty() {
         ui.center(tr("No background apps"), a, 13., 400, c.dim);
     } else {
-        ui.text(tr("In the background"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+        ui.text(tr("Tray"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         for row in icons.chunks(TRAY_COLS) {
             for (i, r) in row.iter().zip(a.cut_top(42.0).columns(TRAY_COLS, 0.0)) {
                 let t = &st.tray[*i];
@@ -456,7 +515,7 @@ fn draw_tray(ui: &mut Ui, mut a: Rect) {
                 s.drag = st.tray_keys.get(*i).cloned();
                 s.alt = Act::TrayMenu(*i);
                 s.tip = Some(tip);
-                ui.picture(&IconRef::File(format!("tray:{i}")), q.center(20.0, 20.0));
+                tray_art(ui,*i,q);
             }
         }
         a.cut_top(8.0);
@@ -473,7 +532,7 @@ pub fn tray_group(st: &State, id: u16) -> Vec<usize> {
             let key = st.tray_keys.resolve(saved);
             let n = st.tray_keys.index(key)?;
             let i = st.tray.get(n)?;
-            (st.tray_keys.group_of(&st.cfg.bar, key) == Some(id) && !i.hidden && !i.of_windows() && i.image.is_some() && seen.insert(n)).then_some(n)
+            (st.tray_keys.group_of(&st.cfg.bar, key) == Some(id) && (!i.hidden || st.cfg.bar.show_hidden_tray) && !i.of_windows() && seen.insert(n)).then_some(n)
         })
         .collect()
 }

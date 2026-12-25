@@ -23,7 +23,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     let mut items: Vec<_> = order
         .iter()
         .map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } })
-        .filter(|i| !matches!(i.kind, Island::TrayGroup(_)) || i.w > 0.0)
+        .filter(|i| !matches!(i.kind, Island::TrayGroup(_) | Island::Status) || i.w > 0.0)
         .collect();
     // The apps take what the others leave.
     let n = st.tasks.len();
@@ -91,7 +91,7 @@ pub fn island_grip(st: &State, r: Rect) -> Rect {
 
 pub fn anchor_at(x: f32, width: f32) -> smooth_core::config::IslandAnchor {
     use smooth_core::config::IslandAnchor;
-    let zone = (width * 0.15).min(112.0);
+    let zone = (width * 0.19).min(176.0);
     if x < zone {
         IslandAnchor::Left
     } else if x > width - zone {
@@ -202,10 +202,21 @@ mod tests {
         }
     }
     #[test]
+    fn default_status_is_docked_and_does_not_move_the_centre() {
+        let sh=shared();
+        let (mut ctx,st)=screen(3440.,1440.);
+        let row=islands(&st,&sh,&mut ctx,None);
+        let status=row.iter().find(|i|i.0==Island::Status).unwrap().1;
+        assert_eq!(status.right(),ctx.w-MARGIN);
+        let centre:Vec<_>=row.iter().filter(|i|i.0!=Island::Status).collect();
+        assert!(((centre.first().unwrap().1.x+centre.last().unwrap().1.right())/2.-ctx.w/2.).abs()<1.);
+    }
+    #[test]
     fn a_full_bar_gives_up_widgets_before_apps() {
         let sh = shared();
         let mut st = screen(0.0, 0.0).1;
         st.cfg.bar.order = Island::ALL.to_vec();
+        st.cfg.bar.positions.clear(); // This fixture exercises the centred row.
         for w in [1920.0, 1366.0, 1080.0, 800.0] {
             let mut ctx = screen(w, 900.0).0;
             let v = islands(&st, &sh, &mut ctx, None);

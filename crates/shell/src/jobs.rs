@@ -46,6 +46,7 @@ pub enum Msg {
     /// The id and the name of an app that is gone, or what went wrong.
     Uninstalled(String, String, Result<(), String>),
     Apps(Vec<os::apps::App>),
+    StartPins(Vec<String>,bool),
     /// What is pinned to the taskbar: the id and the program.
     Pins(Vec<(String, String)>, smooth_core::pins::ReadStatus),
     Name(String, String),
@@ -241,6 +242,20 @@ pub fn refresh_pin_snapshot(link: &Link) {
         link.send(Msg::Pins(pins, status));
     });
 }
+pub fn import_start(link:&Link, manual:bool) {
+    let link=link.clone();
+    thread("Windows Start pins",move||{
+        use std::os::windows::process::CommandExt;
+        let root=std::env::var_os("SystemRoot").unwrap_or_else(||r"C:\Windows".into());
+        let pins=std::process::Command::new(std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .creation_flags(0x08000000)
+            .args(["-NoProfile","-NonInteractive","-Command",include_str!("start_pins.ps1")])
+            .output().ok().filter(|o|o.status.success())
+            .and_then(|o|serde_json::from_slice::<Vec<String>>(&o.stdout).ok()).unwrap_or_default();
+        link.send(Msg::StartPins(pins,manual));
+    });
+}
+
 pub fn apps(link: &Link) {
     let link = link.clone();
     thread("apps", move || {
