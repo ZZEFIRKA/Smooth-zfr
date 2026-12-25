@@ -20,6 +20,7 @@ fn page(p: Page) -> (char, &'static str) {
     match p {
         Page::General => (g::SETTINGS, tr("General")),
         Page::Look => (g::BRUSH, tr("Appearance")),
+        Page::Panels => (g::CLOCK,tr("Panels")),
         Page::Bar => (g::APPS, tr("Bar")),
         Page::Home => (g::HOME, tr("Extra tools")),
         Page::Search => (g::SEARCH, tr("Start and search")),
@@ -44,7 +45,7 @@ pub fn draw(ui: &mut Ui, p: Page) {
     ui.text(smooth_core::APP, top, 15.0, 600, c.text);
     nav.cut_top(6.0);
     for x in Page::ALL {
-        let r = nav.cut_top(40.0).inset(0.0, 1.5);
+        let r = nav.cut_top(36.0).inset(0.0, 1.5);
         let on = x == p;
         let (gl, name) = page(x);
         if on {
@@ -63,6 +64,8 @@ pub fn draw(ui: &mut Ui, p: Page) {
     let mut a = a.inset(26.0, 16.0);
     let mut head = a.cut_top(42.0);
     ui.icon_button(head.cut_right(34.0).center(32.0, 32.0), g::CLOSE, tr("Close"), Act::Close);
+    let search=head.cut_right((head.w*0.43).min(243.)).inset(6.,4.);
+    ui.field(search,Field::SettingsSearch,tr("Search settings"),None,13.);
     let grab_area = head;
     let dots = head.cut_right(24.0);
     for x in [-3.0, 3.0] {
@@ -76,7 +79,8 @@ pub fn draw(ui: &mut Ui, p: Page) {
     a.cut_top(8.0);
     // Measure the page by laying it out without painting.
     let h = {
-        let mut l = List { ui, a: rect(0.0, 0.0, a.w, 1e5), dry: true };
+        let query=ui.st.draft(Field::SettingsSearch).trim().to_lowercase();
+        let mut l = List { ui,query, a: rect(0.0, 0.0, a.w, 1e5), dry: true };
         rows(&mut l, p);
         1e5 - l.a.h
     };
@@ -85,19 +89,28 @@ pub fn draw(ui: &mut Ui, p: Page) {
 
 pub fn body(ui: &mut Ui, p: Page) {
     let a = ui.p.area();
-    rows(&mut List { ui, a, dry: false }, p);
+    let query=ui.st.draft(Field::SettingsSearch).trim().to_lowercase();
+    rows(&mut List { ui, a, dry: false,query }, p);
 }
 
 struct List<'u, 'a, 'p> {
     ui: &'u mut Ui<'a, 'p>,
     a: Rect,
     dry: bool,
+    query:String,
 }
 
 type Pick<'x> = (&'x str, bool, Change);
 
 impl List<'_, '_, '_> {
+    fn matches(&self,title:&str,sub:&str)->bool {
+        let query=&self.query;
+        if query.is_empty(){return true;}
+        let text=format!("{title} {sub}").to_lowercase();
+        query.split_whitespace().all(|word|text.contains(word))
+    }
     fn section(&mut self, s: &str) {
+        if !self.ui.st.draft(Field::SettingsSearch).trim().is_empty(){return;}
         self.a.cut_top(8.0);
         let r = self.a.cut_top(28.0);
         if !self.dry {
@@ -106,6 +119,7 @@ impl List<'_, '_, '_> {
     }
     /// The frame of one setting, with a control of width `ctl`; returns the place for it.
     fn row(&mut self, title: &str, sub: &str, ctl: f32) -> Option<Rect> {
+        if !self.matches(title,sub){return None;}
         let r = self.a.cut_top(if sub.is_empty() { 50.0 } else { 62.0 }).inset(0.0, 3.0);
         if self.dry {
             return None;
@@ -131,6 +145,8 @@ impl List<'_, '_, '_> {
         }
     }
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
+        if self.dry {self.row(title,sub,0.);return;}
+        if !self.matches(title,sub){return;}
         let w = items.iter().map(|i| self.ui.p.measure(i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
         let w = (w * items.len() as f32).min((self.a.w - 32.0) * 0.62);
         let Some(q) = self.row(title, sub, w) else { return };
@@ -169,6 +185,8 @@ impl List<'_, '_, '_> {
         }
     }
     fn button(&mut self, title: &str, sub: &str, label: &str, act: Act) {
+        if self.dry {self.row(title,sub,0.);return;}
+        if !self.matches(title,sub){return;}
         let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
         if let Some(q) = self.row(title, sub, w) {
             self.ui.button(rect(q.right() - w, q.cy() - 16.0, w, 32.0), None, label, Kind::Normal, act).detail =
@@ -185,6 +203,7 @@ impl List<'_, '_, '_> {
         }
     }
     fn note(&mut self, s: &str) {
+        if !self.matches(s,""){return;}
         let w = self.a.w - 8.0;
         let h = self.ui.p.shared().measure(s, 12.5, 400, Some(w)).1;
         let r = self.a.cut_top(h + 12.0);
@@ -210,10 +229,11 @@ fn native_pin_review(l: &mut List) {
     };
     l.button(tr("Windows taskbar comparison"), status, tr("Refresh"), Act::RefreshPinSnapshot);
     l.note(tr("Read-only comparison. Smooth does not automatically modify native Windows pins. A missing app here is not proof that Windows has unpinned it."));
+    if !l.query.is_empty() && st.settings_choice!=Some(SettingsChoice::PinReview) {return;}
     let known: Vec<_> = st.apps.iter().map(|a| a.id.as_str()).collect();
     let report = compare(st.cfg.bar.start_pins.as_deref(), &st.taskbar_pins, &known, &st.cfg.bar.folders);
     if !report.explicit {
-        l.note(tr("Start currently inherits the bar's independent pins. There is no separate Start pin list to compare. Make an explicit Start pin change to review it here."));
+        l.note(tr("Import Windows Start pins under Start and search to compare them here."));
         return;
     }
     if report.entries.is_empty() {
@@ -296,7 +316,14 @@ fn spotify(l: &mut List, cfg: &Config) {
     }
 }
 
-fn rows(l: &mut List, p: Page) {
+fn rows(l:&mut List,p:Page) {
+    if l.ui.st.draft(Field::SettingsSearch).trim().is_empty(){ page_rows(l,p); return; }
+    let top=l.a.y;
+    for page in Page::ALL {page_rows(l,page);}
+    if top==l.a.y && !l.dry {l.ui.center(tr("No results"),l.a.cut_top(60.),14.,400,l.ui.c.dim);}
+}
+
+fn page_rows(l: &mut List, p: Page) {
     let st = l.ui.st;
     let cfg = &st.cfg;
     match p {
@@ -316,19 +343,24 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
         }
         Page::Look => {
-            l.section(tr("Glass"));
+            themes(l);
+            l.section(tr("Colours"));
+            colour(l,tr("Panel colour"),tr("Clock, player and app buttons"),ColourSetting::Panel);
+            colour(l,tr("Taskbar background colour"),tr("Full width behind the panels"),ColourSetting::Bar);
+            colour(l, tr("Accent"), tr("Automatic follows the wallpaper"), ColourSetting::Accent);
+            colour(l, tr("Glass colour"), tr("Menus and popups"), ColourSetting::Glass);
             l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
+            l.button(tr("Glass, shadows and motion"),"",if st.advanced_look{tr("Hide")}else{tr("Show")},Act::AdvancedLook);
+            if !st.advanced_look && st.draft(Field::SettingsSearch).trim().is_empty(){return;}
             l.pick(
                 tr("Background"),
                 tr("Material for popovers and islands that use glass"),
                 picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
             );
             l.display_slider(tr("Tint"), tr("How strongly the glass is coloured"), (cfg.look.tint - 0.3) / 0.65, &format!("{:.0}%", cfg.look.tint * 100.0), Slide::Tint);
-            colour(l, tr("Glass colour"), tr("Theme default, palette or a custom hue"), ColourSetting::Glass);
             l.slider(tr("Panel background opacity"), tr("Content and outlines stay visible"), SettingSlider::GlassOpacity);
             l.slider(tr("Extra blur"), tr("Live glass"), SettingSlider::Blur);
             l.toggle(tr("Liquid highlights"), tr("Light edges on open panels"), cfg.look.liquid, |c| c.look.liquid ^= true);
-            colour(l, tr("Accent"), tr("Automatic follows the wallpaper"), ColourSetting::Accent);
             l.section(tr("Shadows and outlines"));
             l.toggle(tr("Panel shadows"), "", cfg.look.shadow, |c| c.look.shadow ^= true);
             if cfg.look.shadow {
@@ -368,37 +400,28 @@ fn rows(l: &mut List, p: Page) {
             }
             l.section(tr("Taskbar appearance"));
             l.toggle(tr("Slim bar"), tr("Keep app icons at full size"), cfg.look.compact, |c| c.look.compact ^= true);
-            l.toggle(tr("Taskbar background"), tr("Show a full-width backing behind the islands"), cfg.bar.flat_bar, |c| c.bar.flat_bar ^= true);
-            if cfg.bar.flat_bar {
-                colour(l, tr("Taskbar background colour"), tr("Independent of floating glass"), ColourSetting::Bar);
-                l.slider(tr("Taskbar background opacity"), "", SettingSlider::BarOpacity);
-                l.slider(tr("Taskbar background blur"), tr("Uses Windows transparency effects"), SettingSlider::BarBlur);
-                l.toggle(tr("Fade into desktop"), tr("Fade the colour and blur away from the edge"), cfg.bar.background_fade, |c| c.bar.background_fade ^= true);
+            let solid=cfg.bar.background_opacity==100 && !cfg.bar.background_fade;
+            l.pick(tr("Taskbar background"),tr("Full width behind the panels"),&[
+                (tr("Off"),!cfg.bar.flat_bar,Rc::new(|c|c.bar.flat_bar=false)),
+                (tr("Solid"),cfg.bar.flat_bar && solid,Rc::new(|c|{
+                    c.bar.flat_bar=true;
+                    c.bar.background_opacity=100;
+                    c.bar.background_fade=false;
+                })),
+                (tr("Transparent"),cfg.bar.flat_bar && !solid,Rc::new(|c|{
+                    c.bar.flat_bar=true;
+                    c.bar.background_opacity=0;
+                    if c.bar.background_blur==0 {c.bar.background_blur=16;}
+                })),
+            ]);
+            if cfg.bar.flat_bar || !st.draft(Field::SettingsSearch).trim().is_empty() {
+                if st.draft(Field::SettingsSearch).trim().is_empty(){colour(l, tr("Taskbar background colour"), tr("Full width behind the panels"), ColourSetting::Bar);}
+                l.slider(tr("Taskbar transparency"),tr("100% removes the tint and keeps the blur"),SettingSlider::BarTransparency);
+                l.slider(tr("Taskbar background blur"),if !st.look.transparency {tr("Windows transparency effects are off")} else if solid {tr("Increase transparency to see the blur")} else {tr("Uses Windows transparency effects")},SettingSlider::BarBlur);
+                l.toggle(tr("Fade inside taskbar"),"",cfg.bar.background_fade,|c|c.bar.background_fade^=true);
             }
             l.slider(tr("Island outline width"), tr("Zero hides the outline"), SettingSlider::BarOutlineWidth);
             l.slider(tr("Island outline opacity"), "", SettingSlider::BarOutlineOpacity);
-            l.section(tr("Islands"));
-            l.note(tr("Drag islands along the bar to arrange them."));
-            if let Some(headset) = &cfg.bar.headset_battery {
-                l.button(tr("Headset battery"), headset, tr("Hide"), Act::Set(Rc::new(|c| { c.bar.headset_battery = None; c.bar.headset_battery_id = None; })));
-            } else {
-                l.button(tr("Headset battery"), tr("Pin a Bluetooth device’s Windows-reported charge"), tr("Choose"), Act::Open(What::Quick(Quick::Bluetooth)));
-            }
-            for i in Island::ALL.iter().copied().filter(|i| !i.fixed()) {
-                let on = cfg.bar.order.contains(&i);
-                l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
-            }
-            l.section(tr("Background app panels"));
-            l.note(tr("Drag an icon from In the background onto the bar, or onto another background app panel to group it."));
-            for n in super::quick::tray(st) {
-                let Some(key) = st.tray_keys.get(n) else { continue };
-                let label = st.tray[n].tip.lines().next().filter(|s| !s.is_empty()).unwrap_or(tr("Background app"));
-                if let Some(id) = st.tray_keys.group_of(&cfg.bar, key) {
-                    l.button(label, tr("On the bar"), tr("Remove"), Act::TrayUnpin(id, key.clone()));
-                } else {
-                    l.button(label, tr("In the background"), tr("Add to bar"), Act::TrayPin(key.clone()));
-                }
-            }
             l.section(tr("Apps"));
             l.toggle(tr("All apps in Start"), tr("Show the full list below pins"), cfg.bar.all_apps, |c| c.bar.all_apps ^= true);
             l.toggle(tr("Start folders"), tr("Group pinned apps by dragging"), cfg.bar.folders_enabled, |c| c.bar.folders_enabled ^= true);
@@ -416,7 +439,61 @@ fn rows(l: &mut List, p: Page) {
                 let k = id.clone();
                 l.button(&st.app_name(id), tr("Hidden from the bar"), tr("Show again"), Act::Set(Rc::new(move |c| c.bar.hidden_apps.retain(|x| *x != k))));
             }
-            native_pin_review(l);
+            let show=st.settings_choice==Some(SettingsChoice::PinReview);
+            l.button(tr("Windows taskbar comparison"),"",if show{tr("Hide")}else{tr("Show")},Act::SettingsChoice(SettingsChoice::PinReview));
+            if show || !st.draft(Field::SettingsSearch).trim().is_empty(){native_pin_review(l);}
+        }
+        Page::Panels => {
+            l.section(tr("Clock and status"));
+            l.note(tr("Drag a control to detach it. Drop it on a panel to group it."));
+            for (key,title) in [
+                ("control:clock",tr("Date and time")),("control:layout",tr("Keyboard layout")),("control:weather",tr("Weather")),
+                ("control:sound",tr("Sound")),("control:tray",tr("Tray")),
+                ("control:network",tr("Network")),("control:power",tr("Power")),
+                ("control:headset",tr("Headset battery")),
+            ] {
+                let off=cfg.bar.hidden_controls.iter().any(|s|s==key);
+                let group=cfg.bar.tray_groups.iter().find(|g|g.icons.iter().any(|k|k==key)).map(|g|g.id);
+                l.pick(title,"",&[
+                    (tr("Off"),off,Rc::new(move|c|{if !c.bar.hidden_controls.iter().any(|k|k==key){c.bar.hidden_controls.push(key.into());}})),
+                    (tr("Together"),!off && group.is_none(),Rc::new(move|c|{
+                        c.bar.hidden_controls.retain(|k|k!=key);
+                        if let Some(id)=group {c.bar.remove_tray_icon(id,key);}
+                    })),
+                    (tr("Separate"),!off && group.is_some(),Rc::new(move|c|{
+                        c.bar.hidden_controls.retain(|k|k!=key);
+                        if group.is_none() || group.and_then(|id|c.bar.tray_group(id)).is_some_and(|g|g.icons.len()>1) {c.bar.place_tray_icon(key.into(),None,None);}
+                    })),
+                ]);
+            }
+            l.section(tr("Islands"));
+            l.note(tr("Drag islands along the bar to arrange them."));
+            if let Some(headset) = &cfg.bar.headset_battery {
+                l.button(tr("Headset battery"), headset, tr("Hide"), Act::Set(Rc::new(|c| { c.bar.headset_battery = None; c.bar.headset_battery_id = None; })));
+            } else {
+                l.button(tr("Headset battery"), tr("Pin a Bluetooth device’s Windows-reported charge"), tr("Choose"), Act::Open(What::Quick(Quick::Bluetooth)));
+            }
+            for i in Island::ALL.iter().copied().filter(|i| !i.fixed()) {
+                let on = cfg.bar.order.contains(&i);
+                l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
+            }
+            l.section(tr("Background app panels"));
+            l.note(tr("Drag an icon from Tray onto the bar, or onto another background app panel to group it."));
+            l.toggle(tr("High resolution icons"),tr("Use app artwork for small tray icons"),cfg.bar.sharp_tray,|c|c.bar.sharp_tray^=true);
+            l.toggle(tr("Wireless Battery icons"),tr("Show device symbols with a charge bar"),cfg.bar.wireless_icons,|c|c.bar.wireless_icons^=true);
+            l.toggle(tr("Show hidden tray icons"),"",cfg.bar.show_hidden_tray,|c|c.bar.show_hidden_tray^=true);
+            l.toggle(tr("Minimize on second click"),"",cfg.bar.tray_toggle,|c|c.bar.tray_toggle^=true);
+            let open=st.settings_choice==Some(SettingsChoice::TrayApps);
+            l.button(tr("Tray apps"),"",if open {tr("Hide")} else {tr("Add to bar")},Act::SettingsChoice(SettingsChoice::TrayApps));
+            for n in super::quick::tray(st) {
+                let Some(key) = st.tray_keys.get(n) else { continue };
+                let label = st.tray[n].tip.lines().next().filter(|s| !s.is_empty()).unwrap_or(tr("Background app"));
+                if let Some(id) = st.tray_keys.group_of(&cfg.bar, key) {
+                    l.button(label, tr("On the bar"), tr("Remove"), Act::TrayUnpin(id, key.clone()));
+                } else if open || !st.draft(Field::SettingsSearch).trim().is_empty() {
+                    l.button(label, tr("Tray"), tr("Add to bar"), Act::TrayPin(key.clone()));
+                }
+            }
         }
         Page::Home => {
             l.section(tr("Extra tools"));
@@ -431,6 +508,7 @@ fn rows(l: &mut List, p: Page) {
             l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
         }
         Page::Search => {
+            l.button(tr("Windows Start pins"),if st.import_status.is_empty(){tr("Add missing apps and keep your folders")}else{&st.import_status},tr("Import"),Act::ImportStart);
             l.section(tr("Search"));
             l.pick(
                 tr("Search the web with"),
@@ -529,7 +607,6 @@ fn rows(l: &mut List, p: Page) {
             l.field(tr("Something else"), tr("A JSON file or an https:// address"), Field::Limits, "C:\\…\\limits.json");
             l.button(tr("Example of such a file"), tr("Any program or script can write one"), tr("Copy"), Act::Copy(EXAMPLE.into()));
             if !st.accounts.is_empty() {
-                spotify(l, cfg);
                 l.section(tr("Accounts"));
                 for (p, seat) in st.accounts.iter().zip(seats(&cfg.ai, &st.accounts)) {
                     let used = p.main(cfg.ai.number, utc(st)).map_or(String::new(), |w| limit(&cfg.ai, w.used));
@@ -626,6 +703,41 @@ fn rows(l: &mut List, p: Page) {
 /// Limits from anywhere, in the format of `usage::own`.
 const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
 
+fn themes(l:&mut List) {
+    let st=l.ui.st;
+    let current=Appearance::capture(&st.cfg);
+    let open=st.settings_choice==Some(SettingsChoice::Themes);
+    let searching=!st.draft(Field::SettingsSearch).trim().is_empty();
+    let names=[tr("Default"),tr("Midnight"),tr("Paper"),tr("Graphite"),tr("Porcelain"),tr("Espresso"),tr("Linen")];
+    let selected=names.iter().enumerate().find(|(i,_)|Appearance::preset(*i)==current).map(|(_,s)|*s)
+        .or_else(||st.cfg.saved_themes.iter().find(|(_,a)|**a==current).map(|(name,_)|name.as_str())).unwrap_or(tr("Custom"));
+    l.button(tr("Themes"),selected,if open{tr("Hide")}else{tr("Choose")},Act::SettingsChoice(SettingsChoice::Themes));
+    if open || searching {
+        for (i,name) in names.into_iter().enumerate().skip(1) {
+            let a=Appearance::preset(i);
+            if let Some(mut q)=l.row(name,"",180.) {
+                let action=Act::Set(Rc::new(move|c|Appearance::preset(i).apply(c)));
+                let r=q.cut_right(86.).inset(0.,5.);
+                l.ui.button(r,None,tr("Apply"),Kind::Normal,action);
+                for hex in [&a.look.accent,&a.panel_color,&a.background] {
+                    let pos=q.cut_right(26.);
+                    if let Some(col)=Color::parse(hex){l.ui.p.circle(pos.cx(),pos.cy(),9.,col);}
+                }
+            }
+        }
+        for (name,a) in &st.cfg.saved_themes {
+            if let Some(mut q)=l.row(name,tr("Saved theme"),148.) {
+                let (key,theme)=(name.clone(),a.clone());
+                l.ui.icon_button(q.cut_right(36.),g::CLOSE,tr("Delete"),Act::Set(Rc::new(move|c|{c.saved_themes.remove(&key);})));
+                l.ui.button(q.cut_right(92.).inset(4.,5.),None,tr("Apply"),Kind::Normal,Act::Set(Rc::new(move|c|theme.apply(c))));
+            }
+        }
+        l.field(tr("Theme name"),"",Field::ThemeName,tr("My theme"));
+        l.button(tr("Save current theme"),tr("Use the same name to update it"),tr("Save"),Act::SaveTheme);
+    }
+    l.button(tr("Reset appearance"),tr("Keep your saved themes and layout"),tr("Reset"),Act::Set(Rc::new(|c|Appearance::default().apply(c))));
+}
+
 fn language(l: &mut List) {
     let selected = l.ui.st.cfg.general.language;
     let choice = SettingsChoice::Language;
@@ -639,7 +751,7 @@ fn language(l: &mut List) {
         let text = format!("{label}  {}", if open { "\u{2303}" } else { "\u{2304}" });
         l.ui.button(r, None, &text, Kind::Normal, Act::SettingsChoice(choice)).detail = title.into();
     }
-    if open {
+    if open && l.matches(title,"") {
         for (k, label) in options {
             let q = l.a.cut_top(34.0).inset(16.0, 2.0);
             if !l.dry {
@@ -680,10 +792,10 @@ fn colour(l: &mut List, title: &str, sub: &str, k: ColourSetting) {
         l.ui.text(if current.is_empty() { tr("Automatic") } else { current }, r, 12.5, 600, l.ui.c.text);
         l.ui.spot(all, &format!("{title}: {}", tr("choose colour")), 12.0, Act::SettingsChoice(choice));
     }
-    if !open {
+    if !open || !l.matches(title,sub) {
         return;
     }
-    let choices = ["", "#141925", "#e8eaf3", "#7aa2f7", "#a78bfa", "#f472b6", "#fb923c", "#4ade80", "#2dd4bf"];
+    let choices = ["", "#000000", "#ffffff", "#141925", "#e8eaf3", "#7aa2f7", "#a78bfa", "#f472b6", "#fb923c", "#4ade80", "#2dd4bf"];
     let swatches = l.a.cut_top(38.0).inset(4.0, 2.0);
     let wheel = l.a.cut_top(134.0).center(126.0, 126.0);
     let (h, sat, light) = col.hsl();
@@ -731,6 +843,34 @@ mod tests {
 
     #[test]
     #[ignore = "requires Windows desktop graphics; renders off-screen only"]
+    fn settings_search_timing() -> windows::core::Result<()> {
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+        let gfx=Gfx::new()?;
+        let mut st=State::new(Config::load(&crate::app::file("config.toml")),smooth_platform::util::system_look());
+        st.apps=smooth_platform::apps::installed();
+        let ctx=Ctx { apps:0,monitor:0,w:3440.,h:1440. };
+        st.field=Some(Field::SettingsSearch);
+        let start=std::time::Instant::now();
+        for text in ["","t","tr","tra","tran","trans","transp","transpa","transpar","transpare","transparen","transparent","язык"] {
+            st.drafts.insert(Field::SettingsSearch,smooth_core::edit::TextBox::new(text));
+            gfx.offscreen(880,620,1.,|p|{
+                let mut ui=Ui::new(p,&st,ctx);
+                draw(&mut ui,Page::General);
+                assert!(ui.out.caret.is_some());
+                let (area,h)=ui.out.body.unwrap();
+                p.inner(rect(area.x,area.y,area.w,h),|p| {
+                    let mut ui=Ui::new(p,&st,ctx);
+                    body(&mut ui,Page::General);
+                });
+            })?;
+        }
+        println!("13 settings frames {:?}",start.elapsed());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Windows desktop graphics; renders off-screen only"]
     fn private_settings_controls_render_in_both_themes() -> windows::core::Result<()> {
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
         let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
@@ -740,6 +880,7 @@ mod tests {
             st.pal = smooth_core::color::Palette::new(dark, st.accent, st.cfg.look.tint);
             let ctx = Ctx { apps: 0, monitor: 0, w: 960.0, h: 720.0 };
             for (page, choice, label) in [
+                (Page::Look, SettingsChoice::Themes, "Apply"),
                 (Page::General, SettingsChoice::Language, "Polski"),
                 (Page::Look, SettingsChoice::Colour(ColourSetting::Glass), "Saturation"),
                 (Page::Bar, SettingsChoice::Colour(ColourSetting::Bar), "Saturation"),
@@ -753,6 +894,14 @@ mod tests {
                 })?;
                 assert!(pixels.chunks_exact(4).any(|p| p[3] > 32));
             }
+            st.settings_choice=None;
+            st.drafts.insert(Field::SettingsSearch,smooth_core::edit::TextBox::new("wireless battery"));
+            gfx.offscreen(410,620,1.,|p|{
+                let mut ui=Ui::new(p,&st,ctx);
+                body(&mut ui,Page::General);
+                assert!(ui.out.spots.iter().any(|s|s.label=="Wireless Battery icons"));
+                assert!(!ui.out.spots.iter().any(|s|s.label=="Windows account photo"));
+            })?;
         }
         Ok(())
     }

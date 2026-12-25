@@ -23,11 +23,11 @@ fn avatar_key(st: &State) -> Option<&str> {
     }
 }
 
-/// What is pinned in Start: the user's choice, or else the taskbar's pins.
+/// Only explicit pins or the one-time Windows Start import.
 pub fn pinned(st: &State) -> Vec<String> {
     match &st.cfg.bar.start_pins {
         Some(p) => p.clone(),
-        None => st.pins().to_vec(),
+        None => vec![],
     }
 }
 // A folder occupies the slot of its first pinned member.
@@ -56,7 +56,7 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     if searching(st) {
         let list = (st.results.len().min(ROWS) as f32 * ROW).max(CARD + 3.0 * LINE);
         // Enough for any of them, so that it stays as it is while going through the list.
-        let list = st.results.iter().map(|h| CARD + h.more.len() as f32 * LINE).fold(list, f32::max);
+        let list = list.max(CARD + 6.0 * LINE);
         return (800.0f32.min(ctx.w - 24.0), (PAD + 48.0 + 12.0 + 46.0 + list + 12.0 + 20.0 + PAD).min(ctx.h - 24.0));
     }
     let pins = tiles(st).len().div_ceil(COLS).clamp(1, 5) as f32;
@@ -255,7 +255,7 @@ fn results(ui: &mut Ui, mut a: Rect) {
     ui.center(if h.sub.is_empty() { h.kind } else { &h.sub }, side.cut_top(20.0), 12.0, 400, c.dim);
     side.cut_top(12.0);
     ui.button(side.cut_top(36.0), None, tr("Open"), Kind::Primary, Act::Result(st.selected));
-    for (gl, l, act) in &h.more {
+    for (gl, l, act) in crate::search::actions(st,h).iter() {
         if side.h < LINE {
             break;
         }
@@ -285,6 +285,7 @@ fn result_rows(ui: &mut Ui, mut a: Rect) {
             (_, IconRef::File(p)) => Act::Open(What::Menu(Menu::File(p.clone()))),
             _ => Act::None,
         };
+        if !ui.p.sees(q) {continue;}
         let mut r = q.inset(10.0, 0.0);
         ui.picture(&h.icon, r.cut_left(30.0).center(28.0, 28.0));
         r.cut_left(12.0);

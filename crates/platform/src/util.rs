@@ -154,6 +154,28 @@ fn windows_language(ui: u16, locale: &str) -> smooth_core::config::Lang {
         }
     }
 }
+/// Use the input language of the foreground thread, independent of the shell locale.
+pub fn layout_code()->String {
+    use windows::Win32::Globalization::{GetLocaleInfoW,LOCALE_SISO639LANGNAME};
+    unsafe {
+        let tid=GetWindowThreadProcessId(GetForegroundWindow(),None);
+        let lang=GetKeyboardLayout(tid).0 as usize as u32 & 0xffff;
+        let mut buf=[0u16;16];
+        if GetLocaleInfoW(lang,LOCALE_SISO639LANGNAME,Some(&mut buf))>1 {
+            text(&buf).to_ascii_uppercase()
+        } else { "—".into() }
+    }
+}
+
+pub fn cycle_layout(){
+    unsafe {
+        let target=GetForegroundWindow();
+        if !target.is_invalid() {
+            let _=PostMessageW(Some(target),WM_INPUTLANGCHANGEREQUEST,WPARAM(2),LPARAM(0));
+        }
+    }
+}
+
 pub fn system_look() -> SystemLook {
     const P: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
     unsafe {

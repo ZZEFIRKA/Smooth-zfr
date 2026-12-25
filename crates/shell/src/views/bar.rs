@@ -261,79 +261,8 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::TrayGroup(id) => return background_apps(f, st, id),
         Island::Status => {
             f.gap(6.0);
-            let chunk = |f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
-                let from = f.x;
-                // The clickable area goes under what is drawn, so reserve it first.
-                f.gap(9.0);
-                draw(f);
-                f.gap(9.0);
-                let r = rect(from, 4.0, f.x - from, f.h - 8.0);
-                if let Some(ui) = &mut f.ui {
-                    let s = ui.spot(r, label, 16.0, act);
-                    s.alt = Act::Open(What::Menu(Menu::Bar));
-                    s.detail = detail;
-                }
-            };
-            if let Some(w) = &st.weather {
-                chunk(f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
-                    f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
-                    f.gap(5.0);
-                    f.text(&degrees(st, w.temp), 13.0, 600, c.text);
-                });
-            }
-            chunk(f, tr("In the background"), String::new(), Act::Toggle(What::Quick(Quick::Tray)), &mut |f| f.icon('\u{E70E}', 14.0, c.text));
-            let battery = st.battery.as_ref().map(|b| format!("{}%", b.percent));
-            chunk(f, tr("Power"), battery.clone().unwrap_or_default(), Act::Toggle(What::Quick(Quick::Power)), &mut |f| {
-                if let Some(b) = &st.battery {
-                    f.icon(battery_glyph(b), 17.0, if b.percent <= 10 && !b.plugged { c.bad } else { c.text });
-                    f.gap(3.0);
-                    f.sized(battery.as_deref().unwrap_or_default(), "88%", 12.5, 400, c.dim);
-                } else {
-                    f.icon(if st.mode == Some(smooth_platform::power::Mode::Efficiency) { g::LEAF } else { g::POWER }, 14.0, c.text);
-                }
-            });
-            if let Some(name) = &st.cfg.bar.headset_battery {
-                let selected = st.net.selected_bluetooth(st.cfg.bar.headset_battery_id.as_deref(), name);
-                let name = selected.map_or(name.as_str(), |d| d.name.as_str());
-                let battery = selected.filter(|d| st.net.bluetooth == Some(true) && d.connected).and_then(|d| d.battery);
-                let value = battery.map_or_else(|| "–".into(), |b| format!("{b}%"));
-                let detail = battery.map_or_else(|| format!("{name}: {}", tr("Battery level unavailable")), |b| format!("{name}: {b}%"));
-                chunk(f, tr("Headset battery"), detail, Act::Toggle(What::Quick(Quick::Bluetooth)), &mut |f| {
-                    let col = match battery {
-                        Some(0..=15) => c.bad,
-                        Some(_) => c.text,
-                        None => c.dim,
-                    };
-                    f.icon(g::HEADPHONES, 14.0, col);
-                    f.gap(4.0);
-                    f.sized(&value, "100%", 12.5, 500, col);
-                });
-            }
-            let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
-            chunk(f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
-                if !st.in_use.microphone.is_empty() {
-                    f.icon(g::MIC, 13.0, c.warn);
-                    f.gap(7.0);
-                }
-                if !st.in_use.camera.is_empty() {
-                    f.icon(g::CAMERA, 13.0, c.good);
-                    f.gap(7.0);
-                }
-                f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
-                if !st.cfg.bar.split_controls {
-                    f.gap(8.0);
-                    f.icon(volume_glyph(st), 15.0, c.text);
-                }
-            });
-            if st.cfg.bar.split_controls {
-                chunk(f, tr("Sound"), percent(st.sound.volume), Act::Toggle(What::Quick(Quick::Sound)), &mut |f| f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text }));
-            }
-            let now = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
-            chunk(f, tr("Calendar"), now, Act::Toggle(if st.cfg.bar.classic_home { What::Home } else { What::Calendar }), &mut |f| {
-                f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
-                f.gap(7.0);
-                f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
-            });
+            controls(f, st, None);
+            if f.x == 6.0 { f.x = 0.0; return; }
             f.gap(6.0);
             return;
         }
@@ -465,14 +394,111 @@ pub fn level_color(c: &Palette, level: u8) -> Color {
     }
 }
 
+fn control_visible(bar:&smooth_core::config::Bar,key:&str,only:Option<&str>)->bool {
+    !bar.hidden_controls.iter().any(|k| k==key) && match only {
+        Some(k)=>k==key,
+        None=>!bar.tray_groups.iter().any(|g|g.icons.iter().any(|k| k==key)),
+    }
+}
+
+fn controls(f:&mut Flow,st:&State,only:Option<&str>) {
+    let c=f.c;
+    let day=Date::of(st.now);
+            let chunk = |key: &str, f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
+                if !control_visible(&st.cfg.bar,key,only) { return; }
+                let from = f.x;
+                // The clickable area goes under what is drawn, so reserve it first.
+                f.gap(9.0);
+                draw(f);
+                f.gap(9.0);
+                let r = rect(from, 4.0, f.x - from, f.h - 8.0);
+                if let Some(ui) = &mut f.ui {
+                    let s = ui.spot(r, label, 16.0, act);
+                    s.alt = Act::Open(What::Menu(Menu::Bar));
+                    s.detail = detail;
+                    s.drag = Some(key.into());
+                }
+            };
+            if let Some(w) = &st.weather {
+                chunk("control:weather", f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
+                    f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
+                    f.gap(5.0);
+                    f.text(&degrees(st, w.temp), 13.0, 600, c.text);
+                });
+            }
+            chunk("control:layout",f,tr("Keyboard layout"),st.layout_code.clone(),Act::SwitchLayout,&mut |f|{
+                f.add(28.,|ui,r|ui.center(&st.layout_code,r,12.5,600,c.text));
+            });
+            chunk("control:tray", f, tr("Tray"), String::new(), Act::Toggle(What::Quick(Quick::Tray)), &mut |f| f.icon('\u{E70E}', 14.0, c.text));
+            let battery = st.battery.as_ref().map(|b| format!("{}%", b.percent));
+            chunk("control:power", f, tr("Power"), battery.clone().unwrap_or_default(), Act::Toggle(What::Quick(Quick::Power)), &mut |f| {
+                if let Some(b) = &st.battery {
+                    f.icon(battery_glyph(b), 17.0, if b.percent <= 10 && !b.plugged { c.bad } else { c.text });
+                    f.gap(3.0);
+                    f.sized(battery.as_deref().unwrap_or_default(), "88%", 12.5, 400, c.dim);
+                } else {
+                    f.icon(if st.mode == Some(smooth_platform::power::Mode::Efficiency) { g::LEAF } else { g::POWER }, 14.0, c.text);
+                }
+            });
+            if let Some(name) = &st.cfg.bar.headset_battery {
+                let selected = st.net.selected_bluetooth(st.cfg.bar.headset_battery_id.as_deref(), name);
+                let name = selected.map_or(name.as_str(), |d| d.name.as_str());
+                let battery = selected.filter(|d| st.net.bluetooth == Some(true) && d.connected).and_then(|d| d.battery);
+                let value = battery.map_or_else(|| "–".into(), |b| format!("{b}%"));
+                let detail = battery.map_or_else(|| format!("{name}: {}", tr("Battery level unavailable")), |b| format!("{name}: {b}%"));
+                chunk("control:headset", f, tr("Headset battery"), detail, Act::Toggle(What::Quick(Quick::Bluetooth)), &mut |f| {
+                    let col = match battery {
+                        Some(0..=15) => c.bad,
+                        Some(_) => c.text,
+                        None => c.dim,
+                    };
+                    f.icon(g::HEADPHONES, 14.0, col);
+                    f.gap(4.0);
+                    f.sized(&value, "100%", 12.5, 500, col);
+                });
+            }
+            else if let Some((n,level))=super::quick::wireless_headset(st) {
+                chunk("control:headset",f,tr("Headset battery"),format!("{level}%"),Act::Tray(n),&mut |f|{
+                    f.add(23.,|ui,r|super::quick::tray_art(ui,n,r));
+                });
+            }
+            let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
+            chunk("control:network", f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
+                if !st.in_use.microphone.is_empty() {
+                    f.icon(g::MIC, 13.0, c.warn);
+                    f.gap(7.0);
+                }
+                if !st.in_use.camera.is_empty() {
+                    f.icon(g::CAMERA, 13.0, c.good);
+                    f.gap(7.0);
+                }
+                f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
+                if !st.cfg.bar.split_controls && control_visible(&st.cfg.bar,"control:sound",None) {
+                    f.gap(8.0);
+                    f.icon(volume_glyph(st), 15.0, c.text);
+                }
+            });
+            if st.cfg.bar.split_controls || only.is_some() || !control_visible(&st.cfg.bar,"control:network",None) {
+                chunk("control:sound", f, tr("Sound"), percent(st.sound.volume), Act::Toggle(What::Quick(Quick::Sound)), &mut |f| f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text }));
+            }
+            let now = smooth_core::i18n::long_date(day) + ", " + &st.clock(minutes(st.now));
+            chunk("control:clock", f, tr("Calendar"), now, Act::Toggle(if st.cfg.bar.classic_home { What::Home } else { What::Calendar }), &mut |f| {
+                f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
+                f.gap(7.0);
+                f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
+            });
+}
 fn background_apps(f: &mut Flow, st: &State, id: u16) {
     let icons = super::quick::tray_group(st, id);
-    if icons.is_empty() {
-        return;
-    }
+    let Some(group)=st.cfg.bar.tray_group(id) else {return};
     // Wide empty ends give the island a separate drag/menu target from its tray icons.
     f.gap(10.0);
-    for n in icons {
+    for saved in &group.icons {
+        if saved.starts_with("control:") {
+            controls(f,st,Some(saved));
+            continue;
+        }
+        let Some(n)=st.tray_keys.index(st.tray_keys.resolve(saved)).filter(|i|icons.contains(i)) else {continue};
         let icon = &st.tray[n];
         let label = if icon.tip.is_empty() { tr("App in the background").into() } else { icon.tip.replace(['\r', '\n'], " ") };
         f.add(36.0, |ui, r| {
@@ -481,10 +507,10 @@ fn background_apps(f: &mut Flow, st: &State, id: u16) {
             s.drag = st.tray_keys.get(n).cloned();
             s.alt = Act::TrayMenu(n);
             s.tip = Some(label);
-            ui.picture(&IconRef::File(format!("tray:{n}")), q.center(20.0, 20.0));
+            super::quick::tray_art(ui,n,q);
         });
     }
-    f.gap(10.0);
+    if f.x==10.0 {f.x=0.0;} else {f.gap(10.0);}
 }
 
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
@@ -815,6 +841,23 @@ mod tests {
     use smooth_platform::{media::Track, util::SystemLook};
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn clock_can_detach_dock_and_return() {
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let sh=smooth_compose::Gfx::fonts().unwrap();
+        let ctx=Ctx{apps:0,monitor:0,w:3440.,h:1440.};
+        let before=size(&st,&sh,ctx,Island::Status).0;
+        let id=st.cfg.bar.place_tray_icon("control:clock".into(),None,None).unwrap();
+        let group=Island::TrayGroup(id);
+        st.cfg.bar.set_anchor(group,smooth_core::config::IslandAnchor::Right);
+        st.cfg.repair();
+        assert!(size(&st,&sh,ctx,Island::Status).0<before);
+        assert!(size(&st,&sh,ctx,group).0>60.);
+        let placed=crate::layout::islands(&st,&sh,&mut ctx.clone(),None);
+        assert_eq!(placed.iter().find(|(i,_)|*i==group).unwrap().1.right(),ctx.w-crate::layout::MARGIN);
+        st.cfg.bar.remove_tray_group(id);
+        assert_eq!(size(&st,&sh,ctx,Island::Status).0,before);
+    }
     #[test]
     fn screenshot_keeps_player_width_and_height() {
         let mut st = State::new(Default::default(), SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });

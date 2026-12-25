@@ -17,7 +17,7 @@ Open **Settings → Weather and accounts**.
 
 ## Compatibility
 
-Background/tray apps can be combined into movable groups. Explicit Start pins can follow onto the Smooth bar, but Windows owns its native pins: compare them in **Settings → Bar → Start and Windows taskbar pins** and change them in Windows yourself. Some apps need playback restarted after a preferred output changes. Headset charge is available only when Windows reports it. Fullscreen apps, dynamic wallpapers, tray menus and external editors vary by Windows build and application.
+Tray icons can be grouped and moved. Start pins stay separate from taskbar pins by default. Compare pins under **Settings → Bar → Windows taskbar comparison**. Manage native taskbar pins in Windows. Some apps need playback restarted after a preferred output changes. Headset charge is available when Windows or a supported Wireless Battery tray icon reports it. Fullscreen apps, dynamic wallpapers, tray menus and external editors vary by Windows build and application.
 
 ## Build from source
 

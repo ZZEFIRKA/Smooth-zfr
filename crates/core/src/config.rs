@@ -125,6 +125,7 @@ impl Island {
 pub struct Config {
     pub general: General,
     pub look: Look,
+    pub saved_themes: BTreeMap<String, Appearance>,
     pub bar: Bar,
     pub home: Home,
     pub weather: WeatherCfg,
@@ -214,6 +215,7 @@ pub struct Bar {
     pub start_pins: Option<Vec<String>>,
     /// Project explicit Start app pins onto the Smooth bar; never write to Windows.
     pub follow_start_pins: bool,
+    pub pin_policy_version:u8,
     pub folders: BTreeMap<String, Vec<String>>,
     pub avatar: String,
     /// Follow the current Windows account picture when no custom avatar was chosen.
@@ -235,12 +237,18 @@ pub struct Bar {
     pub background_opacity: u8,
     pub background_blur: u8,
     pub background_fade: bool,
+    pub panel_color:String,
     /// How far the islands sit from their configured screen edge, in DIPs.
     pub edge_offset: u8,
     pub tray_order: Vec<String>,
     pub tray_groups: Vec<TrayGroup>,
     /// Missing entries keep the old centred layout.
     pub positions: Vec<IslandPosition>,
+    pub hidden_controls: Vec<String>,
+    pub wireless_icons: bool,
+    pub sharp_tray: bool,
+    pub tray_toggle: bool,
+    pub show_hidden_tray: bool,
     pub split_controls: bool,
     pub classic_home: bool,
     pub switch_close: bool,
@@ -346,6 +354,93 @@ impl General {
         self.interface_percent() as f32 / 100.0
     }
 }
+/// Only visual properties are shared by themes. Never snapshot pins, accounts or shortcuts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    pub look:Look,
+    pub panel_color:String,
+    pub flat_bar:bool,
+    pub background:String,
+    pub opacity:u8,
+    pub blur:u8,
+    pub fade:bool,
+    pub rim_width:u16,
+    pub rim_strength:u16,
+}
+impl Default for Appearance {
+    fn default()->Self {Self::capture(&Config::default())}
+}
+impl Appearance {
+    pub fn capture(cfg:&Config)->Self {
+        let b=&cfg.bar;
+        Self {look:cfg.look.clone(),panel_color:b.panel_color.clone(),flat_bar:b.flat_bar,background:b.background.clone(),
+            opacity:b.background_opacity,blur:b.background_blur,fade:b.background_fade,rim_width:b.rim_width,rim_strength:b.rim_strength}
+    }
+    pub fn apply(&self,c:&mut Config){
+        let b=&mut c.bar;
+        c.look=self.look.clone();
+        b.panel_color=self.panel_color.clone();
+        b.flat_bar=self.flat_bar;
+        b.background=self.background.clone();
+        b.background_opacity=self.opacity;
+        b.background_blur=self.blur;
+        b.background_fade=self.fade;
+        b.rim_width=self.rim_width;
+        b.rim_strength=self.rim_strength;
+    }
+    pub fn preset(index:usize)->Self {
+        let mut a=Self::default();
+        let (panel,bg,accent,light)=match index {
+            1=>("#15161a","#000000","#a4baff",false),
+            2=>("#faf8f4","#e5e0d8","#78543d",true),
+            3=>("#303134","#202124","#b9c4d5",false),
+            4=>("#f6f8fa","#dce2e8","#375d83",true),
+            5=>("#292623","#171513","#deb994",false),
+            6=>("#f7f6ef","#deded0","#526447",true),
+            _=>return a,
+        };
+        a.look.theme=if light {Theme::Light} else {Theme::Dark};
+        a.look.accent=accent.into();
+        a.look.background=panel.into();
+        a.look.liquid=false;
+        a.look.shadow_opacity=22;
+        a.panel_color=panel.into();
+        a.background=bg.into();
+        a.flat_bar=true;
+        a.fade=false;
+        a.opacity=100;
+        a.blur=0;
+        a
+    }
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+    #[test]
+    fn presets_keep_the_strip_opaque_and_unblurred(){
+        for index in 1..=6 {
+            let a=Appearance::preset(index);
+            assert!(a.flat_bar && !a.fade);
+            assert_eq!((a.opacity,a.blur),(100,0));
+        }
+    }
+    #[test]
+    fn saved_theme_survives_reset_without_restoring_pins(){
+        let mut c=Config::default();
+        Appearance::preset(5).apply(&mut c);
+        c.saved_themes.insert("Saved".into(),Appearance::capture(&c));
+        let mut c=Config::parse(&toml::to_string(&c).unwrap());
+        c.bar.start_pins=Some(vec!["app".into()]);
+        Appearance::default().apply(&mut c);
+        assert_eq!(Appearance::capture(&c),Appearance::default());
+        c.saved_themes["Saved"].clone().apply(&mut c);
+        assert_eq!(Appearance::capture(&c),Appearance::preset(5));
+        assert_eq!(c.bar.start_pins.unwrap(),["app"]);
+    }
+}
+
 impl Default for Look {
     fn default() -> Self {
         Self {
@@ -378,7 +473,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Clipboard, Pill, Apps, Ai],
+            order: vec![Clipboard, Pill, Apps, Status],
             all_screens: true,
             hide: Hide::Never,
             reserve_space: true,
@@ -388,7 +483,8 @@ impl Default for Bar {
             hidden_apps: vec![],
             icons: BTreeMap::new(),
             start_pins: None,
-            follow_start_pins: true,
+            follow_start_pins: false,
+            pin_policy_version:1,
             folders: BTreeMap::new(),
             avatar: String::new(),
             account_photo: true,
@@ -405,10 +501,16 @@ impl Default for Bar {
             background_opacity: 100,
             background_blur: 0,
             background_fade: false,
+            panel_color:String::new(),
             edge_offset: 5,
             tray_order: vec![],
             tray_groups: vec![],
-            positions: vec![],
+            positions: vec![IslandPosition{island:Status,anchor:IslandAnchor::Right}],
+            hidden_controls: vec!["control:network".into(),"control:power".into()],
+            wireless_icons: true,
+            sharp_tray: true,
+            tray_toggle: true,
+            show_hidden_tray: true,
             split_controls: true,
             classic_home: false,
             switch_close: true,
@@ -535,7 +637,7 @@ impl Default for WeatherCfg {
 }
 impl Default for SearchCfg {
     fn default() -> Self {
-        Self { engine: Engine::Google, files: true, recent: true }
+        Self { engine: Engine::Google, files: true, recent: false }
     }
 }
 impl Default for Alerts {
@@ -591,6 +693,7 @@ impl Config {
         let mut c = Config {
             general: section(&t, "general"),
             look: section(&t, "look"),
+            saved_themes:section(&t,"saved_themes"),
             bar: section(&t, "bar"),
             home: section(&t, "home"),
             weather: section(&t, "weather"),
@@ -600,6 +703,12 @@ impl Config {
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
         };
+        // 1.1.1 wrote follow_start_pins=true even when the user never opted in.
+        // Keep independent bar pins and honour an explicit opt-in from this version on.
+        if t.get("bar").and_then(|b|b.get("pin_policy_version")).is_none() {
+            c.bar.follow_start_pins=false;
+            c.bar.pin_policy_version=1;
+        }
         c.repair();
         c
     }
@@ -629,7 +738,7 @@ impl Config {
             }
         }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
-        for hex in [&mut self.look.accent, &mut self.look.background, &mut self.look.shadow_color, &mut self.look.outline_color, &mut self.bar.background] {
+        for hex in [&mut self.look.accent, &mut self.look.background, &mut self.look.shadow_color, &mut self.look.outline_color, &mut self.bar.background, &mut self.bar.panel_color] {
             if !hex.is_empty() && Color::parse(hex).is_none() {
                 hex.clear();
             }
@@ -658,7 +767,17 @@ impl Config {
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
     }
     pub fn load(path: &Path) -> Config {
-        let Some(t) = crate::store::read(path) else { return Config::default() };
+        let Some(t) = crate::store::read(path) else {
+            let mut c=Config::default();
+            if let Some(id)=c.bar.place_tray_icon("control:headset".into(),None,None) {
+                let group=Island::TrayGroup(id);
+                c.bar.set_anchor(group,IslandAnchor::Right);
+                c.bar.order.retain(|i|*i!=group);
+                let status=c.bar.order.iter().position(|i|*i==Island::Status).unwrap_or(c.bar.order.len());
+                c.bar.order.insert(status,group);
+            }
+            return c;
+        };
         if t.parse::<toml::Table>().is_err() {
             // A slip made by hand would otherwise be lost for good with the next change.
             let _ = std::fs::copy(path, path.with_extension("broken.toml"));
@@ -689,15 +808,15 @@ mod tests {
     }
 
     #[test]
-    fn older_profiles_follow_only_their_explicit_start_pins() {
+    fn older_profiles_keep_start_separate_from_the_bar() {
         let c = Config::parse("[bar]\npins = ['native']\nstart_pins = ['custom']\n");
-        assert!(c.bar.follow_start_pins);
+        assert!(!c.bar.follow_start_pins);
         assert_eq!(c.bar.pins.as_deref(), Some(&["native".to_string()][..]));
         assert_eq!(c.bar.start_pins.as_deref(), Some(&["custom".to_string()][..]));
         let mut c = c;
-        c.bar.follow_start_pins = false;
+        c.bar.follow_start_pins = true;
         let roundtrip = Config::parse(&toml::to_string_pretty(&c).unwrap());
-        assert!(!roundtrip.bar.follow_start_pins);
+        assert!(roundtrip.bar.follow_start_pins);
         assert_eq!(roundtrip.bar.pins, c.bar.pins);
         assert_eq!(roundtrip.bar.start_pins, c.bar.start_pins);
     }
@@ -782,7 +901,8 @@ mod tests {
         assert!(loaded.bar.tray_group(one).is_none());
         loaded.bar.remove_tray_group(a);
         assert!(loaded.bar.tray_groups.is_empty());
-        assert!(loaded.bar.positions.is_empty());
+        assert_eq!(loaded.bar.positions,Bar::default().positions);
+        assert_eq!(loaded.bar.anchor(Island::Status),IslandAnchor::Right);
     }
     #[test]
     fn one_bad_value_costs_one_value() {

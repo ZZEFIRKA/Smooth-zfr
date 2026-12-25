@@ -136,8 +136,17 @@ impl App {
                         self.grab = Grab::TrayIcon { key, from: None };
                         self.paint_tray_drag();
                     }
+                    (Slot::Bar(Island::Status), Some(key)) if far > APP_DRAG => {
+                        let place=*place;
+                        self.squeeze(n,Slot::Bar(Island::Status),false);
+                        self.feel(n,Slot::Bar(Island::Status),place,None);
+                        self.hide_tip();
+                        self.grab=Grab::TrayIcon{key,from:None};
+                        self.paint_tray_drag();
+                    }
                     (Slot::Bar(Island::TrayGroup(id)), Some(key)) if far > APP_DRAG => {
                         let (id, place) = (*id, *place);
+                        self.squeeze(n,Slot::Bar(Island::TrayGroup(id)),false);
                         self.feel(n, Slot::Bar(Island::TrayGroup(id)), place, None);
                         self.hide_tip();
                         self.grab = Grab::TrayIcon { key, from: Some(id) };
@@ -557,7 +566,7 @@ impl App {
                         }
                     }
                     if !merged {
-                        let anchor = crate::layout::anchor_at(x, self.screens[n].ctx.w);
+                        let anchor = self.snap_anchor(n,x,Some(i));
                         self.place_island(n, i, x - grip, anchor);
                     }
                 }
@@ -750,6 +759,13 @@ let _=self.to.media.send(cmd);
         self.shown.held = Some((self.screens[n].m.id, i, x));
         self.dirty |= topic::VIEW;
     }
+    fn snap_anchor(&self,n:usize,x:f32,skip:Option<Island>)->IslandAnchor {
+        let screen=&self.screens[n];
+        screen.bar.iter().filter(|(i,_)|Some(*i)!=skip && self.st.cfg.bar.anchor(*i)!=IslandAnchor::Center)
+            .map(|(i,s)|((x-s.rect.right()).max(s.rect.x-x).max(0.),self.st.cfg.bar.anchor(*i)))
+            .filter(|(d,_)|*d<=72.).min_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,a)|a)
+            .unwrap_or_else(||crate::layout::anchor_at(x,screen.ctx.w))
+    }
     fn place_island(&mut self, n: usize, i: Island, x: f32, anchor: IslandAnchor) {
         let next = self.screens[n].bar.iter()
             .filter(|b| b.0 != i && self.st.cfg.bar.anchor(b.0) == anchor && b.1.rect.cx() > x)
@@ -764,8 +780,23 @@ let _=self.to.media.send(cmd);
 
     fn paint_tray_drag(&mut self) {
         let Grab::TrayIcon { key, .. } = &self.grab else { return };
-        let Some(n) = self.st.tray_keys.index(key) else { return };
-        let Some(icon) = self.st.icon(&format!("tray:{n}")) else { return };
+        let icon=if key.starts_with("control:") {
+            use crate::ui::g;
+            if !self.st.icons.borrow().contains_key(key) {
+                let glyph=match key.as_str(){
+                    "control:layout"=>g::KEYBOARD,"control:clock"=>g::CLOCK,"control:sound"=>g::VOLUME[3],"control:network"=>g::WIFI[4],
+                    "control:power"=>g::POWER,"control:headset"=>g::HEADPHONES,"control:weather"=>'\u{E706}',_=>'\u{E70E}',
+                };
+                let pal=self.st.island_palette();
+                let Ok(px)=self.gfx.offscreen(64,64,1.,|p|{
+                    p.fill(p.area(),24.,pal.solid);
+                    p.icon(glyph,p.area(),34.,pal.text);
+                }) else {return};
+                self.st.icons.borrow_mut().insert(key.clone(),Some(smooth_compose::painter::Bitmap::new(64,64,px)));
+            }
+            self.st.icon(key)
+        } else {self.st.tray_keys.index(key).and_then(|n|self.st.icon(&format!("tray:{n}")))};
+        let Some(icon)=icon else {return};
         if self.taking.is_none() {
             for screen in &mut self.screens {
                 let _ = screen.hold(self.motion, &icon, (30.0, 30.0), self.last, 0.0);
@@ -783,14 +814,14 @@ let _=self.to.media.send(cmd);
 
     fn drop_tray_icon(&mut self, n: usize, key: String, from: Option<u16>, x: f32, y: f32) {
         let keys = self.st.tray_keys.clone();
-        if keys.index(&key).is_none() {
+        if !key.starts_with("control:") && keys.index(&key).is_none() {
             return;
         }
         let s = &self.screens[n];
         let hit = s.hit(&self.st, x, y);
         let dest = hit.and_then(|(slot, p)| {
             let (spot, _) = s.spot(slot, p?)?;
-            if let Act::Tray(i) = spot.act { self.st.tray_keys.get(i).cloned() } else { None }
+            spot.drag.clone()
         });
         if let Some((Slot::Bar(Island::TrayGroup(id)), _)) = hit {
             if from != Some(id) || dest.is_some() {
@@ -802,7 +833,9 @@ let _=self.to.media.send(cmd);
                     c.bar.place_tray_icon(key, Some(id), dest.as_deref());
                 });
             }
-        } else if matches!(hit, Some((Slot::Pop, _))) && self.panel() == Some(&What::Quick(Quick::Tray)) {
+        } else if key.starts_with("control:") && matches!(hit,Some((Slot::Bar(Island::Status),_))) {
+            if let Some(id)=from {self.set(|c|c.bar.remove_tray_icon(id,&key));}
+        } else if !key.starts_with("control:") && matches!(hit, Some((Slot::Pop, _))) && self.panel() == Some(&What::Quick(Quick::Tray)) {
             let mut order: Vec<_> = crate::views::quick::tray(&self.st).into_iter().filter_map(|i| self.st.tray_keys.get(i).cloned()).collect();
             if let Some(dest) = dest.filter(|d| d != &key) {
                 if let (Some(a), Some(b)) = (order.iter().position(|k| *k == key), order.iter().position(|k| *k == dest)) {
@@ -818,14 +851,20 @@ let _=self.to.media.send(cmd);
                     c.bar.remove_tray_icon(id, &key);
                 }
             });
-        } else if matches!(hit, Some((Slot::Bar(_), _))) || s.edge_strip_at(&self.st, x, y) {
+        } else if matches!(hit, Some((Slot::Bar(_), _))) || s.edge_strip_at(&self.st, x, y)
+            || s.bar.iter().any(|(_,surface)|(surface.rect.cy()-y).abs()<64.) {
+            if let Some(id)=from.filter(|id|self.st.cfg.bar.tray_group(*id).is_some_and(|g|g.icons.len()==1)){
+                let island=Island::TrayGroup(id);
+                self.place_island(n,island,x,self.snap_anchor(n,x,Some(island)));
+                return;
+            }
             let mut new = None;
             self.set(|c| {
                 keys.migrate_one(&mut c.bar, &key);
                 new = c.bar.place_tray_icon(key, None, None);
             });
             if let Some(id) = new {
-                self.place_island(n, Island::TrayGroup(id), x, crate::layout::anchor_at(x, self.screens[n].ctx.w));
+                self.place_island(n, Island::TrayGroup(id), x, self.snap_anchor(n,x,None));
             }
         }
         self.dirty |= topic::TRAY;
@@ -911,6 +950,7 @@ let _=self.to.media.send(cmd);
             return;
         }
         self.commit_field();
+        self.last_ime=None;
         self.st.field = f;
         if let Some(f) = f {
             self.st.drafts.entry(f).or_default();
@@ -984,6 +1024,11 @@ let _=self.to.media.send(cmd);
                 self.later(Tick::Files, 120);
                 self.dirty |= topic::SEARCH;
             }
+            Field::SettingsSearch => {
+                self.settings_y=Some(0.);
+                self.st.settings_choice=None;
+                self.dirty |= topic::VIEW;
+            }
             Field::Town => self.later(Tick::Towns, 350),
             Field::MusicFilter => {
                 self.st.music_offset = [0; 3];
@@ -1014,7 +1059,7 @@ let _=self.to.media.send(cmd);
             }
             VK_ESCAPE => {
                 match self.st.field {
-                    Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips | Field::MusicFilter) => {
+                    Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::SettingsSearch | Field::Filter | Field::Clips | Field::MusicFilter) => {
                         self.st.drafts.insert(f, TextBox::default());
                         self.dirty |= topic::EDIT;
                         self.edited(f);
@@ -1044,7 +1089,7 @@ let _=self.to.media.send(cmd);
                 if searching {
                     let hit = self.st.results.get(self.st.selected).cloned();
                     if let Some(h) = hit {
-                        let admin = h.more.iter().find(|m| ctrl && matches!(m.2, Act::Admin(_))).map(|m| m.2.clone());
+                        let admin = if ctrl {crate::search::actions(&self.st,&h).into_iter().find(|m|matches!(m.2,Act::Admin(_))).map(|m|m.2)} else {None};
                         self.act(admin.unwrap_or(h.act), self.keyboard());
                     }
                 } else if let Some(f) = self.st.field {
@@ -1215,7 +1260,11 @@ let _=self.to.media.send(cmd);
                 let s = &self.screens[n];
                 if let Some(r) = s.surface(slot).and_then(|f| Some(f.page.caret()?.offset(f.rect.x, f.rect.y))) {
                     let r = crate::surface::px(r, s.scale);
-                    win::caret(s.input, r.x as i32, r.y as i32, r.h as i32);
+                    let next=(s.input,r.x as i32,r.y as i32,r.h as i32);
+                    if self.last_ime!=Some(next) && wins::foreground()==s.input {
+                        self.last_ime=Some(next);
+                        win::caret(next.0,next.1,next.2,next.3);
+                    }
                 }
             }
         }

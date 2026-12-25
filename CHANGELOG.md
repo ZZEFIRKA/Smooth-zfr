@@ -2,6 +2,19 @@
 
 For full notes, see the linked releases and [revision handoff](docs/REVISION.md). Smooth-zfr is based on [Smooth 0.4.1](https://github.com/fursonek/smooth/releases/tag/v0.4.1) and [upstream fix be7aef9](https://github.com/fursonek/smooth/commit/be7aef9).
 
+## [1.1.2](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.1.2) - 2026-12-25
+
+- Show the active keyboard layout beside the weather. Click it to cycle input languages. New profiles place the status panel and optional headset charge on the right.
+- Keep Start and taskbar pins separate by default. Importing Start pins no longer fills the taskbar.
+- Fade panels in together and avoid reserving desktop space again when Smooth announces its own tray.
+- Reduce work per search keystroke and limit background updates per frame so input can keep up.
+
+- Drag the clock, weather, sound, network, power, Bluetooth battery and Tray out of the status panel. Drop them onto a detached group or return them to the status panel. Use **Settings → Panels** to hide or restore controls.
+- Snap panels to screen edges and beside groups already docked there.
+- Search settings across pages. Choose a preset, save a named theme or reset appearance without changing your layout. Panel and strip colours are independent. Under **Bar → Taskbar background**, choose **Transparent** for a clear tint with 16 px blur. Adjust transparency and blur separately. Both stay inside the taskbar.
+- Show hidden notification icons and fall back to app artwork for missing or small icons. Wireless Battery can show device symbols with charge bars. Click a tray icon again to minimize a detected window from the same process.
+- Import Windows Start pins automatically on a fresh profile or merge them under **Start and search**. Windows may export individual apps without their folder names. Existing Smooth folders are kept.
+
 ## [1.1.1](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.1.1) - 2026-12-25
 
 - Russian interface translation, locale selection and localized dates.

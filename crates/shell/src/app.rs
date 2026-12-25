@@ -80,6 +80,8 @@ pub enum Tick {DragRestore,
     Clean,
     Save,
     Restyle,
+    StripStyle,
+    KeyboardLayout,
     Display,
     Trim,
     /// The second click of a double click on a tray icon did not come.
@@ -199,7 +201,9 @@ pub struct App {
     pub soft: bool,
     /// Whose keyboard it was before a panel took it.
     before: isize,
+    explorer_bar:Option<isize>,
     active: bool,
+    pub last_ime:Option<(isize,i32,i32,i32)>,
     outside_buttons: u8,
     passing: Option<Passing>,
     // The world outside.
@@ -216,6 +220,7 @@ pub struct App {
     said: (String, Instant),
     /// How many times in a row the screens could not be set up.
     failed: u32,
+    pub last_tray_open:Option<(String,u32,Instant,Option<isize>)>,
     pub tray_click: Option<(usize, Instant)>,
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
@@ -228,7 +233,7 @@ pub struct App {
     /// The last version of a screenshot that is being drawn on.
     pub sketch: Option<u64>,
     /// What is being dragged into another program.
-    pub taking: Option<crate::clips::Taking>,pub drag_target:Option<isize>,settings_y:Option<f32>,
+    pub taking: Option<crate::clips::Taking>,pub drag_target:Option<isize>,pub settings_y:Option<f32>,
     /// Bring what is selected into view after the next painting.
     pub reveal: bool,
     apps_at: Option<Instant>,
@@ -407,7 +412,9 @@ impl App {
             soft: false,
             before: 0,
             passing: None,
+            explorer_bar:None,
             active: false,
+            last_ime:None,
             outside_buttons: 0,
             covered: vec![],
             reached: vec![],
@@ -418,6 +425,7 @@ impl App {
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
             failed: 0,
+            last_tray_open:None,
             tray_click: None,
             starting: vec![],
             switch_all: vec![],
@@ -441,12 +449,14 @@ impl App {
         wins::watch(a.link.post(Msg::Windows));
         os::privacy::watch(a.link.post(Msg::InUse));
         a.refresh_apps();
+        if !a.run.hands_off && a.st.cfg.bar.start_pins.is_none() { jobs::import_start(&a.link,false); }
         a.wallpaper();
         a.power();
         let now = Instant::now();
         for t in [Tick::Inbox, Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
         }
+        a.after(Tick::KeyboardLayout,250);
         a.arrived();
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
@@ -496,7 +506,9 @@ impl App {
                     let _ = TranslateMessage(&m);
                     DispatchMessageW(&m);
                 }
-                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                // A continuously busy queue must not starve keyboard input or rendering.
+                for _ in 0..128 {
+                    if !PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool(){break;}
                     if m.message == WM_QUIT {
                         self.quit = true;
                     }
@@ -504,12 +516,20 @@ impl App {
                     DispatchMessageW(&m);
                 }
             }
-            while let Some(e) = win::next() {
+            for i in 0..128 {
+                let Some(e)=win::next() else {break};
                 self.event(e);
+                if i==127 {win::nudge(self.host);}
             }
             self.link.awake();
-            while let Ok(m) = self.rx.try_recv() {
+            let work=Instant::now();
+            for i in 0..64 {
+                let Ok(m)=self.rx.try_recv() else {break};
                 self.message(m);
+                if i==63 || work.elapsed()>=Duration::from_millis(5) {
+                    win::nudge(self.host);
+                    break;
+                }
             }
             let now = Instant::now();
             let due: Vec<Tick> = self.timers.iter().filter(|t| t.1 <= now).map(|t| t.0).collect();
@@ -654,6 +674,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     crate::spotify::request(&self.link, crate::spotify::Command::Read);
                     }self.after(Tick::Spotify, 12000);
                 }
+            }
+            Tick::KeyboardLayout => {
+                if !self.st.cfg.bar.hidden_controls.iter().any(|s|s=="control:layout") {
+                    let code=util::layout_code();
+                    if self.st.layout_code!=code {
+                        self.st.layout_code=code;
+                        self.dirty|=topic::CLOCK;
+                    }
+                }
+                self.after(Tick::KeyboardLayout,250);
             }
             Tick::Minute => {
                 self.st.now = util::local_now();
@@ -800,6 +830,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Tick::Clean => crate::update::clean(),
             Tick::Save => self.save(),
             Tick::Restyle => self.restyle(),
+            Tick::StripStyle => {
+                for screen in &self.screens { let _=screen.style_base(&self.st); }
+            }
             Tick::Display => self.rebuild(),
             Tick::Trim => {
                 if self.shown.panel.is_none() {
@@ -827,6 +860,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     return;
                 }
                 let lost = !on && self.active && !front_is_ours;
+                self.last_ime=None;
                 self.active = front_is_ours;
                 if lost {
                     if !self.soft && transient_panel(self.panel()) && !matches!(self.panel(), Some(What::Music | What::Quick(Quick::Tray))) {
@@ -872,6 +906,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Ev::Power => self.power(),
             Ev::Explorer => {
+                // Our own tray also broadcasts TaskbarCreated, once per top-level
+                // window. Do not remove and re-register a healthy appbar each time.
+                let current=taskbar::explorer_bars().first().copied().map(util::id);
+                if current.is_some() && current==self.explorer_bar {return;}
+                self.explorer_bar=current;
                 // A new taskbar knows nothing about the old one, nor about our strips.
                 if !self.run.trial {
                     taskbar::cover_again();
@@ -1141,10 +1180,30 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Msg::Icon(k, p) => {
                 // Whatever is still in use will be asked for again.
                 if st.icons.borrow().len() > 500 {
-                    st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+                    // Keep in-flight entries and the currently displayed results.
+                    // Dropping the whole cache during an icon burst causes a reload loop.
+                    let visible:std::collections::HashSet<_>=st.results.iter().filter_map(|h|match &h.icon{
+                        IconRef::File(id)|IconRef::App(id)=>Some(id.as_str()),_=>None
+                    }).take(320).chain(st.tasks.iter().map(|t|t.id.as_str())).collect();
+                    st.icons.borrow_mut().retain(|k,v|k.starts_with("tray:") || visible.contains(k.as_str()) || v.is_none());
                 }
                 st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
                 self.dirty |= topic::ICONS;
+            }
+            Msg::StartPins(pins,manual) => {
+                if manual || st.cfg.bar.start_pins.is_none() {
+                    let mut all=st.cfg.bar.start_pins.clone().unwrap_or_default();
+                    let old=all.len();
+                    for id in &pins {
+                        if !id.trim().is_empty() && !all.iter().any(|p|p.eq_ignore_ascii_case(id)) {all.push(id.clone());}
+                    }
+                    st.import_status=if pins.is_empty(){tr("Windows returned no pins").into()}else{format!("{} {}",all.len()-old,tr("apps added"))};
+                    if all.len()>old {
+                        self.set(|c|c.bar.start_pins=Some(all));
+                        self.mend_pins();
+                    }
+                    self.dirty|=topic::VIEW|topic::APPS;
+                }
             }
             Msg::Apps(v) => {
                 st.apps = v;
@@ -1180,7 +1239,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Msg::Pins(v, status) => {
                 use smooth_core::pins::ReadStatus;
                 st.native_pin_status = status;
-                if status != ReadStatus::Unavailable {
+                if status != ReadStatus::Unavailable && st.shortcuts != v {
                     st.taskbar_pins = v.iter().map(|p| p.0.clone()).collect();
                     st.shortcuts = v;
                     self.mend_pins();
@@ -1361,7 +1420,6 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
         }
         self.restyle();
-        self.reserve();
         Ok(())
     }
     /// Screens came, went or changed size.
@@ -1391,7 +1449,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if self.build().is_ok() {
             if self.failed >= GIVE_BACK {
                 self.take_over();
-            }
+            } else {self.reserve();}
             self.failed = 0;
         } else {
             self.after(Tick::Display, 2000);
@@ -1438,6 +1496,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.after(Tick::Cover, 500);
             // Better before there is a tray host of ours in between, but not at any price.
             taskbar::finish(Duration::from_millis(300));
+            self.explorer_bar=taskbar::explorer_bars().first().copied().map(util::id);
             tray::start(self.link.post(Msg::Tray));
         } else if on {
             tray::stop();
@@ -1506,7 +1565,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         let pairs: Vec<(isize, String)> = list.iter().map(|w| (w.hwnd, owner[&w.hwnd].clone())).collect();
         let pins = st.effective_pins();
-        if st.cfg.bar.pins.is_none() && self.pins_were != pins {
+        if self.pins_were != pins {
             // The taskbar's pins arrive after the first look at the windows, and again with better ids. An arrangement
             // of one's own is in the settings.
             smooth_core::tasks::pins_first(&mut st.order, &pins);
@@ -1532,6 +1591,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     counted = true;
                 }
             }
+        }
+        if let Some((_,pid,when,window))=&mut self.last_tray_open {
+            let front=wins::foreground();
+            if window.is_none() && when.elapsed().as_secs()<4 && list.iter().any(|w|w.pid==*pid && w.hwnd==front && !w.minimized) {*window=Some(front);}
         }
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
         if counted {
@@ -2066,9 +2129,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     icons.insert(format!("tray:{i}"), b);
                 }
                 drop(icons);
-                self.st.tray_keys = self.st.tray_keys.refresh(v.iter().map(|i| {
-                    let path = util::process_path(tray::owner_pid(i));
-                    i.group_identity(path.as_deref())
+                // Resolve executable paths once per live tray owner instead of
+                // reopening every process whenever a dynamic icon updates.
+                let previous:std::collections::HashMap<_,_>=self.st.tray.iter().zip(&self.st.tray_paths)
+                    .filter(|(_,p)|!p.is_empty()).map(|(i,p)|(i.hwnd,p)).collect();
+                self.st.tray_paths=v.iter().map(|i|previous.get(&i.hwnd).map(|p|(*p).clone())
+                    .unwrap_or_else(||util::process_path(tray::owner_pid(i)).unwrap_or_default())).collect();
+                self.st.tray_keys = self.st.tray_keys.refresh(v.iter().zip(&self.st.tray_paths).map(|(i,path)| {
+                    i.group_identity((!path.is_empty()).then_some(path.as_str()))
                 }), &self.st.cfg.bar);
                 self.st.tray = v;
                 self.dirty |= topic::TRAY;
@@ -2249,8 +2317,17 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             media::SPOTIFY_ONLY.store(now.bar.spotify_only, std::sync::atomic::Ordering::Relaxed);
             let _ = self.to.media.send(media::Cmd::Sessions);
         }
-        if (was.bar.rim_width, was.bar.rim_strength, was.bar.flat_bar, &was.bar.background, was.bar.background_opacity, was.bar.background_blur, was.bar.background_fade, was.bar.edge)
-            != (now.bar.rim_width, now.bar.rim_strength, now.bar.flat_bar, &now.bar.background, now.bar.background_opacity, now.bar.background_blur, now.bar.background_fade, now.bar.edge)
+        // Tint is just a sprite property. Rebuilding the entire settings window
+        // for each slider step also discarded the active scroll and hover state.
+        if was.bar.background_opacity!=now.bar.background_opacity {
+            for screen in &self.screens {screen.tint_opacity(now.bar.background_opacity);}
+        }
+        if (was.bar.background_blur,was.bar.background_fade)!=(now.bar.background_blur,now.bar.background_fade) {
+            self.after(Tick::StripStyle,40);
+        }
+        if (was.bar.rim_width, was.bar.rim_strength, was.bar.flat_bar, &was.bar.background, was.bar.edge)
+            != (now.bar.rim_width, now.bar.rim_strength, now.bar.flat_bar, &now.bar.background, now.bar.edge)
+            || was.bar.panel_color!=now.bar.panel_color
             || was.look != now.look || was.general.language != now.general.language
         {
             if was.look.font != now.look.font {
@@ -2260,7 +2337,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             if was.look.glass != now.look.glass {
                 self.wallpaper();
             }
-            self.after(Tick::Restyle, 25);
+            // Keep the colour preview responsive. Rebuild composition resources once
+            // after the last slider update, not continuously while dragging.
+            self.later(Tick::Restyle, 95);
         }
         if was.general.interface_percent() != now.general.interface_percent() || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
             let open = self.shown.panel.clone();
@@ -2311,7 +2390,7 @@ self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|
             self.windows();
         }
         if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins || was.bar.follow_start_pins != now.bar.follow_start_pins {
-            crate::search::pins_changed(&mut self.st);
+            self.dirty |= topic::SEARCH;
         }
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify {
             self.after(Tick::Restyle, 0);

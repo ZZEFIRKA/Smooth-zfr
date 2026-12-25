@@ -32,6 +32,11 @@ impl App {
         if at.slot == Slot::Menu {
             self.close_menu();
         }
+        if matches!(a,Act::Open(What::Settings(_))) {
+            self.st.drafts.remove(&Field::SettingsSearch);
+            self.settings_y=Some(0.);
+            self.dirty |= topic::VIEW;
+        }
         match a {
             Act::None | Act::Slide(_) | Act::SettingsGrip => {}
             Act::SettingsChoice(k) => {
@@ -453,6 +458,21 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
 
             Act::Tray(i) => {
                 let again = self.tray_click.take().is_some_and(|(k, t)| k == i && t.elapsed() < tray::double_click_time());
+                if let Some((key,pid))=self.st.tray_keys.get(i).cloned().zip(self.st.tray.get(i).map(tray::owner_pid)) {
+                    if !again && self.st.cfg.bar.tray_toggle && pid!=0 {
+                        if let Some((old,owner,time,target))=self.last_tray_open.take() {
+                            let candidate=target.or_else(||(time.elapsed().as_secs()<4).then(wins::foreground));
+                            if key==old && owner==pid {
+                                if let Some(win)=self.st.wins.iter().find(|w|Some(w.hwnd)==candidate && w.pid==pid && !w.minimized && wins::exists(w.hwnd)){
+                                    wins::minimize(win.hwnd);
+                                    if self.panel()==Some(&What::Quick(Quick::Tray)){self.close(false);}
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    self.last_tray_open=Some((key,pid,Instant::now(),None));
+                }
                 if !again {
                     self.tray_click = Some((i, Instant::now()));
                     self.later(Tick::TrayClick, tray::double_click_time().as_millis() as u64);
@@ -463,6 +483,14 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                 }
             }
             Act::TrayMenu(i) => self.tray_icon(i, at, tray::Click::Right),
+            Act::SwitchLayout=>{util::cycle_layout();self.after(Tick::KeyboardLayout,60);}
+            Act::SaveTheme=>self.save_theme(),
+            Act::AdvancedLook=>{self.st.advanced_look^=true;self.dirty|=topic::VIEW;}
+            Act::ImportStart => {
+                self.st.import_status=tr("Importing…").into();
+                jobs::import_start(&self.link,true);
+                self.dirty|=topic::VIEW;
+            }
             Act::TrayPin(key) => {
                 let keys = self.st.tray_keys.clone();
                 if keys.index(&key).is_some() && keys.group_of(&self.st.cfg.bar, &key).is_none() {
@@ -732,6 +760,8 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             a.dirty |= topic::EDIT;
         };
         match f {
+            Field::ThemeName=>self.save_theme(),
+            Field::SettingsSearch => self.set_field(None),
             Field::FolderName => {
                 let Some((key, rename)) = self.st.naming.clone() else { return };
                 if text.is_empty() || text.chars().count() > 48 || self.st.cfg.bar.folders.contains_key(&text) && (!rename || key != text) {
@@ -843,6 +873,15 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             }
             Field::Background | Field::Name | Field::Font | Field::Github => self.set_field(None),
         }
+    }
+    fn save_theme(&mut self){
+        let name:String=self.st.draft(Field::ThemeName).trim().chars().take(40).collect();
+        if name.is_empty(){self.set_field(Some(Field::ThemeName));return;}
+        self.set_field(None);
+        self.set(|c|{c.saved_themes.insert(name,smooth_core::config::Appearance::capture(c));});
+        self.st.drafts.remove(&Field::ThemeName);
+        self.st.settings_choice=Some(SettingsChoice::Themes);
+        self.dirty|=topic::VIEW;
     }
     pub fn settings_colour(&mut self, k: ColourSetting, hex: String) {
         self.set_field(None);
