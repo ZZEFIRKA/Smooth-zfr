@@ -157,6 +157,12 @@ fn level_matches(p: HANDLE, high: bool) -> bool {
         if high { (0x3000..0x4000).contains(&rid) } else { (0x2000..0x3000).contains(&rid) }
     })
 }
+/// An explicit native-editor command may only originate in the normal,
+/// medium-integrity UI; the elevated keyboard helper is never its input broker.
+pub fn medium_process() -> bool {
+    level_matches(unsafe { GetCurrentProcess() }, false)
+}
+
 fn image(p: HANDLE) -> Option<Vec<u16>> {
     let mut path = vec![0u16; 32_768];
     let mut n = path.len() as u32;

@@ -248,6 +248,7 @@ fn native_pin_review(l: &mut List) {
     let start = st.native_start_view.as_ref().map_or(0, |layout| layout.pins.len());
     let native_start = format!("{} · {}", status(st.native_start_status), tr("{count} pinned apps").replace("{count}", &start.to_string()));
     l.button(tr("Windows Start"), &native_start, tr("Refresh"), Act::RefreshPinSnapshot);
+    l.button(tr("Edit Windows Start"), tr("Edit native pins in Windows; Smooth follows their order when enabled."), tr("Open"), Act::EditWindowsStart);
     if st.native_start.as_ref().is_none_or(|layout| layout.folders.is_none()) {
         l.note(tr("Windows exports the app order but not folder names or membership. Smooth keeps your known local folders; new pins stay separate until you group them. Native folder edits cannot be detected."));
     }
@@ -507,6 +508,8 @@ fn page_rows(l: &mut List, p: Page) {
                 }
             })));
             l.button(tr("Windows Start pins"), tr("Refresh native pins without changing your folders"), tr("Refresh"), Act::RefreshPinSnapshot);
+            l.button(tr("Edit Windows Start"), tr("Edit native pins in Windows; Smooth follows their order when enabled."), tr("Open"), Act::EditWindowsStart);
+            l.note(tr("Windows folder names and membership are not exported; Smooth folders are local."));
             if cfg.bar.start_restore_v2_once.is_some() {
                 l.note(tr("Previously hidden Windows pins will be imported once after a complete refresh."));
             } else {

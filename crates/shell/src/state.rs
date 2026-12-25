@@ -318,6 +318,7 @@ pub enum Act {
     NewWindow(String),
     Pin(String),
     RefreshPinSnapshot,
+    EditWindowsStart,
     EnableElevatedInput,
     Unpin(String),
     SpotifyLogin,

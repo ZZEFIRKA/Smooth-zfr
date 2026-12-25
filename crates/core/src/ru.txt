@@ -872,3 +872,7 @@ Earlier Windows pins = Предыдущие закрепления Windows
 Previously hidden Windows pins will be imported once after a complete refresh. = Ранее скрытые закрепления Windows будут импортированы один раз после полного обновления.
 Pin to Smooth bar = Закрепить на панели Smooth
 Unpin from Smooth bar = Открепить от панели Smooth
+Edit Windows Start = Изменить меню «Пуск» Windows
+Edit native pins in Windows; Smooth follows their order when enabled. = Меняйте закрепления в Windows; Smooth синхронизирует их порядок, если включено следование Windows.
+Windows folder names and membership are not exported; Smooth folders are local. = Имена и состав папок Windows не экспортируются; папки Smooth локальные.
+Press Ctrl+Esc to open Windows Start, then return to Smooth to refresh. = Нажмите Ctrl+Esc, чтобы открыть «Пуск» Windows, затем вернитесь в Smooth для обновления.
