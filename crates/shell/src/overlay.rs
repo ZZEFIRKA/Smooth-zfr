@@ -198,6 +198,20 @@ fn preview_step(elapsed: Duration, from: (f32, f32), scale: f32) -> (f32, f32, b
     ((from.0 * k * scale).round(), (from.1 * k * scale).round(), t >= 1.0)
 }
 
+/// The paint surface can finish an exit animation (or a brief hidden-edge
+/// touch effect) while the input region has already changed.
+fn desired_visibility(side: Side, hiding_later: bool, game_input_hidden: bool) -> (bool, bool) {
+    (side != Side::Gone || hiding_later, !game_input_hidden)
+}
+
+fn corner_enabled(side: Side, kept_off: bool, game_input_hidden: bool) -> bool {
+    side == Side::Here && !kept_off && !game_input_hidden
+}
+
+fn corner_hit(r: Rect, scale: f32, x: f32, y: f32) -> bool {
+    px(r, scale).contains((x * scale).round(), (y * scale).round())
+}
+
 impl Overlay {
     pub fn new(gfx: &Rc<Gfx>, st: &State, m: &Monitor) -> Result<Overlay> {
         let (show, input) = win::pair(m.x, m.y, m.w, m.h)?;
@@ -679,8 +693,8 @@ impl Overlay {
             let r = px(r, k);
             (r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0)
         };
-        if !self.kept_off {
-            v.push(mask_rect(self.desktop_corner()));
+        if let Some(corner) = self.desktop_corner(st) {
+            v.push(mask_rect(corner));
         }
         if self.side == Side::Here && !self.kept_off {
             v.push(mask_rect(layout::edge_strip(st, self.ctx)));
@@ -776,17 +790,14 @@ impl Overlay {
             Some((s, f.page.hit(lx, ly)))
         })
     }
-    fn desktop_corner(&self) -> Rect {
-        let r = layout::desktop_corner(self.ctx);
-        if self.side == Side::Here {
-            r
-        } else {
-            // While hidden, leave almost all of the corner to the window underneath.
-            rect(r.right() - r.w.min(8.0), r.bottom() - r.h.min(12.0), r.w.min(8.0), r.h.min(12.0))
-        }
+    fn desktop_corner(&self, st: &State) -> Option<Rect> {
+        corner_enabled(self.side, self.kept_off, self.game_input_hidden)
+            .then(|| layout::desktop_corner(st, self.ctx))
     }
-    pub fn desktop_corner_at(&self, x: f32, y: f32) -> bool {
-        !self.kept_off && self.desktop_corner().contains(x, y)
+    pub fn desktop_corner_at(&self, st: &State, x: f32, y: f32) -> bool {
+        // Hit the exact physical pixels used by the region, even when DPI scaling
+        // rounds the six-unit boundary between two pixels.
+        self.desktop_corner(st).is_some_and(|r| corner_hit(r, self.scale, x, y))
     }
     pub fn edge_strip_at(&self, st: &State, x: f32, y: f32) -> bool {
         self.side == Side::Here && !self.kept_off && layout::edge_strip(st, self.ctx).contains(x, y)
@@ -983,6 +994,14 @@ impl Overlay {
         }
     }
 
+    /// A native Show Desktop action does not update our logical Side by itself.
+    /// Once coverage is recomputed, keep exactly the HWNDs the scene expects.
+    pub fn reconcile_visibility(&self) {
+        let (paint, input) = desired_visibility(self.side, self.hide_at.is_some(), self.game_input_hidden);
+        win::reconcile_visibility(self.show, paint);
+        win::reconcile_visibility(self.input, input);
+    }
+
     /// Finish what was scheduled. Returns when to look again.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         let mut next: Option<Instant> = None;
@@ -1071,6 +1090,42 @@ mod tests {
         assert_eq!(preview_step(Duration::from_millis(64), from, 1.25), (0.0, 0.0, true));
         assert_eq!(preview_step(Duration::from_secs(1), from, 1.25), (0.0, 0.0, true));
     }
+    #[test]
+    fn desktop_corner_uses_actual_dpi_boundary_and_only_visible_bar() {
+        for (w, h) in [(1920, 1080), (3440, 1440)] {
+            for scale in [0.75, 1.0, 1.25, 1.5, 2.0] {
+                let (dw, dh) = (w as f32 / scale, h as f32 / scale);
+                for r in [rect(dw - 6., dh - 64., 6., 64.), rect(dw - 6., 0., 6., 64.)] {
+                    let q = px(r, scale);
+                    assert!(q.w >= 4. && q.w <= 12.);
+                    assert_eq!(q.right(), w as f32);
+                    let hit = |x: f32, y: f32| corner_hit(r, scale, x / scale, y / scale);
+                    assert!(hit(q.x, q.y)); // first physical pixel, including fractional DPI
+                    assert!(hit(q.right() - 1., q.bottom() - 1.));
+                    assert!(!hit(q.x - 1., q.y));
+                    assert!(!hit(q.x, q.y - 1.));
+                    assert!(!hit(q.right(), q.y));
+                    assert!(!hit(q.x, q.bottom()));
+                }
+            }
+        }
+        for side in [Side::Here, Side::Pill, Side::Panel, Side::Gone] {
+            assert_eq!(corner_enabled(side, false, false), side == Side::Here);
+            assert!(!corner_enabled(side, true, false));
+            assert!(!corner_enabled(side, false, true));
+        }
+    }
+
+    #[test]
+    fn visibility_repair_respects_the_hidden_bar_and_game_input() {
+        assert_eq!(desired_visibility(Side::Here, false, false), (true, true));
+        assert_eq!(desired_visibility(Side::Gone, false, false), (false, true));
+        assert_eq!(desired_visibility(Side::Gone, false, true), (false, false));
+        assert_eq!(desired_visibility(Side::Gone, true, true), (true, false));
+        assert_eq!(desired_visibility(Side::Panel, false, false), (true, true));
+        assert_eq!(desired_visibility(Side::Pill, false, true), (true, false));
+    }
+
     #[test]
     fn the_bar_leaves_only_when_nobody_needs_it() {
         let away = Scene { away: true, ..Default::default() };

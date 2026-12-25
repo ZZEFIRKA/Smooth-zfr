@@ -17,14 +17,27 @@ use windows::Win32::System::Threading::{GetCurrentProcessId, CREATE_NO_WINDOW};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Match Explorer's reversible Show Desktop command, without injecting a keyboard shortcut.
+/// Match Explorer's reversible Show Desktop command, without injecting a keyboard shortcut
+/// or keeping our own list of windows to minimize/restore. Serialize quick repeated clicks
+/// on a separate worker so that a delayed native toggle cannot overtake the next one.
 pub fn toggle_desktop() {
-    crate::util::thread("show desktop", || unsafe {
-        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER, CLSCTX_INPROC_SERVER};
-        if let Ok(shell) = CoCreateInstance::<_, IShellDispatch4>(&Shell, None, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER) {
-            let _ = shell.ToggleDesktop();
-        }
+    use std::sync::mpsc::{sync_channel, SyncSender};
+    static TOGGLE: OnceLock<SyncSender<()>> = OnceLock::new();
+    let tx = TOGGLE.get_or_init(|| {
+        let (tx, rx) = sync_channel(4);
+        crate::util::thread("show desktop", move || unsafe {
+            use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER, CLSCTX_INPROC_SERVER};
+            while rx.recv().is_ok() {
+                let result = CoCreateInstance::<_, IShellDispatch4>(&Shell, None, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER)
+                    .and_then(|shell| shell.ToggleDesktop());
+                crate::shell_trace::note("desktop.toggle", [i64::from(result.is_ok()), 0, 0, 0, 0]);
+            }
+        });
+        tx
     });
+    if tx.try_send(()).is_err() {
+        crate::shell_trace::note("desktop.toggle", [0, 1, 0, 0, 0]);
+    }
 }
 
 fn note() -> PathBuf {

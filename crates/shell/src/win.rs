@@ -34,6 +34,8 @@ pub enum Ev {
     Key(u16),
     Char(char),
     Active(isize, bool),
+    /// The system hid or minimized one of our overlay windows.
+    OverlayVisibility(isize),
     /// A real click intended to open an app temporarily requested foreground activation.
     /// Preserve the actual external foreground before Windows changes it.
     ClickActivation(isize, isize),
@@ -374,6 +376,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     }
                 }
             }
+            WM_SHOWWINDOW if w.0 == 0 => {
+                push(Ev::OverlayVisibility(me));
+                return DefWindowProcW(h, m, w, l);
+            }
+            WM_SIZE if w.0 == SIZE_MINIMIZED as usize => {
+                push(Ev::OverlayVisibility(me));
+                return DefWindowProcW(h, m, w, l);
+            }
             WM_ACTIVATE => {
                 push(Ev::Active(me, w.0 & 0xffff != WA_INACTIVE as usize));
                 // This is what gives the window the keyboard.
@@ -469,7 +479,7 @@ pub fn pair(x: i32, y: i32, w: i32, h: i32) -> Result<(isize, isize)> {
             let on = BOOL(1);
             use windows::Win32::Graphics::Dwm::*;
             let _ = DwmSetWindowAttribute(h, DWMWA_USE_HOSTBACKDROPBRUSH, &on as *const _ as _, 4);
-            // Neither shows up in Win+Tab, and "show desktop" leaves them alone.
+            // Exclude the glass from Peek's visual previews, independently of Show Desktop.
             let _ = DwmSetWindowAttribute(h, DWMWA_EXCLUDED_FROM_PEEK, &on as *const _ as _, 4);
         }
         Ok((id(show), id(input)))
@@ -490,6 +500,38 @@ pub fn region(input: isize, boxes: &[(i32, i32, i32, i32, i32)]) {
 pub fn visible(h: isize, on: bool) {
     unsafe {
         let _ = ShowWindow(hwnd(h), if on { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+}
+/// Explorer can change show/minimize state without changing our logical Side.
+/// Repair only our own overlay HWND, without activating or changing its region.
+/// Never uncloak a window hidden by the desktop/session manager.
+pub(crate) fn reconcile_visibility(h: isize, wanted: bool) {
+    unsafe {
+        let w = hwnd(h);
+        if !IsWindow(Some(w)).as_bool() || smooth_platform::wins::pid(w) != GetCurrentProcessId() {
+            return;
+        }
+        let mut name = [0u16; 32];
+        let n = GetClassNameW(w, &mut name).max(0) as usize;
+        if !name[..n].iter().copied().eq("SmoothShell".encode_utf16()) {
+            return;
+        }
+        let shown = IsWindowVisible(w).as_bool();
+        let iconic = IsIconic(w).as_bool();
+        let top = WINDOW_EX_STYLE(GetWindowLongW(w, GWL_EXSTYLE) as u32).contains(WS_EX_TOPMOST);
+        if wanted && (!shown || iconic || !top) {
+            let mut cloak = 0u32;
+            use windows::Win32::Graphics::Dwm::*;
+            if DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut cloak as *mut _ as _, 4).is_ok() && cloak != 0 {
+                return;
+            }
+            if !shown || iconic {
+                let _ = ShowWindow(w, SW_SHOWNOACTIVATE);
+            }
+            raise(h);
+        } else if !wanted && shown {
+            let _ = ShowWindow(w, SW_HIDE);
+        }
     }
 }
 pub fn raise(h: isize) {

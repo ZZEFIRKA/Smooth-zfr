@@ -42,7 +42,7 @@ pub enum Grab {
     App(String, isize),
     Pin(String),
     /// The invisible Show Desktop target takes a normal click, not a drag.
-    DesktopPress(isize),
+    DesktopPress { win: isize, x: f32, y: f32 },
     /// The region above a panel or its blank margins are a panel drag handle.
     IslandPress { win: isize, island: Island, x: f32, y: f32 },
     Island(Island, f32),
@@ -221,7 +221,12 @@ impl App {
                 self.cancel(Tick::Outside);
                 self.paint_tray_drag();
             }
-            Grab::DesktopPress(_) | Grab::IslandPress { .. } | Grab::Window => {}
+            Grab::DesktopPress { x: down_x, y: down_y, .. } if (x - down_x).hypot(y - down_y) > ISLAND_DRAG => {
+                // A drag that comes back to the corner must not toggle the desktop.
+                self.grab = Grab::None;
+                win::capture(None);
+            }
+            Grab::DesktopPress { .. } | Grab::IslandPress { .. } | Grab::Window => {}
         }
     }
 
@@ -400,9 +405,9 @@ impl App {
         }
         let grip = self.screens[n].island_grip_at(&self.st, x, y);
         let blank_bar = hit.is_none() && self.screens[n].edge_strip_at(&self.st, x, y);
-        if hit.is_none() && button == Button::Left && self.screens[n].desktop_corner_at(x, y) {
+        if hit.is_none() && button == Button::Left && self.screens[n].desktop_corner_at(&self.st, x, y) {
             win::capture(Some(h));
-            self.grab = Grab::DesktopPress(h);
+            self.grab = Grab::DesktopPress { win: h, x, y };
             self.watch_outside();
             return;
         }
@@ -583,13 +588,12 @@ impl App {
                     self.drop_tray_icon(n, key, from, x, y);
                 }
             }
-            Grab::DesktopPress(win) if win == h && button == Button::Left
-                && self.screens[n].hit(&self.st, x, y).is_none() && self.screens[n].desktop_corner_at(x, y) =>
+            Grab::DesktopPress { win, x: down_x, y: down_y } if win == h && button == Button::Left
+                && (x - down_x).hypot(y - down_y) <= ISLAND_DRAG
+                && self.screens[n].hit(&self.st, x, y).is_none() && self.screens[n].desktop_corner_at(&self.st, x, y) =>
             {
-                self.close(false);
-                if !self.run.hands_off {
-                    smooth_platform::taskbar::toggle_desktop();
-                }
+                smooth_platform::shell_trace::note("desktop.corner", [monitor as i64, h as i64, 0, 0, 0]);
+                self.show_desktop();
             }
             Grab::Window => self.drop_window(),
             _ => {}
@@ -623,7 +627,7 @@ impl App {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
             }
-            Grab::Text(..) | Grab::Settings(..) | Grab::DesktopPress(_) | Grab::IslandPress { .. } => {}
+            Grab::Text(..) | Grab::Settings(..) | Grab::DesktopPress { .. } | Grab::IslandPress { .. } => {}
             Grab::TrayIcon { .. } => self.end_tray_drag(),
             Grab::Pin(_) => {
                 self.st.pin_drag = None;

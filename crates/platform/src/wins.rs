@@ -484,14 +484,78 @@ pub fn confirmed_elevated(pid: u32) -> Option<bool> {
 
 pub fn elevated(pid: u32) -> bool { confirmed_elevated(pid).unwrap_or(true) }
 
+/// The actual desktop is a window too. Show Desktop may move it *above* the
+/// old app windows without minimizing them, particularly elevated full-screen
+/// games. Keep those windows in the dock/switcher, but not in coverage tests.
+pub struct DesktopStack {
+    ranks: Option<HashMap<isize, usize>>,
+    desktop: Option<usize>,
+}
+
+impl DesktopStack {
+    fn from_order(all: &[isize], desktop: &[isize]) -> Self {
+        let ranks: HashMap<_, _> = all.iter().enumerate().map(|(i, &w)| (w, i)).collect();
+        let desktop = desktop.iter().filter_map(|h| ranks.get(h).copied()).min();
+        Self { ranks: Some(ranks), desktop }
+    }
+
+    /// Fresh front-to-back rank, only if the window is in front of the desktop.
+    /// On a failed enumeration, preserve the caller's cached order.
+    pub fn rank(&self, h: isize) -> Option<usize> {
+        let rank = match &self.ranks {
+            Some(ranks) => *ranks.get(&h)?,
+            None => 0,
+        };
+        self.desktop.is_none_or(|d| rank < d).then_some(rank)
+    }
+
+    /// Numeric rank for the optional, medium-only shell diagnostic.
+    pub fn desktop_rank(&self) -> Option<usize> { self.desktop }
+}
+
+/// The shell's desktop host spans the virtual desktop. Some Windows versions
+/// host its icon view in a WorkerW instead of Progman. Only accept an alternate
+/// belonging to the actual shell and owning DefView (not any wallpaper WorkerW);
+/// its stacking still matters after another window receives focus.
+pub fn desktop_stack() -> DesktopStack {
+    unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
+        unsafe { (*(l.0 as *mut Vec<isize>)).push(id(h)) };
+        true.into()
+    }
+    unsafe {
+        let shell = GetShellWindow();
+        let mut all = Vec::with_capacity(256);
+        if EnumWindows(Some(add), LPARAM(&mut all as *mut _ as isize)).is_err() {
+            return DesktopStack { ranks: None, desktop: None };
+        }
+        let mut desktop = Vec::with_capacity(2);
+        let owner = pid(shell);
+        if !shell.is_invalid() && owner != 0 {
+            if IsWindowVisible(shell).as_bool() && !cloaked(shell) {
+                desktop.push(id(shell));
+            }
+            for h in all.iter().copied().map(hwnd) {
+                if h != shell && pid(h) == owner && class(h) == "WorkerW"
+                    && IsWindowVisible(h).as_bool() && !cloaked(h)
+                    && FindWindowExW(Some(h), None, w!("SHELLDLL_DefView"), None).is_ok()
+                {
+                    desktop.push(id(h));
+                }
+            }
+        }
+        DesktopStack::from_order(&all, &desktop)
+    }
+}
+
 /// The monitor a window covers completely, taskbar area included.
 pub fn fullscreen(h: isize) -> Option<isize> {
     unsafe {
         let w = hwnd(h);
         if h == 0
-            || !IsWindowVisible(w).as_bool()
+            || w == GetShellWindow() || w == GetDesktopWindow()
+            || !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool()
             || cloaked(w)
-            || matches!(class(w).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "MultitaskingViewFrame")
+            || matches!(class(w).as_str(), "#32769" | "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "MultitaskingViewFrame")
         {
             return None;
         }
@@ -523,6 +587,31 @@ fn covers_monitor(r: RECT, q: RECT, captioned: bool) -> bool {
 
 #[cfg(test)]
 #[test]
+fn desktop_stack_excludes_covered_fullscreen_without_losing_window_identity() {
+    // A high-integrity fullscreen app can stay visible and noniconic below
+    // the raised desktop; an ordinary window above it may be on another monitor.
+    let (secondary, game, desk, other) = (21, 22, 23, 24);
+    let first = DesktopStack::from_order(&[game, secondary, other, desk], &[desk]);
+    assert_eq!(first.rank(game), Some(0));
+    let shown = DesktopStack::from_order(&[desk, game, secondary, other], &[desk]);
+    assert_eq!(shown.rank(game), None);
+    assert_eq!(shown.rank(secondary), None);
+    let partial = DesktopStack::from_order(&[secondary, desk, game, other], &[desk]);
+    assert_eq!(partial.rank(secondary), Some(0));
+    assert_eq!(partial.rank(game), None);
+    let restore = DesktopStack::from_order(&[secondary, game, desk, other], &[desk]);
+    assert_eq!(restore.rank(game), Some(1));
+    assert_eq!(restore.rank(9999), None);
+    let alternate = DesktopStack::from_order(&[secondary, other, game, desk], &[desk, other]);
+    assert_eq!(alternate.rank(game), None);
+    assert_eq!(alternate.rank(secondary), Some(0));
+    // A missing native desktop (fixture or Explorer restart) imposes no cutoff.
+    let no_shell = DesktopStack::from_order(&[game, secondary], &[desk]);
+    assert_eq!(no_shell.rank(game), Some(0));
+}
+
+#[cfg(test)]
+#[test]
 fn near_fullscreen_borderless_windows_keep_the_edge() {
     let monitor = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
     let almost = RECT { bottom: 1078, ..monitor };
@@ -536,6 +625,10 @@ fn near_fullscreen_borderless_windows_keep_the_edge() {
 pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> bool {
     unsafe {
         let w = hwnd(h);
+        // A window may have been minimized/hidden since the last catalog read.
+        if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() || cloaked(w) {
+            return false;
+        }
         // A maximised window hangs a little over the edges, into the next monitor.
         if IsZoomed(w).as_bool() && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST).0 as isize != monitor {
             return false;
@@ -584,7 +677,9 @@ pub fn watch(post: Post<Change>) {
         let what = match ev {
             EVENT_SYSTEM_FOREGROUND => {
                 crate::shell_trace::foreground("foreground", h);
-                return follow(h);
+                follow(h);
+                // Win+D can raise the desktop over an app with no minimize event.
+                Change::List
             }
             EVENT_SYSTEM_MOVESIZEEND if !FOLLOW.load(Relaxed) => return,
             EVENT_SYSTEM_MOVESIZEEND => Change::Moved,

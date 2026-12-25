@@ -75,11 +75,12 @@ pub fn edge_strip(st: &State, ctx: Ctx) -> Rect {
     rect(0.0, if st.cfg.bar.edge == Edge::Bottom { ctx.h - h } else { 0.0 }, ctx.w, h)
 }
 
-/// Reversible Show Desktop lives in the bottom-right corner, even when the islands are on top.
-pub fn desktop_corner(ctx: Ctx) -> Rect {
-    let w = 14.0_f32.min(ctx.w);
-    let h = 36.0_f32.min(ctx.h);
-    rect(ctx.w - w, ctx.h - h, w, h)
+/// A thin, invisible Show Desktop button at the outer end of the actual
+/// taskbar strip. It fits inside the layout's margin, clear of the tray.
+pub fn desktop_corner(st: &State, ctx: Ctx) -> Rect {
+    let strip = edge_strip(st, ctx);
+    let w = 6.0_f32.min(strip.w);
+    rect(strip.right() - w, strip.y, w, strip.h)
 }
 
 /// The content-side edge of each panel is an easy-to-hit grip outside its buttons.
@@ -233,14 +234,23 @@ mod tests {
         let r = start(&st, ctx, (506.0, 550.0));
         assert_eq!(r.cx(), 683.0);
         assert_eq!(r.bottom(), 768.0 - strip(&st) - 10.0);
-        assert!(desktop_corner(ctx).contains(1365.0, 767.0));
-        assert!(!desktop_corner(ctx).contains(0.0, 767.0));
+        let corner = desktop_corner(&st, ctx);
+        assert!(corner.contains(1365.0, 767.0));
+        assert!(!corner.contains(0.0, 767.0));
+        assert_eq!(corner.y, edge_strip(&st, ctx).y);
+        assert_eq!(corner.h, strip(&st));
+        assert!(corner.x > ctx.w - MARGIN);
+        assert!(!corner.contains(ctx.w - MARGIN, ctx.h - 1.0));
         assert!(edge_strip(&st, ctx).contains(0.0, 767.0));
         let bar = rect(20.0, 700.0, 400.0, 46.0);
         assert_eq!(island_grip(&st, bar).bottom(), bar.y);
         st.cfg.bar.edge = Edge::Top;
         assert_eq!(start(&st, ctx, (506.0, 550.0)), r);
         assert!(!edge_strip(&st, ctx).contains(0.0, 767.0));
+        let corner = desktop_corner(&st, ctx);
+        assert!(corner.contains(1365.0, 0.0));
+        assert!(!corner.contains(1365.0, 767.0));
+        assert_eq!(corner.h, strip(&st));
         assert_eq!(island_grip(&st, bar).y, bar.bottom());
         use smooth_core::config::IslandAnchor::*;
         assert_eq!([0.0, 350.0, 1000.0].map(|x| anchor_at(x, 1024.0)), [Left, Center, Right]);

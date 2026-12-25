@@ -978,6 +978,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Ev::Shell(code, h) => self.shell(code, h),
+            Ev::OverlayVisibility(h) => {
+                if self.visible && self.screens.iter().any(|s| s.input == h || s.show == h) {
+                    // A shell action may alter either HWND independently of our logical side.
+                    // Re-read coverage before restoring anything and coalesce our own hide events.
+                    self.after(Tick::Windows, 60);
+                }
+            }
             Ev::Clipboard => {
                 if self.st.cfg.feeds.clipboard {
                     let _ = self.to.clips.send(());
@@ -1995,18 +2002,26 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if wins::confirmed_elevated(pid) == Some(true) { self.request_elevated_input(false); }
             }
         }
+        let stack = wins::desktop_stack();
         let mut covered: Vec<isize> = vec![];
         self.reached.clear();
         for s in &self.screens {
-            let reaches = |w: &wins::Win| !w.minimized && wins::reaches(w.hwnd, s.m.id, s.area(&self.st));
+            let reaches = |w: &wins::Win| !w.minimized && stack.rank(w.hwnd).is_some() && wins::reaches(w.hwnd, s.m.id, s.area(&self.st));
             if self.st.cfg.bar.hide == Hide::Covered && self.st.wins.iter().any(reaches) {
                 self.reached.push(s.m.id);
             }
-            // What is in front on that screen decides, not only what has the keyboard.
-            let top = self.st.wins.iter().find(|w| w.monitor == s.m.id && !w.minimized).map(|w| w.hwnd);
-            if [Some(front), top].into_iter().flatten().any(|h| wins::fullscreen(h) == Some(s.m.id)) {
-                covered.push(s.m.id);
+            // Win+D may place the desktop over an elevated game without minimizing it.
+            // Keep the game's task icon, but only exposed windows may hide a bar.
+            let top = self.st.wins.iter().filter(|w| w.monitor == s.m.id && !w.minimized)
+                .filter_map(|w| stack.rank(w.hwnd).map(|rank| (rank, w.hwnd)))
+                .min_by_key(|(rank, _)| *rank).map(|(_, h)| h);
+            let full = [Some(front), top].into_iter().flatten()
+                .any(|h| stack.rank(h).is_some() && wins::fullscreen(h) == Some(s.m.id));
+            if full != self.covered.contains(&s.m.id) {
+                os::shell_trace::note("desktop.coverage", [s.m.id as i64, full as i64, front as i64,
+                    top.unwrap_or_default() as i64, stack.desktop_rank().map_or(-1, |r| r as i64)]);
             }
+            if full { covered.push(s.m.id); }
         }
         let game = self.st.cfg.games.step_aside && !covered.is_empty() && {
             let exe = self.st.wins.iter().find(|w| w.hwnd == front).map(|w| w.exe.to_lowercase()).unwrap_or_default();
@@ -2077,6 +2092,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             // asynchronous restore. It stays input-empty on the covered monitor; no dock appears.
             let holding = handoff == Some(self.screens[n].input);
             self.screens[n].vanish(game_input_hidden(self.game, full, panel.is_some() || holding, menu, cargo));
+            if self.visible {
+                self.screens[n].reconcile_visibility();
+            }
             if pointed {
                 self.after(Tick::Look, 400);
             }
@@ -2405,6 +2423,20 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             _ => {}
         }
     }
+    /// The corner is an explicit request to reveal/restore the whole desktop,
+    /// not a new focus handoff or an app's minimize action.
+    pub fn show_desktop(&mut self) {
+        self.focus_request = None;
+        self.passing = None;
+        self.cancel(Tick::FocusRequest);
+        self.cancel(Tick::Passing);
+        self.close(false);
+        if !self.run.hands_off {
+            taskbar::toggle_desktop();
+        }
+        self.after(Tick::Windows, 80);
+    }
+
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
         self.clear_menu();
