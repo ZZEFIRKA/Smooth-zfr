@@ -48,12 +48,9 @@ fn text(d: &IDataObject) -> Option<String> {
 }
 
 impl Target {
-    fn over(&self, pt: &POINTL) -> (i32, i32) {
+    fn over(&self, pt: &POINTL) -> Option<(i32, i32)> {
         let mut p = POINT { x: pt.x, y: pt.y };
-        unsafe {
-            let _ = ScreenToClient(hwnd(self.win), &mut p);
-        }
-        (p.x, p.y)
+        unsafe { ScreenToClient(hwnd(self.win), &mut p).as_bool().then_some((p.x, p.y)) }
     }
     fn origin(&self) -> Option<Origin> {
         let serial = self.serial.get();
@@ -63,7 +60,9 @@ impl Target {
         if self.origin().is_none() {
             return Policy::Reject;
         }
-        let (x, y) = self.over(pt);
+        let Some((x, y)) = self.over(pt) else {
+            return Policy::Reject;
+        };
         let allowed = allowed.0 & self.source_effects.get() & SOURCE_EFFECTS;
         drop_policy::route(
             crate::win::drop_at(self.win, x, y),
@@ -81,19 +80,32 @@ impl Target {
             DROPEFFECT_NONE
         }
     }
-    fn moved(&self, pt: &POINTL, policy: Policy, allowed: u32, keys: MODIFIERKEYS_FLAGS) {
+    fn moved(&self, origin: Option<Origin>, pt: &POINTL, policy: Policy, allowed: u32, keys: MODIFIERKEYS_FLAGS) {
+        if origin != self.origin() {
+            return;
+        }
         let intent = self.good.get() && !crate::take::OURS.load(Relaxed) && self.source_effects.get() & allowed & SOURCE_EFFECTS != 0 && keys.contains(MK_LBUTTON);
-        if let Some(origin) = self.origin() {
-            push(Ev::Drag(origin, Some(self.over(pt)), policy, intent));
+        if let Some(origin) = origin {
+            if let Some(at) = self.over(pt) {
+                push(Ev::Drag(origin, Some(at), policy, intent));
+            } else {
+                self.end_origin(Some(origin));
+            }
         }
     }
-    fn end(&self) {
-        if let Some(origin) = self.origin() {
+    fn end_origin(&self, origin: Option<Origin>) {
+        if origin != self.origin() {
+            return;
+        }
+        if let Some(origin) = origin {
             push(Ev::Drag(origin, None, Policy::Reject, false));
         }
         self.serial.set(0);
         self.good.set(false);
         self.source_effects.set(0);
+    }
+    fn end(&self) {
+        self.end_origin(self.origin());
     }
 }
 impl IDropTarget_Impl for Target_Impl {
@@ -105,19 +117,30 @@ impl IDropTarget_Impl for Target_Impl {
         self.end();
         self.serial.set(NEXT_DRAG.fetch_add(1, Relaxed).wrapping_add(1));
         self.source_effects.set(out.0 & SOURCE_EFFECTS);
+        let origin = self.origin();
+        let allowed = *out;
         // Query format availability only; no text or paths are requested on entry.
         let supported =
             unsafe { !crate::take::OURS.load(Relaxed) && self.source_effects.get() != 0 && d.as_ref().is_some_and(|d| [CF_HDROP, CF_UNICODETEXT].iter().any(|f| d.QueryGetData(&format(*f)).is_ok())) };
+        if origin != self.origin() {
+            *out = DROPEFFECT_NONE;
+            return Ok(());
+        }
         self.good.set(supported);
-        let allowed = out.0;
-        let policy = self.route(pt, *out, keys);
+        let policy = self.route(pt, allowed, keys);
         *out = Target::effect(policy);
         if let (Some(h), Some(d)) = (&self.helper, d.as_ref()) {
             unsafe {
                 let _ = h.DragEnter(hwnd(self.win), d, &POINT { x: pt.x, y: pt.y }, *out);
             }
         }
-        self.moved(pt, policy, allowed, keys);
+        if origin == self.origin() {
+            let p = self.route(pt, allowed, keys);
+            *out = Target::effect(p);
+            self.moved(origin, pt, p, allowed.0, keys);
+        } else {
+            *out = DROPEFFECT_NONE;
+        }
         Ok(())
     }
     fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
@@ -125,24 +148,32 @@ impl IDropTarget_Impl for Target_Impl {
             self.end();
             return Ok(());
         };
-        let allowed = out.0;
-        let policy = self.route(pt, *out, keys);
+        let origin = self.origin();
+        let allowed = *out;
+        let policy = self.route(pt, allowed, keys);
         *out = Target::effect(policy);
         if let Some(h) = &self.helper {
             unsafe {
                 let _ = h.DragOver(&POINT { x: pt.x, y: pt.y }, *out);
             }
         }
-        self.moved(pt, policy, allowed, keys);
+        if origin == self.origin() {
+            let p = self.route(pt, allowed, keys);
+            *out = Target::effect(p);
+            self.moved(origin, pt, p, allowed.0, keys);
+        } else {
+            *out = DROPEFFECT_NONE;
+        }
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {
+        let origin = self.origin();
         if let Some(h) = &self.helper {
             unsafe {
                 let _ = h.DragLeave();
             }
         }
-        self.end();
+        self.end_origin(origin);
         Ok(())
     }
     fn Drop(&self, d: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
@@ -150,28 +181,38 @@ impl IDropTarget_Impl for Target_Impl {
             self.end();
             return Ok(());
         };
-        // Re-evaluate the latest actual destination and current source effect.
-        // In particular a hovered app tile never calls IDataObject::GetData.
-        let policy = self.route(pt, *out, keys);
+        // Re-evaluate the latest actual destination and source effect. A
+        // hovered app tile never calls GetData, and a reentrant COM source may
+        // not deliver an old payload into a replacement gesture.
+        let origin = self.origin();
+        let allowed = *out;
+        let policy = self.route(pt, allowed, keys);
         let payload = drop_policy::read_copy(policy, || {
             let d = d.as_ref()?;
             let f = files(d);
             if !f.is_empty() {
                 Some(Payload::Files(f))
-            } else {
+            } else if origin == self.origin() && self.route(pt, allowed, keys).copies() {
                 text(d).filter(|s| !s.trim().is_empty()).map(Payload::Text)
+            } else {
+                None
             }
         });
+        let payload = drop_policy::confirm_copy(payload, origin, self.origin(), self.route(pt, allowed, keys));
         *out = if payload.is_some() { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
-        if let (Some(h), Some(d)) = (&self.helper, d.as_ref()) {
-            unsafe {
-                let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, *out);
+        if origin == self.origin() {
+            if let (Some(h), Some(d)) = (&self.helper, d.as_ref()) {
+                unsafe {
+                    let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, *out);
+                }
             }
         }
-        if let (Some(origin), Some(payload)) = (self.origin(), payload) {
+        let payload = drop_policy::confirm_copy(payload, origin, self.origin(), self.route(pt, allowed, keys));
+        *out = if payload.is_some() { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+        if let (Some(origin), Some(payload)) = (origin, payload) {
             push(Ev::Drop(origin, payload));
         }
-        self.end();
+        self.end_origin(origin);
         Ok(())
     }
 }

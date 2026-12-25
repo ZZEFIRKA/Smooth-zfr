@@ -39,6 +39,12 @@ pub(crate) fn read_copy<T>(policy: Policy, read: impl FnOnce() -> Option<T>) -> 
     }
 }
 
+/// Data-object and drag-image COM calls can be reentrant. Do not commit a
+/// payload if the accepted gesture or its destination changed during a read.
+pub(crate) fn confirm_copy<T>(payload: Option<T>, expected: Option<Origin>, current: Option<Origin>, policy: Policy) -> Option<T> {
+    payload.filter(|_| expected.is_some() && expected == current && policy.copies())
+}
+
 /// Keep the contents out of Debug event diagnostics. Only an explicitly
 /// accepted stash Drop can construct this payload in the COM callback.
 #[derive(Clone, PartialEq, Eq)]
@@ -160,6 +166,15 @@ mod tests {
         assert_eq!(route(Policy::Pill, true, false, true, true, false), Policy::Pill, "button already released at Drop");
         assert_eq!(route(Policy::Hover, true, false, true, false, true), Policy::Hover, "restore without reading MOVE-only data");
         assert_eq!(route(Policy::Hover, true, false, true, true, false), Policy::Reject, "no left-held drag, no focus");
+    }
+    #[test]
+    fn reentrant_data_read_cannot_commit_to_a_new_or_disabled_destination() {
+        let a = Some(Origin { win: 1, serial: 1 });
+        let b = Some(Origin { win: 1, serial: 2 });
+        assert_eq!(confirm_copy(Some("fixture"), a, b, Policy::Stash), None);
+        assert_eq!(confirm_copy(Some("fixture"), a, a, Policy::Reject), None);
+        assert_eq!(confirm_copy(Some("fixture"), a, a, Policy::Hover), None);
+        assert_eq!(confirm_copy(Some("fixture"), a, a, Policy::Pill), Some("fixture"));
     }
     #[test]
     fn payload_debug_never_contains_any_dropped_text_or_path() {
