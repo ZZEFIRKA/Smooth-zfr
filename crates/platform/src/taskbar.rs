@@ -284,6 +284,14 @@ pub fn settle() {
     }
 }
 
+/// Run the post-restore settle on the same serialized AppBar worker. A caller
+/// holding a cross-process recovery slot can exit its own process on timeout,
+/// rather than let a hung Explorer request outlive a replacement shell.
+pub fn settle_bounded(time: Duration) -> bool {
+    ask(settle);
+    finish(time)
+}
+
 /// Reserves a strip along the screen edge, so maximised windows do not go under the bar.
 pub struct Strip {
     hwnd: isize,

@@ -81,7 +81,7 @@ mod device_tests {
     }
 }
 fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
-    st.screens.iter().find(|s| s.monitor == ctx.monitor).or(st.screens.first())
+    smooth_platform::power::screen_for_monitor(&st.screens,ctx.monitor)
 }
 
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
@@ -225,7 +225,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
 wide(ui,row[1],if st.sound.devices.iter().any(|d|d.id==st.sound.device && d.headphones){g::HEADPHONES}else{g::SPEAKER},tr("Sound"),tr("Mixer & wireless devices"),false,Act::Open(What::Quick(Quick::Sound)),None);
     a.cut_top(12.0);
     if let Some(s) = brightness(st, ui.ctx) {
-        ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
+        ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.target()));
         a.cut_top(10.0);
     }
     if !st.cfg.bar.split_controls {
@@ -284,11 +284,18 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
     } else if st.net.blocked {
         ui.empty(rect(a.x, a.y, a.w, a.h - 40.0), g::PLACE, tr("Windows hides the network list"), tr("Allow location access for desktop apps"));
         ui.button(rect(a.cx() - 90.0, a.bottom() - 110.0, 180.0, 34.0), None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-location".into()));
-    } else if st.net.networks.is_empty() {
-        ui.empty(a, g::WIFI[4], tr("Looking for networks…"), "");
+    } else if st.net.networks.is_empty() || st.net.wifi_adapter.is_none() {
+        use smooth_platform::net::WifiScan;
+        let message=match st.net.wifi_scan {
+            WifiScan::Fresh=>tr("No Wi-Fi networks found"),WifiScan::Cached=>tr("No cached Wi-Fi networks"),WifiScan::Failed=>tr("Could not refresh Wi-Fi networks"),_=>tr("Looking for networks…"),
+        };
+        ui.empty(a,g::WIFI[4],message, "");
     } else {
-        let ask = st.wifi_ask.is_some() as u8 as f32 * 46.0;
-        ui.out.body = Some((a, st.net.networks.len() as f32 * 48.0 + ask));
+        use smooth_platform::net::WifiScan;
+        let note=match st.net.wifi_scan {WifiScan::Scanning=>Some(tr("Refreshing Wi-Fi…")),WifiScan::Cached=>Some(tr("Showing cached network list")),_=>None};
+        if let Some(note)=note {ui.text(note,a.cut_top(24.0).inset(12.0,0.0),11.5,400,ui.c.dim);}
+        let ask=st.wifi_ask.as_ref().is_some_and(|prompt|prompt.matches(&st.net)) as u8 as f32*46.0;
+        ui.out.body=Some((a,st.net.networks.len() as f32*48.0+ask));
     }
 }
 
@@ -426,10 +433,11 @@ pub fn body(ui: &mut Ui, q: Quick) {
     let mut a = ui.p.area();
     match q {
         Quick::Wifi => {
+            let Some(ticket)=st.net.wifi_adapter else{return;};
             for w in &st.net.networks {
                 let r = a.cut_top(48.0).inset(0.0, 2.0);
                 let ask = w.secure && (!w.known || st.net.failed.as_deref() == Some(w.ssid.as_str()));
-                ui.spot(r, &w.ssid, 12.0, if w.connected { Act::Disconnect } else { Act::Connect(w.ssid.clone(), ask) }).role = Role::Radio(w.connected);
+                ui.spot(r, &w.ssid, 12.0, if w.connected { Act::Disconnect(ticket,w.ssid.clone()) } else { Act::Connect(ticket,w.ssid.clone(),ask) }).role = Role::Radio(w.connected);
                 let mut r = r.inset(12.0, 0.0);
                 ui.p.icon(g::WIFI[(w.signal as usize / 25).clamp(1, 4)], r.cut_left(20.0), 16.0, if w.connected { c.accent } else { c.text });
                 r.cut_left(12.0);
@@ -445,9 +453,9 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 } else {
                     ui.text(&w.ssid, r, 13.0, 400, c.text);
                 }
-                if st.wifi_ask.as_deref() == Some(&w.ssid) {
+                if let Some(prompt)=st.wifi_ask.as_ref().filter(|p|p.ssid==w.ssid&&p.adapter==ticket&&!w.connected&&p.matches(&st.net)) {
                     let mut f = a.cut_top(46.0).inset(0.0, 4.0);
-                    ui.button(f.cut_right(90.0), None, tr("Connect"), Kind::Primary, Act::Submit(Field::WifiPassword));
+                    ui.button(f.cut_right(90.0), None, tr("Connect"), Kind::Primary, Act::WifiPasswordSubmit(prompt.clone()));
                     f.cut_right(8.0);
                     ui.field(f, Field::WifiPassword, tr("Password"), Some(g::KEY), 13.0);
                 }

@@ -223,7 +223,7 @@ impl Body {
 fn clip_selection(spots: &mut [Spot], selected: Option<u64>) -> Option<(Rect, f32)> {
     let mut ring = None;
     for s in spots {
-        if let Act::Paste(id) = s.act {
+        if let Act::Paste(id) | Act::StashCopy(id) = s.act {
             let on = selected == Some(id);
             s.role = Role::Radio(on);
             if on {
@@ -929,8 +929,8 @@ impl Surface {
             let was = std::mem::replace(&mut self.page, next);
             was.leave(out)?;
             self.old.push((was, Instant::now() + out));
-        } else if sized || other || dirty & views::topics(what) != 0 {
-            let only_selection = matches!(what, What::Clips) && !sized && !other && dirty & views::topics(what) == views::topic::CLIP_SELECTION;
+        } else if sized || other || dirty & views::live_topics(cx.st, what) != 0 {
+            let only_selection = matches!(what, What::Clips) && !sized && !other && dirty & views::live_topics(cx.st, what) == views::topic::CLIP_SELECTION;
             self.page.paint_with_body(cx, &self.glass, what, r, !only_selection)?;
         }
         self.rect = r;
@@ -1029,9 +1029,9 @@ mod hover_tests {
         let grip=s.page.scrollbar_at(x,y).expect("All Apps scrollbar grip");
         assert!(s.page.drag_scrollbar(&cx,&what,area.bottom()+100.,grip)?);
         let b=s.page.body.as_ref().unwrap();
-        let last=b.out.spots.iter().position(|sp|matches!(sp.act,Act::Result(79))).unwrap();
+        let last=b.out.spots.iter().position(|sp|crate::search_identity::invocation(&sp.act).is_some_and(|a| a.is_primary() && a.index_hint() == 79)).unwrap();
         let r=s.page.place(Place::Body(last)).unwrap();
-        assert!(matches!(s.page.hit(r.cx(),r.cy()).and_then(|p|s.page.spot(p)).map(|sp|&sp.act),Some(Act::Result(79))));
+        assert!(matches!(s.page.hit(r.cx(),r.cy()).and_then(|p|s.page.spot(p)).map(|sp|&sp.act),Some(Act::Result(a)) if a.is_primary() && a.index_hint() == 79));
         assert!(s.page.page_scroll(&cx,&what,false)?);
         assert!(s.page.offset_y()<total-area.h);
         s.page.release_scrollbar()?;
@@ -1092,5 +1092,11 @@ mod hover_tests {
         assert_eq!(spots[1].role, Role::Radio(true));
         assert!(matches!(spots[1].act, Act::Paste(11)));
         assert_eq!(spots[1].take, Some(11));
+        spots[1].act = Act::StashCopy(11);
+        spots[1].take = None;
+        assert_eq!(clip_selection(&mut spots, Some(11)), Some((spots[1].r, 14.0)));
+        assert_eq!(spots[1].role, Role::Radio(true));
+        assert!(matches!(spots[1].act, Act::StashCopy(11)));
+        assert_eq!(spots[1].take, None);
     }
 }

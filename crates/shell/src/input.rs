@@ -27,6 +27,7 @@ pub enum Grab {
         slot: Slot,
         place: Place,
         label: String,
+        search: Option<crate::search_identity::PressKey>,
         button: Button,
         x: f32,
         y: f32,
@@ -35,7 +36,7 @@ pub enum Grab {
     },
     /// The slider and its box, and whether it is one of the thick ones.
     Slide(Slide, Rect, bool),
-    Text(Field, Slot),
+    Text(Field, Slot, Option<WifiPrompt>),
     /// A captured independent body gutter, never a launch/control press.
     Scrollbar { win:isize, slot:Slot, what:What, key:String, grip:f32 },
     /// Drag the centre of Settings, keeping the point originally under the pointer.
@@ -197,9 +198,11 @@ impl App {
                 let (s, r, thick) = (s.clone(), *r, *thick);
                 self.slide(&s, r, thick, x);
             }
-            Grab::Text(f, slot) => {
-                let (f, slot) = (*f, *slot);
-                self.place_caret(n, slot, f, x, true);
+            Grab::Text(f,slot,prompt) => {
+                let (f,slot)=(*f,*slot);
+                if f==Field::WifiPassword && !prompt.as_ref().is_some_and(|p|self.st.wifi_prompt_current(p)) {
+                    win::capture(None);self.let_go();
+                }else{self.place_caret(n,slot,f,x,true);}
             }
             Grab::Pin(id) => {
                 if let Some(s) = self.screens[n].surface(Slot::Pop) {
@@ -470,21 +473,20 @@ impl App {
                 self.slide(s, r, thick, x);
                 Grab::Slide(s.clone(), r, thick)
             }
-            (Act::Field(f), Button::Left) => {
-                if *f == Field::Search && !self.st.browsing {
-                    self.st.browsing = true;
-                    self.edited(Field::Search);
-                }
-                self.set_field(Some(*f));
-                self.place_caret(n, slot, *f, x, win::held(VK_SHIFT));
-                Grab::Text(*f, slot)
+            (act,Button::Left) if self.st.field_for_action(act).is_some()=>{
+                let f=self.st.field_for_action(act).unwrap();
+                let prompt=match act{Act::WifiPasswordField(p)=>Some(p.clone()),_=>None};
+                if f==Field::Search && !self.st.browsing {self.st.browsing=true;self.edited(Field::Search);}
+                self.set_field(Some(f));
+                if self.st.field_for_action(act)==Some(f){self.place_caret(n,slot,f,x,win::held(VK_SHIFT));Grab::Text(f,slot,prompt)}
+                else{Grab::None}
             }
             _ => {
                 if button == Button::Left && matches!(slot, Slot::Bar(_)) {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
+                Grab::Press { win: h, slot, place, label: spot.label.clone(), search: crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot)), button, x, y, drag: spot.drag.clone(), take: spot.take }
             }
         };
         self.watch_outside();
@@ -543,13 +545,14 @@ impl App {
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press { win, slot, place, label, button: b, .. } if win == h && b == button => {
+            Grab::Press { win, slot, place, label, search, button: b, .. } if win == h && b == button => {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label {
+                if hit != Some((slot, Some(place))) || spot.label != label
+                    || crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot)) != search {
                     return;
                 }
                 let at = At { monitor, slot, from, x, y, keyboard: false };
@@ -557,9 +560,12 @@ impl App {
                     Button::Left => self.act(spot.act, at),
                     Button::Right => {
                         // The menu is about this one, so the card next to the results should be too.
-                        if let Act::Result(i) = spot.act {
-                            self.st.selected = i;
-                            self.dirty |= topic::SEARCH;
+                        if let Act::Result(invocation) = &spot.act {
+                            if invocation.is_primary() {
+                                let Some((i, _)) = crate::search_identity::resolve(&self.st, invocation) else { return; };
+                                self.st.selected = i;
+                                self.dirty |= topic::SEARCH;
+                            }
                         }
                         let act = match (&spot.alt, slot) {
                             (Act::None, _) if self.is_island(n, slot) => Act::Open(What::Menu(Menu::Bar)),
@@ -706,12 +712,14 @@ impl App {
                 self.st.spotify_volume.preview(source.clone(), v);
                 self.dirty |= topic::MEDIA;
             }
-            Slide::Brightness(m) => {
-                for x in self.st.screens.iter_mut().filter(|x| x.monitor == *m) {
-                    x.level = v;
+            Slide::Brightness(target) => {
+                // A display change can invalidate the rendered slider while it
+                // is held. Never apply an old slider to a replacement target.
+                if let Some(x)=self.st.screens.iter_mut().find(|x|x.target()==*target) {
+                    x.level=v;
+                    let _=self.to.light.send(smooth_platform::power::Cmd::Set(*target,v));
+                    self.dirty|=topic::SOUND;
                 }
-                let _ = self.to.light.send(smooth_platform::power::Cmd::Set(*m, v));
-                self.dirty |= topic::SOUND;
             }
             Slide::Seek => {
                 if let Some(t) = &mut self.st.track {
@@ -737,6 +745,11 @@ impl App {
         }
     }
     fn slide_end(&mut self, s: &Slide) {
+        // Reconcile the released preview with the actual/quantized hardware
+        // level, including a rejected or disconnected target.
+        if matches!(s, Slide::Brightness(_)) {
+            let _=self.to.light.send(smooth_platform::power::Cmd::Refresh);
+        }
         // An absolute volume write is sent on commit, not on each pointer move.
         if matches!(s, Slide::SpotifyVolume(_)) {
             if let Some((source, percent)) = self.st.spotify_volume.take() {
@@ -1030,9 +1043,9 @@ let _=self.to.media.send(cmd);
             VK_DELETE => t.delete(if ctrl { Move::WordRight } else { Move::Right }),
             VK_A if ctrl => t.select_all(),
             VK_C | VK_X | VK_INSERT if ctrl => {
-                let s = t.selected();
-                // A password is never copied out.
-                if !s.is_empty() && f != Field::WifiPassword {
+                // A password is never copied out, including a transient copy of its selection.
+                let s=if f==Field::WifiPassword{String::new()}else{t.selected()};
+                if !s.is_empty() {
                     clipboard::write(host, &clipboard::Clip::Text(s));
                     if k == VK_X {
                         t.insert("");
@@ -1070,6 +1083,7 @@ let _=self.to.media.send(cmd);
     pub fn edited(&mut self, f: Field) {
         match f {
             Field::Search => {
+                crate::search_identity::advance(&mut self.st);
                 self.st.browsing = true;
                 self.reveal = true;
                 (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
@@ -1144,17 +1158,19 @@ let _=self.to.media.send(cmd);
                 self.reveal = true;
                 let n = self.st.results.len();
                 if n > 0 {
-                    self.st.selected = (self.st.selected + if k == VK_UP { n - 1 } else { 1 }) % n;
+                    self.st.selected = smooth_core::result_binding::next(self.st.selected, n, k == VK_UP);
                     self.dirty |= topic::SEARCH;
                 }
                 return;
             }
             VK_RETURN if self.focus.is_none() => {
                 if searching {
-                    let hit = self.st.results.get(self.st.selected).cloned();
-                    if let Some(h) = hit {
-                        let admin = if ctrl {crate::search::actions(&self.st,&h).into_iter().find(|m|matches!(m.2,Act::Admin(_))).map(|m|m.2)} else {None};
-                        self.act(admin.unwrap_or(h.act), self.keyboard());
+                    let index = self.st.selected;
+                    if let Some(h) = self.st.results.get(index) {
+                        let admin = if ctrl { crate::search::actions(&self.st, h).into_iter().find(|m| matches!(m.2, Act::Admin(_))).map(|m| m.2) } else { None };
+                        let action = admin.as_ref().map_or_else(|| crate::search_identity::primary(&self.st, index, true),
+                            |act| crate::search_identity::secondary(&self.st, index, act));
+                        self.act(action, self.keyboard());
                     }
                 } else if let Some(f) = self.st.field {
                     self.submit(f);
@@ -1212,7 +1228,7 @@ let _=self.to.media.send(cmd);
             None if by < 0 => all.len() - 1,
             // From a field to what comes after it.
             None => {
-                let field = self.st.field.and_then(|f| all.iter().position(|p| matches!(s.page.spot(*p).map(|s| &s.act), Some(Act::Field(g)) if *g == f)));
+                let field=self.st.field.and_then(|f|all.iter().position(|p|s.page.spot(*p).and_then(|s|self.st.field_for_action(&s.act))==Some(f)));
                 field.map_or(0, |i| (i + 1) % all.len())
             }
         };
@@ -1245,12 +1261,11 @@ let _=self.to.media.send(cmd);
     }
     fn focus_on(&mut self, n: usize, slot: Slot, p: Place) {
         let act = self.screens[n].spot(slot, p).map(|s| s.0.act.clone());
-        if let Some(Act::Field(f)) = act {
+        if let Some(f)=act.as_ref().and_then(|act|self.st.field_for_action(act)){
             // A field shows its own caret.
-            self.show_focus(None);
-            self.set_field(Some(f));
-            return;
+            self.show_focus(None);self.set_field(Some(f));return;
         }
+        if matches!(act,Some(Act::WifiPasswordField(_))){return;}
         if self.st.field.is_some() && self.st.field != self.home_field() {
             self.set_field(None);
         }
@@ -1260,8 +1275,14 @@ let _=self.to.media.send(cmd);
     }
     pub fn show_focus(&mut self, f: Option<(isize, Slot, Place)>) {
         if f.is_none() && self.focus.is_none() {
+            self.focus_search = None;
             return;
         }
+        self.focus_search = f.and_then(|(w, slot, p)| {
+            let n = self.index(w)?;
+            let (spot, _) = self.screens[n].spot(slot, p)?;
+            crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot))
+        });
         if let Some((w, slot, _)) = self.focus.filter(|o| f.is_none_or(|n| (n.0, n.1) != (o.0, o.1))) {
             if let Some(n) = self.index(w) {
                 let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.focus(cx, &s.what.clone(), None));
@@ -1279,6 +1300,10 @@ let _=self.to.media.send(cmd);
         let Some((w, slot, p)) = self.focus else { return };
         let Some(n) = self.index(w) else { return };
         let Some((s, r)) = self.screens[n].spot(slot, p).map(|(s, r)| (s.clone(), r)) else { return };
+        if crate::search_identity::press_key(&s.act, &s.alt, self.search_menu_for(slot)) != self.focus_search {
+            self.show_focus(None);
+            return;
+        }
         // Shift+F10 opens the normal menu, never the Shift+right click action (End task).
         let act = if menu { s.alt } else { s.act };
         let (x, y) = if matches!(act, Act::Tray(_) | Act::TrayMenu(_)) { r.center_point() } else { (r.x, r.bottom()) };
@@ -1288,8 +1313,10 @@ let _=self.to.media.send(cmd);
     fn nudge(&mut self, by: f32) -> bool {
         let Some((w, slot, p)) = self.focus else { return false };
         let Some(n) = self.index(w) else { return false };
-        let Some((Act::Slide(s), v)) = self.screens[n].spot(slot, p).map(|(s, _)| (s.act.clone(), s.value)) else { return false };
-        self.slide_to(&s, (v + by).clamp(0.0, 1.0));
+        let Some((spot,_))=self.screens[n].spot(slot,p) else{return false;};
+        if crate::search_identity::press_key(&spot.act,&spot.alt,self.search_menu_for(slot))!=self.focus_search{self.show_focus(None);return false;}
+        let (Act::Slide(s),v)=(spot.act.clone(),spot.value) else{return false;};
+        self.slide_to(&s,(v+by).clamp(0.0,1.0));
         self.slide_end(&s);
         true
     }
@@ -1303,7 +1330,10 @@ let _=self.to.media.send(cmd);
                 }
             }
         } else if let Some((w, slot, p)) = self.focus {
-            let there = self.index(w).is_some_and(|n| self.screens[n].spot(slot, p).is_some());
+            let there = self.index(w).and_then(|n| self.screens[n].spot(slot, p))
+                .is_some_and(|(spot, _)| crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot)) == self.focus_search);
+            // A Tab-focused search control that has been replaced is no
+            // longer a safe keyboard activation target.
             self.show_focus(there.then_some((w, slot, p)));
         }
         if let (Some((w, x, y)), Grab::None) = (self.pointer, &self.grab) {
@@ -1598,19 +1628,30 @@ let _=self.to.media.send(cmd);
         let Some((slot, place)) = crate::uia::decode(id) else { return };
         let Some(n) = self.index(h) else { return };
         let Some((s, r)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
-        match (what, &s.act) {
-            (Ask::Focus, _) => self.focus_on(n, slot, place),
-            (Ask::Value(v), Act::Slide(x)) => {
-                self.slide_to(x, v);
-                self.slide_end(x);
+        let actual=crate::search_identity::activation_key(&s.act,self.search_menu_for(slot));
+        if !what.matches(&actual){return;}
+        match (what,&s.act) {
+            (Ask::Focus(_),_)=>self.focus_on(n,slot,place),
+            (Ask::Press(_),_)=>{
+                self.act(s.act,At{monitor:self.screens[n].m.id,slot,from:r,x:r.x,y:r.bottom(),keyboard:true});
             }
-            (Ask::Text(t), Act::Field(f)) => {
-                self.set_field(Some(*f));
-                self.st.drafts.insert(*f, TextBox::new(&t));
-                self.dirty |= topic::EDIT;
-                self.edited(*f);
+            (Ask::Value(_,v),Act::Slide(x)) if v.is_finite()=>{
+                self.slide_to(x,v);self.slide_end(x);
             }
-            _ => self.act(s.act, At { monitor: self.screens[n].m.id, slot, from: r, x: r.x, y: r.bottom(), keyboard: true }),
+            (Ask::Text(_,t),act)=>{
+                let Some(f)=self.st.field_for_action(act) else{return;};
+                self.set_field(Some(f));
+                if self.st.field_for_action(act)!=Some(f){return;}
+                let value=t.into_string();
+                if f==Field::WifiPassword && value.len()>64{smooth_platform::net::discard_wifi_password(Some(value));return;}
+                let caret=value.chars().count();
+                let previous=self.st.drafts.insert(f,TextBox{text:value,caret,anchor:caret});
+                if f==Field::WifiPassword{smooth_platform::net::discard_wifi_password(previous.map(|t|t.text));}
+                self.dirty|=topic::EDIT;self.edited(f);
+            }
+            // A queued value/text/focus request must not fall through to
+            // launching whichever search result now occupies its old place.
+            _ => {},
         }
     }
 

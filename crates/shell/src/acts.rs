@@ -56,10 +56,20 @@ impl App {
     }
 
     pub fn act(&mut self, a: Act, at: At) {
-        // A menu is gone once something was chosen from it.
-        if at.slot == Slot::Menu {
+        // Closing a search-origin menu must not lose its exact target guard
+        // before dispatch or before entering its uninstall confirmation.
+        let inherited = if at.slot == Slot::Menu {
+            let guard = self.search_menu_guard.take();
+            if let Some(g) = &guard {
+                let current = self.shown.menu.as_ref().and_then(|p| match &p.what { What::Menu(m) => Some(m), _ => None });
+                if self.panel() != Some(&What::Start) || !g.allows(&self.st, current, &a) {
+                    self.close_menu();
+                    return;
+                }
+            }
             self.close_menu();
-        }
+            guard
+        } else { None };
         if matches!(a,Act::Open(What::Settings(_))) {
             self.st.drafts.remove(&Field::SettingsSearch);
             self.settings_y=Some(0.);
@@ -109,7 +119,9 @@ impl App {
                     // foreground before opening a pointer-only context menu, not after losing it.
                     self.close(true);
                 }
-                self.open_menu_with_keyboard(What::Menu(m), at.monitor, at.x, at.y, at.keyboard)
+                let guard = inherited.as_ref().and_then(|g| g.transfer(&m));
+                self.open_menu_with_keyboard(What::Menu(m), at.monitor, at.x, at.y, at.keyboard);
+                self.search_menu_guard = guard;
             }
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
@@ -309,16 +321,18 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
             Act::Sort(s) => self.sort_clips(s),
             Act::Edit(p) => self.draw_on(p),
             Act::StashPin(id) => {
-                if let Some(i) = self.st.stash.items.iter_mut().find(|i| i.id == id) {
+                if let Some(i) = self.st.stash.items.iter_mut().find(|i| i.id == id && i.can_keep()) {
                     i.pinned ^= true;
+                    self.forget_pictures(vec![]);
                 }
-                self.forget_pictures(vec![]);
             }
             Act::StashDelete(id) => {
+                self.clear_deleted_code(id);
                 let gone = self.st.stash.remove(id);
                 self.forget_pictures(gone);
             }
             Act::StashClear => {
+                self.clear_code_offers();
                 let gone = self.st.stash.clear();
                 self.forget_pictures(gone);
             }
@@ -345,23 +359,27 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     self.focus_app(id, at.monitor);
                 }
             }
-            Act::NoteOpen(id) => {
-                let note = self.st.notes.iter().find(|n| n.id == id).or_else(|| self.st.toast.as_ref().map(|t| &t.note).filter(|n| n.id == id)).cloned();
-                self.dismiss(id);
-                if let Some(n) = note.filter(|n| !n.aumid.is_empty()) {
-                    self.focus_app(self.st.sender(&n), at.monitor);
-                }
+            Act::NoteOpen(id, lease) => {
+                if lease.is_some() && self.st.notes_lease != lease { return; }
+                let note = if lease.is_some() {
+                    self.st.notes.iter().find(|n| n.id == id)
+                } else { None }.or_else(|| self.st.toast.as_ref()
+                    .filter(|t| t.native_lease == lease && t.note.id == id).map(|t| &t.note)).cloned();
+                let Some(n) = note else { return };
+                self.dismiss(id, lease);
+                if !n.aumid.is_empty() { self.focus_app(self.st.sender(&n), at.monitor); }
             }
-            Act::NoteDismiss(id) => self.dismiss(id),
-            Act::NotesClear => {
-                let _ = self.to.notes.send(notify::Cmd::Clear);
+            Act::NoteDismiss(id, lease) => self.dismiss(id, lease),
+            Act::NotesClear(lease) => {
+                if self.st.notes_lease != Some(lease) { return; }
+                let _ = self.to.notes.send(notify::Cmd::Clear(lease));
                 self.st.notes.clear();
-                self.st.toast = None;
+                if self.st.toast.as_ref().is_some_and(|t| t.native_lease == Some(lease)) { self.st.toast = None; }
                 self.dirty |= topic::NOTES;
             }
-            Act::CopyCode => {
-                if let Some(c) = self.st.code.clone() {
-                    if self.copy(&c.digits) {
+            Act::CopyCode(id) => {
+                if let Some(c) = self.st.code.clone().filter(|c| c.copyable(id, Instant::now()) && self.st.stash.fresh(id, Instant::now()).is_some()) {
+                    if self.copy_code(&c.digits) {
                         self.st.code = Some(Code { copied: true, until: Instant::now() + Duration::from_millis(1800), ..c });
                         self.dirty |= topic::PILL;
                     }
@@ -401,11 +419,34 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                 }
                 self.events_changed();
             }
-            Act::Field(f) => self.set_field(Some(f)),
-            Act::Submit(f) => self.submit(f),
-            Act::Result(i) => {
-                if let Some(h) = self.st.results.get(i).cloned() {
-                    self.act(h.act, at);
+            Act::Field(f) => {if f!=Field::WifiPassword{self.set_field(Some(f));}},
+            Act::WifiPasswordField(prompt)=>{if self.st.wifi_prompt_current(&prompt){self.set_field(Some(Field::WifiPassword));}},
+            Act::Submit(f) => {if f!=Field::WifiPassword{self.submit(f);}},
+            Act::WifiPasswordSubmit(prompt)=>{if self.st.wifi_prompt_current(&prompt){self.submit(Field::WifiPassword);}},
+            Act::Result(invocation) => {
+                // A callback may arrive after file sorting, catalogue refresh,
+                // a new query or an intervening selected-card repaint.
+                if self.panel() != Some(&What::Start) { return; }
+                if let Some((index, action)) = crate::search_identity::resolve(&self.st, &invocation) {
+                    if invocation.is_context() {
+                        self.st.selected = index;
+                        self.dirty |= topic::SEARCH;
+                    }
+                    if let Act::Window(handle) = action {
+                        if let Some((h, listed, raw)) = invocation.window_target() {
+                            if invocation.matches_window_activation(handle, wins::matches_listed_pid(h, listed), wins::pid(util::hwnd(h))) {
+                                self.select_window_for_pid(h, at.monitor, Some(raw));
+                            }
+                        }
+                    } else {
+                        let guard = crate::search_identity::MenuGuard::opening(&invocation, &action);
+                        self.act(action, at);
+                        if let Some(guard) = guard {
+                            if self.shown.menu.as_ref().is_some_and(|p| p.what == What::Menu(guard.menu().clone())) {
+                                self.search_menu_guard = Some(guard);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -422,6 +463,9 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
             }
 
             Act::Wifi(on) => {
+                self.forget_password();
+                if self.st.field==Some(Field::WifiPassword){self.set_field(None);}
+                self.st.net.wifi_adapter=None;self.st.net.networks.clear();self.st.net.wifi_scan=net::WifiScan::Idle;
                 self.st.net.wifi = Some(on);
                 let _ = self.to.net.send(net::Cmd::WifiPower(on));
                 self.dirty |= topic::NET;
@@ -431,19 +475,20 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                 let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
                 self.dirty |= topic::NET;
             }
-            Act::Connect(ssid, ask) => {
+            Act::Connect(ticket,ssid,ask) => {
+                if self.st.net.wifi_adapter!=Some(ticket) || self.st.net.wifi!=Some(true) || !self.st.net.networks.iter().any(|w|w.ssid==ssid&&!w.connected) {return;}
+                self.forget_password();
                 if ask {
-                    self.st.drafts.insert(Field::WifiPassword, TextBox::default());
-                    self.st.wifi_ask = Some(ssid);
-                    self.set_field(Some(Field::WifiPassword));
-                    self.dirty |= topic::VIEW;
-                } else {
-                    self.st.wifi_ask = None;
-                    let _ = self.to.net.send(net::Cmd::Connect(ssid, None));
+                    if self.st.begin_wifi_prompt(ticket,ssid).is_none(){return;}
+                    self.st.drafts.insert(Field::WifiPassword,TextBox::default());
+                    self.set_field(Some(Field::WifiPassword));self.dirty|=topic::VIEW;
+                }else{
+                    if self.st.field==Some(Field::WifiPassword){self.set_field(None);}
+                    let _=self.to.net.send(net::Cmd::Connect(ticket,ssid,None));
                 }
             }
-            Act::Disconnect => {
-                let _ = self.to.net.send(net::Cmd::Disconnect);
+            Act::Disconnect(ticket,ssid) => {
+                if self.st.net.wifi_adapter==Some(ticket) && self.st.net.wifi==Some(true)&&self.st.net.networks.iter().any(|w|w.ssid==ssid&&w.connected){let _=self.to.net.send(net::Cmd::Disconnect(ticket,ssid));}
             }
             Act::MuteMic => {
                 let _ = self.to.audio.send(audio::Cmd::ToggleMic);
@@ -665,12 +710,15 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             self.close(true);
         }
     }
-    fn dismiss(&mut self, id: u32) {
-        if id != 0 {
-            let _ = self.to.notes.send(notify::Cmd::Remove(id));
-            self.st.notes.retain(|n| n.id != id);
+    fn dismiss(&mut self, id: u32, lease: Option<u64>) {
+        if let Some(lease) = lease {
+            if self.st.notes_lease != Some(lease) { return; }
+            if self.st.notes.iter().any(|n| n.id == id) {
+                let _ = self.to.notes.send(notify::Cmd::Remove(id, lease));
+                self.st.notes.retain(|n| n.id != id);
+            }
         }
-        if self.st.toast.as_ref().is_some_and(|t| t.note.id == id) {
+        if self.st.toast.as_ref().is_some_and(|t| t.note.id == id && t.native_lease == lease) {
             self.st.toast = None;
         }
         self.dirty |= topic::NOTES;
@@ -716,6 +764,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     }
 
     fn show_folder(&mut self, name: Option<String>) {
+        crate::search_identity::advance(&mut self.st);
         self.st.naming = None;
         self.st.browsing = false;
         self.st.rank = Rank::Relevant;
@@ -794,6 +843,20 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     }
     /// Enter in a field, or the button next to it.
     pub fn submit(&mut self, f: Field) {
+        if f==Field::WifiPassword {
+            // Move the owned password, never create a generic trimmed clone.
+            // The adapter lease is the one on which the password was asked.
+            let password=self.st.drafts.remove(&f).map(|t|t.text);
+            let request=self.st.wifi_ask.take().filter(|prompt|prompt.matches(&self.st.net));
+            match (request,password){
+                (Some(prompt),Some(password))=>{
+                    if let Err(std::sync::mpsc::SendError(net::Cmd::Connect(_,_,password)))=self.to.net.send(net::Cmd::Connect(prompt.adapter,prompt.ssid,Some(password))){net::discard_wifi_password(password);}
+                }
+                (_,password)=>net::discard_wifi_password(password),
+            }
+            self.set_field(None);self.dirty|=topic::VIEW|topic::EDIT;
+            return;
+        }
         let text = self.st.draft(f).trim().to_string();
         let clear = |a: &mut App| {
             a.st.drafts.insert(f, TextBox::default());
@@ -853,14 +916,8 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                     self.timer(s, false);
                 }
             }
-            Field::WifiPassword => {
-                if let Some(ssid) = self.st.wifi_ask.take() {
-                    let _ = self.to.net.send(net::Cmd::Connect(ssid, Some(self.st.draft(f).to_string())));
-                }
-                clear(self);
-                self.set_field(None);
-                self.dirty |= topic::VIEW;
-            }
+            Field::WifiPassword => {}, // handled above, without duplicating a secret
+
             Field::Town => {
                 if let Some(t) = self.st.towns.first().cloned() {
                     clear(self);
@@ -934,6 +991,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     /// Fields that hold a setting take effect when they are left.
     pub fn commit_field(&mut self) {
         let Some(f) = self.st.field else { return };
+        if f==Field::WifiPassword{return;}
         let t = self.st.draft(f).trim().to_string();
         match f {
             Field::Background => {

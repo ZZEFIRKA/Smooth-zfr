@@ -1,7 +1,9 @@
 //! Wi-Fi connection attempts must never replace/delete a saved Windows profile.
 //! New credentials are used in an exact temporary connection; only its confirmed
 //! successful association may add a per-user profile with overwrite disabled.
-use super::Wifi;
+use super::{Wifi,scan_model::{self,Freshness,Notice,ScanTransport}};
+use std::sync::{atomic::{AtomicBool,Ordering},mpsc::{Receiver,SyncSender,sync_channel,RecvTimeoutError}};
+use std::time::Duration;
 use std::ffi::c_void;
 use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -40,6 +42,7 @@ impl Drop for Secret {
         }
     }
 }
+pub(super) fn discard_password(password:Option<String>){drop(password.map(Secret));}
 struct ProfileXml(String);
 impl Drop for ProfileXml {
     fn drop(&mut self) {
@@ -350,10 +353,15 @@ impl Wlan {
     pub(super) fn list(&self) -> Result<Vec<Wifi>, u32> {
         self.candidates().map(views)
     }
-    pub(super) fn disconnect(&self) {
-        unsafe {
-            let _ = WlanDisconnect(self.handle, &self.interface, None);
-        }
+    pub(super) fn disconnect(&self,ssid:&str)->bool {
+        // A queued click on a previously connected row should not disconnect
+        // a different current association on the same verified adapter.
+        self.current().is_some_and(|a|a.interface==self.interface && label(&a.signature.raw).as_deref()==Some(ssid))
+            && unsafe {WlanDisconnect(self.handle,&self.interface,None)}==ERROR_SUCCESS.0
+    }
+    fn close(&mut self)->bool {
+        let handle=std::mem::take(&mut self.handle);
+        handle.is_invalid() || unsafe {WlanCloseHandle(handle,None)}==ERROR_SUCCESS.0
     }
     fn save_new(&self, xml: &ProfileXml) -> u32 {
         let xml = WideXml::new(xml);
@@ -363,11 +371,71 @@ impl Wlan {
     }
 }
 impl Drop for Wlan {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = WlanCloseHandle(self.handle, None);
-        }
+    fn drop(&mut self) {let _=self.close();}
+}
+
+struct ScanContext {
+    interface:GUID,
+    armed:AtomicBool,
+    tx:SyncSender<Notice>,
+}
+/// The callback reads only the event type and interface GUID, never pData,
+/// SSIDs or connection/credential information. It cannot block or call WLAN.
+unsafe extern "system" fn scan_callback(data:*mut L2_NOTIFICATION_DATA,context:*mut c_void){
+    let (Some(data),Some(ctx))=(unsafe{data.as_ref()},unsafe{(context as *const ScanContext).as_ref()}) else{return;};
+    if let Some(notice)=scan_model::scan_notice(ctx.armed.load(Ordering::Acquire),data.NotificationSource==WLAN_NOTIFICATION_SOURCE_ACM,
+        &ctx.interface,&data.InterfaceGuid,data.NotificationCode,wlan_notification_acm_scan_complete.0 as u32,
+        wlan_notification_acm_scan_fail.0 as u32,ERROR_GEN_FAILURE.0){
+        let _=ctx.tx.try_send(notice);
     }
+}
+/// Dedicated session retains the callback context and WLAN handle for the
+/// entire wait/list operation. Drop unregisters/closes outside the callback;
+/// Windows waits for callbacks to finish before releasing either registration.
+struct ScanSession {wlan:Wlan,context:Option<Box<ScanContext>>,rx:Receiver<Notice>}
+impl ScanSession {
+    fn open(wlan:Wlan)->Result<Self,u32>{
+        let (tx,rx)=sync_channel(1);
+        let interface=wlan.interface;
+        let context=Box::new(ScanContext{interface,armed:AtomicBool::new(false),tx});
+        let session=Self{wlan,context:Some(context),rx};
+        let pointer=session.context.as_deref().unwrap() as *const ScanContext;
+        let code=unsafe {WlanRegisterNotification(session.wlan.handle,WLAN_NOTIFICATION_SOURCE_ACM,false,Some(scan_callback),Some(pointer.cast()),None,None)};
+        if code!=ERROR_SUCCESS.0{return Err(code);}
+        Ok(session)
+    }
+}
+impl ScanTransport for ScanSession{
+    type Rows=Vec<Wifi>;
+    fn start(&mut self)->Result<(),u32>{
+        let context=self.context.as_deref().ok_or(ERROR_INVALID_DATA.0)?;
+        context.armed.store(true,Ordering::Release);
+        let result=self.wlan.scan();
+        if result.is_err(){context.armed.store(false,Ordering::Release);}
+        result
+    }
+    fn wait(&mut self,limit:Duration)->Notice{
+        let notice=match self.rx.recv_timeout(limit){Ok(n)=>n,Err(RecvTimeoutError::Timeout)=>Notice::TimedOut,Err(RecvTimeoutError::Disconnected)=>Notice::Failed(ERROR_GEN_FAILURE.0)};
+        if let Some(ctx)=self.context.as_deref(){ctx.armed.store(false,Ordering::Release);}
+        notice
+    }
+    fn list(&mut self)->Result<Self::Rows,u32>{self.wlan.list()}
+}
+impl Drop for ScanSession{
+    fn drop(&mut self){
+        if let Some(ctx)=self.context.as_deref(){ctx.armed.store(false,Ordering::Release);}
+        let unregistered=unsafe{WlanRegisterNotification(self.wlan.handle,WLAN_NOTIFICATION_SOURCE_NONE,false,None,None,None,None)}==ERROR_SUCCESS.0;
+        let closed=self.wlan.close();
+        // Both APIs failing is not evidence the callback has finished. Prefer
+        // a tiny inert context leak to a dangling pointer in OS callbacks.
+        if !unregistered && !closed {if let Some(ctx)=self.context.take(){let _=Box::leak(ctx);}}
+    }
+}
+/// Called solely by a bounded background scan worker. A known previous
+/// adapter is opened exactly; no implicit switch to another after removal.
+pub(super) fn scan_snapshot(preferred:Option<GUID>)->Option<Result<(GUID,Vec<Wifi>,Freshness),u32>>{
+    let wlan=Wlan::open(preferred)?;let interface=wlan.interface;
+    Some(ScanSession::open(wlan).and_then(|mut session|scan_model::collect(&mut session)).map(|(rows,freshness)|(interface,rows,freshness)))
 }
 fn views(rows: Vec<Candidate>) -> Vec<Wifi> {
     let mut out: Vec<Wifi> = vec![];

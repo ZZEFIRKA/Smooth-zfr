@@ -10,6 +10,9 @@ use windows::Networking::Connectivity::*;
 use windows::Win32::Foundation::*;
 #[path = "net_wifi.rs"]
 mod wifi;
+#[path = "net_wifi_scan.rs"]
+mod scan_model;
+use scan_model::{AdapterLease,Freshness,ScanGate};
 use wifi::{Flow, Poll, Wlan};
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -31,6 +34,10 @@ pub struct Bluetooth {
     pub connected: bool,
     pub battery: Option<u8>,
 }
+/// Scan state distinguishes an actual completed scan from Windows' cache,
+/// failed access, and an intentionally in-progress asynchronous request.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Default)]
+pub enum WifiScan {#[default] Idle,Scanning,Fresh,Cached,Failed}
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Net {
     pub online: bool,
@@ -43,6 +50,8 @@ pub struct Net {
     pub wifi: Option<bool>,
     pub bluetooth: Option<bool>,
     pub networks: Vec<Wifi>,
+    pub wifi_scan: WifiScan,
+    pub wifi_adapter: Option<u64>,
     /// Windows wants the location permission before it lists networks.
     pub blocked: bool,
     /// The network that could not be joined last time.
@@ -68,11 +77,21 @@ pub enum Cmd {
     BluetoothDevices,
     WifiPower(bool),
     BluetoothPower(bool),
-    Connect(String, Option<String>),
+    /// The in-process ticket of the adapter which produced the rendered row.
+    Connect(u64, String, Option<String>),
     /// Check the exact current connection generation; stale timers do nothing.
     Check(u64, u8),
-    Disconnect,
+    Disconnect(u64,String),
+    #[doc(hidden)]
+    ScanFinished(u64,WifiScanResult),
 }
+/// Internal worker result, with network labels kept out of Cmd's Debug.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct WifiScanResult(Option<std::result::Result<(GUID,Vec<Wifi>,Freshness),u32>>);
+
+/// Erase an owned draft when a rendered adapter lease is no longer valid.
+pub fn discard_wifi_password(password:Option<String>){wifi::discard_password(password);}
 
 // Passwords and network names are private; do not format credentials into Debug.
 impl std::fmt::Debug for Cmd {
@@ -83,9 +102,10 @@ impl std::fmt::Debug for Cmd {
             Self::BluetoothDevices => f.write_str("BluetoothDevices"),
             Self::WifiPower(on) => f.debug_tuple("WifiPower").field(on).finish(),
             Self::BluetoothPower(on) => f.debug_tuple("BluetoothPower").field(on).finish(),
-            Self::Connect(_, pw) => f.debug_struct("Connect").field("has_password", &pw.is_some()).finish_non_exhaustive(),
+            Self::Connect(_, _, pw) => f.debug_struct("Connect").field("has_password", &pw.is_some()).finish_non_exhaustive(),
             Self::Check(g, left) => f.debug_tuple("Check").field(g).field(left).finish(),
-            Self::Disconnect => f.write_str("Disconnect"),
+            Self::Disconnect(..) => f.write_str("Disconnect"),
+            Self::ScanFinished(g,_)=>f.debug_tuple("ScanFinished").field(g).finish(),
         }
     }
 }
@@ -115,18 +135,30 @@ fn status(n: &mut Net) {
 
 // One snapshot is authoritative only after a successful adapter/list lookup.
 // An unavailable adapter or denied/failed scan cannot leave old selectable rows.
-fn update_wifi_list(net: &mut Net, interface: &mut Option<GUID>, result: Option<std::result::Result<(GUID, Vec<Wifi>), u32>>) {
-    net.networks.clear();
-    net.blocked = false;
-    *interface = None;
-    match result {
-        Some(Ok((id, rows))) => {
-            net.networks = rows;
-            *interface = Some(id);
+fn update_wifi_list(net: &mut Net, lease:&mut AdapterLease<GUID>, result:WifiScanResult) {
+    let previous=lease.adapter();
+    net.networks.clear();net.blocked=false;
+    match result.0 {
+        Some(Ok((id,rows,freshness)))=>{
+            net.wifi_adapter=lease.update(Some(id));
+            if net.wifi_adapter.is_some(){net.networks=rows;net.wifi_scan=match freshness {Freshness::Fresh=>WifiScan::Fresh,Freshness::Cached=>WifiScan::Cached};}
+            else {net.wifi_scan=WifiScan::Failed;}
         }
-        Some(Err(code)) => net.blocked = code == ERROR_ACCESS_DENIED.0,
-        None => {}
+        Some(Err(code))=>{
+            net.wifi_adapter=lease.update(None);net.blocked=code==ERROR_ACCESS_DENIED.0;net.wifi_scan=WifiScan::Failed;
+        }
+        None=>{net.wifi_adapter=lease.update(None);net.wifi_scan=WifiScan::Idle;}
     }
+    if previous!=lease.adapter(){net.failed=None;}
+}
+fn scan_async(tx:&Sender<Cmd>,generation:u64,preferred:Option<GUID>){
+    let send=tx.clone();
+    // This worker owns its native WLAN session. The network/control worker
+    // remains responsive to radio power and connection actions during wait.
+    if std::thread::Builder::new().name("wifi scan".into()).spawn(move||{
+        let result=WifiScanResult(wifi::scan_snapshot(preferred));
+        let _=send.send(Cmd::ScanFinished(generation,result));
+    }).is_err(){let _=tx.send(Cmd::ScanFinished(generation,WifiScanResult(Some(Err(ERROR_GEN_FAILURE.0)))));}
 }
 /// Resolve a saved identity exactly. Legacy names must identify just one paired device, including offline devices.
 pub fn selected_bluetooth<'a>(devices: &'a [Bluetooth], id: Option<&str>, legacy_name: &str) -> Option<&'a Bluetooth> {
@@ -320,39 +352,38 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
         }
         let mut net = Net::default();
         let mut attempts = Flow::default();
-        let mut wifi_interface = None;
+        let mut adapter=AdapterLease::<GUID>::default();
+        let mut scans=ScanGate::default();
         let mut last = None;
         let mut cmd = Cmd::Refresh;
         loop {
-            let scan = matches!(cmd, Cmd::Scan);
+            let mut scan = matches!(cmd, Cmd::Scan);
+            let mut scan_result=None;
             let bt_scan = scan || matches!(cmd, Cmd::BluetoothDevices | Cmd::BluetoothPower(_));
             match cmd {
                 Cmd::WifiPower(on) => {
-                    attempts.cancel();
+                    attempts.cancel();scans.cancel();
                     net.failed = None;
-                    if !on {
-                        update_wifi_list(&mut net, &mut wifi_interface, None);
-                    }
+                    // Power changes revoke the rendered adapter lease even if
+                    // the same adapter becomes visible again shortly after.
+                    update_wifi_list(&mut net,&mut adapter,WifiScanResult(None));
                     power(RadioKind::WiFi, on);
                     if on {
                         later(&own, 500, Cmd::Scan);
                     }
                 }
                 Cmd::BluetoothPower(on) => power(RadioKind::Bluetooth, on),
-                Cmd::Connect(ssid, pw) => {
-                    net.failed = None;
-                    // Bind to the adapter whose current list was actually shown.
-                    // Never silently fall back to a different adapter on removal.
-                    let w = wifi_interface.and_then(|id| Wlan::open(Some(id)));
-                    if w.is_none() {
-                        update_wifi_list(&mut net, &mut wifi_interface, None);
-                    }
-                    if let Some(generation) = attempts.begin(w.as_ref(), &ssid, pw) {
-                        later(&own, 1500, Cmd::Check(generation, 10));
-                    } else {
-                        net.failed = Some(ssid);
-                    }
-                    later(&own, 2500, Cmd::Scan);
+                Cmd::Connect(ticket,ssid,pw) => {
+                    if let Some(id)=adapter.verify(ticket){
+                        net.failed=None;scans.cancel();
+                        // The ticket came from the rendered row/password
+                        // dialog. Never reinterpret it on a newer adapter.
+                        let w=Wlan::open(Some(id));
+                        if w.is_none(){update_wifi_list(&mut net,&mut adapter,WifiScanResult(None));}
+                        if let Some(generation)=attempts.begin(w.as_ref(),&ssid,pw){later(&own,1500,Cmd::Check(generation,10));}
+                        else if adapter.verify(ticket).is_some(){net.failed=Some(ssid);}
+                        later(&own,2500,Cmd::Scan);
+                    }else{wifi::discard_password(pw);}
                 }
                 Cmd::Check(generation, left) => {
                     let w = attempts.interface(generation).and_then(|id| Wlan::open(Some(id)));
@@ -360,35 +391,62 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                         Poll::Stale => {}
                         Poll::Waiting => later(&own, 1500, Cmd::Check(generation, left.saturating_sub(1))),
                         Poll::Connected => {
-                            net.failed = None;
+                            scans.cancel();net.failed = None;
                             later(&own, 0, Cmd::Scan);
                         }
                         Poll::Failed(ssid) => {
-                            net.failed = Some(ssid);
+                            scans.cancel();net.failed = Some(ssid);
                             later(&own, 0, Cmd::Scan);
                         }
                     }
                 }
-                Cmd::Disconnect => {
-                    attempts.cancel();
-                    net.failed = None;
-                    if let Some(w) = wifi_interface.and_then(|id| Wlan::open(Some(id))) {
-                        w.disconnect();
+                Cmd::Disconnect(ticket,ssid) => {
+                    if let Some(id)=adapter.verify(ticket){
+                        if let Some(w)=Wlan::open(Some(id)){
+                            if w.disconnect(&ssid){attempts.cancel();scans.cancel();net.failed=None;}
+                        }else{scans.cancel();update_wifi_list(&mut net,&mut adapter,WifiScanResult(None));}
+                        later(&own,500,Cmd::Scan);
                     }
-                    later(&own, 500, Cmd::Scan);
                 }
+                Cmd::ScanFinished(g,result)=>scan_result=Some((g,result)),
                 _ => {}
             }
             status(&mut net);
             let on = |k| radio(k).map(|r| r.State().is_ok_and(|s| s == RadioState::On));
             (net.wifi, net.bluetooth) = (on(RadioKind::WiFi), on(RadioKind::Bluetooth));
             if net.wifi != Some(true) {
-                attempts.cancel();
-                update_wifi_list(&mut net, &mut wifi_interface, None);
-                net.failed = None;
-            } else if scan {
-                let result = Wlan::open(None).map(|w| w.scan().and_then(|_| w.list()).map(|rows| (w.interface, rows)));
-                update_wifi_list(&mut net, &mut wifi_interface, result);
+                attempts.cancel();scans.cancel();
+                update_wifi_list(&mut net,&mut adapter,WifiScanResult(None));net.failed=None;
+            }
+            if let Some((generation,result))=scan_result {
+                if let Some(done)=scans.finish(generation){
+                    if net.wifi==Some(true) && done.accept {
+                        // After the callback/timeout wait, confirm the result's
+                        // exact adapter still exists. Never publish it under a
+                        // different interface ticket after removal or radio off.
+                        let result=match result.0 {
+                            Some(Ok((id,rows,freshness))) if Wlan::open(Some(id)).is_some() => WifiScanResult(Some(Ok((id,rows,freshness)))),
+                            Some(Ok(_)) => WifiScanResult(None),
+                            other=>WifiScanResult(other),
+                        };
+                        let unavailable=result.0.is_none();
+                        update_wifi_list(&mut net,&mut adapter,result);
+                        if unavailable {net.wifi_scan=WifiScan::Failed;}
+                    }
+                    scan|=done.again;
+                }
+            }
+            if net.wifi==Some(true) && scan {
+                if let Some(generation)=scans.request(){
+                    // Cached rows remain visible while refreshing the SAME
+                    // adapter. Control actions retain its exact ticket.
+                    net.blocked=false;
+                    scan_async(&own,generation,adapter.adapter());
+                }
+            }
+            if scans.scanning(){net.wifi_scan=WifiScan::Scanning;}
+            else if net.wifi_scan==WifiScan::Scanning{
+                net.wifi_scan=if net.networks.is_empty(){WifiScan::Idle}else{WifiScan::Cached};
             }
             if net.bluetooth != Some(true) {
                 net.devices.clear();
@@ -564,26 +622,38 @@ mod tests {
     #[test]
     fn stale_wifi_rows_and_interface_clear_on_denied_error_or_missing_radio() {
         let mut net = super::Net::default();
-        let mut interface = None;
+        let mut lease=super::AdapterLease::default();
         let id = windows::core::GUID::from_u128(1);
         let fixture = || vec![super::Wifi { ssid: "fixture".into(), ..Default::default() }];
         for failure in [Some(Err(windows::Win32::Foundation::ERROR_ACCESS_DENIED.0)), Some(Err(windows::Win32::Foundation::ERROR_INVALID_DATA.0)), None] {
-            super::update_wifi_list(&mut net, &mut interface, Some(Ok((id, fixture()))));
-            assert_eq!(net.networks.len(), 1);
-            assert_eq!(interface, Some(id));
-            assert!(!net.blocked);
-            let blocked = matches!(failure,Some(Err(code)) if code==windows::Win32::Foundation::ERROR_ACCESS_DENIED.0);
-            super::update_wifi_list(&mut net, &mut interface, failure);
-            assert!(net.networks.is_empty());
-            assert!(interface.is_none());
-            assert_eq!(net.blocked, blocked);
+            super::update_wifi_list(&mut net,&mut lease,super::WifiScanResult(Some(Ok((id,fixture(),super::Freshness::Fresh)))));
+            assert_eq!(net.networks.len(),1);assert_eq!(lease.adapter(),Some(id));assert!(!net.blocked);
+            let ticket=net.wifi_adapter.unwrap();assert_eq!(lease.verify(ticket),Some(id));
+            let blocked=matches!(failure,Some(Err(code)) if code==windows::Win32::Foundation::ERROR_ACCESS_DENIED.0);
+            super::update_wifi_list(&mut net,&mut lease,super::WifiScanResult(failure));
+            assert!(net.networks.is_empty());assert!(lease.adapter().is_none());assert!(lease.verify(ticket).is_none());assert!(net.wifi_adapter.is_none());assert_eq!(net.blocked,blocked);
         }
     }
     #[test]
+    fn cached_wifi_snapshot_is_distinct_and_never_retargets_old_lease() {
+        use super::{AdapterLease,Freshness,Net,Wifi,WifiScan,WifiScanResult,update_wifi_list};
+        let mut net=Net::default();let mut lease=AdapterLease::default();let a=windows::core::GUID::from_u128(1);let b=windows::core::GUID::from_u128(2);
+        let rows=||vec![Wifi{ssid:"synthetic".into(),..Default::default()}];
+        update_wifi_list(&mut net,&mut lease,WifiScanResult(Some(Ok((a,rows(),Freshness::Cached)))));
+        let first=net.wifi_adapter.unwrap();assert_eq!(net.wifi_scan,WifiScan::Cached);
+        update_wifi_list(&mut net,&mut lease,WifiScanResult(Some(Ok((a,rows(),Freshness::Fresh)))));
+        assert_eq!(net.wifi_adapter,Some(first));assert_eq!(net.wifi_scan,WifiScan::Fresh);
+        update_wifi_list(&mut net,&mut lease,WifiScanResult(Some(Ok((b,rows(),Freshness::Fresh)))));
+        assert_eq!(lease.verify(first),None);assert_ne!(net.wifi_adapter,Some(first));
+    }
+    #[test]
     fn wifi_connection_debug_does_not_leak_password_or_network() {
-        let cmd = super::Cmd::Connect("fixture-private-network".into(), Some("fixture-private-password".into()));
+        let cmd = super::Cmd::Connect(1,"fixture-private-network".into(), Some("fixture-private-password".into()));
         let debug = format!("{cmd:?}");
         assert!(!debug.contains("fixture-private"));
         assert!(debug.contains("has_password"));
+        let disconnect=super::Cmd::Disconnect(2,"fixture-private-network".into());
+        let scan=super::Cmd::ScanFinished(42,super::WifiScanResult(Some(Ok((windows::core::GUID::from_u128(3),vec![super::Wifi{ssid:"fixture-private-network".into(),..Default::default()}],super::Freshness::Fresh)))));
+        assert!(!format!("{disconnect:?}{scan:?}").contains("fixture-private"));
     }
 }

@@ -67,11 +67,11 @@ fn explicit_click_policy(act: &Act) -> win::ClickPolicy {
     }
 }
 fn click_policy(st: &State, act: &Act) -> win::ClickPolicy {
-    if let Act::Result(i) = act {
-        st.results.get(*i).map_or(win::ClickPolicy::Passive, |result| match explicit_click_policy(&result.act) {
-            win::ClickPolicy::Passive => win::ClickPolicy::Passive,
-            _ => win::ClickPolicy::Left, // Middle-click on Result doesn't perform the result action.
-        })
+    if let Act::Result(invocation) = act {
+        // Only the immutable intended action is classified here. Its actual
+        // authorization is checked at activation, not by a stale index.
+        if crate::search_identity::takes_foreground(st, invocation) { win::ClickPolicy::Left }
+        else { win::ClickPolicy::Passive }
     } else {
         explicit_click_policy(act)
     }

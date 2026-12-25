@@ -280,7 +280,7 @@ impl SettingSlider {
 pub enum Slide {
     Mic,
     Volume,
-    Brightness(isize),
+    Brightness(os::power::Target),
     App(String),
     SpotifyVolume(crate::spotify_volume::Source),
     Seek,
@@ -300,6 +300,17 @@ pub enum Session {
 
 /// A change to the settings.
 pub type Change = Rc<dyn Fn(&mut Config)>;
+
+/// Immutable identity of a particular Wi-Fi password prompt. A new prompt
+/// for the same SSID and adapter gets a fresh serial; no password is part of it.
+#[derive(Clone,PartialEq,Eq)]
+pub struct WifiPrompt {pub ssid:String,pub adapter:u64,pub serial:u64}
+impl std::fmt::Debug for WifiPrompt {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_struct("WifiPrompt").field("adapter",&self.adapter).field("serial",&self.serial).finish_non_exhaustive()}
+}
+impl WifiPrompt {
+    pub fn matches(&self,net:&os::net::Net)->bool{net.wifi==Some(true)&&net.wifi_adapter==Some(self.adapter)&&net.networks.iter().any(|w|w.ssid==self.ssid&&!w.connected)}
+}
 
 /// What happens when something is clicked.
 #[derive(Clone)]
@@ -358,12 +369,12 @@ pub enum Act {
     Edit(String),
     TodoDone(usize),
     TodoDelete(usize),
-    NoteOpen(u32),
+    NoteOpen(u32, Option<u64>),
     /// Show a thread of T3 Code.
     Agent(String),
-    NoteDismiss(u32),
-    NotesClear,
-    CopyCode,
+    NoteDismiss(u32, Option<u64>),
+    NotesClear(u64),
+    CopyCode(u64),
     Day(Date),
     Month,
     EventDelete(usize),
@@ -371,15 +382,17 @@ pub enum Act {
     EventRestore(EventKey),
     AgendaPage(usize),
     Field(Field),
+    WifiPasswordField(WifiPrompt),
     Rank(Rank),
     Submit(Field),
+    WifiPasswordSubmit(WifiPrompt),
     Slide(Slide),
-    Result(usize),
+    Result(crate::search_identity::Invocation),
     Session(Session),
     Wifi(bool),
     Bluetooth(bool),
-    Connect(String, bool),
-    Disconnect,
+    Connect(u64, String, bool),
+    Disconnect(u64, String),
     MuteMic,
     Output(String),
     AppOutputMenu(String),
@@ -436,6 +449,7 @@ pub struct Hit {
     pub sub: String,
     pub icon: IconRef,
     pub act: Act,
+    pub identity: Option<crate::search_identity::Target>,
     pub kind: &'static str,
     /// Further things to do: glyph, name, action.
     pub more: Vec<(char, &'static str, Act)>,
@@ -459,6 +473,8 @@ impl Timer {
 #[derive(Clone, Debug)]
 pub struct Toast {
     pub note: os::notify::Note,
+    /// Present only for a notification obtained under this Windows listener grant.
+    pub native_lease: Option<u64>,
     pub until: Instant,
     /// Where a click leads.
     pub to: To,
@@ -532,12 +548,32 @@ fn manual_check_joins_existing_request_without_launching_another() {
     assert!(update.can_begin_check(true));
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Code {
+    pub id: u64,
     pub digits: String,
     pub from: String,
     pub copied: bool,
     pub until: Instant,
+}
+
+impl Code {
+    pub fn copyable(&self, id: u64, now: Instant) -> bool { self.id == id && !self.copied && self.until > now }
+}
+#[test]
+fn a_code_click_cannot_copy_a_newer_or_expired_offer() {
+    let now = Instant::now();
+    let code = Code { id: 2, digits: "synthetic-auth".into(), from: "fixture".into(), copied: false, until: now + Duration::from_secs(1) };
+    assert!(!code.copyable(1, now));
+    assert!(code.copyable(2, now));
+    assert!(!code.copyable(2, code.until));
+    assert!(!Code { copied: true, ..code.clone() }.copyable(2, now));
+    assert!(!format!("{code:?}").contains("synthetic-auth"));
+}
+impl std::fmt::Debug for Code {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Code").field("copied", &self.copied).field("until", &self.until).finish_non_exhaustive()
+    }
 }
 
 /// A screenshot the pill has on offer.
@@ -631,6 +667,7 @@ pub struct State {
     pub headsetcontrol_status: crate::headsetcontrol::Status,
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
+    pub brightness_epoch: u64,
     pub mode: Option<os::power::Mode>,
     pub plans: Vec<os::power::Plan>,
     pub in_use: os::privacy::InUse,
@@ -642,6 +679,7 @@ pub struct State {
 
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
+    pub notes_lease: Option<u64>,
     pub toast: Option<Toast>,
     /// The threads of T3 Code, once they are known.
     pub agents: Option<Vec<Agent>>,
@@ -680,13 +718,16 @@ pub struct State {
     pub rank: Rank,
     pub opens: HashMap<String, u64>,
     pub results: Vec<Hit>,
+    /// Changes on a new query/rank/browsing session, not async reorder.
+    pub search_generation: u64,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
     pub sort: Sort,
     /// Which of them, in search or the clipboard list.
     pub selected: usize,
     pub screen_day: i64,
-    pub wifi_ask: Option<String>,
+    pub wifi_ask: Option<WifiPrompt>,
+    pub wifi_prompt_serial: u64,
     pub switch: Vec<isize>,
     /// Independent Alt+Tab selection; no-selection is valid while the gesture stays open.
     pub switch_selected: usize,
@@ -773,6 +814,7 @@ impl State {
             headsetcontrol_status: Default::default(),
             battery: None,
             screens: vec![],
+            brightness_epoch: 0,
             mode: None,
             plans: vec![],
             in_use: Default::default(),
@@ -782,6 +824,7 @@ impl State {
             top: vec![],
             notes: vec![],
             notes_denied: false,
+            notes_lease: None,
             toast: None,
             code: None,
             shot: None,
@@ -815,11 +858,13 @@ impl State {
             rank: Rank::Relevant,
             opens: HashMap::new(),
             results: vec![],
+            search_generation: 0,
             clips: vec![],
             sort: Sort::All,
             selected: 0,
             screen_day: 0,
             wifi_ask: None,
+            wifi_prompt_serial: 0,
             switch: vec![],
             switch_selected: crate::switch_session::NO_SELECTION,
             monitor: 0,
@@ -841,6 +886,24 @@ impl State {
     pub fn clock(&self, minutes: i64) -> String {
         smooth_core::date::clock(minutes, self.h24())
     }
+    pub fn begin_wifi_prompt(&mut self,adapter:u64,ssid:String)->Option<WifiPrompt>{
+        let serial=self.wifi_prompt_serial.checked_add(1)?;
+        let prompt=WifiPrompt{ssid,adapter,serial};
+        if !prompt.matches(&self.net){return None;}
+        self.wifi_prompt_serial=serial;self.wifi_ask=Some(prompt.clone());Some(prompt)
+    }
+    pub fn wifi_prompt_current(&self,prompt:&WifiPrompt)->bool{self.wifi_ask.as_ref()==Some(prompt)&&prompt.matches(&self.net)}
+    pub fn field_for_action(&self,act:&Act)->Option<Field>{
+        match act{
+            Act::Field(f) if *f!=Field::WifiPassword=>Some(*f),
+            Act::WifiPasswordField(prompt) if self.wifi_prompt_current(prompt)=>Some(Field::WifiPassword),
+            _=>None,
+        }
+    }
+    /// Only the live clock uses the seconds preference; event times use clock().
+    pub fn current_clock(&self) -> String {
+        smooth_core::date::wall_clock(self.now, self.h24(), self.cfg.general.clock_seconds)
+    }
     pub fn draft(&self, f: Field) -> &str {
         self.drafts.get(&f).map_or("", |t| t.text.as_str())
     }
@@ -852,6 +915,7 @@ impl State {
     }
     /// The picture for an app or file, or nothing yet; a missing one is asked for.
     pub fn icon(&self, key: &str) -> Option<Rc<Bitmap>> {
+        if !self.face_authorized(key) { return None; }
         let icons = self.icons.borrow();
         match icons.get(key) {
             Some(i) => i.clone(),
@@ -1217,6 +1281,26 @@ impl State {
         v.sort_by(|a, b| (a.start, a.title).cmp(&(b.start, b.title)));
         v
     }
+    pub(crate) fn face_authorized(&self, key: &str) -> bool {
+        let Some(path) = key.strip_prefix(crate::icons::FACE) else { return true; };
+        self.notes_lease.is_some() && !self.notes_denied
+            && (self.notes.iter().any(|n| n.face.as_ref().is_some_and(|f| f.path == path))
+                || self.toast.as_ref().is_some_and(|t| t.native_lease == self.notes_lease
+                    && t.note.face.as_ref().is_some_and(|f| f.path == path)))
+    }
+    pub(crate) fn icon_result_authorized(&self, key: &str, lease: Option<u64>) -> bool {
+        if key.starts_with(crate::icons::FACE) {
+            lease.is_some() && lease == self.notes_lease && self.face_authorized(key)
+        } else { lease.is_none() }
+    }
+    pub(crate) fn revoke_native_notes(&mut self) {
+        self.notes_denied = true;
+        self.notes_lease = None;
+        self.notes.clear();
+        if self.toast.as_ref().is_some_and(|t| t.native_lease.is_some()) { self.toast = None; }
+        self.icons.borrow_mut().retain(|key, _| !key.starts_with(crate::icons::FACE));
+        self.wanted.borrow_mut().retain(|key| !key.starts_with(crate::icons::FACE));
+    }
     pub fn unread(&self) -> usize {
         self.notes.len()
     }
@@ -1290,4 +1374,43 @@ mod tests {
         }
         assert!(st.agenda(d.add(2)).is_empty());
     }
+    #[test]
+    fn revoked_notifications_clear_native_cache_and_late_faces_but_keep_local_toast() {
+        let mut st = State::new(Config::default(), os::util::SystemLook {
+            dark: true, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::En,
+        });
+        let native = os::notify::Note { id: 7, app: "Fixture".into(), aumid: "fixture.native".into(),
+            title: "Synthetic title".into(), body: "Synthetic body".into(), at: 1,
+            face: Some(smooth_core::toast::Face { path: "synthetic-face".into(), round: false }) };
+        st.notes_lease = Some(42);
+        st.notes = vec![native.clone()];
+        st.toast = Some(Toast { note: native.clone(), native_lease: Some(42), until: Instant::now(), to: To::Sender });
+        let face_key = format!("{}synthetic-face", crate::icons::FACE);
+        assert!(st.face_authorized(&face_key));
+        st.icons.borrow_mut().insert(face_key.clone(), None);
+        st.icons.borrow_mut().insert("synthetic-generic".into(), None);
+        st.wanted.borrow_mut().insert(face_key.clone());
+        st.revoke_native_notes();
+        assert!(st.notes_denied && st.notes.is_empty() && st.notes_lease.is_none() && st.toast.is_none());
+        assert!(!st.face_authorized(&face_key));
+        assert!(!st.icons.borrow().contains_key(&face_key));
+        assert!(!st.wanted.borrow().contains(&face_key));
+        assert!(st.icons.borrow().contains_key("synthetic-generic"));
+        // An old result already posted by a separate loader thread may arrive
+        // after the same face path becomes visible under a completely new grant.
+        st.notes_denied = false;
+        st.notes_lease = Some(43);
+        st.notes = vec![native];
+        assert!(st.face_authorized(&face_key));
+        assert!(!st.icon_result_authorized(&face_key, Some(42)));
+        assert!(!st.icon_result_authorized(&face_key, None));
+        assert!(st.icon_result_authorized(&face_key, Some(43)));
+        assert!(st.icon_result_authorized("synthetic-generic", None));
+        let local = os::notify::Note { id: 0, app: "Smooth".into(), aumid: String::new(),
+            title: "Local result".into(), body: String::new(), at: 1, face: None };
+        st.toast = Some(Toast { note: local, native_lease: None, until: Instant::now(), to: To::Sender });
+        st.revoke_native_notes();
+        assert!(st.toast.is_some_and(|t| t.native_lease.is_none()));
+    }
+
 }

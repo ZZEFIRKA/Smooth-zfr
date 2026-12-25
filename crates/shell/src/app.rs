@@ -15,7 +15,6 @@ use smooth_core::config::{Agents, Config, Edge, Glass, Hide, Island, MotionSpeed
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
-use smooth_core::stash::StashKind;
 use smooth_core::store::{self, KeptTimer};
 use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
@@ -37,6 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum Tick {DragRestore,
     Outside,
     Minute,
+    /// Live wall-clock seconds, separate from timer/music and minute workers.
+    ClockSecond,
     Spotify,
     LostTrack,
     CacheArtwork,
@@ -45,6 +46,7 @@ pub enum Tick {DragRestore,
     Stats,
     /// Something the pill shows has run out.
     Pill,
+    StashCodes,
     WaveIdle,
     Windows,
     /// Is anything covering a screen?
@@ -91,6 +93,38 @@ pub enum Tick {DragRestore,
     Trim,
     /// The second click of a double click on a tray icon did not come.
     TrayClick,
+}
+
+/// A current-time panel may be floating near the bar, centered, or grown
+/// from an island. Use the same placement rules as Overlay and require the
+/// exact rendered panel on the intended monitor, not merely an occupied slot.
+fn clock_panel_visible<'a>(panel: &Panel, monitor: isize, surface: impl FnOnce(Slot) -> Option<&'a What>) -> bool {
+    if panel.monitor != monitor || !matches!(panel.what, What::Home | What::Calendar) { return false; }
+    let slot = crate::overlay::grows_from(&panel.what).map(Slot::Bar)
+        .unwrap_or(if in_the_middle(&panel.what) { Slot::Sheet } else { Slot::Pop });
+    surface(slot) == Some(&panel.what)
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn actual_floating_clock_panel_keeps_seconds_when_status_clock_is_hidden() {
+        for what in [What::Home, What::Calendar] {
+            let panel = Panel { what: what.clone(), monitor: 12, from: Rect::default() };
+            // No bar-clock surfaces are present. A live matching Pop alone
+            // enables seconds, but a Sheet/replaced panel cannot stand in.
+            assert!(clock_panel_visible(&panel, 12, |slot| (slot == Slot::Pop).then_some(&what)));
+            assert!(!clock_panel_visible(&panel, 12, |slot| (slot == Slot::Sheet).then_some(&what)));
+            let other = What::Start;
+            assert!(!clock_panel_visible(&panel, 12, |slot| (slot == Slot::Pop).then_some(&other)));
+            assert!(!clock_panel_visible(&panel, 13, |slot| (slot == Slot::Pop).then_some(&what)));
+            assert!(!clock_panel_visible(&panel, 12, |_| None));
+        }
+        let no_clock = Panel { what: What::Start, monitor: 12, from: Rect::default() };
+        assert!(!clock_panel_visible(&no_clock, 12, |_| Some(&no_clock.what)));
+    }
 }
 
 /// After this many failures the taskbar comes back while we keep trying.
@@ -272,9 +306,9 @@ pub struct Services {
     pub net: Sender<net::Cmd>,
     pub radio_devices: crate::headsetcontrol::Worker,
     pub notes: Sender<notify::Cmd>,
-    pub light: Sender<power::Cmd>,
+    pub light: power::Controller,
     pub stats: Sender<Option<bool>>,
-    pub clips: Sender<()>,
+    pub clips: jobs::ClipboardWorker,
     pub loader: Loader,
 }
 
@@ -335,6 +369,8 @@ pub struct App {
     pub grab: crate::input::Grab,
     pub focus_tray: bool,
     pub focus: Option<(isize, Slot, Place)>,
+    pub focus_search: Option<crate::search_identity::PressKey>,
+    pub search_menu_guard: Option<crate::search_identity::MenuGuard>,
     /// The panel was opened by pointing, so it leaves with the pointer and never takes the keyboard.
     pub soft: bool,
     /// Whose keyboard it was before a panel took it.
@@ -393,6 +429,8 @@ pub struct App {
     native_editor: Option<NativeEditorWatch>,
     start_read_at: Option<Instant>,
     start_stamp: Vec<(u64, Option<std::time::SystemTime>)>,
+    calendar_refresh: smooth_core::calendar_sync::Refresh,
+    calendar_snapshot: smooth_core::calendar_sync::Snapshot<smooth_core::ics::Event>,
     /// About updates, from one run to the next.
     memory: Memory,
     /// The pins the order of the apps was made for.
@@ -547,6 +585,11 @@ impl App {
         st.own = store::load(&file("events.json"));
         st.hidden_events = store::load(&file("hidden-calendar-events.json"));
         st.stash = store::load(&file("stash.json"));
+        // Never resurrect old notification login codes (including previously
+        // pinned ones). Rewrite only the well-formed stash with those entries
+        // removed; the rest of the clipboard history is preserved.
+        let migrate_codes = st.stash.discard_codes() && !run.trial && !run.hands_off;
+        let migrate_codes = migrate_codes && store::save(&file("stash.json"), &st.stash).is_err();
         st.screen = store::load(&file("screen.json"));
         st.opens = store::load(&file("opens.json"));
         st.battery = power::battery();
@@ -557,10 +600,10 @@ impl App {
             media: media::start(link.post(Msg::Track)),
             net: net::start(link.post(Msg::Net)),
             radio_devices: crate::headsetcontrol::Worker::start(&link),
-            notes: notify::start(link.post(Msg::Notes)),
+            notes: if run.hands_off { notify::disabled(link.post(Msg::Notes)) } else { notify::start_with_prompt(link.post(Msg::Notes), !run.trial) },
             light: power::brightness(link.post(Msg::Screens)),
             stats: jobs::stats(&link),
-            clips: jobs::clips(&link),
+            clips: jobs::clips(&link, st.cfg.feeds.clipboard && !run.hands_off),
             loader: Loader::new(&link),
         };
         let mut a = App {
@@ -576,7 +619,7 @@ impl App {
             shown: Shown::default(),
             dirty: topic::ALL,
             timers: vec![],
-            unsaved: Unsaved { config: migrate_dock && !run.trial && !run.hands_off, ..Default::default() },
+            unsaved: Unsaved { config: migrate_dock && !run.trial && !run.hands_off, stash: migrate_codes, ..Default::default() },
             lister: wins::Lister::default(),
             walls: HashMap::new(),
             used_up: HashMap::new(),
@@ -588,6 +631,8 @@ impl App {
             grab: crate::input::Grab::None,
             focus_tray: false,
             focus: None,
+            focus_search: None,
+            search_menu_guard: None,
             soft: false,
             before: 0,
             click_activation: None,
@@ -633,6 +678,8 @@ impl App {
             native_editor: None,
             start_read_at: None,
             start_stamp: vec![],
+            calendar_refresh: Default::default(),
+            calendar_snapshot: Default::default(),
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
             quit: false,
@@ -650,7 +697,7 @@ impl App {
         a.after(Tick::Pins, 0);
         a.configure_headsetcontrol();
         a.after(Tick::RadioBattery, 0);
-        if a.unsaved.config { a.after(Tick::Save, 400); }
+        if a.unsaved.config || a.unsaved.stash { a.after(Tick::Save, 400); }
         a.wallpaper();
         a.power();
         let now = Instant::now();
@@ -786,6 +833,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.thin_out();
         }
         for k in wanted {
+            if !self.st.face_authorized(&k) { continue; }
             // Remember that it is on its way, or it would be asked for with every repaint.
             if self.st.icons.borrow_mut().insert(k.clone(), None).is_none() {
                 self.to.loader.load(k);
@@ -796,8 +844,31 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         crate::uia::publish(self);
     }
 
+    /// Per-monitor visibility, rather than the global fullscreen/game flag:
+    /// an exposed second monitor can still have a visible detached clock.
+    fn clock_seconds_visible(&self) -> bool {
+        if !self.st.cfg.general.clock_seconds || !self.visible || self.run.trial || self.run.hands_off {
+            return false;
+        }
+        let panel = self.shown.panel.as_ref().is_some_and(|p| self.screens.iter().any(|s|
+            clock_panel_visible(p, s.m.id, |slot| s.surface(slot).map(|surface| &surface.what))));
+        panel || self.screens.iter().filter(|s| s.side == Side::Here).any(|s|
+            self.st.cfg.bar.order.iter().copied().any(|island|
+                crate::views::bar::clock_island(&self.st, island) &&
+                s.surface(Slot::Bar(island)).is_some_and(|surface| surface.what == What::Island(island))))
+    }
+
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
+        if self.clock_seconds_visible() {
+            if !self.waiting(Tick::ClockSecond) {
+                // Refresh immediately after enabling or revealing a clock.
+                // The tick itself then aligns to the next real wall-clock boundary.
+                self.after(Tick::ClockSecond, 0);
+            }
+        } else {
+            self.cancel(Tick::ClockSecond);
+        }
         let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
         let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
             Some(What::Widget(i)) => Some(*i),
@@ -899,6 +970,23 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 self.after(Tick::Minute, (60 - self.st.now.rem_euclid(60)) as u64 * 1000 + 20);
             }
+            Tick::ClockSecond => {
+                if self.clock_seconds_visible() {
+                    // One wall-time sample drives both the displayed second and
+                    // the next boundary. Do not sample either side of a rollover.
+                    let sampled = Instant::now();
+                    let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    let latest = util::to_local(wall.as_secs() as i64);
+                    if self.st.now != latest {
+                        self.st.now = latest;
+                        self.dirty |= topic::CLOCK_SECONDS;
+                    }
+                    if let Some(ms) = smooth_core::date::wall_clock_delay(self.st.cfg.general.clock_seconds, true, wall.subsec_millis()) {
+                        self.at(Tick::ClockSecond, sampled + Duration::from_millis(ms));
+                    }
+                }
+            }
             Tick::Second => {
                 if self.st.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
                     self.timer_done();
@@ -936,6 +1024,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.at(Tick::WaveIdle, at);
                 }
             }
+            Tick::StashCodes => self.expire_code_offers(),
             Tick::Paste => self.go_on_pasting(),
             Tick::Land => self.land(),
             Tick::Level => self.level(),
@@ -1038,8 +1127,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Tick::Calendars => {
                 let urls = self.st.cfg.feeds.calendars.clone();
-                if !urls.is_empty() {
-                    jobs::calendars(&self.link, urls);
+                if !self.run.hands_off && !urls.is_empty() {
+                    if let Some(ticket) = self.calendar_refresh.begin() { jobs::calendars(&self.link, ticket, urls); }
                     self.after(Tick::Calendars, 5 * 60_000);
                 }
             }
@@ -1132,9 +1221,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Ev::Clipboard => {
-                if self.st.cfg.feeds.clipboard {
-                    let _ = self.to.clips.send(());
-                }
+                if self.st.cfg.feeds.clipboard { self.to.clips.request(); }
             }
             Ev::Settings(what) => {
                 // SPI_SETDESKWALLPAPER
@@ -1150,8 +1237,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 self.after(Tick::Display, 400);
             }
-            Ev::Display => self.after(Tick::Display, 400),
+            Ev::Display => {
+                self.invalidate_brightness();
+                self.after(Tick::Display, 400);
+            }
             Ev::Resumed => {
+                self.invalidate_brightness();
                 self.after(Tick::Display, 800);
                 self.after(Tick::Cover, 0);
                 self.after(Tick::Minute, 0);
@@ -1442,6 +1533,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             self.cancel(Tick::LostTrack);
         }
+        let search_open = self.panel() == Some(&What::Start);
         let st = &mut self.st;
         match m {
             Msg::Key(k) => self.key(k),
@@ -1548,9 +1640,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 } else {
                     None
                 };
+                let expired_prompt=st.wifi_ask.as_ref().is_some_and(|prompt|!prompt.matches(&n));
                 if st.net != n {
                     st.net = n;
                     self.dirty |= topic::NET;
+                }
+                if expired_prompt {
+                    self.forget_password();
+                    if self.st.field==Some(Field::WifiPassword){self.set_field(None);}
+                    self.dirty|=topic::VIEW;
                 }
                 if let Some(id) = legacy_id {
                     self.set(|cfg| cfg.bar.headset_battery_id = Some(id));
@@ -1595,9 +1693,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Msg::Screens(v) => {
-                if !matches!(&self.grab, crate::input::Grab::Slide(Slide::Brightness(_), ..)) {
-                    st.screens = v;
-                    self.dirty |= topic::SOUND;
+                if v.epoch==st.brightness_epoch {
+                    let held=match &self.grab {crate::input::Grab::Slide(Slide::Brightness(target),..)=>Some(*target),_=>None};
+                    let next=power::merge_preview(&st.screens,v.screens,held);
+                    if st.screens!=next {
+                        st.screens=next;
+                        self.dirty|=topic::SOUND;
+                    }
                 }
             }
             Msg::InUse(v) => {
@@ -1628,7 +1730,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Msg::PictureEdit(Err(message)) => self.say(tr("Could not edit the picture"), tr(message)),
             Msg::Dragged => self.drag_on(),
             Msg::Taken(yes) => self.taken(yes),
-            Msg::Icon(k, p) => {
+            Msg::Icon(k, p, lease) => {
+                if !st.icon_result_authorized(&k, lease) { return; }
                 // Whatever is still in use will be asked for again.
                 if st.icons.borrow().len() > 500 {
                     // Keep in-flight entries and the currently displayed results.
@@ -1642,18 +1745,22 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.dirty |= topic::ICONS;
             }
             Msg::Apps(v) => {
+                let previous = st.selected;
+                let chosen = search_open.then(|| crate::search_identity::selected_target(st)).flatten();
                 // A failed catalog enumeration cannot replace established launcher
                 // identities with an empty list during a native pin refresh.
                 if !v.is_empty() || st.apps.is_empty() { st.apps = v; }
                 if st.browsing {
                     st.results = crate::search::results(st, st.draft(Field::Search));
-                    st.selected = 0;
+                    if search_open { crate::search_identity::restore_selection(st, previous, chosen); }
+                    else { st.selected = 0; }
                 }
                 self.mend_pins();
                 self.st.rebuild_native_start();
                 self.reconcile_start_history();
                 self.st.rebuild_native_taskbar();
                 self.windows();
+                self.close_stale_search_menu();
                 self.dirty |= topic::APPS | topic::SEARCH;
                 if self.panel() == Some(&What::Settings(Page::Bar)) {
                     self.dirty |= topic::VIEW;
@@ -1723,10 +1830,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Msg::Files(q, v) => {
                 if st.rank == Rank::Relevant && st.draft(Field::Search).trim() == q {
+                    let previous = st.selected;
+                    let chosen = search_open.then(|| crate::search_identity::selected_target(st)).flatten();
                     st.results.retain(|h| !matches!(h.icon, IconRef::File(_)));
                     st.results.extend(v.iter().map(crate::search::file_hit));
                     crate::search::sort(&mut st.results);
+                    if search_open { crate::search_identity::restore_selection(st, previous, chosen); }
                     self.dirty |= topic::SEARCH;
+                    self.close_stale_search_menu();
                 }
             }
             Msg::Weather(w) => match w {
@@ -1741,10 +1852,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 st.towns = v;
                 self.dirty |= topic::VIEW;
             }
-            Msg::Events(v) => {
-                st.events = v;
-                self.dirty |= topic::AGENDA;
-            }
+            Msg::Events(id, v) => match self.calendar_refresh.finish(id) {
+                smooth_core::calendar_sync::Finished::Accept => {
+                    if let Some(results) = v {
+                        self.calendar_snapshot.reconcile(&st.cfg.feeds.calendars, results);
+                        st.events = self.calendar_snapshot.events().cloned().collect();
+                        st.events.sort_by(|a,b| (a.start,&a.title).cmp(&(b.start,&b.title)));
+                        self.dirty |= topic::AGENDA;
+                    }
+                }
+                smooth_core::calendar_sync::Finished::Retry => self.later(Tick::Calendars, 0),
+                smooth_core::calendar_sync::Finished::Ignore => {},
+            },
             Msg::Github(v) => {
                 st.github = v;
                 self.dirty |= topic::GITHUB;
@@ -1839,8 +1958,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // visible frame, so reopening Start never shows the old language.
         if language_changed {
             if self.st.browsing || !self.st.draft(Field::Search).is_empty() {
+                let previous = self.st.selected;
+                let chosen = crate::search_identity::selected_target(&self.st);
+                crate::search_identity::advance(&mut self.st);
                 self.st.results = crate::search::results(&self.st, self.st.draft(Field::Search));
-                self.st.selected = 0;
+                if self.panel() == Some(&What::Start) { crate::search_identity::restore_selection(&mut self.st, previous, chosen); }
+                else { self.st.selected = 0; }
             }
             self.st.towns.clear();
             self.dirty |= topic::ALL;
@@ -1888,8 +2011,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.restyle();
         Ok(())
     }
+    fn invalidate_brightness(&mut self) {
+        self.st.brightness_epoch=self.to.light.invalidate();
+        self.st.screens.clear();
+        self.dirty|=topic::SOUND;
+    }
     /// Screens came, went or changed size.
     fn rebuild(&mut self) {
+        // Recheck again once display changes settle, even if GDI geometry
+        // appears identical and no visual rebuild is needed.
+        let _=self.to.light.send(power::Cmd::Refresh);
         let same = {
             let now = self.monitors();
             now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m)
@@ -1901,7 +2032,6 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             return;
         }
         self.start_over();
-        let _ = self.to.light.send(power::Cmd::Refresh);
     }
     pub fn start_over(&mut self) {
         win::set_drop_access(false,false);
@@ -2616,6 +2746,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let _ = self.to.audio.send(audio::Cmd::Watch(watch));
         match w {
             What::Start => {
+                crate::search_identity::advance(&mut self.st);
                 self.st.browsing = false;
                 self.st.rank = Rank::Relevant;
                 self.st.folder = None;
@@ -2752,9 +2883,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     pub fn forget_password(&mut self) {
         self.st.wifi_ask = None;
-        self.st.drafts.remove(&Field::WifiPassword);
+        net::discard_wifi_password(self.st.drafts.remove(&Field::WifiPassword).map(|t|t.text));
+    }
+    pub(crate) fn search_menu_for(&self, slot: Slot) -> Option<&crate::search_identity::MenuGuard> {
+        if slot == Slot::Menu { self.search_menu_guard.as_ref() } else { None }
+    }
+    fn close_stale_search_menu(&mut self) {
+        if self.search_menu_guard.as_ref().is_some_and(|guard| !guard.valid(&self.st)) {
+            self.close_menu();
+        }
     }
     fn clear_menu(&mut self) -> bool {
+        self.search_menu_guard = None;
         if self.shown.menu.take().is_some() {
             self.focus = None;
             self.dirty |= topic::VIEW;
@@ -2775,6 +2915,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.open_menu_with_keyboard(what, monitor, x, y, false);
     }
     pub fn open_menu_with_keyboard(&mut self, what: What, monitor: isize, x: f32, y: f32, keyboard: bool) {
+        self.search_menu_guard = None;
         self.focus_request = None;
         self.cancel(Tick::FocusRequest);
         self.shown.tip = None;
@@ -2800,8 +2941,24 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     fn notes(&mut self, e: notify::Event) {
         match e {
-            notify::Event::Denied => self.st.notes_denied = true,
-            notify::Event::All(v, new) => {
+            notify::Event::Denied => {
+                self.to.loader.set_notification_lease(None);
+                self.st.revoke_native_notes();
+                self.clear_native_code_offers();
+                self.said.0.clear();
+            }
+            notify::Event::All(v, new, lease) => {
+                if self.st.notes_lease.is_some() && self.st.notes_lease != Some(lease) {
+                    // The worker normally posts Denied first. Even if a later
+                    // snapshot arrives with a different grant, old faces/offers
+                    // cannot be reused just because the same path is visible.
+                    self.to.loader.set_notification_lease(None);
+                    self.st.revoke_native_notes();
+                    self.clear_native_code_offers();
+                    self.said.0.clear();
+                }
+                self.to.loader.set_notification_lease(Some(lease));
+                self.st.notes_lease = Some(lease);
                 self.st.notes_denied = false;
                 self.st.notes = v;
                 // Pictures of people go when their messages do.
@@ -2819,7 +2976,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.st.cfg.alerts.do_not_disturb || self.st.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none())
     }
     /// Let the pill say something.
-    pub fn toast(&mut self, n: notify::Note) {
+    pub fn toast(&mut self, n: notify::Note) { self.toast_with_origin(n, true); }
+    fn toast_with_origin(&mut self, n: notify::Note, native_note: bool) {
         // The same thing said twice: by a program and by the phone, or as a balloon that Windows
         // turns into a notification.
         let text = format!("{}\n{}", n.title, n.body);
@@ -2836,21 +2994,22 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if self.st.cfg.alerts.codes {
             if let Some(d) = smooth_core::codes::find(&format!("{}\n{}", n.title, n.body)) {
                 let from = if n.title.is_empty() { n.app.clone() } else { n.title.clone() };
-                self.keep(StashKind::Code { code: d.clone(), from: from.clone() });
-                self.st.code = Some(Code { digits: d, from, copied: false, until: Instant::now() + CODE });
-                self.dirty |= topic::PILL;
-                return;
+                if let Some((id, until)) = self.offer_code(d.clone(), from.clone(), n.at, native_note) {
+                    self.st.code = Some(Code { id, digits: d, from, copied: false, until: until.min(Instant::now() + CODE) });
+                    self.dirty |= topic::PILL;
+                    return;
+                }
             }
         }
         if self.st.cfg.alerts.in_pill && !self.quiet() {
-            self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender });
+            self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender, native_lease: if native_note { self.st.notes_lease } else { None } });
             self.dirty |= topic::NOTES;
         }
     }
     /// A message of our own.
     pub fn say(&mut self, title: &str, body: &str) {
         let n = notify::Note { id: 0, app: smooth_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), face: None };
-        self.st.toast = Some(Toast { note: n, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Sender });
+        self.st.toast = Some(Toast { note: n, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Sender, native_lease: None });
         crate::uia::announce(self, &format!("{title} {body}"));
         self.dirty |= topic::NOTES;
     }
@@ -2881,7 +3040,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let id = self.st.apps.iter().find(|a| a.target.eq_ignore_ascii_case(&exe)).map_or(exe, |a| a.id.clone());
                 if !self.st.cfg.alerts.muted.contains(&id) {
                     let app = self.st.app_name(&id);
-                    self.toast(notify::Note { id: 0, app, aumid: id, title, body, at: util::now(), face: None });
+                    self.toast_with_origin(notify::Note { id: 0, app, aumid: id, title, body, at: util::now(), face: None }, false);
                 }
             }
         }
@@ -3154,6 +3313,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        // Revoke worker consent before any settings-driven window or UI work.
+        self.to.clips.set_enabled(self.st.cfg.feeds.clipboard && !self.run.hands_off);
         self.update_drop_access();
         let now = self.st.cfg.clone();
         if was == now {
@@ -3161,6 +3322,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if was.alerts.codes && !now.alerts.codes { self.clear_code_offers(); }
+        if was.general.clock_seconds != now.general.clock_seconds {
+            self.st.now = util::local_now();
+            self.cancel(Tick::ClockSecond);
+        }
         if was.bar.headsetcontrol != now.bar.headsetcontrol {
             self.configure_headsetcontrol();
         }
@@ -3228,7 +3394,10 @@ self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|
             self.later(Tick::Weather, 0);
         }
         if was.feeds.calendars != now.feeds.calendars {
-            self.st.events.clear();
+            self.calendar_refresh.invalidate();
+            self.calendar_snapshot.retain(&now.feeds.calendars);
+            self.st.events = self.calendar_snapshot.events().cloned().collect();
+            self.st.events.sort_by(|a,b| (a.start,&a.title).cmp(&(b.start,&b.title)));
             self.later(Tick::Calendars, 0);
         }
         if was.alerts.agents != now.alerts.agents {
@@ -3301,6 +3470,7 @@ self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.to.clips.set_enabled(false);
         self.screen_time();
         self.save();
         audio::stop_listening();

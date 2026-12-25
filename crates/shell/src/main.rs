@@ -16,6 +16,7 @@ mod overlay;
 mod pick;
 mod render;
 mod search;
+mod search_identity;
 mod scrollbar;
 mod spotify;
 mod spotify_volume;
@@ -76,15 +77,17 @@ fn main() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     smooth_core::i18n::set_language(util::system_look().language);
     match first {
-        "" | "--try" => run(first == "--try"),
+        "" | "--try" => run(first == "--try", None),
+        "--guard-restart" => run(false, Some((arg(1).parse().unwrap_or(0), arg(2).parse().unwrap_or(0)))),
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {
                 eprintln!("{e}");
                 std::process::exit(1);
             }
         }
-        "--guard" => guard::detach(arg(1).parse().unwrap_or(0)),
-        "--watch" => guard::watch(arg(1).parse().unwrap_or(0)),
+        "--guard" => guard::detach(arg(1).parse().unwrap_or(0), arg(2).parse().unwrap_or(0)),
+        "--watch" => guard::watch(arg(1).parse().unwrap_or(0), arg(2).parse().unwrap_or(0)),
+        "--guard-recover" => std::process::exit(guard::recover(arg(1).parse().unwrap_or(0), arg(2).parse().unwrap_or(0), arg(3) == "settle")),
         taskbar::PLACE => taskbar::place(&args[1..]),
         "--handover" => update::hand_over(arg(1).parse().unwrap_or(0), arg(2).parse().unwrap_or(0), arg(3), &args[4.min(args.len())..]),
         "--restore" => taskbar::restore(),
@@ -106,14 +109,17 @@ fn main() {
     }
 }
 
-fn run(trial: bool) {
+fn run(trial: bool, restart: Option<(u32, u64)>) {
+    if let Some((pid, created)) = restart {
+        if !guard::alone() || !guard::lease_matches(pid, created) { return; }
+    }
     smooth_platform::shell_trace::start();
     let since = Instant::now();
-    while !guard::alone() {
+    while restart.is_none() && !guard::alone() {
         // The other copy may be about to end. Then this one takes its place.
         match win::call(win::Call::Show) {
             Some(pid) if !guard::ended(pid, Duration::from_millis(1500)) => return,
-            _ if since.elapsed() > Duration::from_secs(5) => return,
+            _ if since.elapsed() > guard::START_WAIT => return,
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
@@ -123,7 +129,13 @@ fn run(trial: bool) {
     if !trial {
         // A copy that did not end properly may have left the taskbar hidden.
         taskbar::give_back(PATIENCE);
-        guard::start();
+        if !guard::start() {
+            // Hiding the native bar without a recovery generation is unsafe.
+            let e = windows::core::Error::new(windows::Win32::Foundation::E_FAIL,
+                smooth_core::i18n::tr("Could not prepare safe taskbar recovery."));
+            install::failed(&e);
+            return;
+        }
     }
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {

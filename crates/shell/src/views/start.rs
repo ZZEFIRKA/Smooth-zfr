@@ -29,11 +29,7 @@ fn compact_search(ctx: Ctx) -> bool {
 }
 
 fn result_menu(h: &Hit) -> Option<Menu> {
-    match (&h.act, &h.icon) {
-        (Act::Launch(id), _) => Some(Menu::StartApp(id.clone())),
-        (_, IconRef::File(path)) => Some(Menu::File(path.clone())),
-        _ => None,
-    }
+    crate::search_identity::menu_for_hit(h)
 }
 
 /// The input layer verifies a spot's label between press and release.
@@ -382,13 +378,13 @@ fn results(ui: &mut Ui, mut a: Rect) {
     ui.center(&h.title, side.cut_top(24.0), 16.0, 600, c.text);
     ui.center(if h.sub.is_empty() { h.kind } else { &h.sub }, side.cut_top(20.0), 12.0, 400, c.dim);
     side.cut_top(12.0);
-    ui.button(side.cut_top(36.0), None, tr("Open"), Kind::Primary, Act::Result(st.selected));
+    ui.button(side.cut_top(36.0), None, tr("Open"), Kind::Primary, crate::search_identity::primary(st, st.selected, true));
     for (gl, l, act) in crate::search::actions(st,h).iter() {
         if side.h < LINE { break; }
         side.cut_top(2.0);
         let mut r = side.cut_top(32.0);
         let bad = *gl == g::DELETE;
-        let spot = ui.spot(r, l, 10.0, act.clone());
+        let spot = ui.spot(r, l, 10.0, crate::search_identity::secondary(st, st.selected, act));
         spot.tip = Some((*l).into());
         r.cut_left(10.0);
         ui.p.icon(*gl, r.cut_left(18.0), 14.0, if bad { c.bad } else { c.dim });
@@ -420,14 +416,14 @@ fn result_rows(ui: &mut Ui, mut a: Rect) {
             ui.out.ring = Some((q, 13.0));
         }
         let label = result_action_label(h, menu.as_ref());
-        let s = ui.spot(q, &label, 13.0, Act::Result(i));
+        let s = ui.spot(q, &label, 13.0, crate::search_identity::primary(st, i, false));
         s.role = Role::Radio(i == st.selected);
         s.tip = Some(details.clone());
         s.detail = h.sub.clone();
-        s.alt = menu.as_ref().map_or(Act::None, |m| Act::Open(What::Menu(m.clone())));
+        s.alt = menu.as_ref().map_or(Act::None, |m| crate::search_identity::context(st, i, m));
         if let (Some(r), Some(menu)) = (more, menu) {
             let menu_label = format!("{}: {label}", tr("Result actions"));
-            let spot = ui.icon_button(r, g::MORE, &menu_label, Act::Open(What::Menu(menu)));
+            let spot = ui.icon_button(r, g::MORE, &menu_label, crate::search_identity::context(st, i, &menu));
             spot.tip = Some(format!("{} · {}", tr("Result actions"), h.title));
             spot.detail = details;
         }
@@ -482,7 +478,7 @@ fn result_rows(ui: &mut Ui, mut a: Rect) {
 #[test]
 fn duplicate_search_result_names_do_not_retarget_pressed_actions() {
     let hit = |id: &str| Hit { title: "Same title".into(), sub: String::new(), icon: IconRef::App(id.into()),
-        act: Act::Launch(id.into()), kind: "App", more: vec![], score: 10 };
+        act: Act::Launch(id.into()), identity: None, kind: "App", more: vec![], score: 10 };
     let a = hit("first-id");
     let b = hit("second-id");
     assert_ne!(result_action_label(&a, result_menu(&a).as_ref()), result_action_label(&b, result_menu(&b).as_ref()));
@@ -529,12 +525,12 @@ fn ui_polish_search_compact_keeps_launch_preview_and_complete_context_actions() 
         }];
         st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new("mock"));
         st.results = vec![
-            Hit { title: st.apps[0].name.clone(), sub: String::new(), icon: IconRef::App(app_id.into()), act: Act::Launch(app_id.into()), kind: tr("App"), more: vec![], score: 100 },
+            Hit { title: st.apps[0].name.clone(), sub: String::new(), icon: IconRef::App(app_id.into()), act: Act::Launch(app_id.into()), identity: Some(crate::search_identity::Target::app(&st.apps[0])), kind: tr("App"), more: vec![], score: 100 },
             crate::search::file_hit(&smooth_platform::files::Hit { name: "Selected image.png".into(), path: file.into(), folder: false }),
         ];
         for i in 0..9 {
             st.results.push(Hit { title: format!("Mock web result {i}"), sub: "Long mock subtext".into(), icon: IconRef::Glyph(g::GLOBE),
-                act: Act::Url("https://example.invalid".into()), kind: tr("Web"), more: vec![], score: 20 });
+                act: Act::Url("https://example.invalid".into()), identity: crate::search_identity::Target::plain(&Act::Url("https://example.invalid".into())), kind: tr("Web"), more: vec![], score: 20 });
         }
         st.selected = 1;
         for (w, h) in [(960.0, 720.0), (960.0, 570.0), (950.0, 330.0), (440.0, 460.0), (320.0, 400.0)] {
@@ -553,17 +549,18 @@ fn ui_polish_search_compact_keeps_launch_preview_and_complete_context_actions() 
                 assert!(area.w > 0.0 && area.h > 0.0);
                 if compact { assert!(area.w >= pw - 2.0 * PAD - 0.1); }
                 else { assert!(area.w < pw * 0.65); }
-                assert_eq!(ui.out.spots.iter().any(|s| matches!(s.act, Act::Result(1))), !compact);
+                assert_eq!(ui.out.spots.iter().any(|s| crate::search_identity::invocation(&s.act).is_some_and(|a| a.is_primary() && a.index_hint() == 1)), !compact);
                 p.inner(rect(0.0, 0.0, area.w, total), |p| {
                     let mut ui = Ui::new(p, &st, ctx);
                     body(&mut ui);
-                    let result: Vec<_> = ui.out.spots.iter().filter(|s| matches!(s.act, Act::Result(_))).collect();
+                    let result: Vec<_> = ui.out.spots.iter().filter(|s| crate::search_identity::invocation(&s.act).is_some_and(|a| a.is_primary())).collect();
                     assert_eq!(result.len(), st.results.len());
                     assert_eq!(result.iter().filter(|s| s.role == Role::Radio(true)).count(), 1);
                     assert!(result[1].tip.as_ref().unwrap().contains(r"C:\Preview\Long folder name"));
-                    assert!(matches!(&result[0].alt, Act::Open(What::Menu(Menu::StartApp(id))) if id == app_id));
-                    assert!(matches!(&result[1].alt, Act::Open(What::Menu(Menu::File(path))) if path == file));
-                    let menus: Vec<_> = ui.out.spots.iter().filter(|s| matches!(s.act, Act::Open(What::Menu(Menu::StartApp(_) | Menu::File(_))))).collect();
+                    let resolved = |act: &Act| crate::search_identity::invocation(act).and_then(|a| crate::search_identity::resolve(&st, a)).map(|(_, act)| act);
+                    assert!(matches!(resolved(&result[0].alt), Some(Act::Open(What::Menu(Menu::StartApp(id)))) if id == app_id));
+                    assert!(matches!(resolved(&result[1].alt), Some(Act::Open(What::Menu(Menu::File(path)))) if path == file));
+                    let menus: Vec<_> = ui.out.spots.iter().filter(|s| crate::search_identity::invocation(&s.act).is_some_and(|a| a.is_context())).collect();
                     assert_eq!(menus.len(), if compact || h - 24.0 < 580.0 { 2 } else { 0 });
                     if !menus.is_empty() {
                         assert!(menus[0].label.contains(app_id));

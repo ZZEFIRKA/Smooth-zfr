@@ -155,12 +155,11 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
         }
         Menu::Stash(id) => {
             let Some(x) = st.stash.items.iter().find(|i| i.id == *id) else { return vec![] };
-            let mut v = vec![
-                i(g::PASTE, tr("Paste"), Act::Paste(*id)),
-                i(g::COPY, tr("Copy"), Act::StashCopy(*id)),
-                i(if x.pinned { g::UNPIN } else { g::PIN }, if x.pinned { tr("Unpin") } else { tr("Keep") }, Act::StashPin(*id)),
-                None,
-            ];
+            let mut v = vec![];
+            if x.can_keep() { v.push(i(g::PASTE, tr("Paste"), Act::Paste(*id))); }
+            v.push(i(g::COPY, tr("Copy"), Act::StashCopy(*id)));
+            if x.can_keep() { v.push(i(if x.pinned { g::UNPIN } else { g::PIN }, if x.pinned { tr("Unpin") } else { tr("Keep") }, Act::StashPin(*id))); }
+            v.push(None);
             match &x.kind {
                 StashKind::Files(f) => {
                     if let Some(f) = f.first() {

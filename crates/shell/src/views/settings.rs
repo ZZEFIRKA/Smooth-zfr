@@ -497,6 +497,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.button(tr("Reset Start photo"), tr("Return to Windows photo or initials"), tr("Reset"), Act::ResetAvatar);
             l.slider(tr("Size"), tr("Applied when you release the control"), SettingSlider::Scale);
             l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, tr("24 h") => Clock::H24, tr("12 h") => Clock::H12));
+            l.toggle(tr("Show seconds"), "", cfg.general.clock_seconds, |c| c.general.clock_seconds ^= true);
             l.toggle(tr("Week starts on Monday"), "", cfg.general.week_starts_monday, |c| c.general.week_starts_monday ^= true);
             l.section(tr("Windows"));
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));

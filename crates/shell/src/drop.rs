@@ -15,9 +15,9 @@ use windows::core::*;
 
 static NEXT_DRAG: AtomicU64 = AtomicU64::new(0);
 const SOURCE_EFFECTS: u32 = DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0;
-const MAX_DROP_FILES: usize = 500;
-const MAX_PATH_UNITS: usize = 32_767;
-const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+use smooth_core::stash::{file_list_count, MAX_FILE_BYTES, MAX_PATH_UNITS};
+#[cfg(test)]
+use smooth_core::stash::MAX_DROP_FILES;
 // The Stash already limits decoded UTF-8 text; bound the HGLOBAL before copying it too.
 const MAX_TEXT_BYTES: usize = 400_016;
 const MAX_TEXT_UTF8: usize = 200_000;
@@ -49,50 +49,6 @@ fn medium<T>(d: &IDataObject, cf: CLIPBOARD_FORMAT, authorized: &impl Fn() -> bo
     }
 }
 
-/// Validate the DROPFILES header and complete bounded multistring before letting
-/// Shell interpret it. An invalid/truncated list must not produce a partial copy.
-fn file_list_count(b: &[u8]) -> Option<usize> {
-    let u32_at = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
-    let offset = u32_at(0)? as usize;
-    let wide = u32_at(16)? != 0;
-    if offset < 20 || (wide && offset % 2 != 0) {
-        return None;
-    }
-    let paths = b.get(offset..)?;
-    let mut count = 0;
-    let mut len = 0;
-    let mut add = |unit| {
-        if unit != 0 {
-            len += 1;
-            if len > MAX_PATH_UNITS {
-                return Some(None);
-            }
-        } else if len > 0 {
-            count += 1;
-            if count > MAX_DROP_FILES {
-                return Some(None);
-            }
-            len = 0;
-        } else {
-            return Some((count > 0).then_some(count));
-        }
-        None
-    };
-    if wide {
-        for unit in paths.chunks_exact(2) {
-            if let Some(result) = add(u16::from_le_bytes([unit[0], unit[1]])) {
-                return result;
-            }
-        }
-    } else {
-        for &unit in paths {
-            if let Some(result) = add(unit as u16) {
-                return result;
-            }
-        }
-    }
-    None
-}
 fn files(d: &IDataObject, authorized: &impl Fn() -> bool) -> Option<Vec<String>> {
     medium(d, CF_HDROP, authorized, |g| unsafe {
         let size = GlobalSize(g);

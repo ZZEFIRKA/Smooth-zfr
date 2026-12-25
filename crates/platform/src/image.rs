@@ -138,25 +138,30 @@ pub fn load(path: &str, max: u32) -> Result<Pixels> {
         copy_out(&f, &fr.cast()?, max)
     }
 }
-pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> {
+pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> { decode_checked(bytes, max, None) }
+pub fn decode_bounded(bytes: &[u8], max_pixels: u64) -> Result<Pixels> { decode_checked(bytes, 0, Some(max_pixels)) }
+fn decode_checked(bytes: &[u8], max: u32, max_pixels: Option<u64>) -> Result<Pixels> {
     unsafe {
         let f = wic()?;
         let s = f.CreateStream()?;
         s.InitializeFromMemory(bytes)?;
         let d = f.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
-        copy_out(&f, &d.GetFrame(0)?.cast()?, max)
+        let src: IWICBitmapSource = d.GetFrame(0)?.cast()?;
+        if let Some(limit) = max_pixels {
+            let (mut w, mut h) = (0, 0);
+            src.GetSize(&mut w, &mut h)?;
+            if w == 0 || h == 0 || u64::from(w) * u64::from(h) > limit { return Err(E_OUTOFMEMORY.into()); }
+        }
+        copy_out(&f, &src, max)
     }
 }
-pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {
+fn encode_png(f: &IWICImagingFactory, stream: &IStream, p: &Pixels) -> Result<()> {
     unsafe {
-        let f = wic()?;
         let bmp = f.CreateBitmapFromMemory(p.w, p.h, &GUID_WICPixelFormat32bppPBGRA, p.w * 4, &p.bgra)?;
         let c = f.CreateFormatConverter()?;
         c.Initialize(&bmp, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let s = f.CreateStream()?;
-        s.InitializeFromFilename(&HSTRING::from(path.as_os_str()), GENERIC_WRITE.0)?;
         let e = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-        e.Initialize(&s, WICBitmapEncoderNoCache)?;
+        e.Initialize(stream, WICBitmapEncoderNoCache)?;
         let mut fr = None;
         e.CreateNewFrame(&mut fr, std::ptr::null_mut())?;
         let fr = fr.ok_or(Error::from(E_FAIL))?;
@@ -167,6 +172,31 @@ pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {
         fr.WriteSource(&c, std::ptr::null())?;
         fr.Commit()?;
         e.Commit()
+    }
+}
+pub fn save_png(path: &std::path::Path, p: &Pixels) -> Result<()> {
+    unsafe {
+        let f = wic()?;
+        let s = f.CreateStream()?;
+        s.InitializeFromFilename(&HSTRING::from(path.as_os_str()), GENERIC_WRITE.0)?;
+        encode_png(&f, &s.cast()?, p)
+    }
+}
+/// Encode on the worker without touching the disk. The returned bounded buffer
+/// may be thrown away if the clipboard opt-in changed while WIC was working.
+pub fn png_bytes(p: &Pixels, max_bytes: usize) -> Result<Vec<u8>> {
+    unsafe {
+        let stream = StructuredStorage::CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
+        encode_png(&wic()?, &stream, p)?;
+        let mut stat = STATSTG::default();
+        stream.Stat(&mut stat, STATFLAG_NONAME)?;
+        let size = usize::try_from(stat.cbSize).ok().filter(|&n| n > 0 && n <= max_bytes && n <= u32::MAX as usize).ok_or(Error::from(E_OUTOFMEMORY))?;
+        stream.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut bytes = vec![0; size];
+        let mut read = 0;
+        stream.Read(bytes.as_mut_ptr().cast(), size as u32, Some(&mut read)).ok()?;
+        if read as usize != size { return Err(E_FAIL.into()); }
+        Ok(bytes)
     }
 }
 
@@ -264,6 +294,17 @@ mod tests {
             assert!(p.w > 0 && p.h > 0 && p.w.max(p.h) <= 128);
         }
         println!("Current account photo available: {}", picture.is_some());
+        unsafe { CoUninitialize() };
+    }
+    #[test]
+    fn wic_memory_png_roundtrip_never_uses_a_file_or_clipboard() {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+        let p = Pixels { w: 2, h: 1, bgra: vec![0, 0, 255, 255, 255, 0, 0, 255] };
+        let bytes = png_bytes(&p, 1024 * 1024).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(decode_bounded(&bytes, 2).unwrap(), p);
+        assert!(decode_bounded(&bytes, 1).is_err());
+        assert!(png_bytes(&p, 1).is_err());
         unsafe { CoUninitialize() };
     }
     #[test]

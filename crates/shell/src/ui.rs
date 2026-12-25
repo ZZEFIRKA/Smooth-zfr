@@ -308,7 +308,10 @@ impl<'a, 'p> Ui<'a, 'p> {
             self.p.icon(gl, a.cut_left(18.0), 15.0, self.c.dim);
             a.cut_left(8.0);
         }
-        let s = self.spot(r, placeholder, 14.0, Act::Field(f));
+        let act=if f==Field::WifiPassword {
+            self.st.wifi_ask.as_ref().filter(|p|self.st.wifi_prompt_current(p)).cloned().map(Act::WifiPasswordField).unwrap_or(Act::None)
+        }else{Act::Field(f)};
+        let s = self.spot(r, placeholder, 14.0, act);
         s.role = Role::Field;
         s.glow = None;
         self.edit(a, f, placeholder, size);
@@ -319,12 +322,12 @@ impl<'a, 'p> Ui<'a, 'p> {
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
         let on = self.st.field == Some(f);
         let secret = f == Field::WifiPassword;
-        let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
-        let shown = mask(t.text.clone());
+        // Avoid cloning the raw secret just to make a masked rendering.
+        let shown=if secret{"•".repeat(t.len())}else{t.text.clone()};
         if shown.is_empty() {
             self.text(placeholder, a, size, 400, self.c.faint);
         }
-        let x = |at: usize| self.p.measure(&mask(t.before(at)), size, 400);
+        let x=|at:usize|self.p.measure(&if secret{"•".repeat(at.min(t.len()))}else{t.before(at)},size,400);
         let caret = x(t.caret);
         let marked = t.selection();
         let marked = (marked.0 != marked.1).then(|| (x(marked.0), x(marked.1)));

@@ -1,17 +1,21 @@
 //! Everything the shell decides without asking Windows. All of it is unit-tested.
 pub mod agents;
 pub mod calc;
+pub mod calendar_sync;
 pub mod codes;
 pub mod config;
 pub mod date;
 pub mod edit;
 pub mod feeds;
+pub mod guard_policy;
 pub mod i18n;
 pub mod ics;
 pub mod layout;
+pub mod notification_access;
 pub mod pins;
 pub mod quickadd;
 pub mod release;
+pub mod result_binding;
 pub mod removal;
 pub mod search;
 pub mod stash;
