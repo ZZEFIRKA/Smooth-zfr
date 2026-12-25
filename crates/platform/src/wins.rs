@@ -101,7 +101,7 @@ fn process_aumid(pid: u32) -> Option<String> {
         r.is_ok().then(|| text(&b))
     }
 }
-fn owner_of(h: HWND) -> Owner {
+fn listed_pid(h: HWND) -> u32 {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(h, Some(&mut pid));
@@ -111,8 +111,18 @@ fn owner_of(h: HWND) -> Owner {
                 GetWindowThreadProcessId(c, Some(&mut pid));
             }
         }
-        Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid }
+        pid
     }
+}
+fn owner_of(h: HWND) -> Owner {
+    let pid=listed_pid(h);
+    Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid }
+}
+/// Recheck the catalog identity before using a taskbar tile that may still
+/// contain a handle reused by another process. Hosted Store apps use the
+/// same content PID rule as the original window enumeration.
+pub fn matches_listed_pid(h:isize,expected:u32)->bool {
+    expected!=0 && exists(h) && listed_pid(hwnd(h))==expected
 }
 
 impl Lister {
@@ -290,6 +300,19 @@ pub fn activate(h: isize) {
         }
     }
     front(h);
+}
+/// Restore only the window whose real left-button OLE drag hover was verified
+/// by the caller. Never synthesize input, borrow focus, or try elevated helpers.
+pub fn drag_restore(h:isize,owner:u32)->bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState,VK_LBUTTON};
+    let w=hwnd(h);
+    if owner==0 || pid(w)!=owner || unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)}>=0{return false;}
+    let Some(target)=activation_target(w).filter(|t|pid(*t)==owner) else{return false;};
+    unsafe {
+        if IsIconic(w).as_bool(){let _=ShowWindowAsync(w,SW_RESTORE);}
+        if pid(target)!=owner || GetAsyncKeyState(VK_LBUTTON.0 as i32)>=0{return false;}
+        GetForegroundWindow()==target || SetForegroundWindow(target).as_bool()
+    }
 }
 /// Give it the keyboard without restoring a minimized window just to return from a popup.
 pub fn front(h: isize) {

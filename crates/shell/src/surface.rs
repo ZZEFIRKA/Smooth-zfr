@@ -655,12 +655,13 @@ impl Page {
     }
     /// Snapshot the same exact spot/body geometry used by hit(), including the scroll
     /// position and occluding passive spots. WndProc can read it without borrowing App.
-    pub(crate) fn click_page(&self, classify: impl Fn(&Act) -> crate::win::ClickPolicy) -> crate::win::ClickPage {
+    pub(crate) fn click_page(&self, classify: impl Fn(&Act) -> crate::win::ClickPolicy, drop:impl Fn(&Act)->crate::drop_policy::Policy, stash:Option<(Rect,crate::drop_policy::Policy)>) -> crate::win::ClickPage {
         use crate::win::{ClickBody, ClickPage, ClickSpot};
-        let spots = |out: &Out| out.spots.iter().map(|s| ClickSpot { rect: s.r, policy: classify(&s.act) }).collect();
+        let spots = |out: &Out| out.spots.iter().map(|s| ClickSpot { rect: s.r, policy: classify(&s.act), drop:drop(&s.act) }).collect();
         ClickPage {
             chrome: spots(&self.out),
             body: self.body.as_ref().map(|b| ClickBody { area: b.area, scroll: b.scroll, spots: spots(&b.out) }),
+            stash,
         }
     }
     pub fn spot(&self, p: Place) -> Option<&Spot> {

@@ -1,22 +1,28 @@
 //! Files and text dragged onto the bar from other programs.
+use crate::drop_policy::{self, Origin, Payload, Policy};
 use crate::win::{push, Ev};
 use smooth_platform::clipboard;
 use smooth_platform::util::hwnd;
 use std::cell::Cell;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Ole::*;
-use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::*;
+
+static NEXT_DRAG: AtomicU64 = AtomicU64::new(0);
+const SOURCE_EFFECTS: u32 = DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0;
 
 #[implement(IDropTarget)]
 struct Target {
     win: isize,
     /// Whether there is anything we can keep in what is being dragged.
     good: Cell<bool>,
+    serial: Cell<u64>,
+    source_effects: Cell<u32>,
     /// Draws the dragged picture under the pointer, as Explorer does.
     helper: Option<IDropTargetHelper>,
 }
@@ -49,35 +55,85 @@ impl Target {
         }
         (p.x, p.y)
     }
-    fn effect(&self) -> DROPEFFECT {
-        if self.good.get() {
+    fn origin(&self) -> Option<Origin> {
+        let serial = self.serial.get();
+        (serial != 0).then_some(Origin { win: self.win, serial })
+    }
+    fn route(&self, pt: &POINTL, allowed: DROPEFFECT, keys: MODIFIERKEYS_FLAGS) -> Policy {
+        if self.origin().is_none() {
+            return Policy::Reject;
+        }
+        let (x, y) = self.over(pt);
+        let allowed = allowed.0 & self.source_effects.get() & SOURCE_EFFECTS;
+        drop_policy::route(
+            crate::win::drop_at(self.win, x, y),
+            self.good.get(),
+            crate::take::OURS.load(Relaxed),
+            allowed != 0,
+            allowed & DROPEFFECT_COPY.0 != 0 && !keys.contains(MK_SHIFT),
+            keys.contains(MK_LBUTTON),
+        )
+    }
+    fn effect(policy: Policy) -> DROPEFFECT {
+        if policy.copies() {
             DROPEFFECT_COPY
         } else {
             DROPEFFECT_NONE
         }
     }
+    fn moved(&self, pt: &POINTL, policy: Policy, allowed: u32, keys: MODIFIERKEYS_FLAGS) {
+        let intent = self.good.get() && !crate::take::OURS.load(Relaxed) && self.source_effects.get() & allowed & SOURCE_EFFECTS != 0 && keys.contains(MK_LBUTTON);
+        if let Some(origin) = self.origin() {
+            push(Ev::Drag(origin, Some(self.over(pt)), policy, intent));
+        }
+    }
+    fn end(&self) {
+        if let Some(origin) = self.origin() {
+            push(Ev::Drag(origin, None, Policy::Reject, false));
+        }
+        self.serial.set(0);
+        self.good.set(false);
+        self.source_effects.set(0);
+    }
 }
 impl IDropTarget_Impl for Target_Impl {
-    fn DragEnter(&self, d: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
-        unsafe {
-            let ok = !crate::take::OURS.load(Relaxed) && d.as_ref().is_some_and(|d| [CF_HDROP, CF_UNICODETEXT].iter().any(|f| d.QueryGetData(&format(*f)).is_ok()));
-            self.good.set(ok);
-            *out = self.effect();
-            if let (Some(h), Some(d)) = (&self.helper, d.as_ref()) {
-                let _ = h.DragEnter(hwnd(self.win), d, &POINT { x: pt.x, y: pt.y }, self.effect());
+    fn DragEnter(&self, d: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
+        let Some(out) = (unsafe { out.as_mut() }) else {
+            self.end();
+            return Ok(());
+        };
+        self.end();
+        self.serial.set(NEXT_DRAG.fetch_add(1, Relaxed).wrapping_add(1));
+        self.source_effects.set(out.0 & SOURCE_EFFECTS);
+        // Query format availability only; no text or paths are requested on entry.
+        let supported =
+            unsafe { !crate::take::OURS.load(Relaxed) && self.source_effects.get() != 0 && d.as_ref().is_some_and(|d| [CF_HDROP, CF_UNICODETEXT].iter().any(|f| d.QueryGetData(&format(*f)).is_ok())) };
+        self.good.set(supported);
+        let allowed = out.0;
+        let policy = self.route(pt, *out, keys);
+        *out = Target::effect(policy);
+        if let (Some(h), Some(d)) = (&self.helper, d.as_ref()) {
+            unsafe {
+                let _ = h.DragEnter(hwnd(self.win), d, &POINT { x: pt.x, y: pt.y }, *out);
             }
         }
-        push(Ev::Drag(self.win, Some(self.over(pt))));
+        self.moved(pt, policy, allowed, keys);
         Ok(())
     }
-    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
-        unsafe {
-            *out = self.effect();
-            if let Some(h) = &self.helper {
-                let _ = h.DragOver(&POINT { x: pt.x, y: pt.y }, self.effect());
+    fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
+        let Some(out) = (unsafe { out.as_mut() }) else {
+            self.end();
+            return Ok(());
+        };
+        let allowed = out.0;
+        let policy = self.route(pt, *out, keys);
+        *out = Target::effect(policy);
+        if let Some(h) = &self.helper {
+            unsafe {
+                let _ = h.DragOver(&POINT { x: pt.x, y: pt.y }, *out);
             }
         }
-        push(Ev::Drag(self.win, Some(self.over(pt))));
+        self.moved(pt, policy, allowed, keys);
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {
@@ -86,30 +142,44 @@ impl IDropTarget_Impl for Target_Impl {
                 let _ = h.DragLeave();
             }
         }
-        push(Ev::Drag(self.win, None));
+        self.end();
         Ok(())
     }
-    fn Drop(&self, d: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
-        push(Ev::Drag(self.win,None));unsafe { *out = self.effect() };
-        if let Some(d) = d.as_ref().filter(|_| self.good.get()) {
-            if let Some(h) = &self.helper {
-                unsafe {
-                    let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, self.effect());
-                }
-            }
+    fn Drop(&self, d: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
+        let Some(out) = (unsafe { out.as_mut() }) else {
+            self.end();
+            return Ok(());
+        };
+        // Re-evaluate the latest actual destination and current source effect.
+        // In particular a hovered app tile never calls IDataObject::GetData.
+        let policy = self.route(pt, *out, keys);
+        let payload = drop_policy::read_copy(policy, || {
+            let d = d.as_ref()?;
             let f = files(d);
-            let t = if f.is_empty() { text(d) } else { None };
-            push(Ev::Drop(self.win, f, t));
+            if !f.is_empty() {
+                Some(Payload::Files(f))
+            } else {
+                text(d).filter(|s| !s.trim().is_empty()).map(Payload::Text)
+            }
+        });
+        *out = if payload.is_some() { DROPEFFECT_COPY } else { DROPEFFECT_NONE };
+        if let (Some(h), Some(d)) = (&self.helper, d.as_ref()) {
+            unsafe {
+                let _ = h.Drop(d, &POINT { x: pt.x, y: pt.y }, *out);
+            }
         }
+        if let (Some(origin), Some(payload)) = (self.origin(), payload) {
+            push(Ev::Drop(origin, payload));
+        }
+        self.end();
         Ok(())
     }
 }
-
 /// Let things be dropped on a window.
 pub fn accept(win: isize) {
     unsafe {
         let helper = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok();
-        let t: IDropTarget = Target { win, good: Cell::new(false), helper }.into();
+        let t: IDropTarget = Target { win, good: Cell::new(false), serial: Cell::new(0), source_effects: Cell::new(0), helper }.into();
         let _ = RegisterDragDrop(hwnd(win), &t);
     }
 }

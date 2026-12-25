@@ -709,6 +709,16 @@ impl Overlay {
         self.publish_click_map(st);
     }
 
+    fn drop_policy(&self,st:&State,act:&Act)->crate::drop_policy::Policy {
+        use crate::drop_policy::Policy;
+        if self.kept_off || st.cfg.bar.drag_delay==0 {return Policy::Reject;}
+        let exists=match act {
+            Act::App(id)=>st.tasks.iter().any(|t|t.id==*id&&!t.windows.is_empty()),
+            Act::Window(h)=>st.wins.iter().any(|w|w.hwnd==*h),
+            _=>false,
+        };
+        if exists {Policy::Hover}else{Policy::Reject}
+    }
     fn publish_click_map(&self, st: &State) {
         let layers = self.hit_slots().into_iter()
             // A click *outside* an open menu only dismisses it, even if a lower
@@ -719,7 +729,13 @@ impl Overlay {
             Some(win::ClickLayer {
                 rect: f.rect,
                 edge: matches!(f.what, What::Island(_)).then(|| self.to_the_edge(st, f.rect)),
-                page: f.page.click_page(|act| click_policy(st, act)),
+                page: f.page.click_page(|act| click_policy(st, act),|act|self.drop_policy(st,act),
+                    if !self.kept_off && st.cfg.home.stash {
+                        use crate::drop_policy::Policy;
+                        if f.what==What::Island(Island::Pill) {Some((rect(0.0,0.0,f.rect.w,f.rect.h),Policy::Pill))}
+                        else if f.what==What::Home && st.tab==Tab::Stash {f.page.out.stash_drop.map(|r|(r,Policy::Stash))}
+                        else {None}
+                    } else {None}),
             })
         }).collect();
         win::publish_click_map(self.input, win::ClickMap { scale: self.scale, layers });

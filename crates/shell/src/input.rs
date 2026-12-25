@@ -1521,59 +1521,73 @@ let _=self.to.media.send(cmd);
         }
     }
 
-    // Dragging from other programs.
-
-    fn drag_window(&self,n:usize,x:f32,y:f32)->Option<isize>{
-let s=&self.screens[n];
-let (slot,place)=s.hit(&self.st,x,y)?;
-match &s.spot(slot,place?)?.0.act{
-Act::App(id)=>self.st.tasks.iter().find(|t|t.id==*id)?.windows.first().copied(),
-Act::Window(h)=>Some(*h),
-_=>None
-}
-}
-pub fn restore_drag_target(&mut self){
-let Some(h)=self.drag_target else{return};
-let(x,y)=self.pointer();
-if unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)}>=0{return;}
-for(n,s)in self.screens.iter().enumerate(){
-if util::monitor_at(x,y)!=s.m.id{continue;}
-let(x,y)=s.point(x-s.m.x,y-s.m.y);
-if self.drag_window(n,x,y)==Some(h){wins::activate(h);}
-break;
-}
-}
-    pub fn dragged(&mut self, h: isize, at: Option<(i32, i32)>) {
-        let Some(n) = self.index(h) else { return };
-        match at {
-            Some((x, y)) => {
-                self.at_the_edge(n);
-                let (x, y) = self.screens[n].point(x, y);
-                let target=self.drag_window(n,x,y);
-if target!=self.drag_target{
-self.cancel(Tick::DragRestore);self.drag_target=target;
-if target.is_some()&&self.st.cfg.bar.drag_delay>0{self.after(Tick::DragRestore,self.st.cfg.bar.drag_delay);}
-}
-let on_pill = matches!(self.screens[n].hit(&self.st, x, y), Some((Slot::Bar(Island::Pill), _)));
-                if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
-                    (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
-                    if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
-                        self.open_soft(What::Home, m, r);
-                    }
-                }
-                self.cancel(Tick::Unhover);
-            }
-            None => {self.drag_target=None;self.cancel(Tick::DragRestore);self.after(Tick::Unhover,350);},
-        }
+    // Dragging from other programs. A real OLE gesture may hover over a live
+    // app without ever reading or consuming the dragged file/text.
+    fn drag_window(&self,n:usize,x:f32,y:f32)->Option<crate::drop_policy::Target> {
+        let s=&self.screens[n];let (slot,place)=s.hit(&self.st,x,y)?;
+        let hwnd=match &s.spot(slot,place?)?.0.act {
+            Act::App(id)=>self.st.tasks.iter().find(|t|t.id==*id)?.windows.first().copied()?,
+            Act::Window(h)=>*h,
+            _=>return None,
+        };
+        let listed=self.st.wins.iter().find(|w|w.hwnd==hwnd)?;
+        if !wins::matches_listed_pid(hwnd,listed.pid){return None;}
+        let pid=wins::pid(util::hwnd(hwnd));
+        (pid!=0).then_some(crate::drop_policy::Target{hwnd,pid})
     }
-    pub fn dropped(&mut self, _h: isize, files: Vec<String>, text: Option<String>) {
-        use smooth_core::stash::StashKind;
-        if !files.is_empty() {
-            self.keep(StashKind::Files(files));
-        } else if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
-            self.keep(StashKind::Text(t));
+    pub fn restore_drag_target(&mut self) {
+        use crate::drop_policy::Policy;
+        let Some((origin,target))=self.drag_hover.fire() else{return;};
+        if self.run.hands_off || self.st.cfg.bar.drag_delay==0 || unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)}>=0{return;}
+        let (x,y)=self.pointer();
+        let Some(n)=self.index(origin.win) else{return;};
+        let s=&self.screens[n];
+        if util::monitor_at(x,y)!=s.m.id || win::drop_at(origin.win,x-s.m.x,y-s.m.y)!=Policy::Hover{return;}
+        let (x,y)=s.point(x-s.m.x,y-s.m.y);
+        if self.drag_window(n,x,y)==Some(target){let _=wins::drag_restore(target.hwnd,target.pid);}
+    }
+    pub(crate) fn dragged(&mut self,origin:crate::drop_policy::Origin,at:Option<(i32,i32)>,policy:crate::drop_policy::Policy,intent:bool) {
+        use crate::drop_policy::{Policy,Change};
+        let Some((px,py))=at else {
+            if self.drag_hover.leave(origin){self.cancel(Tick::DragRestore);self.after(Tick::Unhover,350);}
+            return;
+        };
+        let Some(n)=self.index(origin.win) else{return;};
+        // A genuine held OLE drag may reveal the passive edge; it never reads
+        // content or focuses an app until the actual visible tile matches.
+        if intent && !self.run.hands_off && win::drag_interaction_enabled() {
+            self.last=(self.screens[n].m.x+px,self.screens[n].m.y+py);
+            self.at_the_edge(n);
         }
-        self.after(Tick::Unhover, 1200);
+        let (x,y)=self.screens[n].point(px,py);
+        let target=if policy==Policy::Hover && !self.run.hands_off && self.st.cfg.bar.drag_delay>0
+            && win::drop_at(origin.win,px,py)==Policy::Hover {self.drag_window(n,x,y)} else {None};
+        match self.drag_hover.observe(origin,target) {
+            Change::Ignored=>return,
+            Change::Changed=>{self.cancel(Tick::DragRestore);if target.is_some(){self.after(Tick::DragRestore,self.st.cfg.bar.drag_delay);}},
+            Change::Same=>{},
+        }
+        if policy==Policy::Pill && self.st.cfg.home.stash && self.shown.panel.is_none()
+            && win::drop_at(origin.win,px,py)==Policy::Pill {
+            (self.st.tab,self.st.day)=(Tab::Stash,self.st.today());
+            if let Some(r)=self.screens[n].island(Island::Pill){self.open_soft(What::Home,self.screens[n].m.id,r);}
+        }
+        if policy==Policy::Reject {self.after(Tick::Unhover,350);}else{self.cancel(Tick::Unhover);}
+    }
+    pub(crate) fn dropped(&mut self,origin:crate::drop_policy::Origin,payload:crate::drop_policy::Payload) {
+        use crate::drop_policy::Payload;
+        use smooth_core::stash::StashKind;
+        // A queued event has exactly one live OLE origin, already destination-
+        // checked before reading. Respect a user disabling Stash before delivery.
+        if !self.drag_hover.claim_drop(origin){return;}
+        self.cancel(Tick::DragRestore);
+        if !self.st.cfg.home.stash || self.run.hands_off{return;}
+        match payload {
+            Payload::Files(f) if !f.is_empty()=>self.keep(StashKind::Files(f)),
+            Payload::Text(t) if !t.trim().is_empty()=>self.keep(StashKind::Text(t)),
+            _=>{},
+        }
+        self.after(Tick::Unhover,1200);
     }
     /// Asked for by a screen reader.
     pub fn asked(&mut self, h: isize, id: usize, what: Ask) {

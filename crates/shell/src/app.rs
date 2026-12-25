@@ -276,7 +276,7 @@ pub struct App {
     /// The last version of a screenshot that is being drawn on.
     pub sketch: Option<u64>,
     /// What is being dragged into another program.
-    pub taking: Option<crate::clips::Taking>,pub drag_target:Option<isize>,pub settings_y:Option<f32>,
+    pub taking: Option<crate::clips::Taking>,pub(crate) drag_hover:crate::drop_policy::HoverGesture,pub settings_y:Option<f32>,
     /// Bring what is selected into view after the next painting.
     pub reveal: bool,
     apps_at: Option<Instant>,
@@ -512,7 +512,7 @@ impl App {
             flight: None,
             shot_at: None,
             sketch: None,
-            taking: None,drag_target:None,settings_y:None,
+            taking: None,drag_hover:Default::default(),settings_y:None,
             reveal: false,
             apps_at: None,
             pins_pending: false,
@@ -524,6 +524,7 @@ impl App {
             pins_were: vec![],
             quit: false,
         };
+        a.update_drop_access();
         a.tidy();
         a.look();
         a.windows();
@@ -1023,6 +1024,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Ev::Visible(on) => {
                 self.screen_time();
                 self.visible = on;
+                self.update_drop_access();
                 if on { self.after(Tick::Cover, 0); }
                 else {
                     self.focus_request = None;
@@ -1054,8 +1056,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Ev::Call(Call::Quit) => self.quit(),
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
-            Ev::Drop(h, files, text) => self.dropped(h, files, text),
-            Ev::Drag(h, at) => self.dragged(h, at),
+            Ev::Drop(origin,payload) => self.dropped(origin,payload),
+            Ev::Drag(origin,at,policy,intent) => self.dragged(origin,at,policy,intent),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
             e => self.input(e),
         }
@@ -1721,6 +1723,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let _ = self.to.light.send(power::Cmd::Refresh);
     }
     pub fn start_over(&mut self) {
+        win::set_drop_access(false,false);
+        self.drag_hover.suspend();
+        self.cancel(Tick::DragRestore);
         self.finish_click_activation();
         self.focus_request = None;
         self.cancel(Tick::FocusRequest);
@@ -1733,6 +1738,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
         if self.build().is_ok() {
+            self.update_drop_access();
             let recovered = self.failed >= GIVE_BACK;
             self.failed = 0;
             if recovered {
@@ -2774,11 +2780,21 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     // Settings and files.
 
+    fn update_drop_access(&mut self) {
+        // The overlay map independently rejects each hidden/covered monitor;
+        // an active fullscreen game must not disable an intentional drop on another.
+        let live=self.visible && !self.run.hands_off;
+        win::set_drop_access(live && self.st.cfg.home.stash,live && self.st.cfg.bar.drag_delay>0);
+        if !live {self.drag_hover.suspend();self.cancel(Tick::DragRestore);}
+        else if self.st.cfg.bar.drag_delay==0 {self.drag_hover.clear_hover();self.cancel(Tick::DragRestore);}
+    }
+
     /// Change the settings and do whatever follows from the change.
     pub fn set(&mut self, f: impl FnOnce(&mut Config)) {
         let was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        self.update_drop_access();
         let now = self.st.cfg.clone();
         if was == now {
             return;

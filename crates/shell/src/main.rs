@@ -3,6 +3,7 @@ mod acts;
 mod app;
 mod clips;
 mod drop;
+mod drop_policy;
 mod guard;
 mod icons;
 mod input;
