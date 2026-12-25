@@ -289,6 +289,40 @@ fn press(v: VIRTUAL_KEY, up: bool) -> INPUT {
     if matches!(v, VK_LWIN | VK_RWIN) { flags |= KEYEVENTF_EXTENDEDKEY; }
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: v, dwFlags: flags, dwExtraInfo: OURS, ..Default::default() } } }
 }
+fn native_start_chord() -> [INPUT; 4] {
+    [press(VK_LCONTROL, false), press(VK_ESCAPE, false), press(VK_ESCAPE, true), press(VK_LCONTROL, true)]
+}
+
+fn native_start_cleanup(sent: u32) -> Vec<INPUT> {
+    // A partial SendInput is not another request to open the menu. Only
+    // release keys that this incomplete sequence successfully pressed.
+    match sent {
+        1 | 3 => vec![press(VK_LCONTROL, true)],
+        2 => vec![press(VK_ESCAPE, true), press(VK_LCONTROL, true)],
+        _ => vec![],
+    }
+}
+
+/// Open the real Windows menu only for an explicit click inside our own
+/// foreground medium UI. Ctrl+Esc is Microsoft's documented native shortcut;
+/// the button is not an arbitrary Windows input sender or an elevated RPC.
+/// If focus/physical keys/UIPI prevent the operation, the UI tells the user
+/// to press Ctrl+Esc themselves rather than retrying in another window.
+pub fn open_native_start() -> bool {
+    if !crate::elevated_input::medium_process() { return false; }
+    unsafe {
+        let front = GetForegroundWindow();
+        if front.is_invalid() || crate::wins::pid(front) != GetCurrentProcessId()
+            || (8..=254).any(|vk| GetAsyncKeyState(vk) < 0)
+            || GetForegroundWindow() != front { return false; }
+        let sent = SendInput(&native_start_chord(), size_of::<INPUT>() as i32);
+        if sent == 4 { return true; }
+        let cleanup = native_start_cleanup(sent);
+        if !cleanup.is_empty() { let _ = SendInput(&cleanup, size_of::<INPUT>() as i32); }
+        false
+    }
+}
+
 /// Press Ctrl+V for the user.
 pub fn paste() {
     unsafe {
@@ -586,6 +620,22 @@ mod tests {
             assert!(run(&mut m, &ALL, &seq).iter().all(|v| *v == Verdict::default()));
         }
     }
+    #[test]
+    fn native_start_button_is_ctrl_escape_and_partial_input_only_releases_keys() {
+        let tuple = |k: &INPUT| unsafe {
+            let k = k.Anonymous.ki;
+            (k.wVk, k.dwFlags & KEYEVENTF_KEYUP != Default::default(), k.dwExtraInfo)
+        };
+        assert_eq!(native_start_chord().iter().map(tuple).collect::<Vec<_>>(),
+            [(VK_LCONTROL, false, OURS), (VK_ESCAPE, false, OURS),
+             (VK_ESCAPE, true, OURS), (VK_LCONTROL, true, OURS)]);
+        assert!(native_start_cleanup(0).is_empty());
+        assert!(native_start_cleanup(4).is_empty());
+        assert_eq!(native_start_cleanup(1).iter().map(tuple).collect::<Vec<_>>(), [(VK_LCONTROL, true, OURS)]);
+        assert_eq!(native_start_cleanup(2).iter().map(tuple).collect::<Vec<_>>(), [(VK_ESCAPE, true, OURS), (VK_LCONTROL, true, OURS)]);
+        assert_eq!(native_start_cleanup(3).iter().map(tuple).collect::<Vec<_>>(), [(VK_LCONTROL, true, OURS)]);
+    }
+
     #[test]
     fn windows_shortcuts_stay_with_windows() {
         // Win+E, Win+Shift+S

@@ -71,6 +71,7 @@ pub enum Tick {DragRestore,
     Towns,
     Rescan,
     Pins,
+    NativeStartEditor,
     Weather,
     Calendars,
     Github,
@@ -96,6 +97,79 @@ const GIVE_BACK: u32 = 3;
 const CODE: Duration = Duration::from_secs(45);
 /// How often to look for a new version, in milliseconds.
 const LOOK: u64 = 6 * 60 * 60_000;
+
+#[derive(Debug)]
+struct NativeEditorWatch {
+    started: Instant,
+    seen: bool,
+}
+fn native_editor_finished(seen: &mut bool, elapsed: Duration, native_foreground: bool) -> bool {
+    if native_foreground { *seen = true; }
+    // Observe the real Start window leaving the foreground. If the shortcut
+    // did not open it, or it remains open for several minutes, stop watching;
+    // ordinary live polling and opening Smooth Start still refresh the source.
+    (!native_foreground && (*seen || elapsed >= Duration::from_secs(8)))
+        || elapsed >= Duration::from_secs(180)
+}
+
+/// A click/return while an export is already running requests exactly one more
+/// complete export, even if normal Windows following is turned off.
+fn start_refresh_request(pending: bool, queued: &mut bool, force: bool, due: bool) -> Option<bool> {
+    if force { *queued = true; }
+    if pending || (!*queued && !due) { return None; }
+    Some(std::mem::take(queued))
+}
+
+#[test]
+fn native_edit_followup_refresh_is_coalesced_even_if_native_follow_is_disabled() {
+    let mut queued = false;
+    assert_eq!(start_refresh_request(true, &mut queued, true, false), None);
+    assert!(queued);
+    assert_eq!(start_refresh_request(true, &mut queued, true, false), None);
+    assert_eq!(start_refresh_request(false, &mut queued, false, false), Some(true));
+    assert!(!queued);
+    assert_eq!(start_refresh_request(false, &mut queued, false, false), None);
+    assert_eq!(start_refresh_request(false, &mut queued, false, true), Some(false));
+}
+fn native_start_host(path: &std::path::Path, windows: &std::path::Path) -> bool {
+    let Some(parent) = path.parent() else { return false };
+    let Some(package) = parent.file_name().and_then(|s| s.to_str()) else { return false };
+    path.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("StartMenuExperienceHost.exe"))
+        && package.to_ascii_lowercase().starts_with("microsoft.windows.startmenuexperiencehost_")
+        && parent.parent().is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&windows.join("SystemApps").to_string_lossy()))
+}
+
+#[test]
+fn native_start_watch_is_bounded_and_refreshes_only_after_closure_or_timeout() {
+    let mut seen = false;
+    assert!(!native_editor_finished(&mut seen, Duration::from_millis(250), false));
+    assert!(!seen);
+    assert!(!native_editor_finished(&mut seen, Duration::from_secs(1), true));
+    assert!(seen);
+    assert!(!native_editor_finished(&mut seen, Duration::from_secs(30), true));
+    assert!(native_editor_finished(&mut seen, Duration::from_secs(31), false));
+    let mut unseen = false;
+    assert!(native_editor_finished(&mut unseen, Duration::from_secs(8), false));
+    assert!(!unseen);
+    assert!(native_editor_finished(&mut seen, Duration::from_secs(180), true));
+}
+
+#[test]
+fn native_start_host_path_is_restricted_to_windows_systemapps() {
+    use std::path::Path;
+    let root = Path::new(r"C:\Windows");
+    assert!(native_start_host(Path::new(r"c:\WINDOWS\SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartMenuExperienceHost.exe"), root));
+    assert!(!native_start_host(Path::new(r"C:\Other\SystemApps\Microsoft.Windows.StartMenuExperienceHost_demo\StartMenuExperienceHost.exe"), root));
+    assert!(!native_start_host(Path::new(r"C:\Windows\SystemApps\OtherPackage\StartMenuExperienceHost.exe"), root));
+    assert!(!native_start_host(Path::new(r"C:\Windows\SystemApps\Microsoft.Windows.StartMenuExperienceHost_demo\Other.exe"), root));
+}
+
+fn native_start_foreground() -> bool {
+    let Some(root) = std::env::var_os("SystemRoot") else { return false };
+    let pid = wins::pid(util::hwnd(wins::foreground()));
+    util::process_path(pid).is_some_and(|path| native_start_host(std::path::Path::new(&path), std::path::Path::new(&root)))
+}
+
 
 /// A pointer opening a panel does not need a foreground window, except when the panel
 /// immediately accepts text (Start or the clipboard search). The switcher uses its own key hook.
@@ -282,6 +356,8 @@ pub struct App {
     pins_pending: bool,
     pins_at: Option<Instant>,
     start_pending: bool,
+    start_force_queued: bool,
+    native_editor: Option<NativeEditorWatch>,
     start_read_at: Option<Instant>,
     start_stamp: Vec<(u64, Option<std::time::SystemTime>)>,
     /// About updates, from one run to the next.
@@ -517,6 +593,8 @@ impl App {
             pins_pending: false,
             pins_at: None,
             start_pending: false,
+            start_force_queued: false,
+            native_editor: None,
             start_read_at: None,
             start_stamp: vec![],
             memory: store::load(&crate::update::memory_file()),
@@ -873,6 +951,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.poll_pin_snapshot(false);
                 self.after(Tick::Pins, if self.panel() == Some(&What::Start) { 5_000 } else { 10_000 });
             }
+            Tick::NativeStartEditor => self.watch_native_start_editor(),
             Tick::Rescan => {
                 let cmd = match self.panel() {
                     Some(What::Quick(Quick::Wifi)) => net::Cmd::Scan,
@@ -1502,6 +1581,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     && matches!(self.panel(), Some(What::Settings(Page::Bar | Page::Search) | What::Start)) {
                     self.dirty |= topic::VIEW;
                 }
+                // A user-driven refresh that arrived during an earlier export
+                // must see the later native edits. Coalesce it to one new read.
+                if self.start_force_queued { self.poll_pin_snapshot(false); }
             }
             Msg::Name(exe, name) => {
                 st.names.insert(exe, name);
@@ -1859,6 +1941,36 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn refresh_pin_snapshot(&mut self) {
         self.poll_pin_snapshot(true);
     }
+
+    pub fn edit_windows_start(&mut self) {
+        if self.run.hands_off { return; }
+        // Called only from the explicit Settings action. Do not close our
+        // foreground UI before attempting the guarded native shortcut.
+        let opened = keys::open_native_start();
+        self.native_editor = Some(NativeEditorWatch { started: Instant::now(), seen: false });
+        self.later(Tick::NativeStartEditor, 250);
+        if !opened {
+            self.say(tr("Edit Windows Start"), tr("Press Ctrl+Esc to open Windows Start, then return to Smooth to refresh."));
+        }
+    }
+
+    fn finish_native_start_editor(&mut self) {
+        self.native_editor = None;
+        self.cancel(Tick::NativeStartEditor);
+        self.refresh_pin_snapshot();
+    }
+
+    fn watch_native_start_editor(&mut self) {
+        let Some(watch) = &mut self.native_editor else { return };
+        let foreground = native_start_foreground();
+        let first = foreground && !watch.seen;
+        let done = native_editor_finished(&mut watch.seen, watch.started.elapsed(), foreground);
+        // Only close our own Settings after observing the native Start host.
+        // Never steal foreground back from Windows or send another shortcut.
+        if first && matches!(self.panel(), Some(What::Settings(_))) { self.close(false); }
+        if done { self.finish_native_start_editor(); }
+        else { self.after(Tick::NativeStartEditor, 250); }
+    }
     fn reconcile_start_history(&mut self) {
         if let Some(updated) = self.st.reconciled_start_config() {
             // This is durable local preference data, written atomically by the
@@ -1873,12 +1985,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let changed = self.start_stamp != stamp;
         let retry = self.st.native_start_status != ReadStatus::Read
             && self.start_read_at.is_none_or(|t| t.elapsed().as_secs() >= 15);
-        let read_start = force || self.st.cfg.bar.native_start_pins && (
+        let due = self.st.cfg.bar.native_start_pins && (
             self.start_read_at.is_none_or(|t| t.elapsed().as_secs() >= 45) || changed || retry);
-        if !self.start_pending && read_start {
+        if let Some(force_start) = start_refresh_request(self.start_pending, &mut self.start_force_queued, force, due) {
             self.start_stamp = stamp;
             self.start_read_at = Some(Instant::now());
-            if force || self.st.native_start_status == ReadStatus::Unread {
+            if force_start || self.st.native_start_status == ReadStatus::Unread {
                 self.st.native_start_status = ReadStatus::Reading;
             }
             self.start_pending = true;
@@ -2343,7 +2455,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.set_field(Some(Field::Search));
                 self.refresh_apps();
                 let stale = self.st.cfg.bar.native_start_pins && self.start_read_at.is_none_or(|t| t.elapsed().as_secs() >= 3);
-                self.poll_pin_snapshot(stale);
+                if self.native_editor.is_some() { self.finish_native_start_editor(); }
+                else { self.poll_pin_snapshot(stale); }
                 if self.st.cfg.search.recent {
                     jobs::recent(&self.link);
                 }

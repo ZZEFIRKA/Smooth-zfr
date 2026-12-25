@@ -858,3 +858,7 @@ Enable now = Включить сейчас
 The input helper needs your UAC approval for elevated apps. If declined, Windows handles their shortcuts. = Для работы с приложениями администратора помощнику нужно ваше подтверждение UAC. При отказе горячие клавиши обрабатывает Windows.
 Previous Smooth removals stay hidden. New Windows pins appear after the initial sync; reset overrides to show the full native list. = Ранее откреплённые в Smooth приложения остаются скрытыми. Новые закрепления Windows появятся после первой синхронизации. Чтобы показать весь список Windows, сбросьте локальные исключения.
 Previously hidden Windows pins will be imported once after a complete refresh. = Ранее скрытые закрепления Windows будут импортированы один раз после полного обновления.
+Edit Windows Start = Изменить меню «Пуск» Windows
+Edit native pins in Windows; Smooth follows their order when enabled. = Меняйте закрепления в Windows; Smooth синхронизирует их порядок, если включено следование Windows.
+Windows folder names and membership are not exported; Smooth folders are local. = Имена и состав папок Windows не экспортируются; папки Smooth локальные.
+Press Ctrl+Esc to open Windows Start, then return to Smooth to refresh. = Нажмите Ctrl+Esc, чтобы открыть «Пуск» Windows, затем вернитесь в Smooth для обновления.

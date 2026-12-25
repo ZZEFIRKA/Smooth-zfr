@@ -115,6 +115,7 @@ impl App {
             Act::Launch(id) | Act::NewWindow(id) => self.launch_requested(id, false, at.monitor),
             Act::Admin(id) => self.launch_requested(id, true, at.monitor),
             Act::RefreshPinSnapshot => self.refresh_pin_snapshot(),
+            Act::EditWindowsStart => self.edit_windows_start(),
             Act::EnableElevatedInput => self.request_elevated_input(true),
             Act::Pin(id) => {
                 if self.st.cfg.bar.native_taskbar_pins { return; }

@@ -596,3 +596,7 @@ Enable now = Włącz teraz
 The input helper needs your UAC approval for elevated apps. If declined, Windows handles their shortcuts. = Pomocnik wymaga zgody UAC dla aplikacji z podwyższonymi uprawnieniami. W razie odmowy skróty obsługuje Windows.
 Previous Smooth removals stay hidden. New Windows pins appear after the initial sync; reset overrides to show the full native list. = Aplikacje wcześniej odpięte w Smooth pozostają ukryte. Nowe przypięcia Windows pojawiają się po pierwszej synchronizacji; zresetuj lokalne zmiany, aby wyświetlić całą listę Windows.
 Previously hidden Windows pins will be imported once after a complete refresh. = Wcześniej ukryte przypięcia Windows zostaną zaimportowane jeden raz po pełnym odświeżeniu.
+Edit Windows Start = Edytuj menu Start Windows
+Edit native pins in Windows; Smooth follows their order when enabled. = Edytuj przypięcia w Windows; Smooth zachowuje ich kolejność, gdy synchronizacja jest włączona.
+Windows folder names and membership are not exported; Smooth folders are local. = Nazwy i zawartość folderów Windows nie są eksportowane; foldery Smooth są lokalne.
+Press Ctrl+Esc to open Windows Start, then return to Smooth to refresh. = Naciśnij Ctrl+Esc, aby otworzyć menu Start Windows, a następnie wróć do Smooth w celu odświeżenia.
