@@ -591,6 +591,8 @@ pub struct State {
     pub sound: os::audio::Sound,
     pub app_output_menu: Option<String>,
     pub net: os::net::Net,
+    /// None until the first receiver scan (or after its readings expire).
+    pub radio_devices: Option<Vec<os::radio_battery::Device>>,
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
     pub mode: Option<os::power::Mode>,
@@ -720,6 +722,7 @@ impl State {
             sound: Default::default(),
             app_output_menu: None,
             net: Default::default(),
+            radio_devices: None,
             battery: None,
             screens: vec![],
             mode: None,

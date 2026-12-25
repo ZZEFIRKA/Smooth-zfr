@@ -1,4 +1,5 @@
 //! The bar: the islands and the pill at rest.
+use super::device_battery;
 use crate::state::*;
 use crate::ui::*;
 use smooth_compose::painter::Shared;
@@ -440,21 +441,22 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>) {
                     f.icon(if st.mode == Some(smooth_platform::power::Mode::Efficiency) { g::LEAF } else { g::POWER }, 14.0, c.text);
                 }
             });
-            if let Some(name) = &st.cfg.bar.headset_battery {
-                let selected = st.net.selected_bluetooth(st.cfg.bar.headset_battery_id.as_deref(), name);
-                let name = selected.map_or(name.as_str(), |d| d.name.as_str());
-                let battery = selected.filter(|d| st.net.bluetooth == Some(true) && d.connected).and_then(|d| d.battery);
-                let value = battery.map_or_else(|| "–".into(), |b| format!("{b}%"));
-                let detail = battery.map_or_else(|| format!("{name}: {}", tr("Battery level unavailable")), |b| format!("{name}: {b}%"));
-                chunk("control:headset", f, tr("Headset battery"), detail, Act::Toggle(What::Quick(Quick::Bluetooth)), &mut |f| {
-                    let col = match battery {
-                        Some(0..=15) => c.bad,
+            if let Some(badge) = device_battery::pinned(st) {
+                let value = badge.charge.map_or_else(|| "–".into(), device_battery::Charge::text);
+                chunk("control:headset", f, tr("Device battery"), badge.detail(), Act::Toggle(What::Quick(Quick::Bluetooth)), &mut |f| {
+                    let col = match badge.charge {
+                        Some(charge) if charge.charging => c.good,
+                        Some(charge) if charge.percent <= 15 => c.bad,
                         Some(_) => c.text,
                         None => c.dim,
                     };
-                    f.icon(g::HEADPHONES, 14.0, col);
+                    if badge.radio {
+                        f.add(21.0, |ui, r| device_battery::bar_icon(ui, r, badge.kind, badge.charge));
+                    } else {
+                        f.icon(g::HEADPHONES, 14.0, col);
+                    }
                     f.gap(4.0);
-                    f.sized(&value, "100%", 12.5, 500, col);
+                    f.sized(&value, if badge.radio { "≈100%" } else { "100%" }, 12.5, 500, col);
                 });
             }
             else if let Some((n,level))=super::quick::wireless_headset(st) {

@@ -1,5 +1,6 @@
 //! Quick settings: what the status island grows into.
 use super::bar::{battery_glyph, net_glyph, percent, volume_glyph};
+use super::device_battery::{self, Row as BatteryRow};
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::i18n::tr;
@@ -146,12 +147,16 @@ fn sound_rows(st: &State) -> f32 {
     62.0 + 56.0 + devices + 44.0 + apps + routing
 }
 fn head(ui: &mut Ui, a: &mut Rect, title: &str, switch: Option<(bool, Act)>) {
+    head_to(ui, a, title, Quick::Main, switch.map(|(on, act)| (title, on, act)));
+}
+
+fn head_to(ui: &mut Ui, a: &mut Rect, title: &str, back: Quick, switch: Option<(&str, bool, Act)>) {
     let mut h = a.cut_top(36.0);
     a.cut_top(12.0);
-    ui.icon_button(h.cut_left(34.0).center(32.0, 32.0), g::BACK, tr("Back"), Act::Open(What::Quick(if title=="Bluetooth"{Quick::Sound}else{Quick::Main})));
+    ui.icon_button(h.cut_left(34.0).center(32.0, 32.0), g::BACK, tr("Back"), Act::Open(What::Quick(back)));
     h.cut_left(8.0);
-    if let Some((on, act)) = switch {
-        ui.toggle(h.cut_right(46.0), on, title, act);
+    if let Some((label, on, act)) = switch {
+        ui.toggle(h.cut_right(46.0), on, label, act);
     }
     ui.text(title, h, 15.0, 600, ui.c.text);
 }
@@ -217,7 +222,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
             w.map(|_| Act::Open(What::Quick(Quick::Wifi))),
         ),
     }
-wide(ui,row[1],if st.sound.devices.iter().any(|d|d.id==st.sound.device && d.headphones){g::HEADPHONES}else{g::SPEAKER},tr("Sound"),tr("Mixer & Bluetooth"),false,Act::Open(What::Quick(Quick::Sound)),None);
+wide(ui,row[1],if st.sound.devices.iter().any(|d|d.id==st.sound.device && d.headphones){g::HEADPHONES}else{g::SPEAKER},tr("Sound"),tr("Mixer & wireless devices"),false,Act::Open(What::Quick(Quick::Sound)),None);
     a.cut_top(12.0);
     if let Some(s) = brightness(st, ui.ctx) {
         ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
@@ -287,20 +292,78 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
     }
 }
 
+const DEVICE_ROW: f32 = 48.0;
+const DEVICE_HEADING: f32 = 25.0;
+const DEVICE_NOTE: f32 = 32.0;
+const DEVICE_GAP: f32 = 8.0;
+
 fn bluetooth(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
-    let on = st.net.bluetooth.unwrap_or(false);
-    head(ui, &mut a, "Bluetooth", st.net.bluetooth.map(|on| (on, Act::Bluetooth(!on))));
+    head_to(ui, &mut a, tr("Wireless devices"), Quick::Sound, None);
     let foot = a.cut_bottom(36.0);
-    ui.button(foot, Some(g::ADD), tr("Devices"), Kind::Normal, Act::Url("ms-settings:bluetooth".into()));
+    ui.button(foot, Some(g::ADD), tr("Device settings"), Kind::Normal, Act::Url("ms-settings:bluetooth".into()));
     a.cut_bottom(10.0);
     ui.text(tr("Pin a device to show its reported battery on the bar."), a.cut_top(20.0).inset(2.0, 0.0), 11.0, 400, ui.c.dim);
-    if !on {
-        ui.empty(a, g::BLUETOOTH, tr("Bluetooth is off"), "");
-    } else if st.net.devices.is_empty() {
-        ui.empty(a, g::BLUETOOTH, tr("No paired devices"), "");
+    let (receiver, bluetooth) = device_battery::rows(st);
+    let group = |count: usize| if count == 0 { DEVICE_NOTE } else { count as f32 * DEVICE_ROW };
+    ui.out.body = Some((a, 2.0 * DEVICE_HEADING + DEVICE_GAP + group(receiver.len()) + group(bluetooth.len())));
+}
+
+fn radio_row(ui: &mut Ui, mut r: Rect, d: BatteryRow<'_>, peers: &[BatteryRow<'_>]) {
+    let (selected, toggle) = device_battery::pin_action(ui.st, d);
+    let charge = d.charge();
+    let c = ui.c;
+    let logo = r.cut_left(20.0);
+    if d.radio() {
+        device_battery::icon(ui, logo, d.kind(), if charge.is_some() { c.text } else { c.dim });
     } else {
-        ui.out.body = Some((a, st.net.devices.len() as f32 * 48.0));
+        let connected = matches!(d, BatteryRow::Bluetooth(b) if b.connected);
+        ui.p.icon(g::BLUETOOTH, logo, 15.0, if connected { c.accent } else { c.dim });
+    }
+    r.cut_left(12.0);
+    let label = if selected { tr("Unpin") } else { tr("Pin") };
+    let width = ui.p.shared().measure(label, 13.0, 500, None).0.ceil().max(53.0) + 18.0;
+    ui.button(r.cut_right(width + 2.0).center(width, 29.0), None, label, Kind::Normal, toggle).detail = format!("{label} {}: {}", tr("battery"), d.detail());
+    r.cut_right(8.0);
+    if let Some(charge) = charge {
+        ui.right(&charge.text(), r.cut_right(48.0), 12.5, 600, if d.radio() { device_battery::color(ui, charge) } else { c.dim });
+        r.cut_right(8.0);
+    }
+    let mut same: Vec<_> = peers.iter().filter(|other| other.name().eq_ignore_ascii_case(d.name())).map(|d| d.id()).collect();
+    same.sort_unstable();
+    let name = if same.len() > 1 {
+        format!("{} · {} {}", d.name(), tr("Device"), same.iter().position(|other| *other == d.id()).unwrap_or(0) + 1)
+    } else {
+        d.name().to_owned()
+    };
+    ui.text(&name, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
+    ui.text(d.status(), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
+}
+
+fn wireless_device_rows(ui: &mut Ui, mut a: Rect) {
+    let (receiver, bluetooth) = device_battery::rows(ui.st);
+    let c = ui.c;
+    let receiver_status = if ui.st.radio_devices.is_none() { tr("Checking USB devices…") } else { tr("No supported wireless USB devices found") };
+    let bluetooth_status = match ui.st.net.bluetooth {
+        None => tr("Bluetooth unavailable"),
+        Some(false) => tr("Bluetooth is off"),
+        Some(true) if !ui.st.net.devices.is_empty() => tr("Listed with wireless USB devices"),
+        Some(true) => tr("No paired devices"),
+    };
+    for (i, (heading, rows, empty)) in [(tr("Wireless USB devices"), receiver, receiver_status), ("Bluetooth", bluetooth, bluetooth_status)].into_iter().enumerate() {
+        let mut h = a.cut_top(DEVICE_HEADING).inset(4.0, 0.0);
+        if let Some(on) = ui.st.net.bluetooth.filter(|_| i == 1) {
+            ui.toggle(h.cut_right(46.0), on, "Bluetooth", Act::Bluetooth(!on));
+        }
+        ui.text(heading, h, 12.5, 600, c.dim);
+        if rows.is_empty() {
+            ui.text(empty, a.cut_top(DEVICE_NOTE).inset(12.0, 0.0), 12.0, 400, c.dim);
+        } else {
+            for d in &rows {
+                radio_row(ui, a.cut_top(DEVICE_ROW).inset(12.0, 2.0), *d, &rows);
+            }
+        }
+        a.cut_top(DEVICE_GAP);
     }
 }
 
@@ -387,33 +450,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 }
             }
         }
-        Quick::Bluetooth => {
-            for d in &st.net.devices {
-                let mut r = a.cut_top(48.0).inset(12.0, 2.0);
-                ui.p.icon(g::BLUETOOTH, r.cut_left(20.0), 15.0, if d.connected { c.accent } else { c.dim });
-                r.cut_left(12.0);
-                let selected = st.cfg.bar.headset_battery.as_deref().and_then(|name| {
-                    st.net.selected_bluetooth(st.cfg.bar.headset_battery_id.as_deref(), name)
-                }).is_some_and(|pinned| pinned.id == d.id);
-                let name = d.name.clone();
-                let id = d.id.clone();
-                let button = if selected { tr("Unpin") } else { tr("Pin") };
-                let toggle = Act::Set(Rc::new(move |cfg| {
-                    cfg.bar.headset_battery = if selected { None } else { Some(name.clone()) };
-                    cfg.bar.headset_battery_id = if selected { None } else { Some(id.clone()) };
-                }));
-                ui.button(r.cut_right(69.0).center(67.0, 29.0), None, button, Kind::Normal, toggle).detail = format!("{button} {}: {}", tr("battery"), d.name);
-                if let Some(b) = d.battery {
-                    ui.right(&format!("{b}%"), r.cut_right(44.0), 12.5, 600, c.dim);
-                }
-                let mut same: Vec<_> = st.net.devices.iter().filter(|other| other.name.eq_ignore_ascii_case(&d.name)).collect();
-                same.sort_by(|a, b| a.id.cmp(&b.id));
-                let label = if same.len() > 1 { format!("{} · {} {}", d.name, tr("Device"), same.iter().position(|other| other.id == d.id).unwrap_or(0) + 1) } else { d.name.clone() };
-                ui.text(&label, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
-                let sub = if d.connected && d.battery.is_none() { tr("Connected · battery unavailable") } else if d.connected { tr("Connected") } else { tr("Paired") };
-                ui.text(sub, rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
-            }
-        }
+        Quick::Bluetooth => wireless_device_rows(ui, a),
         Quick::Sound => {
 let n=&st.net;
     let bt = n.bluetooth.unwrap_or(false);
@@ -423,7 +460,9 @@ let n=&st.net;
         Some(d) => &d.name,
         None => tr("On"),
     };
-    wide(ui, a.cut_top(54.0), g::BLUETOOTH, "Bluetooth", sub, bt, Act::Bluetooth(!bt), n.bluetooth.map(|_| Act::Open(What::Quick(Quick::Bluetooth))));
+    let devices = Act::Open(What::Quick(Quick::Bluetooth));
+    let toggle = n.bluetooth.map_or_else(|| devices.clone(), |on| Act::Bluetooth(!on));
+    wide(ui, a.cut_top(54.0), g::BLUETOOTH, tr("Wireless devices"), sub, bt, toggle, Some(devices));
 
             a.cut_top(8.0);
             for (label, devices, id) in [

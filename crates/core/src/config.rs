@@ -237,9 +237,9 @@ pub struct Bar {
     pub badge: bool,
     pub icon_size: u16,
     pub spotify_only: bool,
-    /// Display name (and legacy selector) for the optional Bluetooth charge badge.
+    /// Display name for the optional device charge badge; also the legacy Bluetooth selector.
     pub headset_battery: Option<String>,
-    /// Private Windows device identity. Old name-only selections resolve only if unique.
+    /// Stable Bluetooth or USB receiver identity. Old name-only selections only resolve to a unique Bluetooth device.
     pub headset_battery_id: Option<String>,
     pub folders_enabled: bool,
     pub rim_width:u16,pub rim_strength:u16,pub drag_delay:u64,pub player_width: u16,

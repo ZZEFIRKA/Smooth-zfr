@@ -444,7 +444,7 @@ fn page_rows(l: &mut List, p: Page) {
                 ("control:clock",tr("Date and time")),("control:layout",tr("Keyboard layout")),("control:weather",tr("Weather")),
                 ("control:sound",tr("Sound")),("control:tray",tr("Tray")),
                 ("control:network",tr("Network")),("control:power",tr("Power")),
-                ("control:headset",tr("Headset battery")),
+                ("control:headset",tr("Device battery")),
             ] {
                 let off=cfg.bar.hidden_controls.iter().any(|s|s==key);
                 let group=cfg.bar.tray_groups.iter().find(|g|g.icons.iter().any(|k|k==key)).map(|g|g.id);
@@ -462,10 +462,10 @@ fn page_rows(l: &mut List, p: Page) {
             }
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));
-            if let Some(headset) = &cfg.bar.headset_battery {
-                l.button(tr("Headset battery"), headset, tr("Hide"), Act::Set(Rc::new(|c| { c.bar.headset_battery = None; c.bar.headset_battery_id = None; })));
+            if let Some(device) = &cfg.bar.headset_battery {
+                l.button(tr("Device battery"), device, tr("Hide"), Act::Set(Rc::new(|c| { c.bar.headset_battery = None; c.bar.headset_battery_id = None; })));
             } else {
-                l.button(tr("Headset battery"), tr("Pin a Bluetooth device’s Windows-reported charge"), tr("Choose"), Act::Open(What::Quick(Quick::Bluetooth)));
+                l.button(tr("Device battery"), tr("Pin a Bluetooth or wireless USB device's battery"), tr("Choose"), Act::Open(What::Quick(Quick::Bluetooth)));
             }
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed()) {
                 let on = cfg.bar.order.contains(&i);
