@@ -2,6 +2,14 @@
 
 For full notes, see the linked releases and [revision handoff](docs/REVISION.md). Smooth-zfr is based on [Smooth 0.4.1](https://github.com/fursonek/smooth/releases/tag/v0.4.1) and [upstream fix be7aef9](https://github.com/fursonek/smooth/commit/be7aef9).
 
+## [1.2.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.2.0) - 2026-12-26
+
+- Reversible Show Desktop from the thin right-hand taskbar corner; keep Smooth available after Win+D from fullscreen.
+- Running apps always appear. Retire Hide and its old list in independent dock profiles; ordinary unpin removes only the idle pin.
+- Optional battery badge for compatible Bluetooth and wireless USB devices, including clearly marked estimates and unavailable readings.
+- Preserve the last complete Windows Start order on restart. Restore legacy v2 native exclusions once, then honor subsequent unpins and re-pins. Existing local folders and independent dock pins stay intact.
+- Edit Windows Start opens the native menu and refreshes supported native order on return. Windows exports apps without folder boundaries; Smooth does not write the native layout.
+
 ## [1.1.4](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.1.4) - 2026-12-25
 
 - Fix Win and Smooth Start in elevated fullscreen games using an on-demand, UAC-approved input helper. The interface and ordinary app launches stay unelevated; the helper exits with Smooth.
