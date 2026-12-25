@@ -195,7 +195,7 @@ pub struct Services {
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
     pub net: Sender<net::Cmd>,
-    pub radio_devices: std::sync::mpsc::SyncSender<()>,
+    pub radio_devices: crate::headsetcontrol::Worker,
     pub notes: Sender<notify::Cmd>,
     pub light: Sender<power::Cmd>,
     pub stats: Sender<Option<bool>>,
@@ -295,6 +295,7 @@ pub struct App {
     pub reveal: bool,
     apps_at: Option<Instant>,
     radio_expires_at: Option<Instant>,
+    headsetcontrol: crate::headsetcontrol::Consent,
     pins_pending: bool,
     pins_at: Option<Instant>,
     start_pending: bool,
@@ -463,7 +464,7 @@ impl App {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track)),
             net: net::start(link.post(Msg::Net)),
-            radio_devices: jobs::radio_devices(&link),
+            radio_devices: crate::headsetcontrol::Worker::start(&link),
             notes: notify::start(link.post(Msg::Notes)),
             light: power::brightness(link.post(Msg::Screens)),
             stats: jobs::stats(&link),
@@ -532,6 +533,7 @@ impl App {
             reveal: false,
             apps_at: None,
             radio_expires_at: None,
+            headsetcontrol: Default::default(),
             pins_pending: false,
             pins_at: None,
             start_pending: false,
@@ -551,6 +553,7 @@ impl App {
         os::privacy::watch(a.link.post(Msg::InUse));
         a.refresh_apps();
         a.after(Tick::Pins, 0);
+        a.configure_headsetcontrol();
         a.after(Tick::RadioBattery, 0);
         a.wallpaper();
         a.power();
@@ -902,7 +905,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 let open = self.panel() == Some(&What::Quick(Quick::Bluetooth));
                 if open || self.radio_battery_pinned() {
-                    let _ = self.to.radio_devices.try_send(());
+                    self.to.radio_devices.request(&self.headsetcontrol, true);
                     self.after(Tick::RadioBattery, if open { 15_000 } else { 30_000 });
                 }
                 if let Some(expires) = self.radio_expires_at {
@@ -1430,18 +1433,41 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.set(|cfg| cfg.bar.headset_battery_id = Some(id));
                 }
             }
-            Msg::RadioDevices(started, v) => {
-                if let Some(expires) = receiver_battery_deadline(started, Instant::now()) {
-                    self.radio_expires_at = Some(expires);
-                    if st.radio_devices.as_ref() != Some(&v) {
-                        st.radio_devices = Some(v);
-                        self.dirty |= topic::NET;
+            Msg::HeadsetControlPicked(picked) => {
+                if let Some(status) = self.headsetcontrol.picked(picked, st.cfg.bar.headsetcontrol.is_some()) {
+                    st.headsetcontrol_status = status;
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Msg::RadioDevices(snapshot) => {
+                // Disable/reselection invalidates every old queued and in-flight batch.
+                if !self.headsetcontrol.accepts(snapshot.generation) {
+                    return;
+                }
+                if let Some(verified) = snapshot.verified {
+                    if let Some(status) = self.headsetcontrol.verified_status(snapshot.generation, verified) {
+                        if st.headsetcontrol_status != status {
+                            st.headsetcontrol_status = status;
+                            self.dirty |= topic::VIEW;
+                        }
                     }
-                    // A reply received after closing the sheet still needs its own expiry.
-                    self.at(Tick::RadioBattery, expires);
-                    if self.radio_battery_pinned() {
-                        // This scan may have just identified a verified receiver for a Bluetooth pin.
-                        self.after(Tick::RadioBattery, 30_000);
+                    if !verified {
+                        self.clear_headsetcontrol_rows();
+                    }
+                }
+                if let Some(v) = snapshot.devices {
+                    if let Some(expires) = receiver_battery_deadline(snapshot.started, Instant::now()) {
+                        self.radio_expires_at = Some(expires);
+                        if self.st.radio_devices.as_ref() != Some(&v) {
+                            self.st.radio_devices = Some(v);
+                            self.dirty |= topic::NET;
+                        }
+                        // A reply received after closing the sheet still needs its own expiry.
+                        self.at(Tick::RadioBattery, expires);
+                        if self.radio_battery_pinned() {
+                            // This scan may have just identified a verified receiver for a Bluetooth pin.
+                            self.after(Tick::RadioBattery, 30_000);
+                        }
                     }
                 }
             }
@@ -2466,7 +2492,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }
-            What::Settings(_) => {
+            What::Settings(page) => {
+                if *page == Page::Bar && self.headsetcontrol.approved().is_some() {
+                    // Merely opening Settings may check the approved file, never run it.
+                    self.st.headsetcontrol_status = crate::headsetcontrol::Status::Checking;
+                    self.to.radio_devices.request(&self.headsetcontrol, false);
+                }
                 let c = &self.st.cfg;
                 for (f, t) in [(Field::Background, &c.look.background), (Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                     self.st.drafts.insert(f, TextBox::new(t));
@@ -2807,6 +2838,56 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         crate::views::device_battery::track_pinned_receiver(&self.st)
     }
 
+    fn clear_headsetcontrol_rows(&mut self) {
+        if let Some(devices) = &mut self.st.radio_devices {
+            if crate::headsetcontrol::strip_adapter_rows(devices) {
+                self.dirty |= topic::NET;
+            }
+        }
+    }
+
+    fn configure_headsetcontrol(&mut self) {
+        // Diagnostic/hands-off processes must not run persisted external providers.
+        let allow = !self.run.hands_off && !self.run.trial;
+        let cfg = allow.then(|| self.st.cfg.bar.headsetcontrol.as_ref()).flatten();
+        let scan = self.radio_battery_pinned() || self.panel() == Some(&What::Quick(Quick::Bluetooth));
+        self.st.headsetcontrol_status = self.headsetcontrol.configure(cfg);
+        if !allow {
+            self.st.headsetcontrol_status = crate::headsetcontrol::Status::PreviewDisabled;
+        }
+        self.clear_headsetcontrol_rows();
+        self.dirty |= topic::VIEW;
+        self.to.radio_devices.request(&self.headsetcontrol, scan);
+    }
+
+    pub fn choose_headsetcontrol(&mut self, monitor: isize) {
+        if self.run.hands_off || self.run.trial || !self.headsetcontrol.begin_choose(self.st.cfg.bar.headsetcontrol.is_some()) {
+            return;
+        }
+        self.st.headsetcontrol_status = crate::headsetcontrol::Status::Choosing;
+        self.dirty |= topic::VIEW;
+        let owner = self.screen(monitor).map_or(0, |s| s.input);
+        crate::headsetcontrol::choose(&self.link, owner, tr("Choose official HeadsetControl executable"));
+    }
+
+    pub fn approve_headsetcontrol(&mut self) {
+        if self.run.hands_off || self.run.trial { return; }
+        if let Some(approval) = self.headsetcontrol.accept(self.st.cfg.bar.headsetcontrol.is_some()) {
+            self.set(|c| c.bar.headsetcontrol = Some(approval));
+        }
+    }
+
+    pub fn remove_headsetcontrol(&mut self) {
+        if self.run.hands_off || self.run.trial { return; }
+        if self.st.cfg.bar.headsetcontrol.is_some() {
+            self.set(|c| c.bar.headsetcontrol = None);
+        } else {
+            self.headsetcontrol.discard_candidate();
+            self.st.headsetcontrol_status = crate::headsetcontrol::Status::Disabled;
+            self.dirty |= topic::VIEW;
+        }
+    }
+
     // Settings and files.
 
     /// Change the settings and do whatever follows from the change.
@@ -2820,6 +2901,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if was.bar.headsetcontrol != now.bar.headsetcontrol {
+            self.configure_headsetcontrol();
+        }
         if was.bar.headset_battery != now.bar.headset_battery || was.bar.headset_battery_id != now.bar.headset_battery_id {
             if self.radio_battery_pinned() || self.panel() == Some(&What::Quick(Quick::Bluetooth)) {
                 self.after(Tick::RadioBattery, 0);

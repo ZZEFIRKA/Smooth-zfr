@@ -49,6 +49,15 @@ impl App {
                 self.dirty |= topic::VIEW;
                 self.set(|c| c.general.language = language);
             }
+            Act::HeadsetControlSettings => {
+                self.open_with_keyboard(What::Settings(Page::Bar), Some(at.monitor), None, at.keyboard);
+                self.st.drafts.insert(Field::SettingsSearch, TextBox::new("HeadsetControl"));
+                self.settings_y = Some(0.0);
+                self.dirty |= topic::VIEW;
+            }
+            Act::ChooseHeadsetControl => self.choose_headsetcontrol(at.monitor),
+            Act::ApproveHeadsetControl => self.approve_headsetcontrol(),
+            Act::RemoveHeadsetControl => self.remove_headsetcontrol(),
             Act::SettingsColour(k, hex) => self.settings_colour(k, hex),
             Act::SettingsHue(k) => {
                 let (dx, dy) = (at.x - at.from.cx(), at.y - at.from.cy());

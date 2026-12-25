@@ -49,6 +49,32 @@ pub fn run(args: &[String]) -> Result<()> {
         if has("device-batteries") {
             device_batteries(&mut st, !has("bluetooth-off"));
         }
+        if let Some(status) = val("headsetcontrol") {
+            // Synthetic offscreen-only approval states: no file selection, validation, or execution.
+            use crate::headsetcontrol::Status;
+            let path = r"C:\Preview\headsetcontrol-windows-x86_64.exe".to_owned();
+            st.headsetcontrol_status = match status {
+                "candidate" => Status::Candidate { version: "4.4.0", path: path.clone() },
+                "verified" => Status::Verified { version: "4.4.0" },
+                "invalid" => Status::Invalid,
+                _ => Status::Disabled,
+            };
+            if matches!(status, "verified" | "invalid") {
+                st.cfg.bar.headsetcontrol = Some(smooth_core::config::HeadsetControlApproval {
+                    path, sha256: "preview-only-not-an-approved-digest".into(),
+                });
+            }
+            if name.starts_with("settings-") {
+                st.drafts.insert(Field::SettingsSearch, TextBox::new("HeadsetControl"));
+            }
+            if status == "verified" && has("device-batteries") {
+                let device = &mut st.radio_devices.as_mut().expect("demo devices")[1];
+                device.source = os::radio_battery::Source::HeadsetControl;
+                device.estimated = true;
+                st.cfg.bar.headset_battery = Some(device.name.clone());
+                st.cfg.bar.headset_battery_id = Some(device.id.clone());
+            }
+        }
         if has("app-output") {
             st.app_output_menu = st.sound.sessions.first().map(|s| s.exe.clone());
         }

@@ -6,8 +6,8 @@ independent. For supported proprietary USB radio gaming headsets, the optional
 snapshot. `scan()` continues to make no external process calls. This is an
 integration API, not an enabled setting or bundled dependency.
 
-A future UI must ask the user to select their trusted local standalone
-HeadsetControl executable explicitly and explain that Smooth will periodically
+The [opt-in review UI](HEADSETCONTROL-OPT-IN-REVIEW.md) asks the user to select their trusted local standalone
+HeadsetControl executable explicitly and explains that Smooth will periodically
 launch it for battery reads. `ApprovedHeadsetControl::inspect(path)` checks that
 file without running it; persist its canonical `path()` and `sha256()` only after
 the user approves. Restore with `ApprovedHeadsetControl::restore(...)` once per selected configuration (keep and clone the resulting approved object across worker scans so the validated private image is reused), and retain

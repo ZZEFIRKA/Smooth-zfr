@@ -199,6 +199,14 @@ pub struct IslandPosition {
     pub anchor: IslandAnchor,
 }
 
+/// Explicit consent for one reviewed local portable executable. An old profile
+/// has no approval; a path without its exact digest never enables the adapter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadsetControlApproval {
+    pub path: String,
+    pub sha256: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
@@ -241,6 +249,7 @@ pub struct Bar {
     pub headset_battery: Option<String>,
     /// Stable Bluetooth or USB receiver identity. Old name-only selections only resolve to a unique Bluetooth device.
     pub headset_battery_id: Option<String>,
+    pub headsetcontrol: Option<HeadsetControlApproval>,
     pub folders_enabled: bool,
     pub rim_width:u16,pub rim_strength:u16,pub drag_delay:u64,pub player_width: u16,
     pub flat_bar: bool,
@@ -513,6 +522,7 @@ impl Default for Bar {
             spotify_only: false,
             headset_battery: None,
             headset_battery_id: None,
+            headsetcontrol: None,
             folders_enabled: true,
             rim_width:15,rim_strength:28,drag_delay:450,player_width: 254,
             flat_bar: true,
@@ -834,6 +844,24 @@ mod tests {
         let parsed = Config::parse(&toml::to_string_pretty(&config).unwrap());
         assert_eq!(parsed.bar.headset_battery.as_deref(), Some("Headphones"));
         assert_eq!(parsed.bar.headset_battery_id.as_deref(), Some("container:sample"));
+    }
+
+    #[test]
+    fn headsetcontrol_approval_is_atomic_and_never_migrated_from_legacy() {
+        let old = Config::parse("[bar]\nheadset_battery='Headphones'\nwireless_icons=true\n");
+        assert_eq!(old.bar.headsetcontrol, None);
+        let malformed = Config::parse("[bar]\nheadset_battery='Headphones'\n[bar.headsetcontrol]\npath='C:/headsetcontrol.exe'\n");
+        assert_eq!(malformed.bar.headsetcontrol, None);
+        assert_eq!(malformed.bar.headset_battery.as_deref(), Some("Headphones"));
+        let mut cfg = old;
+        cfg.bar.headsetcontrol = Some(HeadsetControlApproval {
+            path: r"C:\Tools\headsetcontrol.exe".into(),
+            sha256: "7655c4f43206a7e53891e86134d5f5b54009c00ec98fd6d6d7095ed218399c96".into(),
+        });
+        let parsed = Config::parse(&toml::to_string_pretty(&cfg).unwrap());
+        assert_eq!(parsed.bar.headsetcontrol, cfg.bar.headsetcontrol);
+        cfg.bar.headsetcontrol = None;
+        assert!(Config::parse(&toml::to_string_pretty(&cfg).unwrap()).bar.headsetcontrol.is_none());
     }
 
     #[test]
