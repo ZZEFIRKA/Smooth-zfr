@@ -52,9 +52,8 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             v.push(None);
             let (glyph, label, action) = search::bar_pin_action(st, id);
             v.push(i(glyph, label, action));
-            if st.following_start_pin(id) {
-                v.push(i(g::UNPIN, tr("Unpin from Start"), Act::StartPin(id.clone(), false)));
-            }
+            let (glyph, label, action) = search::start_pin_action(st, id);
+            v.push(i(glyph, label, action));
             v.push(if st.cfg.bar.icons.contains_key(id) { i(g::RESTART, tr("Original icon"), Act::ResetIcon(id.clone())) } else { i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(id.clone())) });
             v.push(i(g::HIDE, tr("Hide from the bar"), Act::HideApp(id.clone())));
             if open {
@@ -68,14 +67,18 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             }
             v
         }
-        Menu::Folder(name) => vec![
-            i(g::EDIT, tr("Rename folder"), Act::NameFolder(name.clone(), true)),
-            i(g::APPS, tr("Ungroup apps"), Act::Ungroup(name.clone())),
-            i(g::DELETE, tr("Unpin folder and apps"), Act::RemoveGroup(name.clone())),
-        ],
+        Menu::Folder(name) => {
+            if !st.local_start_folders() { return vec![]; }
+            let mut v = vec![
+                i(g::EDIT, tr("Rename folder"), Act::NameFolder(name.clone(), true)),
+                i(g::APPS, tr("Ungroup apps"), Act::Ungroup(name.clone())),
+            ];
+            if !st.cfg.bar.native_start_pins { v.push(i(g::DELETE, tr("Unpin folder and apps"), Act::RemoveGroup(name.clone()))); }
+            v
+        },
         Menu::MoveTo(id) => {
             let mut v = vec![i(g::ADD, tr("New folder…"), Act::NameFolder(id.clone(), false))];
-            for (name, ids) in &st.cfg.bar.folders {
+            for (name, ids) in &st.start_layout().folders {
                 if ids.contains(id) {
                     v.push(i(g::LEFT, tr("Move out of folder"), Act::MoveTo(id.clone(), None)));
                 } else {
@@ -90,7 +93,9 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             v.extend(run.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
             v.push(None);
             v.extend(pins.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
-            v.push(i(g::FOLDER, tr("Move to folder…"), Act::Open(What::Menu(Menu::MoveTo(id.clone())))));
+            if st.local_start_folders() && (!st.cfg.bar.native_start_pins || st.start_layout().pins.iter().any(|p| p.eq_ignore_ascii_case(id))) {
+                v.push(i(g::FOLDER, tr("Move to folder…"), Act::Open(What::Menu(Menu::MoveTo(id.clone())))));
+            }
             if !gone.is_empty() {
                 v.push(None);
                 v.extend(gone.into_iter().map(|(glyph, label, act)| bad(glyph, label, act)));

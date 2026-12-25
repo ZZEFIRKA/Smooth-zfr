@@ -17,7 +17,7 @@ Open **Settings → Weather and accounts**.
 
 ## Compatibility
 
-Tray icons can be grouped and moved. Start pins stay separate from taskbar pins by default. Compare pins under **Settings → Bar → Windows taskbar comparison**. Manage native taskbar pins in Windows. Some apps need playback restarted after a preferred output changes. Headset charge is available when Windows or a supported Wireless Battery tray icon reports it. Fullscreen apps, dynamic wallpapers, tray menus and external editors vary by Windows build and application.
+Tray icons can be grouped and moved. Smooth follows the ordered Windows Start snapshot, separately from the taskbar. Known local folders are preserved; Windows may export a flat list with no folder details. Refresh under **Settings → Bar → Start and Windows taskbar pins**. Taskbar following is opt-in; installing an app never pins it. Smooth does not modify native Windows pins; its Pin to Smooth Start action is an immediate local edit. Some apps need playback restarted after a preferred output changes. Headset charge is available when Windows or a supported Wireless Battery tray icon reports it. Fullscreen apps, dynamic wallpapers, tray menus and external editors vary by Windows build and application.
 
 ## Build from source
 
@@ -28,7 +28,7 @@ cargo build --release --locked -p smooth-shell
 cargo test --workspace --locked --profile fast
 ```
 
-Before the first launch, `.\Import-Start.ps1` can seed pins from a Windows Start layout export. Folder mappings depend on Windows' export.
+Before the first launch, `.\Import-Start.ps1` can optionally seed a local layout and manually supplied folder mappings. Automatic Start pin order does not require this script; Windows exports no folder boundaries on the tested Windows 11 build.
 
 ## Local data and credits
 

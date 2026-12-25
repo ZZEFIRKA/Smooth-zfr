@@ -61,6 +61,7 @@ pub fn place(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
 }
 /// Distinguish permanent bar pins from items that appear only because Start is followed.
 pub fn bar_pin_action(st: &State, id: &str) -> (char, &'static str, Act) {
+    if st.cfg.bar.native_taskbar_pins { return (g::SETTINGS, tr("Windows taskbar pin settings"), Act::Open(What::Settings(Page::Bar))); }
     let base = st.pins().iter().any(|pin| pin.eq_ignore_ascii_case(id));
     let followed = st.following_start_pin(id);
     match (base, followed) {
@@ -68,6 +69,17 @@ pub fn bar_pin_action(st: &State, id: &str) -> (char, &'static str, Act) {
         (false, true) => (g::PIN, tr("Keep independently on the bar"), Act::Pin(id.into())),
         (true, false) => (g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.into())),
         (false, false) => (g::PIN, tr("Pin to the bar"), Act::Pin(id.into())),
+    }
+}
+/// Make the destination unambiguous in native-following mode: the command edits
+/// the visible Smooth Start immediately without writing Windows shell settings.
+pub fn start_pin_action(st: &State, id: &str) -> (char, &'static str, Act) {
+    let aliases = st.start_aliases(id);
+    let start = st.start_layout().pins.iter().any(|p| p.eq_ignore_ascii_case(id) || aliases.iter().any(|a| a.eq_ignore_ascii_case(p)));
+    if start {
+        (g::UNPIN, if st.cfg.bar.native_start_pins { tr("Unpin from Smooth Start") } else { tr("Unpin from Start") }, Act::StartPin(id.into(), false))
+    } else {
+        (g::PIN, if st.cfg.bar.native_start_pins { tr("Pin to Smooth Start") } else { tr("Pin to Start") }, Act::StartPin(id.into(), true))
     }
 }
 /// What else can be done with an app: to run it, to have it at hand, to be rid of it.
@@ -81,8 +93,7 @@ pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
         run.push((g::SETTINGS, tr("App settings"), Act::Url(format!("ms-settings:appsfeatures-app?{family}"))));
     }
     let mut v = vec![];
-    let start = st.cfg.bar.start_pins.as_deref().unwrap_or_default().iter().any(|p| p.eq_ignore_ascii_case(id));
-    v.push(if start { (g::UNPIN, tr("Unpin from Start"), Act::StartPin(id.into(), false)) } else { (g::PIN, tr("Pin to Start"), Act::StartPin(id.into(), true)) });
+    v.push(start_pin_action(st, id));
     v.push(bar_pin_action(st, id));
     let gone = match st.app(id).map_or(&Remove::No, |a| &a.remove) {
         Remove::No => vec![],
@@ -223,6 +234,9 @@ mod tests {
     fn state() -> State {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
         let mut st = State::new(Default::default(), look);
+        st.cfg.bar.native_start_pins = false;
+        st.cfg.bar.native_taskbar_pins = false;
+        st.cfg.bar.follow_start_pins = false;
         st.apps = ["Notepad", "Notion", "Steam", "Calculator"].iter().map(|n| smooth_platform::apps::App { id: n.to_lowercase(), name: n.to_string(), ..Default::default() }).collect();
         st
     }
