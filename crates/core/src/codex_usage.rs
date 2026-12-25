@@ -1,5 +1,6 @@
 //! Pure, opt-in integration prototype for the Codex app-server account usage response.
 //! No account request, process, credential, transport, or runtime caller lives here.
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 use std::fmt;
 
@@ -20,10 +21,10 @@ pub enum ParseError {
 
 /// Nullable fields are preserved; neither the plan length nor remaining credit is guessed.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RollingWindow {
-    pub used_percent: Option<f32>,
-    pub duration_minutes: Option<i64>,
-    pub resets_at: Option<i64>,
+struct RollingWindow {
+    used_percent: Option<f32>,
+    duration_minutes: Option<i64>,
+    resets_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,9 +37,9 @@ pub enum Slot {
 /// Identity stays private, in memory only, for refusing comparisons across accounts.
 #[derive(Clone, PartialEq)]
 pub struct AccountUsage {
-    pub seen: i64,
-    pub primary: Option<RollingWindow>,
-    pub secondary: Option<RollingWindow>,
+    seen: i64,
+    primary: Option<RollingWindow>,
+    secondary: Option<RollingWindow>,
     permission: Option<bool>,
     account_id: Option<String>,
 }
@@ -48,6 +49,9 @@ impl fmt::Debug for AccountUsage {
     }
 }
 impl AccountUsage {
+    pub fn observed_at(&self) -> i64 {
+        self.seen
+    }
     pub fn same_known_account(&self, other: &Self) -> bool {
         self.account_id.as_ref().zip(other.account_id.as_ref()).is_some_and(|(a, b)| a == b)
     }
@@ -72,6 +76,62 @@ impl AccountUsage {
             return None;
         }
         self.permission
+    }
+}
+
+/// Unlike Value's permissive map decoder, an account response cannot contain
+/// conflicting duplicate keys (including differently escaped spellings).
+struct Unique(Value);
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Strict;
+        impl<'de> Visitor<'de> for Strict {
+            type Value = Unique;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("unambiguous JSON")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Unique, E> {
+                Ok(Unique(Value::Bool(v)))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Unique, E> {
+                Ok(Unique(v.into()))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Unique, E> {
+                Ok(Unique(v.into()))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Unique, E> {
+                serde_json::Number::from_f64(v).map(|n| Unique(n.into())).ok_or_else(|| E::custom("invalid number"))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Unique, E> {
+                Ok(Unique(v.into()))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Unique, E> {
+                Ok(Unique(v.into()))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Unique, E> {
+                Ok(Unique(Value::Null))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Unique, E> {
+                Ok(Unique(Value::Null))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Unique, A::Error> {
+                let mut out = vec![];
+                while let Some(Unique(v)) = a.next_element()? {
+                    out.push(v);
+                }
+                Ok(Unique(Value::Array(out)))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Unique, A::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some((k, Unique(v))) = a.next_entry::<String, Unique>()? {
+                    if out.insert(k, v).is_some() {
+                        return Err(de::Error::custom("duplicate JSON key"));
+                    }
+                }
+                Ok(Unique(Value::Object(out)))
+            }
+        }
+        d.deserialize_any(Strict)
     }
 }
 
@@ -100,7 +160,7 @@ pub fn parse_rate_limits(frame: &str, request: u64, seen: i64) -> Result<Account
     if !(1..=MAX_UNIX_SECONDS).contains(&seen) {
         return Err(ParseError::InvalidObservationTime);
     }
-    let response: Value = serde_json::from_str(frame).map_err(|_| ParseError::InvalidResponse)?;
+    let Unique(response) = serde_json::from_str(frame).map_err(|_| ParseError::InvalidResponse)?;
     let response = response.as_object().ok_or(ParseError::InvalidResponse)?;
     if response.get("id").and_then(Value::as_u64) != Some(request) {
         return Err(ParseError::WrongRequest);
@@ -206,6 +266,17 @@ mod tests {
             json!({"rateLimits":{"limitId":"codex","primary":null,"secondary":null,"individualLimit":{"used":"3","limit":"10","unit":"usd"}}}),
         ] {
             assert_eq!(parse(result), Err(ParseError::UnsupportedBucket));
+        }
+    }
+    #[test]
+    fn ambiguous_duplicate_keys_are_rejected_before_any_data_is_used() {
+        for frame in [
+            r#"{"id":7,"\u0069d":2,"result":{"rateLimits":{"primary":{}}}}"#,
+            r#"{"id":2,"result":{"ordinaryUsageAllowed":false,"ordinaryUsageAllowed":true,"rateLimits":{"primary":{}}}}"#,
+            r#"{"id":2,"result":{"rateLimitsByLimitId":{"codex":{"primary":{}},"codex":{"primary":{}}}}}"#,
+            r#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":100,"usedPercent":0}}}}"#,
+        ] {
+            assert_eq!(parse_rate_limits(frame, 2, SEEN), Err(ParseError::InvalidResponse));
         }
     }
     #[test]
