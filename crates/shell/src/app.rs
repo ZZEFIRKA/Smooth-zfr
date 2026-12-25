@@ -216,7 +216,7 @@ pub struct App {
     lister: wins::Lister,
     walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
-    used_up: HashMap<(String, String, i64), f32>,
+    used_up: HashMap<(String, String, i64), usage::Observation>,
     /// When T3 Code last wrote something.
     agents_at: Option<(u64, std::time::SystemTime)>,
     // The pointer and the keyboard.
@@ -2592,10 +2592,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let mut news = vec![];
         for (p, seat) in self.st.accounts.iter().zip(seats) {
             for w in &p.windows {
-                let is = w.current(now);
-                let was = self.used_up.insert((p.id.clone(), w.label.clone(), w.length), is.used);
-                if let Some(t) = was.and_then(|was| usage::turn(was, is.used)).filter(|_| seat != Seat::Hidden) {
-                    news.push((p.name.clone(), t, is));
+                let key = (p.id.clone(), w.label.clone(), w.length);
+                if let Some((reading, change)) = usage::observe(self.used_up.get(&key).copied(), p.seen, w, now) {
+                    self.used_up.insert(key, reading);
+                    if let Some(t) = change.filter(|_| seat != Seat::Hidden) {
+                        news.push((p.name.clone(), t, w.clone()));
+                    }
                 }
             }
         }
@@ -2608,7 +2610,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                         self.say(&format!("{name}: {}", tr("limit nearly used up")), &format!("{what}: {}, {} {}", limit(w.used), tr("resets in"), smooth_core::date::span(w.resets_at - now)))
                     }
                     Turn::NearlyOut => self.say(&format!("{name}: {}", tr("limit nearly used up")), &format!("{what}: {}", limit(w.used))),
-                    Turn::Fresh => self.say(&format!("{name}: {}", tr("limit is back")), &what),
+                    Turn::Fresh => self.say(&format!("{name}: {}", tr("measured usage decreased")), &format!("{what}: {}", limit(w.used))),
                 }
             }
         }

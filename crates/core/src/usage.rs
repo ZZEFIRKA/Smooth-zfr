@@ -46,11 +46,27 @@ pub fn turn(was: f32, is: f32) -> Option<Turn> {
     }
 }
 
+/// Last actual measurement compared for a notification; a reset timestamp is not
+/// itself a new observation of the account.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Observation {
+    pub seen: i64,
+    pub used: f32,
+}
+pub fn observe(previous: Option<Observation>, seen: i64, w: &Window, now: i64) -> Option<(Observation, Option<Turn>)> {
+    if seen <= 0 || seen > now.saturating_add(300) || previous.is_some_and(|p| seen <= p.seen) {
+        return None;
+    }
+    let used = w.measured(now)?;
+    Some((Observation { seen, used }, previous.and_then(|p| turn(p.used, used))))
+}
+
 impl Window {
-    /// The window as of `now`: after its reset nothing is used.
-    pub fn current(&self, now: i64) -> Window {
-        let over = self.resets_at > 0 && now >= self.resets_at;
-        Window { used: if over { 0.0 } else { self.used }, ..self.clone() }
+    /// The last observed percentage is usable until its reported reset boundary.
+    /// A clock crossing that boundary is NOT a fresh provider measurement.
+    pub fn measured(&self, now: i64) -> Option<f32> {
+        (self.used.is_finite() && (0.0..=100.0).contains(&self.used)
+            && (self.resets_at <= 0 || now < self.resets_at)).then_some(self.used)
     }
     /// How much of its time has gone by, 0–1.
     pub fn gone(&self, now: i64) -> Option<f32> {
@@ -59,13 +75,14 @@ impl Window {
     }
     /// In how many seconds it will be used up, if things go on like this and that is before the reset.
     pub fn runs_out(&self, now: i64) -> Option<i64> {
+        let used = self.measured(now)?;
         let left = self.resets_at - now;
         let gone = self.length - left;
         // The first moments of a window say little about the rest.
-        if left <= 0 || gone <= self.length / 20 || self.used <= 1.0 {
+        if left <= 0 || gone <= self.length / 20 || used <= 1.0 {
             return None;
         }
-        let empty = ((100.0 - self.used) * gone as f32 / self.used) as i64;
+        let empty = ((100.0 - used) * gone as f32 / used) as i64;
         (empty < left).then_some(empty.max(0))
     }
 }
@@ -76,12 +93,19 @@ impl Plan {
         // A limit on everything says more than one on a single model.
         let whole: Vec<_> = self.windows.iter().filter(|w| w.label.is_empty()).collect();
         let from = if whole.is_empty() { self.windows.iter().collect() } else { whole };
-        let from = from.into_iter().map(|w| w.current(now));
+        let from = from.into_iter();
+        // For Fullest an unknown reading can be the limiting window; do not
+        // imply that a known lower percentage represents the whole account.
         match which {
-            Number::Fullest => from.max_by(|a, b| a.used.total_cmp(&b.used)),
+            Number::Fullest => from.max_by(|a, b| match (a.measured(now), b.measured(now)) {
+                (Some(a), Some(b)) => a.total_cmp(&b),
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, None) => std::cmp::Ordering::Equal,
+            }),
             Number::Session => from.min_by_key(|w| w.length),
             Number::Week => from.min_by_key(|w| (w.length - 7 * DAY).abs()),
-        }
+        }.cloned()
     }
 }
 
@@ -163,12 +187,17 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
     jsonl.lines().rev().filter(|l| l.contains("rate_limits")).find_map(|l| {
         let v: Value = serde_json::from_str(l).ok()?;
         let limits = v.pointer("/payload/rate_limits").or_else(|| v.get("rate_limits"))?;
+        // Later unrelated log entries can touch the file without a quota reading.
+        let seen = v.get("timestamp").and_then(moment).unwrap_or(seen);
         let mut windows = vec![];
         for k in ["primary", "secondary"] {
             let Some(w) = limits.get(k).filter(|w| w.is_object()) else { continue };
-            let long = num(w, &["window_minutes"]).map(|m| length(Some(m))).unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
-            let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).map(secs).or_else(|| num(w, &["resets_in_seconds"]).map(|t| seen + secs(t)))?;
-            windows.push(Window { label: String::new(), used: num(w, &["used_percent", "usedPercent"])? as f32, resets_at, length: long });
+            let Some(used) = num(w, &["used_percent", "usedPercent"]) else { continue };
+            let long = num(w, &["window_minutes", "windowDurationMins"]).map(|m| length(Some(m))).unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
+            let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).map(|n| secs(if n > 1e11 { n / 1000.0 } else { n }))
+                .or_else(|| num(w, &["resets_in_seconds"]).map(|t| seen.saturating_add(secs(t))))
+                .unwrap_or(0);
+            windows.push(Window { label: String::new(), used: used as f32, resets_at, length: long });
         }
         (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, spare: 0 })
     })
@@ -267,6 +296,14 @@ mod tests {
         let f = "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":10.0,\"window_minutes\":300,\"resets_at\":50}}}}\n{\"x\":1}\n{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":46.0,\"window_minutes\":300,\"resets_at\":99},\"secondary\":{\"used_percent\":61.0,\"window_minutes\":10080,\"resets_in_seconds\":10}}}}\nbroken rate_limits";
         assert_eq!(codex(f, 100).unwrap().windows, [win(46.0, 99, 18000), win(61.0, 110, 7 * DAY)]);
     }
+    #[test]
+    fn codex_reads_actual_event_time_and_keeps_a_valid_independent_window() {
+        let f = r#"{"timestamp":"1970-01-01T00:00:05Z","payload":{"rate_limits":{"primary":{"window_minutes":300},"secondary":{"used_percent":60,"window_minutes":10080,"resets_in_seconds":20}}}}"#;
+        let p = codex(f, 100).unwrap();
+        assert_eq!(p.seen, 5, "last token-count event, not later file modification");
+        assert_eq!(p.windows, [win(60.0, 25, 7 * DAY)]);
+        assert_eq!(p.windows[0].measured(100), None);
+    }
     const T3: &str = r#"{"displayName":"Work","driver":"cursor","instanceId":"cursor_work","enabled":true,"auth":{"x":1},"usageLimits":{"checkedAt":"1970-01-02T00:00:10.500Z","windows":[
         {"id":"a","kind":"monthly","label":"Other Models","usedPercent":100,"resetsAt":"1970-01-03T01:00:00.000Z","windowDurationMins":44640},
         {"id":"t","kind":"monthly","label":"Overall","usedPercent":66.6,"resetsAt":"1970-01-03T01:00:00.000Z","windowDurationMins":44640}],"resetCredits":{"availableCount":2}}}"#;
@@ -313,10 +350,37 @@ mod tests {
         assert_eq!(seats(&cfg, &all)[..2], [Seat::Hidden, Seat::Bar]);
     }
     #[test]
+    fn expired_cached_usage_is_unknown_not_a_recovered_quota() {
+        let old = win(96.0, 100, 18000);
+        let (before, none) = observe(None, 80, &old, 90).unwrap();
+        assert_eq!(none, None);
+        assert_eq!(old.measured(99), Some(96.0));
+        assert_eq!(old.measured(100), None);
+        // Even a cache file touched later cannot prove its expired number reset.
+        assert_eq!(observe(Some(before), 101, &old, 101), None);
+        let measured = win(7.0, 200, 18000);
+        assert_eq!(observe(Some(before), 80, &measured, 110), None, "not a new provider reading");
+        let (after, changed) = observe(Some(before), 105, &measured, 110).unwrap();
+        assert_eq!(after.used, 7.0);
+        assert_eq!(changed, Some(Turn::Fresh), "actual observed decrease, not inferred recovery");
+        assert_eq!(observe(Some(after), 99, &old, 110), None, "older file must not rewind notifications");
+    }
+    #[test]
+    fn invalid_usage_is_unknown_and_fullest_preserves_unknown_windows() {
+        for value in [f32::NAN, f32::INFINITY, -1.0, 101.0] {
+            assert_eq!(win(value, 200, 18000).measured(100), None);
+        }
+        let p = Plan { windows: vec![win(97.0, 100, 18000), win(30.0, 200, 7 * DAY)], ..Default::default() };
+        assert_eq!(p.main(Number::Fullest, 99).unwrap().used, 97.0);
+        assert_eq!(p.main(Number::Fullest, 100).unwrap().measured(100), None);
+        assert_eq!(p.main(Number::Session, 100).unwrap().measured(100), None);
+        assert_eq!(p.main(Number::Week, 100).unwrap().measured(100), Some(30.0));
+    }
+    #[test]
     fn predicts() {
         let w = win(80.0, 18000, 18000);
         assert!(w.runs_out(9000).is_some_and(|s| (s - 2250).abs() < 3));
-        assert_eq!((w.current(18000).used, win(80.0, 0, 0).current(5).used), (0.0, 80.0));
+        assert_eq!((w.measured(18000), win(80.0, 0, 0).measured(5)), (None, Some(80.0)));
         assert_eq!((w.gone(9000), w.gone(-1), w.gone(18000)), (Some(0.5), None, None));
         assert_eq!((win(30.0, 7 * DAY, 7 * DAY).runs_out(5 * DAY), win(9.0, 18000, 18000).runs_out(10), win(50.0, 0, 0).runs_out(5)), (None, None, None));
     }

@@ -104,7 +104,9 @@ fn detail(st: &State, i: Island) -> String {
         Island::Disk => s.disks.first().map_or(String::new(), |d| format!("{}: {} {}", d.letter, bytes(d.free), tr("free"))),
         Island::Network => format!("{} {}, {} {}", tr("Download"), speed(s.down), tr("Upload"), speed(s.up)),
         Island::Ai => {
-            let all: Vec<_> = on_bar(st).map(|(p, w)| format!("{} {}", p.name, percent(st.cfg.ai.shown(w.used / 100.0)))).collect();
+            let all: Vec<_> = on_bar(st).map(|(p, w)| format!("{} {}", p.name,
+                w.measured(utc(st)).map(|used| percent(st.cfg.ai.shown(used / 100.0)))
+                    .unwrap_or_else(|| tr("Awaiting refresh").into()))).collect();
             let what = if st.cfg.ai.count == Count::Left && !all.is_empty() { format!("{} ", tr("Left:")) } else { String::new() };
             what + &all.join(", ")
         }
@@ -317,26 +319,40 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 // One small thing, quiet until a limit is nearly used up. The rest is a click away.
                 f.x = (f.h - 24.0) / 2.0;
                 f.add(24.0, |ui, r| {
+                    let mut unknown = false;
                     for (i, (_, w)) in on_bar(st).take(3).enumerate() {
-                        let v = w.used / 100.0;
-                        ui.p.ring(r.cx(), r.cy(), 10.6 - 3.7 * i as f32, 2.3, cfg.shown(v), if v > 0.8 { load_color(&c, v) } else { c.dim }, load_track(&c, v));
+                        let radius = 10.6 - 3.7 * i as f32;
+                        if let Some(used) = w.measured(utc(st)) {
+                            let v = used / 100.0;
+                            ui.p.ring(r.cx(), r.cy(), radius, 2.3, cfg.shown(v), if v > 0.8 { load_color(&c, v) } else { c.dim }, load_track(&c, v));
+                        } else {
+                            unknown = true;
+                            ui.p.ring(r.cx(), r.cy(), radius, 2.3, 0.0, c.dim, c.track);
+                        }
                     }
+                    if unknown { ui.center("?", r, 10.0, 600, c.dim); }
                 });
                 f.x += (f.h - 24.0) / 2.0;
                 return;
             }
             for (p, w) in on_bar(st) {
-                let v = w.used / 100.0;
-                let shown = cfg.shown(v);
+                let v = w.measured(utc(st)).map(|used| used / 100.0);
+                let shown = v.map(|v| cfg.shown(v));
                 f.gap(if any { 12.0 } else { 0.0 });
                 any = true;
-                f.add(20.0, |ui, r| ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, load_color(&c, v), load_track(&c, v)));
+                f.add(20.0, |ui, r| {
+                    if let (Some(v), Some(shown)) = (v, shown) {
+                        ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, shown, load_color(&c, v), load_track(&c, v));
+                    } else {
+                        ui.p.ring(r.cx(), r.cy(), 8.5, 3.0, 0.0, c.dim, c.track);
+                    }
+                });
                 f.gap(7.0);
                 if cfg.detail == Detail::Names {
                     f.text(&p.name, 12.5, 400, c.dim);
                     f.gap(5.0);
                 }
-                f.sized(&percent(shown), "88%", 13.0, 600, c.text);
+                f.sized(&shown.map(percent).unwrap_or_else(|| "—".into()), "88%", 13.0, 600, if shown.is_some() { c.text } else { c.dim });
             }
             if !any {
                 f.icon(g::BOLT, 14.0, c.dim);
