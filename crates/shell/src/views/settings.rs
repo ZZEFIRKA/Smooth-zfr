@@ -33,49 +33,127 @@ fn page(p: Page) -> (char, &'static str) {
     }
 }
 
-pub fn draw(ui: &mut Ui, p: Page) {
+#[derive(Clone, Copy)]
+struct Navigation {
+    width: f32,
+    columns: usize,
+    compact: bool,
+}
+
+fn navigation(w: f32, h: f32) -> Navigation {
+    let full_height = 28.0 + 46.0 + 6.0 + Page::ALL.len() as f32 * 36.0;
+    if w >= 680.0 && h >= full_height {
+        return Navigation { width: NAV.min(w * 0.30), columns: 1, compact: false };
+    }
+    // A small logical desktop (for example 150%-200% scaling on a secondary
+    // display) must still expose every page, rather than drawing rows outside.
+    let free = (h - 52.0).max(1.0);
+    let rows = (free / 32.0).floor().max(1.0) as usize;
+    let columns = Page::ALL.len().div_ceil(rows).clamp(1, 4);
+    let width = (columns as f32 * 40.0 + 12.0).min(w * 0.36).max(44.0_f32.min(w));
+    Navigation { width, columns, compact: true }
+}
+
+fn navigation_item(ui: &mut Ui, r: Rect, x: Page, selected: Page, compact: bool) {
     let c = ui.c;
-    let mut a = ui.p.area();
-    let nav_width = NAV.min(a.w * 0.30);
-    let mut nav = a.cut_left(nav_width).inset(12.0, 14.0);
-    let mut top = nav.cut_top(46.0);
-    top.cut_left(8.0);
-    mark(ui, top.cut_left(22.0).center(20.0, 20.0));
-    top.cut_left(10.0);
-    ui.text(smooth_core::APP, top, 15.0, 600, c.text);
-    nav.cut_top(6.0);
-    for x in Page::ALL {
-        let r = nav.cut_top(36.0).inset(0.0, 1.5);
-        let on = x == p;
-        let (gl, name) = page(x);
-        if on {
-            ui.out.ring = Some((r, 12.0));
+    let on = x == selected;
+    let (gl, name) = page(x);
+    if on {
+        ui.out.ring = Some((r, 12.0));
+    }
+    let spot = ui.spot(r, name, 12.0, Act::Open(What::Settings(x)));
+    spot.role = Role::Radio(on);
+    spot.tip = Some(name.into());
+    let updating = x == Page::About && ui.st.update.newer().is_some();
+    if compact {
+        ui.p.icon(gl, r, 16.0, if on { c.accent } else { c.dim });
+        if updating {
+            ui.p.circle(r.right() - 5.0, r.y + 5.0, 2.7, c.accent);
         }
-        ui.spot(r, name, 12.0, Act::Open(What::Settings(x))).role = Role::Radio(on);
+    } else {
         let mut q = r.inset(11.0, 0.0);
         ui.p.icon(gl, q.cut_left(18.0), 15.0, if on { c.accent } else { c.dim });
         q.cut_left(11.0);
-        ui.text(name, q, 13.0, if on { 600 } else { 400 }, c.text);
-        if x == Page::About && ui.st.update.newer().is_some() {
+        if updating {
+            q.cut_right(9.0);
+        }
+        let weight = if on { 600 } else { 400 };
+        if ui.p.measure(name, 13.0, weight) > q.w {
+            let mut size = 12.5;
+            let mut h = ui.p.height(name, size, weight, q.w).ceil() + 1.0;
+            // Leave enough vertical space for both lines rather than letting
+            // DirectWrite trim a long translated label on the second line.
+            while h > q.h && size > 11.5 {
+                size -= 0.5;
+                h = ui.p.height(name, size, weight, q.w).ceil() + 1.0;
+            }
+            let mut style = Ui::style(size, weight, c.text, smooth_compose::Align::Left);
+            style.wrap = true;
+            ui.p.text(name, rect(q.x, q.cy() - h.min(q.h) / 2.0, q.w, h.min(q.h)), style);
+        } else {
+            ui.text(name, q, 13.0, weight, c.text);
+        }
+        if updating {
             ui.p.circle(r.right() - 14.0, r.cy(), 3.5, c.accent);
         }
     }
-    ui.p.fill(rect(a.x, a.y + 16.0, 1.0, a.h - 32.0), 0.0, c.line);
-    let mut a = a.inset(26.0, 16.0);
-    let mut head = a.cut_top(42.0);
+}
+
+fn settings_heading(ui: &mut Ui, p: Page, mut head: Rect, small: bool) {
     ui.icon_button(head.cut_right(34.0).center(32.0, 32.0), g::CLOSE, tr("Close"), Act::Close);
-    let search=head.cut_right((head.w*0.43).min(243.)).inset(6.,4.);
-    ui.field(search,Field::SettingsSearch,tr("Search settings"),None,13.);
+    if !small {
+        let search = head.cut_right((head.w * 0.43).min(243.0)).inset(6.0, 4.0);
+        ui.field(search, Field::SettingsSearch, tr("Search settings"), None, 13.0);
+    }
     let grab_area = head;
     let dots = head.cut_right(24.0);
     for x in [-3.0, 3.0] {
         for y in [-5.0, 0.0, 5.0] {
-            ui.p.circle(dots.cx() + x, dots.cy() + y, 1.15, c.faint);
+            ui.p.circle(dots.cx() + x, dots.cy() + y, 1.15, ui.c.faint);
         }
     }
-    ui.text(page(p).1, head, 20.0, 600, c.text);
+    ui.text(page(p).1, head, if small { 17.0 } else { 20.0 }, 600, ui.c.text);
     let grip = ui.spot(grab_area, tr("Drag to move Settings"), 10.0, Act::SettingsGrip);
     grip.tip = Some(tr("Drag to move Settings").into());
+    grip.detail = page(p).1.into();
+}
+
+pub fn draw(ui: &mut Ui, p: Page) {
+    let c = ui.c;
+    let mut a = ui.p.area();
+    let plan = navigation(a.w, a.h);
+    let nav_area = a.cut_left(plan.width);
+    if plan.compact {
+        let mut nav = nav_area.inset(6.0, 9.0);
+        mark(ui, nav.cut_top(30.0).center(20.0, 20.0));
+        nav.cut_top(4.0);
+        let rows = Page::ALL.len().div_ceil(plan.columns);
+        let h = (nav.h / rows as f32).min(36.0);
+        for pages in Page::ALL.chunks(plan.columns) {
+            for (&x, r) in pages.iter().zip(nav.cut_top(h).columns(plan.columns, 2.0)) {
+                navigation_item(ui, r.inset(0.0, 1.0), x, p, true);
+            }
+        }
+    } else {
+        let mut nav = nav_area.inset(12.0, 14.0);
+        let mut top = nav.cut_top(46.0);
+        top.cut_left(8.0);
+        mark(ui, top.cut_left(22.0).center(20.0, 20.0));
+        top.cut_left(10.0);
+        ui.text(smooth_core::APP, top, 15.0, 600, c.text);
+        nav.cut_top(6.0);
+        for x in Page::ALL {
+            navigation_item(ui, nav.cut_top(36.0).inset(0.0, 1.5), x, p, false);
+        }
+    }
+    ui.p.fill(rect(a.x, a.y + 16.0, 1.0, (a.h - 32.0).max(0.0)), 0.0, c.line);
+    let narrow = a.w < 490.0;
+    let mut a = a.inset(if narrow { 14.0 } else { 26.0 }, if plan.compact { 12.0 } else { 16.0 });
+    settings_heading(ui, p, a.cut_top(if narrow { 36.0 } else { 42.0 }), narrow);
+    if narrow {
+        let search = a.cut_top(34.0).inset(0.0, 2.0);
+        ui.field(search, Field::SettingsSearch, tr("Search settings"), None, 13.0);
+    }
     a.cut_top(8.0);
     // Measure the page by laying it out without painting.
     let h = {
@@ -91,6 +169,25 @@ pub fn body(ui: &mut Ui, p: Page) {
     let a = ui.p.area();
     let query=ui.st.draft(Field::SettingsSearch).trim().to_lowercase();
     rows(&mut List { ui, a, dry: false,query }, p);
+}
+
+fn wrapped_height(sh: &smooth_compose::painter::Shared, text: &str, size: f32, width: f32) -> f32 {
+    let one = sh.measure(text, size, 400, None);
+    if one.0 <= width && !text.contains('\n') {
+        one.1.ceil() + 1.0
+    } else {
+        sh.measure(text, size, 400, Some(width.max(1.0))).1.ceil() + 1.0
+    }
+}
+
+fn wrapped_row_text(ui: &Ui, text: &str, r: Rect, size: f32, color: Color) {
+    if ui.p.measure(text, size, 400) <= r.w && !text.contains('\n') {
+        ui.text(text, r, size, 400, color);
+    } else {
+        let mut style = Ui::style(size, 400, color, smooth_compose::Align::Left);
+        style.wrap = true;
+        ui.p.text(text, r, style);
+    }
 }
 
 struct List<'u, 'a, 'p> {
@@ -117,24 +214,42 @@ impl List<'_, '_, '_> {
             self.ui.text(s, r.inset(4.0, 0.0), 12.5, 600, self.ui.c.dim);
         }
     }
-    /// The frame of one setting, with a control of width `ctl`; returns the place for it.
+    fn control_width(&self, desired: f32) -> f32 {
+        desired.min((self.a.w - 32.0).max(1.0)).max(0.0)
+    }
+
+    /// The frame of one setting. The exact same widths and wrapping determine its
+    /// scrollable height during the measure and paint passes.
     fn row(&mut self, title: &str, sub: &str, ctl: f32) -> Option<Rect> {
         if !self.matches(title,sub){return None;}
-        let r = self.a.cut_top(if sub.is_empty() { 50.0 } else { 62.0 }).inset(0.0, 3.0);
+        let ctl = self.control_width(ctl);
+        let available = self.control_width(f32::MAX);
+        let beside = (available - ctl - if ctl > 0.0 { 14.0 } else { 0.0 }).max(1.0);
+        let stacked = ctl > 0.0 && beside < 135.0;
+        let w = if stacked { available } else { beside };
+        let sh = self.ui.p.shared();
+        let title_h = wrapped_height(sh, title, 13.5, w).max(20.0);
+        let sub_h = if sub.is_empty() { 0.0 } else { wrapped_height(sh, sub, 12.0, w).max(18.0) };
+        let text_h = title_h + sub_h;
+        let card_h = if stacked {
+            text_h + 16.0 + 42.0
+        } else {
+            (text_h + 16.0).max(if sub.is_empty() { 44.0 } else { 56.0 })
+        };
+        let r = self.a.cut_top(card_h + 6.0).inset(0.0, 3.0);
         if self.dry {
             return None;
         }
         let c = self.ui.c;
         self.ui.p.fill(r, 14.0, c.card);
-        let q = r.inset(16.0, 0.0);
-        let w = q.w - ctl - 14.0;
-        if sub.is_empty() {
-            self.ui.text(title, rect(q.x, q.y, w, q.h), 13.5, 400, c.text);
-        } else {
-            self.ui.text(title, rect(q.x, q.y + 9.0, w, 20.0), 13.5, 400, c.text);
-            self.ui.text(sub, rect(q.x, q.y + 29.0, w, 18.0), 12.0, 400, c.faint);
+        let mut q = r.inset(16.0, 0.0);
+        let below = stacked.then(|| q.cut_bottom(42.0));
+        let y = q.cy() - text_h / 2.0;
+        wrapped_row_text(self.ui, title, rect(q.x, y, w, title_h), 13.5, c.text);
+        if sub_h > 0.0 {
+            wrapped_row_text(self.ui, sub, rect(q.x, y + title_h, w, sub_h), 12.0, c.faint);
         }
-        Some(q)
+        Some(below.unwrap_or(q))
     }
     fn toggle(&mut self, title: &str, sub: &str, on: bool, f: fn(&mut Config)) {
         self.switch(title, sub, on, Act::Set(Rc::new(f)));
@@ -145,10 +260,10 @@ impl List<'_, '_, '_> {
         }
     }
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
-        if self.dry {self.row(title,sub,0.);return;}
         if !self.matches(title,sub){return;}
         let w = items.iter().map(|i| self.ui.p.measure(i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
-        let w = (w * items.len() as f32).min((self.a.w - 32.0) * 0.62);
+        let available = self.control_width(f32::MAX);
+        let w = (w * items.len() as f32).min(if available < 400.0 { available } else { available * 0.62 });
         let Some(q) = self.row(title, sub, w) else { return };
         let r = rect(q.right() - w, q.cy() - 17.0, w, 34.0);
         let v: Vec<_> = items.iter().map(|(l, on, f)| (l.to_string(), *on, Act::Set(f.clone()))).collect();
@@ -173,11 +288,13 @@ impl List<'_, '_, '_> {
         self.display_slider(title, sub, f32::from(value.saturating_sub(lo)) / f32::from(hi - lo), &shown, Slide::Setting(k));
     }
     fn display_slider(&mut self, title: &str, sub: &str, value: f32, shown: &str, slide: Slide) {
-        let w = 228.0_f32.min((self.a.w - 32.0) * 0.57);
+        let available = self.control_width(f32::MAX);
+        let w = 228.0_f32.min(if available < 360.0 { available } else { available * 0.57 });
         if let Some(q) = self.row(title, sub, w) {
             let mut r = rect(q.right() - w, q.cy() - 15.0, w, 30.0);
-            self.ui.right(shown, r.cut_right(54.0), 12.5, 600, self.ui.c.text);
-            r.cut_right(6.0);
+            let shown_w = 54.0_f32.min(r.w * 0.4);
+            self.ui.right(shown, r.cut_right(shown_w), 12.5, 600, self.ui.c.text);
+            r.cut_right(6.0_f32.min(r.w * 0.1));
             self.ui.slider(r, value, None, title, slide);
             if let Some(s) = self.ui.out.spots.last_mut() {
                 s.detail = shown.into();
@@ -185,16 +302,16 @@ impl List<'_, '_, '_> {
         }
     }
     fn button(&mut self, title: &str, sub: &str, label: &str, act: Act) {
-        if self.dry {self.row(title,sub,0.);return;}
         if !self.matches(title,sub){return;}
-        let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
+        let w = self.control_width(self.ui.p.measure(label, 13.0, 600) + 32.0);
         if let Some(q) = self.row(title, sub, w) {
             self.ui.button(rect(q.right() - w, q.cy() - 16.0, w, 32.0), None, label, Kind::Normal, act).detail =
                 [title, sub].iter().filter(|s| !s.is_empty()).map(|s| s.to_string()).collect::<Vec<_>>().join(", ");
         }
     }
     fn field(&mut self, title: &str, sub: &str, f: Field, hint: &str) {
-        let w = (self.a.w - 32.0) * 0.36;
+        let available = self.control_width(f32::MAX);
+        let w = if available < 360.0 { available.min(180.0) } else { available * 0.36 };
         if let Some(q) = self.row(title, sub, w) {
             self.ui.field(rect(q.right() - w, q.cy() - 17.0, w, 34.0), f, hint, None, 13.0);
             if let Some(s) = self.ui.out.spots.last_mut() {
@@ -592,7 +709,7 @@ fn page_rows(l: &mut List, p: Page) {
                 ("Esc", tr("Close")),
             ] {
                 if let Some(q) = l.row(t, "", 190.0) {
-                    let w = l.ui.p.measure(k, 12.5, 600) + 20.0;
+                    let w = (l.ui.p.measure(k, 12.5, 600) + 20.0).min(q.w);
                     let r = rect(q.right() - w, q.cy() - 13.0, w, 26.0);
                     l.ui.p.fill(r, 8.0, l.ui.c.track);
                     l.ui.center(k, r, 12.5, 600, l.ui.c.dim);
@@ -740,10 +857,11 @@ fn themes(l:&mut List) {
             let a=Appearance::preset(i);
             if let Some(mut q)=l.row(name,"",180.) {
                 let action=Act::Set(Rc::new(move|c|Appearance::preset(i).apply(c)));
-                let r=q.cut_right(86.).inset(0.,5.);
+                let r=q.cut_right(86.0_f32.min(q.w * 0.55)).inset(0.,5.);
                 l.ui.button(r,None,tr("Apply"),Kind::Normal,action);
+                let chip = 26.0_f32.min(q.w / 3.0);
                 for hex in [&a.look.accent,&a.panel_color,&a.background] {
-                    let pos=q.cut_right(26.);
+                    let pos=q.cut_right(chip);
                     if let Some(col)=Color::parse(hex){l.ui.p.circle(pos.cx(),pos.cy(),9.,col);}
                 }
             }
@@ -751,8 +869,8 @@ fn themes(l:&mut List) {
         for (name,a) in &st.cfg.saved_themes {
             if let Some(mut q)=l.row(name,tr("Saved theme"),148.) {
                 let (key,theme)=(name.clone(),a.clone());
-                l.ui.icon_button(q.cut_right(36.),g::CLOSE,tr("Delete"),Act::Set(Rc::new(move|c|{c.saved_themes.remove(&key);})));
-                l.ui.button(q.cut_right(92.).inset(4.,5.),None,tr("Apply"),Kind::Normal,Act::Set(Rc::new(move|c|theme.apply(c))));
+                l.ui.icon_button(q.cut_right(36.0_f32.min(q.w * 0.3)),g::CLOSE,tr("Delete"),Act::Set(Rc::new(move|c|{c.saved_themes.remove(&key);})));
+                l.ui.button(q.cut_right(92.0_f32.min(q.w)).inset(4.,5.),None,tr("Apply"),Kind::Normal,Act::Set(Rc::new(move|c|theme.apply(c))));
             }
         }
         l.field(tr("Theme name"),"",Field::ThemeName,tr("My theme"));
@@ -768,7 +886,7 @@ fn language(l: &mut List) {
     let options = [(Lang::Auto, tr("Automatic")), (Lang::En, "English"), (Lang::Pl, "Polski"), (Lang::Ru, "Русский")];
     let title = tr("Language");
     let label = options.iter().find(|(k, _)| *k == selected).map(|(_, label)| *label).unwrap_or(tr("Automatic"));
-    let width = 155.0_f32.min(l.a.w * 0.5);
+    let width = l.control_width(155.0_f32.min(if l.a.w < 400.0 { l.a.w } else { l.a.w * 0.5 }));
     if let Some(q) = l.row(title, "", width) {
         let r = rect(q.right() - width, q.cy() - 17.0, width, 34.0);
         let text = format!("{label}  {}", if open { "\u{2303}" } else { "\u{2304}" });
@@ -804,7 +922,7 @@ fn colour(l: &mut List, title: &str, sub: &str, k: ColourSetting) {
     let col = k.color(st);
     let choice = SettingsChoice::Colour(k);
     let open = st.settings_choice == Some(choice);
-    let width = 140.0_f32.min(l.a.w * 0.47);
+    let width = l.control_width(140.0_f32.min(if l.a.w < 400.0 { l.a.w } else { l.a.w * 0.47 }));
     if let Some(q) = l.row(title, sub, width) {
         let mut r = rect(q.right() - width, q.cy() - 17.0, width, 34.0);
         let all = r;
@@ -863,6 +981,73 @@ mod tests {
     use smooth_compose::Gfx;
     use smooth_platform::util::SystemLook;
     use windows::Win32::System::WinRT::*;
+
+    #[test]
+    fn compact_navigation_adapts_to_logical_width_and_height() {
+        let normal = navigation(880.0, 620.0);
+        assert!(!normal.compact);
+        assert_eq!(normal.columns, 1);
+        assert_eq!(normal.width, NAV);
+        let low = navigation(616.0, 370.0);
+        assert!(low.compact && low.columns >= 2 && low.width < NAV);
+        let narrow = navigation(416.0, 620.0);
+        assert!(narrow.compact && narrow.columns == 1 && narrow.width < 60.0);
+        assert!(navigation(456.0, 180.0).columns >= 3);
+    }
+
+    #[test]
+    #[ignore = "requires Windows native offscreen text rendering; run alone"]
+    fn ui_polish_settings_all_pages_reachable_and_layout_measure_matches_paint() -> windows::core::Result<()> {
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+        let gfx = Gfx::new()?;
+        for language in [Lang::En, Lang::Ru, Lang::Pl] {
+            smooth_core::i18n::set_language(language);
+            let mut st = State::new(Config::default(), SystemLook { dark: true, transparency: true, animations: false, h24: true, language });
+            st.cfg.general.language = language;
+            for (w, h) in [(960.0, 720.0), (640.0, 460.0), (440.0, 380.0), (480.0, 270.0)] {
+                let ctx = Ctx { apps: 0, monitor: 2, w, h };
+                let (pw, ph) = (W.min(w - 24.0), H.min(h - 90.0));
+                for page in Page::ALL {
+                    gfx.offscreen(pw as u32, ph as u32, 1.0, |p| {
+                        let mut ui = Ui::new(p, &st, ctx);
+                        draw(&mut ui, page);
+                        let mut pages = std::collections::HashSet::new();
+                        let mut spots = Vec::new();
+                        for spot in &ui.out.spots {
+                            if let Act::Open(What::Settings(x)) = &spot.act {
+                                let r = spot.r;
+                                assert!(r.w > 15.0 && r.h > 15.0, "{language:?} {w}x{h} {x:?} {r:?}");
+                                assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= pw && r.bottom() <= ph, "{x:?} {r:?}");
+                                assert!(spots.iter().all(|b: &Rect| b.right() <= r.x || b.x >= r.right() || b.bottom() <= r.y || b.y >= r.bottom()));
+                                spots.push(r);
+                                pages.insert(format!("{x:?}"));
+                                assert!(spot.tip.is_some());
+                            }
+                        }
+                        assert_eq!(pages.len(), Page::ALL.len(), "{language:?} {w}x{h}");
+                        let (area, total) = ui.out.body.expect("settings scroll body");
+                        assert!(area.w > 0.0 && area.h > 0.0);
+                        p.inner(rect(0.0, 0.0, area.w, total), |p| {
+                            let mut ui = Ui::new(p, &st, ctx);
+                            let mut list = List { ui: &mut ui, a: rect(0.0, 0.0, area.w, total), dry: false, query: String::new() };
+                            rows(&mut list, page);
+                            assert!((list.a.y + 12.0 - total).abs() < 1.0, "measure/paint mismatch {language:?} {w}x{h} {page:?}");
+                            for spot in &list.ui.out.spots {
+                                let r = spot.r;
+                                assert!(r.w > 0.0 && r.h > 0.0 && r.x >= -0.1 && r.right() <= area.w + 0.1 && r.y >= -0.1 && r.bottom() <= total + 0.1,
+                                    "out-of-bounds setting {language:?} {w}x{h} {page:?}: {} {r:?} width={}", spot.label, area.w);
+                            }
+                        });
+                    })?;
+                }
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);
+        let long = "Ask for Windows permission only when needed; ordinary apps still launch normally";
+        assert!(wrapped_height(&gfx.shared, long, 12.0, 165.0) > 18.0);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires Windows desktop graphics; renders off-screen only"]

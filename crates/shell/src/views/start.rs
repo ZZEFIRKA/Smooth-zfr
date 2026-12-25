@@ -6,6 +6,15 @@ use smooth_core::{rect, Rect};
 
 const PAD: f32 = 18.0;
 const COLS: usize = 8;
+const CELL: f32 = 76.0;
+
+fn pin_columns(inner_width: f32) -> usize {
+    ((inner_width / CELL).floor() as usize).clamp(1, COLS)
+}
+
+fn recent_columns(inner_width: f32) -> usize {
+    if inner_width < 400.0 { 1 } else { 2 }
+}
 const TILE: f32 = 84.0;
 pub const ROWS: usize = 7;
 const ROW: f32 = 50.0;
@@ -57,10 +66,12 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         let list = list.max(CARD + 6.0 * LINE);
         return (800.0f32.min(ctx.w - 24.0), (PAD + 48.0 + 12.0 + 46.0 + list + 12.0 + 20.0 + PAD).min(ctx.h - 24.0));
     }
-    let pins = tiles(st).len().div_ceil(COLS).clamp(1, 5) as f32;
-    let recent = if st.folder.is_none() && st.cfg.search.recent { st.recent.len().min(6).div_ceil(2) as f32 } else { 0.0 };
-    let list = 30.0 + pins * TILE + if recent > 0.0 { 34.0 + recent * 48.0 } else { 0.0 };
-    (692.0_f32.min(ctx.w - 24.0), (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD).min(ctx.h - 24.0))
+    let width = 692.0_f32.min(ctx.w - 24.0);
+    let inner = (width - 2.0 * PAD).max(1.0);
+    let pins = tiles(st).len().div_ceil(pin_columns(inner)).clamp(1, 5) as f32;
+    let recent_rows = recent(st).div_ceil(recent_columns(inner)) as f32;
+    let list = 30.0 + pins * TILE + if recent_rows > 0.0 { 34.0 + recent_rows * 48.0 } else { 0.0 };
+    (width, (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD).min(ctx.h - 24.0))
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -81,12 +92,15 @@ pub fn draw(ui: &mut Ui) {
     }
     let mut foot = a.cut_bottom(40.0);
     a.cut_bottom(10.0);
-    let extra = if st.cfg.bar.all_apps && st.folder.is_none() { 34. + st.apps.len().div_ceil(COLS) as f32 * TILE } else { 0. };
-    let list = extra + 30.0 + tiles(st).len().div_ceil(COLS).max(1) as f32 * TILE + if recent(st) > 0 { 34.0 + recent(st).div_ceil(2) as f32 * 48.0 } else { 0.0 };
+    let columns = pin_columns(a.w);
+    let extra = if st.cfg.bar.all_apps && st.folder.is_none() { 34.0 + st.apps.len().div_ceil(columns) as f32 * TILE } else { 0.0 };
+    let list = extra + 30.0 + tiles(st).len().div_ceil(columns).max(1) as f32 * TILE + if recent(st) > 0 { 34.0 + recent(st).div_ceil(recent_columns(a.w)) as f32 * 48.0 } else { 0.0 };
     ui.out.body = Some((a, list));
 
-    let me = foot.cut_left(260.0);
-    let pic = rect(me.x, me.cy() - 15.0, 30.0, 30.0);
+    // Make room for all three system actions before allotting space to the name.
+    let action_width = 40.0_f32.min((foot.w - 34.0).max(0.0) / 3.0);
+    let me = foot.cut_left(260.0_f32.min((foot.w - 3.0 * action_width).max(0.0)));
+    let pic = rect(me.x, me.cy() - 15.0, 30.0_f32.min(me.w), 30.0);
     ui.p.fill(pic, 15.0, c.accent);
     let name = if st.cfg.general.name.trim().is_empty() { &st.user } else { &st.cfg.general.name };
     let initial: String = name.chars().next().unwrap_or('S').to_uppercase().collect();
@@ -95,16 +109,19 @@ pub fn draw(ui: &mut Ui) {
     } else {
         ui.center(&initial, pic, 13.5, 600, c.on_accent);
     }
-    ui.text(name, rect(pic.right() + 10.0, me.y, me.w - 40.0, me.h), 13.0, 600, c.text);
-    ui.spot(me.inset(-4.0, 1.0), tr("Account settings"), 16.0, Act::Url("ms-settings:yourinfo".into()));
+    if me.w > 40.0 {
+        ui.text(name, rect(pic.right() + 10.0, me.y, me.w - 40.0, me.h), 13.0, 600, c.text);
+    }
+    let account = ui.spot(me.inset(0.0, 1.0), tr("Account settings"), 16.0, Act::Url("ms-settings:yourinfo".into()));
+    account.tip = Some(name.clone());
     for (gl, l, act) in [
         // Behind a menu, so that no single click turns the computer off.
         (g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power))),
         (g::LOCK, tr("Lock"), Act::Session(Session::Lock)),
         (g::SETTINGS, tr("Windows settings"), Act::Url("ms-settings:".into())),
     ] {
-        let b = foot.cut_right(40.0);
-        ui.icon_button(b.center(36.0, 36.0), gl, l, act).tip = Some(l.into());
+        let b = foot.cut_right(action_width);
+        ui.icon_button(b.center(36.0_f32.min(b.w), 36.0), gl, l, act).tip = Some(l.into());
     }
 }
 fn recent(st: &State) -> usize {
@@ -153,19 +170,20 @@ pub fn body(ui: &mut Ui) {
             } else { tr("Local fallback · Windows pins pending") })
         } else { None };
         if let Some(source) = source {
-            let width = ui.p.measure(source, 11.5, 400) + 12.0;
+            let width = (ui.p.measure(source, 11.5, 400) + 12.0).min(header.w * 0.70);
             ui.right(source, header.cut_right(width), 11.5, 400, c.faint);
         }
         ui.text(tr("Pinned"), header.inset(6.0, 0.0), 13.0, 600, c.dim);
     }
     let layout = st.start_layout();
+    let columns = pin_columns(a.w);
     let pins = tiles(st);
     if pins.is_empty() {
         let note = if st.cfg.bar.native_start_pins { tr("Pin in Windows or right-click an app to pin it here") } else { tr("Right-click an app to pin it here") };
         ui.text(note, a.cut_top(TILE).inset(6.0, 0.0), 13.0, 400, c.faint);
     }
-    for row in pins.chunks(COLS) {
-        for ((id, folder), r) in row.iter().zip(a.cut_top(TILE).columns(COLS, 0.0)) {
+    for row in pins.chunks(columns) {
+        for ((id, folder), r) in row.iter().zip(a.cut_top(TILE).columns(columns, 0.0)) {
             if let Some((src, x, y)) = &st.pin_drag {
                 let q = r.inset(4.0, 3.0);
                 if src != id && q.contains(*x, *y) {
@@ -197,8 +215,9 @@ pub fn body(ui: &mut Ui) {
     }
     if recent(st) > 0 {
         ui.text(tr("Recent"), a.cut_top(34.0).inset(6.0, 0.0), 13.0, 600, c.dim);
-        for row in st.recent[..recent(st)].chunks(2) {
-            for ((name, path), mut r) in row.iter().zip(a.cut_top(48.0).columns(2, 6.0)) {
+        let columns = recent_columns(a.w);
+        for row in st.recent[..recent(st)].chunks(columns) {
+            for ((name, path), mut r) in row.iter().zip(a.cut_top(48.0).columns(columns, 6.0)) {
                 r = r.inset(2.0, 2.0);
                 ui.spot(r, name, 12.0, Act::Url(path.clone())).alt = Act::Open(What::Menu(Menu::File(path.clone())));
                 r.cut_left(8.0);
@@ -210,8 +229,8 @@ pub fn body(ui: &mut Ui) {
     }
     if st.cfg.bar.all_apps && st.folder.is_none() {
         ui.text(tr("All apps"), a.cut_top(34.), 13., 600, c.dim);
-        for row in st.apps.chunks(COLS) {
-            for (app, r) in row.iter().zip(a.cut_top(TILE).columns(COLS, 0.)) {
+        for row in st.apps.chunks(columns) {
+            for (app, r) in row.iter().zip(a.cut_top(TILE).columns(columns, 0.)) {
                 tile(ui, r, &app.id, false);
             }
         }
@@ -239,12 +258,15 @@ fn results(ui: &mut Ui, mut a: Rect) {
     foot.w = side.right() - foot.x;
     for (key, what) in [("Enter", tr("Open")), ("Ctrl + Enter", tr("As administrator")), ("↑ ↓", tr("Choose")), ("Esc", tr("Close"))] {
         let w = ui.p.measure(key, 11.0, 600) + 12.0;
+        let label_w = ui.p.measure(what, 11.5, 400) + 18.0;
+        if foot.w < w + 7.0 + label_w {
+            break; // don't draw clipped key hints or pills outside a narrow result panel
+        }
         let k = foot.cut_left(w);
         ui.p.fill(k, 6.0, c.track);
         ui.center(key, k, 11.0, 600, c.dim);
         foot.cut_left(7.0);
-        let w = ui.p.measure(what, 11.5, 400) + 18.0;
-        ui.text(what, foot.cut_left(w), 11.5, 400, c.faint);
+        ui.text(what, foot.cut_left(label_w), 11.5, 400, c.faint);
     }
     a.cut_bottom(12.0);
 
@@ -311,6 +333,69 @@ fn result_rows(ui: &mut Ui, mut a: Rect) {
             ui.text(&h.sub, rect(r.x, r.y + 24.0, r.w, 17.0), 11.5, 400, c.dim);
         }
     }
+}
+
+#[test]
+fn narrow_start_adapts_tile_and_recent_columns() {
+    assert_eq!(pin_columns(692.0 - 2.0 * PAD), 8);
+    assert_eq!(pin_columns(440.0 - 24.0 - 2.0 * PAD), 5);
+    assert_eq!(pin_columns(320.0 - 24.0 - 2.0 * PAD), 3);
+    assert_eq!(recent_columns(380.0), 1);
+    assert_eq!(recent_columns(656.0), 2);
+}
+
+#[test]
+#[ignore = "requires Windows native offscreen rendering; run alone"]
+fn ui_polish_start_responsive_tiles_and_footer_stay_reachable() -> windows::core::Result<()> {
+    use smooth_core::config::{Config, Lang};
+    use smooth_platform::util::SystemLook;
+    use windows::Win32::System::WinRT::*;
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+    let gfx = smooth_compose::Gfx::new()?;
+    for language in [Lang::En, Lang::Ru, Lang::Pl] {
+        smooth_core::i18n::set_language(language);
+        let mut cfg = Config::default();
+        cfg.bar.native_start_pins = false;
+        cfg.bar.start_pins = Some((0..30).map(|i| format!("demo-{i}")).collect());
+        cfg.bar.all_apps = false;
+        cfg.bar.folders_enabled = false;
+        cfg.search.recent = true;
+        let mut st = State::new(cfg, SystemLook { dark: true, transparency: true, animations: false, h24: true, language });
+        st.apps = (0..30).map(|i| smooth_platform::apps::App { id: format!("demo-{i}"), name: format!("Long application name {i}"), ..Default::default() }).collect();
+        st.user = "A long mock account name".into();
+        st.recent = (0..3).map(|i| (format!("Document {i}"), format!("preview-file-{i}"))).collect();
+        for (w,h) in [(960.0, 720.0), (440.0, 460.0), (320.0, 400.0)] {
+            let ctx = Ctx { apps: 0, monitor: 2, w, h };
+            let (pw, ph) = size(&st, ctx);
+            gfx.offscreen(pw as u32, ph as u32, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui);
+                let footer: Vec<_> = ui.out.spots.iter().filter(|s| matches!(&s.act, Act::Open(What::Menu(Menu::Power)) | Act::Session(Session::Lock) | Act::Url(_))).map(|s| s.r).collect();
+                assert_eq!(footer.len(), 4, "{language:?} {w}x{h}");
+                for (i,r) in footer.iter().enumerate() {
+                    assert!(r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.right() <= pw && r.bottom() <= ph);
+                    assert!(footer.iter().take(i).all(|b| b.right() <= r.x || b.x >= r.right() || b.bottom() <= r.y || b.y >= r.bottom()));
+                }
+                let (area, total) = ui.out.body.expect("Start scroll body");
+                let cols = pin_columns(area.w);
+                let want = 30.0 + 30usize.div_ceil(cols) as f32 * TILE + 34.0 + 3usize.div_ceil(recent_columns(area.w)) as f32 * 48.0;
+                assert_eq!(total, want);
+                p.inner(rect(0.0, 0.0, area.w, total), |p| {
+                    let mut ui = Ui::new(p, &st, ctx);
+                    body(&mut ui);
+                    let pins: Vec<_> = ui.out.spots.iter().filter(|s| matches!(&s.act, Act::Launch(_))).collect();
+                    assert_eq!(pins.len(), 30, "{language:?} {w}x{h}");
+                    for spot in pins {
+                        let r = spot.r;
+                        assert!(r.w >= 60.0 && r.h >= 70.0 && r.x >= 0.0 && r.right() <= area.w + 0.1 && r.bottom() <= total);
+                    }
+                });
+            })?;
+        }
+    }
+    smooth_core::i18n::set_language(Lang::En);
+    Ok(())
 }
 
 #[test]
