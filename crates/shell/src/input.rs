@@ -1553,12 +1553,6 @@ let _=self.to.media.send(cmd);
             return;
         };
         let Some(n)=self.index(origin.win) else{return;};
-        // A genuine held OLE drag may reveal the passive edge; it never reads
-        // content or focuses an app until the actual visible tile matches.
-        if intent && !self.run.hands_off && win::drag_interaction_enabled() {
-            self.last=(self.screens[n].m.x+px,self.screens[n].m.y+py);
-            self.at_the_edge(n);
-        }
         let (x,y)=self.screens[n].point(px,py);
         let target=if policy==Policy::Hover && !self.run.hands_off && self.st.cfg.bar.drag_delay>0
             && win::drop_at(origin.win,px,py)==Policy::Hover {self.drag_window(n,x,y)} else {None};
@@ -1566,6 +1560,12 @@ let _=self.to.media.send(cmd);
             Change::Ignored=>return,
             Change::Changed=>{self.cancel(Tick::DragRestore);if target.is_some(){self.after(Tick::DragRestore,self.st.cfg.bar.drag_delay);}},
             Change::Same=>{},
+        }
+        // Only the current genuine held OLE drag may reveal the passive edge;
+        // a queued event from a cancelled gesture cannot reveal anything.
+        if intent && !self.run.hands_off && win::drag_interaction_enabled() {
+            self.last=(self.screens[n].m.x+px,self.screens[n].m.y+py);
+            self.at_the_edge(n);
         }
         if policy==Policy::Pill && self.st.cfg.home.stash && self.shown.panel.is_none()
             && win::drop_at(origin.win,px,py)==Policy::Pill {

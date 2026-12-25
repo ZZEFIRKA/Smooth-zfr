@@ -1038,6 +1038,33 @@ mod hover_tests {
         Ok(())
     }
     #[test]
+    #[ignore = "Windows offscreen graphics; synthetic empty Stash and Todo only, no drag or user data"]
+    fn explicit_empty_stash_has_a_drop_zone_but_todo_and_disabled_stash_do_not() -> Result<()> {
+        use crate::state::Tab;
+        use smooth_core::config::{Config,Lang};
+        use smooth_platform::util::SystemLook;
+        use windows::Win32::System::WinRT::*;
+        unsafe {RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;let lens=Lens::new(&gfx)?;
+        let mut cfg=Config::default();cfg.home.stash=true;cfg.home.todo=true;
+        let mut st=State::new(cfg,SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        let ctx=Ctx{apps:0,monitor:1,w:1000.,h:800.};let what=What::Home;
+        let style=GlassStyle::new(&gfx,smooth_compose::Backdrop::Solid,1.0,1.0)?;
+        for (enabled,tab,want) in [(true,Tab::Stash,true),(true,Tab::Todo,false),(false,Tab::Stash,false)] {
+            st.cfg.home.stash=enabled;st.tab=tab;
+            let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx,scale:1.0,lens:&lens};
+            let (w,h)=views::home::size(&st,ctx);
+            let s=Surface::new(&cx,&style,(ctx.w,ctx.h),&what,rect(0.,0.,w,h),(0.5,0.5))?;
+            assert_eq!(s.page.out.stash_drop.is_some(),want);
+            if let Some(r)=s.page.out.stash_drop {
+                assert!(r.w>0. && r.h>0. && r.y>0. && r.right()<=w && r.bottom()<=h);
+                assert!(s.page.out.spots.iter().filter(|sp|matches!(sp.act,Act::Tab(_))).all(|sp|sp.r.bottom()<=r.y));
+            }
+        }
+        Ok(())
+    }
+    #[test]
     fn themed_sprite_cache_keys_change_with_the_actual_colours() {
         let (blue, red) = (smooth_core::color::rgb(0x7aa2f7), smooth_core::color::rgb(0xcf183e));
         let dark = smooth_core::color::Palette::new(true, blue, 0.7);

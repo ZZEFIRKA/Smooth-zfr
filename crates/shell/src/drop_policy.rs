@@ -32,14 +32,10 @@ pub(crate) fn route(zone: Policy, supported: bool, ours: bool, source_any: bool,
     }
 }
 pub(crate) fn read_copy<T>(policy: Policy, read: impl FnOnce() -> Option<T>) -> Option<T> {
-    if policy.copies() {
-        read()
-    } else {
-        None
-    }
+    if policy.copies() { read() } else { None }
 }
 
-/// Data-object and drag-image COM calls can be reentrant. Do not commit a
+/// Data-object COM calls can be reentrant. Do not commit a
 /// payload if the accepted gesture or its destination changed during a read.
 pub(crate) fn confirm_copy<T>(payload: Option<T>, expected: Option<Origin>, current: Option<Origin>, policy: Policy) -> Option<T> {
     payload.filter(|_| expected.is_some() && expected == current && policy.copies())
