@@ -9,7 +9,7 @@ license.workspace = true
 
 [dependencies]
 smooth-core.workspace = true
-windows = { workspace = true, features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_HumanInterfaceDevice", "Win32_System_Pipes"] }
+windows = { workspace = true, features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_HumanInterfaceDevice", "Win32_System_Pipes", "Win32_Security_Authorization"] }
 windows-core.workspace = true
 windows-collections.workspace = true
 

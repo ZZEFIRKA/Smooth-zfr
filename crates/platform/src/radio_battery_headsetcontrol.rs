@@ -5,20 +5,25 @@
 use super::{Collection, Device, Kind, Source};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::Read;
-use std::os::windows::fs::OpenOptionsExt;
+use std::io::{Read, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::Properties::DEVPKEY_Device_InstanceId;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
 use windows::Win32::Security::*;
-use windows::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_SHARE_READ};
+use windows::Win32::Storage::FileSystem::{CreateDirectoryW, GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, CREATE_NO_WINDOW};
+use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 const DRIVE_FIXED: u32 = 3; // GetDriveTypeW documented fixed local disk result.
 
 // SHA256 of the official release asset `headsetcontrol-windows-x86_64.exe`,
@@ -34,17 +39,24 @@ const SCAN_TIMEOUT: Duration = Duration::from_secs(7);
 /// Caller must obtain an explicit user's selection of a trusted external portable
 /// executable before saving this config. Serialization lives in the shell/settings.
 /// This module never enables itself, including if HeadsetControl is on PATH.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ApprovedHeadsetControl {
     path: PathBuf,
     sha256: String,
+    scratch: std::sync::Arc<std::sync::Mutex<Option<Scratch>>>,
 }
+impl PartialEq for ApprovedHeadsetControl {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path && self.sha256 == other.sha256
+    }
+}
+impl Eq for ApprovedHeadsetControl {}
 impl ApprovedHeadsetControl {
     /// Validate a chosen local file without running it. Only reviewed official
     /// exact binary digests are supported; renamed installers/custom builds fail.
     pub fn inspect(path: &Path) -> Option<Self> {
-        let (path, _, digest) = locked_image(path)?;
-        Some(Self { path, sha256: digest })
+        let (path, _, digest, _) = locked_image(path)?;
+        Some(Self { path, sha256: digest, scratch: Default::default() })
     }
     /// Restore a previous explicit selection. The image is rechecked at use time;
     /// a changed path/digest does not silently approve a new binary.
@@ -52,7 +64,7 @@ impl ApprovedHeadsetControl {
         if !approved_name(&path) || release(&sha256).is_none() {
             return None;
         }
-        Some(Self { path, sha256 })
+        Some(Self { path, sha256, scratch: Default::default() })
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -84,7 +96,7 @@ fn approved_name(path: &Path) -> bool {
         && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| name.eq_ignore_ascii_case("headsetcontrol.exe") || name.eq_ignore_ascii_case("headsetcontrol-windows-x86_64.exe"))
         && !path.components().any(|c| matches!(c, Component::ParentDir))
 }
-fn locked_image(path: &Path) -> Option<(PathBuf, File, String)> {
+fn locked_image(path: &Path) -> Option<(PathBuf, File, String, Vec<u8>)> {
     if !approved_name(path) {
         return None;
     }
@@ -110,7 +122,166 @@ fn locked_image(path: &Path) -> Option<(PathBuf, File, String)> {
     }
     let digest = crate::util::sha256(&bytes);
     release(&digest)?;
-    Some((path, file, digest))
+    Some((path, file, digest, bytes))
+}
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+fn user_sid() -> Option<String> {
+    let mut token = HANDLE::default();
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let token = super::Handle::new(token)?;
+        let mut size = 0;
+        let _ = GetTokenInformation(token.0, TokenUser, None, 0, &mut size);
+        if size < std::mem::size_of::<TOKEN_USER>() as u32 || size > 16384 {
+            return None;
+        }
+        let mut words = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+        GetTokenInformation(token.0, TokenUser, Some(words.as_mut_ptr().cast()), size, &mut size).ok()?;
+        let sid = (*words.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        if !IsValidSid(sid).as_bool() {
+            return None;
+        }
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(sid, &mut text).ok()?;
+        let result = text.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        result
+    }
+}
+struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+impl SecurityDescriptor {
+    fn new(sddl: &str) -> Option<Self> {
+        let text: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(text.as_ptr()), SDDL_REVISION_1, &mut sd, None).ok()?;
+        }
+        (!sd.is_invalid()).then_some(Self(sd))
+    }
+}
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(self.0 .0)));
+        }
+    }
+}
+fn local_appdata() -> Option<PathBuf> {
+    let p = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None) }.ok()?;
+    let text = unsafe { p.to_string() }.ok();
+    unsafe {
+        CoTaskMemFree(Some(p.0.cast()));
+    }
+    let path = std::fs::canonicalize(PathBuf::from(text?)).ok()?;
+    let root = [local_drive(&path)? as u16, b':' as u16, b'\\' as u16, 0];
+    (unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_FIXED && path.is_dir()).then_some(path)
+}
+fn protect(path: &Path, sddl: &str) -> Option<()> {
+    let sd = SecurityDescriptor::new(sddl)?;
+    unsafe { SetFileSecurityW(PCWSTR(wide(path).as_ptr()), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd.0) }.as_bool().then_some(())
+}
+/// Isolated image location. Private, random, explicit user/SYSTEM DACL; once the
+/// only file has been written, seal the directory against ordinary file creation.
+/// Same-user code can change its own ACL, so this is not a same-user sandbox.
+#[derive(Debug)]
+struct Scratch {
+    directory: PathBuf,
+    exe: PathBuf,
+    directory_lock: Option<File>,
+    exe_lock: Option<File>,
+    owns_exe: bool,
+}
+impl Scratch {
+    fn create() -> Option<(Self, String)> {
+        let parent = local_appdata()?;
+        let sid = user_sid()?;
+        let mut random = [0u8; 16];
+        if !unsafe { BCryptGenRandom(None, &mut random, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok() {
+            return None;
+        }
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let directory = parent.join(format!("SmoothBatteryProbe-{suffix}"));
+        let sd = SecurityDescriptor::new(&format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;{sid})"))?;
+        let attrs = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0 .0, bInheritHandle: false.into() };
+        unsafe {
+            CreateDirectoryW(PCWSTR(wide(&directory).as_ptr()), Some(&attrs)).ok()?;
+        }
+        // From this point, Drop removes only the file we create ourselves and the
+        // newly created empty directory, never recursive or preexisting entries.
+        let exe = directory.join("headsetcontrol.exe");
+        let mut scratch = Self { directory, exe, directory_lock: None, exe_lock: None, owns_exe: false };
+        if std::fs::canonicalize(&scratch.directory).ok().as_ref() != Some(&scratch.directory) {
+            return None;
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&scratch.directory)
+            .ok()?;
+        if lock.metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return None;
+        }
+        scratch.directory_lock = Some(lock);
+        Some((scratch, sid))
+    }
+    fn write_and_seal(&mut self, bytes: &[u8], sid: &str) -> Option<()> {
+        let mut writer = OpenOptions::new().write(true).create_new(true).share_mode(0).open(&self.exe).ok()?;
+        self.owns_exe = true;
+        writer.write_all(bytes).ok()?;
+        writer.flush().ok()?;
+        drop(writer);
+        // Keep a protected file ACL independent of the directory ACL change.
+        protect(&self.exe, &format!("D:P(A;;FA;;;SY)(A;;FA;;;{sid})"))?;
+        // User can read/execute/delete this exact directory, but cannot normally
+        // add child files. SYSTEM remains full access. No untrusted DLL siblings.
+        protect(&self.directory, &format!("D:P(A;;FA;;;SY)(A;;FRFXSD;;;{sid})"))?;
+        self.only_owned_image().then_some(())
+    }
+    fn only_owned_image(&self) -> bool {
+        if !self.owns_exe || std::fs::canonicalize(&self.directory).ok().as_ref() != Some(&self.directory) {
+            return false;
+        }
+        let Ok(mut entries) = std::fs::read_dir(&self.directory) else {
+            return false;
+        };
+        let Some(Ok(entry)) = entries.next() else {
+            return false;
+        };
+        if entries.next().is_some() || entry.path() != self.exe {
+            return false;
+        }
+        entry.metadata().ok().is_some_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+    }
+    fn stage(bytes: &[u8], digest: &str) -> Option<Self> {
+        if release(digest).is_none() || crate::util::sha256(bytes) != digest {
+            return None;
+        }
+        let (mut scratch, sid) = Self::create()?;
+        scratch.write_and_seal(bytes, &sid)?;
+        let (path, lock, actual, _) = locked_image(&scratch.exe)?;
+        if path != scratch.exe || actual != digest {
+            return None;
+        }
+        scratch.exe_lock = Some(lock);
+        Some(scratch)
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // Nonrecursive and exact; if an unexpected sibling exists, leave it and
+        // the folder alone. Keep the directory handle until our file is removed.
+        let _ = self.exe_lock.take();
+        if std::fs::canonicalize(&self.directory).ok().as_ref() == Some(&self.directory) {
+            if self.owns_exe {
+                let _ = std::fs::remove_file(&self.exe);
+            }
+            let _ = self.directory_lock.take();
+            let _ = std::fs::remove_dir(&self.directory);
+        }
+    }
 }
 fn normal_integrity() -> Option<()> {
     let mut token = HANDLE::default();
@@ -364,12 +535,20 @@ fn query(config: &ApprovedHeadsetControl, c: &Collection, deadline: Instant) -> 
     if !physical_unique(c) {
         return None;
     }
-    let (path, _image_lock, digest) = locked_image(config.path())?;
+    let (path, _image_lock, digest, bytes) = locked_image(config.path())?;
     if digest != config.sha256 || path != config.path {
         return None;
     }
+    let mut cached = config.scratch.lock().ok()?;
+    if cached.is_none() {
+        *cached = Some(Scratch::stage(&bytes, &digest)?);
+    }
+    let scratch = cached.as_ref()?;
+    if !scratch.only_owned_image() {
+        return None;
+    }
     let (system, windows) = system_dir()?;
-    let mut command = Command::new(path);
+    let mut command = Command::new(&scratch.exe);
     command.args(args(c.vid, c.pid)?).creation_flags(CREATE_NO_WINDOW.0).current_dir(&system).env_clear().env("SystemRoot", &windows).env("WINDIR", windows).env("PATH", system);
     parse_output(&capture(command, deadline)?, c.vid, c.pid, model(c.vid, c.pid)?)
 }
@@ -470,6 +649,19 @@ mod tests {
         assert!(args(0x046d, 0xc539).is_none());
         assert!(args(0xf00b, 0xa00c).is_none());
         assert!(model(0x1038, 0x1280).is_none()); // wired GameDAC
+    }
+    #[test]
+    fn private_scratch_seals_adjacent_files_and_cleans_only_own_image() {
+        assert!(Scratch::stage(b"MZnot-an-approved-image", RELEASES[0].1).is_none());
+        let (mut scratch, sid) = Scratch::create().expect("private local scratch");
+        let directory = scratch.directory.clone();
+        // Disposable non-executable bytes, no external binary launched or staged.
+        scratch.write_and_seal(b"fixture-not-an-executable", &sid).expect("seal directory");
+        assert!(scratch.only_owned_image());
+        assert!(OpenOptions::new().write(true).create_new(true).open(directory.join("unexpected.dll")).is_err());
+        assert_eq!(std::fs::read(&scratch.exe).unwrap(), b"fixture-not-an-executable");
+        drop(scratch);
+        assert!(!directory.exists());
     }
     #[test]
     fn approval_is_explicit_and_setup_never_matches() {
