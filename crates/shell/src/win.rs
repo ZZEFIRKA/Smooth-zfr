@@ -328,6 +328,13 @@ pub fn focus(h: isize) {
         let _ = SetFocus(Some(hwnd(h)));
     }
 }
+/// Current mouse buttons, without consuming the process-wide low bit of GetAsyncKeyState.
+pub fn mouse_buttons() -> u8 {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .into_iter()
+        .enumerate()
+        .fold(0, |bits, (i, k)| bits | if unsafe { GetAsyncKeyState(k.0 as i32) } < 0 { 1 << i } else { 0 })
+}
 pub fn held(k: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(k.0 as i32) < 0 }
 }

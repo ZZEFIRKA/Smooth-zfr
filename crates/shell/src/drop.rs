@@ -67,9 +67,7 @@ impl IDropTarget_Impl for Target_Impl {
                 let _ = h.DragEnter(hwnd(self.win), d, &POINT { x: pt.x, y: pt.y }, self.effect());
             }
         }
-        if self.good.get() {
-            push(Ev::Drag(self.win, Some(self.over(pt))));
-        }
+        push(Ev::Drag(self.win, Some(self.over(pt))));
         Ok(())
     }
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
@@ -79,9 +77,7 @@ impl IDropTarget_Impl for Target_Impl {
                 let _ = h.DragOver(&POINT { x: pt.x, y: pt.y }, self.effect());
             }
         }
-        if self.good.get() {
-            push(Ev::Drag(self.win, Some(self.over(pt))));
-        }
+        push(Ev::Drag(self.win, Some(self.over(pt))));
         Ok(())
     }
     fn DragLeave(&self) -> Result<()> {
@@ -90,13 +86,11 @@ impl IDropTarget_Impl for Target_Impl {
                 let _ = h.DragLeave();
             }
         }
-        if self.good.get() {
-            push(Ev::Drag(self.win, None));
-        }
+        push(Ev::Drag(self.win, None));
         Ok(())
     }
     fn Drop(&self, d: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
-        unsafe { *out = self.effect() };
+        push(Ev::Drag(self.win,None));unsafe { *out = self.effect() };
         if let Some(d) = d.as_ref().filter(|_| self.good.get()) {
             if let Some(h) = &self.helper {
                 unsafe {

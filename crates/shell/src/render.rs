@@ -40,6 +40,12 @@ pub fn run(args: &[String]) -> Result<()> {
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
         let name = args.first().map_or("bar", |s| s.as_str());
+        if has("headset-battery") {
+            st.cfg.bar.headset_battery = Some("Headphones".into());
+        }
+        if has("app-output") {
+            st.app_output_menu = st.sound.sessions.first().map(|s| s.exe.clone());
+        }
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
             let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && *a != "pl" && !a.contains('=')).collect();
@@ -556,7 +562,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         sources: 2,
     });
     let dev = |id: &str, name: &str, h| os::audio::Device { id: id.into(), name: name.into(), headphones: h };
-    let ses = |exe: &str, volume, muted| os::audio::Session { exe: exe.into(), volume, muted, playing: true };
+    let ses = |exe: &str, volume, muted| os::audio::Session { exe: exe.into(), volume, muted, playing: true, output: None };
     st.sound = os::audio::Sound {
         inputs: vec![dev("mic", "Microphone", false)],
         input: "mic".into(),
@@ -566,10 +572,16 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         muted: false,
         device: "a".into(),
         devices: vec![dev("a", "Headphones", true), dev("b", "Desk speakers", false)],
-        sessions: vec![ses(r"C:\Windows\explorer.exe", 0.8, false), ses(r"C:\Windows\notepad.exe", 0.4, true), ses("", 0.5, false)],
+        sessions: vec![
+            os::audio::Session { output: Some("b".into()), ..ses(r"C:\Windows\explorer.exe", 0.8, false) },
+            ses(r"C:\Windows\notepad.exe", 0.4, true),
+            ses("", 0.5, false),
+        ],
+        routing: true,
+        route_error: None,
     };
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
-    let bt = |n: &str, connected, battery| os::net::Bluetooth { name: n.into(), connected, battery };
+    let bt = |n: &str, connected, battery| os::net::Bluetooth { id: format!("demo:{n}"), name: n.into(), connected, battery };
     st.net = os::net::Net {
         online: true,
         name: "Lighthouse".into(),
@@ -581,6 +593,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         blocked: false,
         failed: Some("Harbour Guest".into()),
         devices: vec![bt("Headphones", true, Some(80)), bt("Keyboard", false, None)],
+        devices_complete: true,
     };
     st.wifi_ask = Some("Library".into());
     st.battery = Some(os::power::Battery { percent: 78, charging: false, plugged: false, saver: false, minutes: Some(312) });
@@ -614,7 +627,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     }
     st.stash.items[1].pinned = true;
     st.todos = [("Send the invoice", false), ("Water the plants", false), ("Book train tickets", true)].iter().map(|t| Todo { text: t.0.into(), done: t.1, day }).collect();
-    let ev = |t: &str, place: &str, d: i64, m: i64, len: i64| Event { title: t.into(), place: place.into(), start: day.add(d).at(m), end: day.add(d).at(m + len), all_day: false };
+    let ev = |t: &str, place: &str, d: i64, m: i64, len: i64| Event { title: t.into(), place: place.into(), start: day.add(d).at(m), end: day.add(d).at(m + len), all_day: false, key: None };
     st.events = vec![ev("Design review", "Small room", 0, 990, 45), ev("Dinner with Ola", "", 0, 1140, 90), ev("Dentist", "", 2, 600, 30), ev("Release day", "", 4, 540, 60)];
     st.own = vec![OwnEvent { title: "Call the bank".into(), start: day.at(17 * 60 + 30) }];
     st.weather = Some(Weather {

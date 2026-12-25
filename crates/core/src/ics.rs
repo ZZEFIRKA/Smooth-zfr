@@ -1,5 +1,21 @@
 //! Reads calendars in iCalendar form and lists what happens between two days.
 use crate::date::{Date, DAY};
+use serde::{Deserialize, Serialize};
+
+/// Identity inside one subscription. The source is the cache key, never the secret ICS URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventKey {
+    pub source: u64,
+    pub uid: String,
+    /// Original occurrence, independent of display time or a moved exception.
+    pub occurrence: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenEvent {
+    pub key: EventKey,
+    pub label: String,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
@@ -9,6 +25,7 @@ pub struct Event {
     pub start: i64,
     pub end: i64,
     pub all_day: bool,
+    pub key: Option<EventKey>,
 }
 
 #[derive(Default, Clone)]
@@ -16,10 +33,12 @@ struct Raw {
     title: String,
     place: String,
     start: Option<(i64, bool)>,
+    original_start: Option<i64>,
     end: Option<i64>,
     rule: String,
     skip: Vec<i64>,
     recurrence_id: Option<i64>,
+    original_recurrence_id: Option<i64>,
     uid: String,
     cancelled: bool,
 }
@@ -44,6 +63,10 @@ fn stamp(v: &str, to_local: &dyn Fn(i64) -> i64) -> Option<(i64, bool)> {
 
 /// Everything touching `from..to` (days, `to` excluded). `to_local` turns UTC seconds into local ones.
 pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -> Vec<Event> {
+    subscription(text, 0, from, to, to_local)
+}
+
+pub fn subscription(text: &str, source: u64, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -> Vec<Event> {
     let unfolded = text.replace("\r\n", "\n").replace("\n ", "").replace("\n\t", "");
     let mut raws: Vec<Raw> = Vec::new();
     let mut cur: Option<Raw> = None;
@@ -62,12 +85,18 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
         match name.as_str() {
             "SUMMARY" => r.title = unescape(val),
             "LOCATION" => r.place = unescape(val),
-            "DTSTART" => r.start = stamp(val, to_local),
+            "DTSTART" => {
+                r.start = stamp(val, to_local);
+                r.original_start = stamp(val, &|t| t).map(|s| s.0);
+            }
             "DTEND" => r.end = stamp(val, to_local).map(|s| s.0),
             "RRULE" => r.rule = val.to_string(),
             "EXDATE" => r.skip.extend(val.split(',').filter_map(|v| stamp(v, to_local)).map(|s| s.0)),
-            "RECURRENCE-ID" => r.recurrence_id = stamp(val, to_local).map(|s| s.0),
-            "UID" => r.uid = val.to_string(),
+            "RECURRENCE-ID" => {
+                r.recurrence_id = stamp(val, to_local).map(|s| s.0);
+                r.original_recurrence_id = stamp(val, &|t| t).map(|s| s.0);
+            }
+            "UID" => r.uid = val.trim().to_string(),
             "STATUS" => r.cancelled = val.eq_ignore_ascii_case("CANCELLED"),
             _ => {}
         }
@@ -84,7 +113,11 @@ pub fn events(text: &str, from: Date, to: Date, to_local: &dyn Fn(i64) -> i64) -
         let mut push = |s: i64| {
             let gone = r.skip.contains(&s) || r.recurrence_id.is_none() && moved.iter().any(|m| m.0 == r.uid && m.1 == s);
             if !gone && s < hi && (s + len > lo || s >= lo) {
-                out.push(Event { title: r.title.clone(), place: r.place.clone(), start: s, end: s + len, all_day });
+                let occurrence = r.original_recurrence_id.or_else(|| {
+                    (!r.rule.is_empty()).then(|| r.original_start.map(|original| original + (s - start))).flatten()
+                });
+                let key = (!r.uid.is_empty()).then(|| EventKey { source, uid: r.uid.clone(), occurrence });
+                out.push(Event { title: r.title.clone(), place: r.place.clone(), start: s, end: s + len, all_day, key });
             }
         };
         if r.rule.is_empty() || r.recurrence_id.is_some() {
@@ -217,6 +250,27 @@ mod tests {
         assert_eq!(one("FREQ=MONTHLY", "20260131T100000", Date::new(2026, 3, 1), 31), ["2026-03-31 10:00"]);
         assert_eq!(one("FREQ=YEARLY", "19900315", Date::new(2027, 3, 1), 31), ["2027-03-15 0:00"]);
         assert_eq!(one("FREQ=SECONDLY", "20261224T100000", Date::new(2026, 12, 24), 1).len(), 1);
+    }
+    #[test]
+    fn keys_follow_renames_and_moved_occurrences_but_not_a_different_feed() {
+        let first = "BEGIN:VEVENT\nUID:a\nSUMMARY:Title A\nDTSTART:20261224T130000Z\nEND:VEVENT";
+        let edited = "BEGIN:VEVENT\nUID:a\nSUMMARY:Title B\nDTSTART:20261225T130000Z\nEND:VEVENT";
+        let repeat = "BEGIN:VEVENT\nUID:b\nDTSTART:20261224T130000Z\nRRULE:FREQ=DAILY;COUNT=2\nEND:VEVENT";
+        let moved = format!("{repeat}\nBEGIN:VEVENT\nUID:b\nRECURRENCE-ID:20261225T130000Z\nDTSTART:20261225T180000Z\nEND:VEVENT");
+        let day = Date::new(2026, 12, 24);
+        let read = |text, source, offset| subscription(text, source, day, day.add(3), &|t| t + offset);
+        assert_eq!(read(first, 1, 3600)[0].key, read(edited, 1, -7200)[0].key);
+        assert_ne!(read(first, 1, 0)[0].key, read(first, 2, 0)[0].key);
+        let before = read(repeat, 1, 0);
+        let after = read(&moved, 1, 3600);
+        assert_eq!(before.len(), 2);
+        assert_eq!(after.len(), 2);
+        assert_ne!(before[0].key, before[1].key);
+        assert_eq!(before[1].key, after[1].key);
+        assert_ne!(before[1].start, after[1].start);
+        let hidden = vec![HiddenEvent { key: before[1].key.clone().unwrap(), label: "Standup".into() }];
+        let saved = serde_json::to_string(&hidden).unwrap();
+        assert_eq!(serde_json::from_str::<Vec<HiddenEvent>>(&saved).unwrap(), hidden);
     }
     #[test]
     fn monthly_plain_weekdays_include_every_match() {

@@ -41,6 +41,8 @@ pub mod topic {
     pub const PILL: u32 = 1 << 21;
     pub const VIEW: u32 = 1 << 22;
     pub const UPDATE: u32 = 1 << 23;
+    /// Pointer-only selection in the clipboard; its list pictures are unchanged.
+    pub const CLIP_SELECTION: u32 = 1 << 24;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -80,6 +82,7 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
         What::Island(I::Status) => CLOCK | NET | SOUND | POWER | WEATHER | PRIVACY,
         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
+        What::Island(I::TrayGroup(_)) => TRAY | ICONS | VIEW,
         What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
         What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS,
         What::Island(I::Ai) | What::Widget(I::Ai) => LIMITS | CLOCK,
@@ -90,7 +93,7 @@ pub fn topics(w: &What) -> u32 {
         What::Home => MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE,
         What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
         What::Code => PILL | VIEW,
-        What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
+        What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK | CLIP_SELECTION,
         What::Shot => PILL | LISTS | ICONS | VIEW,
         What::Update => UPDATE | VIEW,
         What::Switcher => VIEW | ICONS | EDIT,

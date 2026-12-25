@@ -2,11 +2,11 @@
 use smooth_compose::Bitmap;
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, Config, Island};
+use smooth_core::config::{Agents, Config, Island, Lang};
 use smooth_core::date::Date;
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
-use smooth_core::ics::Event;
+use smooth_core::ics::{Event, EventKey, HiddenEvent};
 use smooth_core::release::{Release, Version};
 use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
@@ -73,6 +73,7 @@ pub enum Menu {
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(u32),
+    TrayGroup(u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,14 +132,151 @@ pub enum Field {
     Clips,
 }
 
+/// Which settings popover is expanded within the settings panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsChoice {
+    Language,
+    Colour(ColourSetting),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColourSetting {
+    Glass,
+    Accent,
+    Shadow,
+    Outline,
+    Bar,
+}
+
+impl ColourSetting {
+    pub fn stored(self, c: &Config) -> &str {
+        match self {
+            Self::Glass => &c.look.background,
+            Self::Accent => &c.look.accent,
+            Self::Shadow => &c.look.shadow_color,
+            Self::Outline => &c.look.outline_color,
+            Self::Bar => &c.bar.background,
+        }
+    }
+    pub fn put(self, c: &mut Config, v: String) {
+        *match self {
+            Self::Glass => &mut c.look.background,
+            Self::Accent => &mut c.look.accent,
+            Self::Shadow => &mut c.look.shadow_color,
+            Self::Outline => &mut c.look.outline_color,
+            Self::Bar => &mut c.bar.background,
+        } = v;
+    }
+    pub fn automatic(self, s: &State) -> Color {
+        match self {
+            Self::Glass => Palette::new(s.pal.dark, s.pal.accent, s.cfg.look.tint).solid,
+            Self::Accent => s.accent,
+            Self::Shadow => Color::BLACK,
+            Self::Outline => s.pal.rim.alpha(1.0),
+            Self::Bar => s.bar_colour_default(),
+        }
+    }
+    pub fn color(self, s: &State) -> Color {
+        Color::parse(self.stored(&s.cfg)).unwrap_or_else(|| self.automatic(s))
+    }
+    pub fn adjusted(self, s: &State, axis: usize, v: f32) -> Color {
+        let (h, sat, light) = self.color(s).hsl();
+        match axis {
+            0 => Color::from_hsl(v * 360.0, if sat < 0.04 { 0.75 } else { sat }, light.clamp(0.12, 0.88)),
+            1 => Color::from_hsl(h, v, light.clamp(0.06, 0.94)),
+            _ => Color::from_hsl(h, sat, v),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingSlider {
+    Scale,
+    Blur,
+    GlassOpacity,
+    ShadowOpacity,
+    OutlineOpacity,
+    OutlineWidth,
+    BarOpacity,
+    BarBlur,
+    EdgeOffset,
+    IconSize,
+    PlayerWidth,
+    PreviewSize,
+    BarOutlineWidth,
+    BarOutlineOpacity,
+    PreviewDelay,
+}
+
+impl SettingSlider {
+    pub fn range(self) -> (u16, u16, &'static str) {
+        match self {
+            Self::Scale => (80, 140, "%"),
+            Self::Blur | Self::BarBlur => (0, 30, " px"),
+            Self::GlassOpacity | Self::ShadowOpacity | Self::OutlineOpacity | Self::BarOpacity => (0, 100, "%"),
+            Self::OutlineWidth => (1, 5, " px"),
+            Self::EdgeOffset => (0, 36, " px"),
+            Self::IconSize => (20, 30, " px"),
+            Self::PlayerWidth => (224, 320, " px"),
+            Self::PreviewSize => (120, 260, " px"),
+            Self::BarOutlineWidth => (0, 40, " px"),
+            Self::BarOutlineOpacity => (0, 100, "%"),
+            Self::PreviewDelay => (40, 1000, " ms"),
+        }
+    }
+    pub fn get(self, s: &State) -> u16 {
+        let c = &s.cfg;
+        match self {
+            Self::Scale => s.settings_scale.unwrap_or_else(|| c.general.interface_percent()),
+            Self::Blur => c.look.blur.into(),
+            Self::GlassOpacity => c.look.opacity.into(),
+            Self::ShadowOpacity => c.look.shadow_opacity.into(),
+            Self::OutlineOpacity => c.look.outline_opacity.into(),
+            Self::OutlineWidth => c.look.outline_width.into(),
+            Self::BarOpacity => c.bar.background_opacity.into(),
+            Self::BarBlur => c.bar.background_blur.into(),
+            Self::EdgeOffset => c.bar.edge_offset.into(),
+            Self::IconSize => c.bar.icon_size,
+            Self::PlayerWidth => c.bar.player_width,
+            Self::PreviewSize => c.bar.preview_size,
+            Self::BarOutlineWidth => c.bar.rim_width,
+            Self::BarOutlineOpacity => c.bar.rim_strength,
+            Self::PreviewDelay => c.bar.preview_ms as u16,
+        }
+    }
+    pub fn put(self, c: &mut Config, n: u16) {
+        let small = n as u8;
+        match self {
+            Self::Scale => c.general.scale_percent = Some(n),
+            Self::Blur => c.look.blur = small,
+            Self::GlassOpacity => c.look.opacity = small,
+            Self::ShadowOpacity => c.look.shadow_opacity = small,
+            Self::OutlineOpacity => c.look.outline_opacity = small,
+            Self::OutlineWidth => c.look.outline_width = small,
+            Self::BarOpacity => c.bar.background_opacity = small,
+            Self::BarBlur => c.bar.background_blur = small,
+            Self::EdgeOffset => c.bar.edge_offset = small,
+            Self::IconSize => c.bar.icon_size = n,
+            Self::PlayerWidth => c.bar.player_width = n,
+            Self::PreviewSize => c.bar.preview_size = n,
+            Self::BarOutlineWidth => c.bar.rim_width = n,
+            Self::BarOutlineOpacity => c.bar.rim_strength = n,
+            Self::PreviewDelay => c.bar.preview_ms = u64::from(n),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Slide {
     Mic,
     Volume,
     Brightness(isize),
     App(String),
+    SpotifyVolume(crate::spotify_volume::Source),
     Seek,
     Tint,
+    Setting(SettingSlider),
+    Colour(ColourSetting, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,15 +299,19 @@ pub enum Act {
     Toggle(What),
     Close,
     App(String),
+    /// Bring its window forward or start it, without treating it as a toggle.
+    FocusApp(String),
     Windows(String),
     Launch(String),
     Admin(String),
     NewWindow(String),
     Pin(String),
+    RefreshPinSnapshot,
     Unpin(String),
     SpotifyLogin,
     SpotifyDisconnect,
     Spotify(crate::spotify::Command),
+    SpotifyVolume(crate::spotify_volume::Source, u8),
     StartPin(String, bool),
     Folder(Option<String>),
     NameFolder(String, bool),
@@ -179,6 +321,8 @@ pub enum Act {
     Uninstall(String),
     HideApp(String),
     ChooseIcon(String),
+    ChooseAvatar,
+    ResetAvatar,
     ResetIcon(String),
     CloseApp(String),
     EndTask(String),
@@ -211,6 +355,9 @@ pub enum Act {
     Day(Date),
     Month,
     EventDelete(usize),
+    EventHide(EventKey),
+    EventRestore(EventKey),
+    AgendaPage(usize),
     Field(Field),
     Rank(Rank),
     Submit(Field),
@@ -223,19 +370,31 @@ pub enum Act {
     Disconnect,
     MuteMic,
     Output(String),
+    AppOutputMenu(String),
+    AppOutput(String, Option<String>),
     Mute,
     MuteApp(String, bool),
     Mode(os::power::Mode),
     Plan(u128),
     Tray(usize),
     TrayMenu(usize),
+    TrayPin(String),
+    TrayUnpin(u16, String),
+    TraySplit(u16),
+    TrayRemove(u16),
     Wallpaper(String),
     ScreenDay(i64),
     Url(String),
     Reveal(String),
     Copy(String),
+    CopySetting(String),
     Town(Town),
     Set(Change),
+    SettingsChoice(SettingsChoice),
+    SettingsLanguage(Lang),
+    SettingsColour(ColourSetting, String),
+    SettingsHue(ColourSetting),
+    SettingsGrip,
     Autostart(bool),
     ClaudeSetup,
     /// Ask for a new version now.
@@ -362,9 +521,15 @@ pub struct State {
     pub pal: Palette,
     /// Taken from the wallpaper.
     pub accent: Color,
+    pub settings_choice: Option<SettingsChoice>,
+    pub settings_scale: Option<u16>,
+    /// Centre of the moved settings panel as a fraction of its monitor.
+    pub settings_at: Option<(isize, f32, f32)>,
     /// Local time in seconds.
     pub now: i64,
     pub user: String,
+    /// Only enabled by the real interactive shell, never by demo/off-screen rendering.
+    pub current_user_picture: bool,
     pub pin_drag: Option<(String, f32, f32)>,
     pub folder: Option<String>,
     pub naming: Option<(String, bool)>,
@@ -379,6 +544,7 @@ pub struct State {
     pub tasks: Vec<Task>,
     pub order: Vec<String>,
     pub taskbar_pins: Vec<String>,
+    pub native_pin_status: smooth_core::pins::ReadStatus,
     /// The same pins as Windows keeps them: the id and the program.
     pub shortcuts: Vec<(String, String)>,
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
@@ -386,10 +552,12 @@ pub struct State {
 
     pub music_offset: [usize; 3],
     pub spotify: crate::spotify::Snapshot,
+    pub spotify_volume: crate::spotify_volume::Edit,
     pub track: Option<os::media::Track>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
+    pub app_output_menu: Option<String>,
     pub net: os::net::Net,
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
@@ -411,10 +579,12 @@ pub struct State {
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
     pub tray: Vec<os::tray::Icon>,
+    pub tray_keys: smooth_core::tray_keys::Keys,
 
     pub weather: Option<Weather>,
     pub towns: Vec<Town>,
     pub events: Vec<Event>,
+    pub hidden_events: Vec<HiddenEvent>,
     pub own: Vec<OwnEvent>,
     pub todos: Vec<Todo>,
     pub stash: Stash,
@@ -432,6 +602,7 @@ pub struct State {
     pub tab: Tab,
     pub day: Date,
     pub month: bool,
+    pub agenda_page: usize,
     pub drafts: BTreeMap<Field, TextBox>,
     pub field: Option<Field>,
     pub browsing: bool,
@@ -452,6 +623,24 @@ pub struct State {
 }
 
 impl State {
+    pub fn bar_colour_default(&self) -> Color {
+        use smooth_core::color::rgb;
+        if self.pal.dark { Color::BLACK } else { rgb(0xe8eaf3) }
+    }
+    pub fn bar_colour(&self) -> Color {
+        Color::parse(&self.cfg.bar.background).unwrap_or_else(|| self.bar_colour_default())
+    }
+    pub fn island_palette(&self) -> Palette {
+        if !self.cfg.bar.flat_bar {
+            return self.pal;
+        }
+        let base = self.bar_colour();
+        let dark = base.contrast(Color::WHITE) >= base.contrast(Color::BLACK);
+        let mut p = Palette::new(dark, self.pal.accent, self.cfg.look.tint);
+        p.solid = base;
+        p.tint = (base, base);
+        p
+    }
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
         let now = os::util::local_now();
@@ -460,8 +649,12 @@ impl State {
             cfg,
             look,
             accent,
+            settings_choice: None,
+            settings_scale: None,
+            settings_at: None,
             now,
             user: String::new(),
+            current_user_picture: false,
             pin_drag: None,
             folder: None,
             naming: None,
@@ -475,15 +668,18 @@ impl State {
             tasks: vec![],
             order: vec![],
             taskbar_pins: vec![],
+            native_pin_status: Default::default(),
             shortcuts: vec![],
             icons: Default::default(),
             wanted: Default::default(),
             music_offset: [0; 3],
             spotify: Default::default(),
+            spotify_volume: Default::default(),
             track: None,
             cover: None,
             levels: Default::default(),
             sound: Default::default(),
+            app_output_menu: None,
             net: Default::default(),
             battery: None,
             screens: vec![],
@@ -501,9 +697,11 @@ impl State {
             shot: None,
             volume_until: None,
             tray: vec![],
+            tray_keys: Default::default(),
             weather: None,
             towns: vec![],
             events: vec![],
+            hidden_events: vec![],
             own: vec![],
             todos: vec![],
             stash: Default::default(),
@@ -519,6 +717,7 @@ impl State {
             tab: Tab::Stash,
             day: Date::of(now),
             month: false,
+            agenda_page: 0,
             drafts: Default::default(),
             field: None,
             browsing: false,
@@ -577,6 +776,18 @@ impl State {
         let app = self.apps.iter().find(|a| a.id == *id).or_else(|| self.apps.iter().filter(|a| under(&a.id)).max_by_key(|a| a.id.len()));
         app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).clone()
     }
+    /// Notification and agent buttons represent a destination, not a taskbar toggle.
+    /// Include windows hidden from the bar, and prefer the active matching window.
+    pub fn focus_app_window(&self, id: &str) -> Option<isize> {
+        if id.is_empty() {
+            return None;
+        }
+        self.wins.iter()
+            .filter(|w| self.owner.get(&w.hwnd).is_some_and(|a| a.eq_ignore_ascii_case(id)) || w.aumid.eq_ignore_ascii_case(id) || w.exe.eq_ignore_ascii_case(id))
+            .min_by_key(|w| (w.hwnd != self.active, w.minimized))
+            .map(|w| w.hwnd)
+    }
+
     pub fn app_name(&self, id: &str) -> String {
         if let Some(a) = self.app(id) {
             return a.name.clone();
@@ -588,6 +799,16 @@ impl State {
     }
     pub fn pins(&self) -> &[String] {
         self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)
+    }
+    /// Derived view only: never copy Start-derived items into the independent pin source.
+    pub fn effective_pins(&self) -> Vec<String> {
+        let known: Vec<_> = self.apps.iter().map(|a| a.id.as_str()).collect();
+        smooth_core::pins::project(self.pins(), self.cfg.bar.start_pins.as_deref(), &known, self.cfg.bar.follow_start_pins)
+    }
+    pub fn following_start_pin(&self, id: &str) -> bool {
+        self.cfg.bar.follow_start_pins
+            && self.cfg.bar.start_pins.as_ref().is_some_and(|pins| pins.iter().any(|pin| pin.eq_ignore_ascii_case(id)))
+            && self.apps.iter().any(|app| app.id.eq_ignore_ascii_case(id))
     }
     pub fn external_media(&self) -> bool {
         !self.cfg.bar.spotify_only && self.track.as_ref().is_some_and(|t| !os::media::spotify_source(&t.app))
@@ -635,21 +856,40 @@ impl State {
     pub fn alert(&self, t: &Task) -> bool {
         t.windows.iter().any(|w| self.attention.contains(w)) || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) && self.agents.iter().flatten().any(|a| a.phase.waits())
     }
+    fn event_visible(&self, e: &Event) -> bool {
+        e.key.as_ref().is_none_or(|key| !self.hidden_events.iter().any(|h| &h.key == key))
+    }
     /// An event starting within the hour.
     fn next_event(&self) -> Option<usize> {
-        self.events.iter().position(|e| !e.all_day && e.start >= self.now - 300 && e.start <= self.now + 3600)
+        self.events.iter().position(|e| !e.all_day && e.start >= self.now - 300 && e.start <= self.now + 3600 && self.event_visible(e))
     }
-    /// Events of one day, own ones included, in order: start, end, title, place, index of an own event.
-    pub fn agenda(&self, day: Date) -> Vec<(i64, i64, String, String, Option<usize>)> {
+    /// Visible events touching this day, including events created in Smooth.
+    pub fn agenda(&self, day: Date) -> Vec<AgendaEvent<'_>> {
         let (a, b) = (day.at(0), day.add(1).at(0));
         let mut v: Vec<_> = self
             .events
             .iter()
-            .filter(|e| e.start < b && e.end.max(e.start + 1) > a)
-            .map(|e| (if e.all_day { a } else { e.start }, if e.all_day { b } else { e.end }, e.title.clone(), e.place.clone(), None))
+            .filter(|e| e.start < b && e.end.max(e.start + 1) > a && self.event_visible(e))
+            .map(|e| AgendaEvent {
+                start: if e.all_day { a } else { e.start },
+                end: if e.all_day { b } else { e.end },
+                all_day: e.all_day,
+                title: &e.title,
+                place: &e.place,
+                own: None,
+                key: e.key.as_ref(),
+            })
             .collect();
-        v.extend(self.own.iter().enumerate().filter(|(_, e)| e.start >= a && e.start < b).map(|(i, e)| (e.start, e.start, e.title.clone(), String::new(), Some(i))));
-        v.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+        v.extend(self.own.iter().enumerate().filter(|(_, e)| e.start >= a && e.start < b).map(|(i, e)| AgendaEvent {
+            start: e.start,
+            end: e.start,
+            all_day: e.start == a,
+            title: &e.title,
+            place: "",
+            own: Some(i),
+            key: None,
+        }));
+        v.sort_by(|a, b| (a.start, a.title).cmp(&(b.start, b.title)));
         v
     }
     pub fn unread(&self) -> usize {
@@ -657,17 +897,62 @@ impl State {
     }
 }
 
+pub struct AgendaEvent<'a> {
+    pub start: i64,
+    pub end: i64,
+    pub all_day: bool,
+    pub title: &'a str,
+    pub place: &'a str,
+    pub own: Option<usize>,
+    pub key: Option<&'a EventKey>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn a_hidden_subscription_event_is_not_in_the_agenda_or_next_pill() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false });
+        let d = Date::new(2026, 12, 24);
+        st.now = d.at(11 * 60);
+        let key = EventKey { source: 1, uid: "a".into(), occurrence: None };
+        st.events = vec![Event { title: "Preview".into(), place: String::new(), start: d.at(690), end: d.at(720), all_day: false, key: Some(key.clone()) }];
+        st.own = vec![OwnEvent { title: "Preview".into(), start: d.at(690) }];
+        assert_eq!(st.agenda(d).len(), 2);
+        assert_eq!(st.next_event(), Some(0));
+        st.hidden_events.push(HiddenEvent { key, label: "Preview".into() });
+        let v = st.agenda(d);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].own, Some(0));
+        assert_eq!(st.next_event(), None);
+        st.hidden_events.clear();
+        assert_eq!(st.agenda(d).len(), 2);
+    }
+    #[test]
+    fn notification_focus_never_uses_an_unrelated_active_app() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false });
+        let win = |hwnd, aumid: &str, minimized| os::wins::Win {
+            hwnd, title: String::new(), aumid: aumid.into(), exe: String::new(), pid: 1, minimized, extent: (800, 600), monitor: 1,
+        };
+        st.wins = vec![win(11, "other", false), win(12, "codex", true), win(13, "codex", false)];
+        st.active = 11;
+        assert!(st.tasks.is_empty());
+        assert_eq!(st.focus_app_window("Codex"), Some(13));
+        st.active = 13;
+        assert_eq!(st.focus_app_window("codex"), Some(13));
+        st.active = 11;
+        st.wins.pop();
+        assert_eq!(st.focus_app_window("codex"), Some(12));
+        assert_eq!(st.focus_app_window("missing-app"), None);
+    }
+    #[test]
     fn a_holiday_lasts_all_day() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, polish: false });
         let d = Date::new(2026, 12, 24);
-        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true }];
+        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true, key: None }];
         for day in [d, d.add(1)] {
             let v = st.agenda(day);
-            assert_eq!((v.len(), v[0].0, v[0].1), (1, day.at(0), day.add(1).at(0)));
+            assert_eq!((v.len(), v[0].start, v[0].end), (1, day.at(0), day.add(1).at(0)));
         }
         assert!(st.agenda(d.add(2)).is_empty());
     }

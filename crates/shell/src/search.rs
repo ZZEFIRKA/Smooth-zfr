@@ -56,6 +56,17 @@ pub fn place(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
     };
     Some((g::FOLDER, tr("Open file location"), act))
 }
+/// Distinguish permanent bar pins from items that appear only because Start is followed.
+pub fn bar_pin_action(st: &State, id: &str) -> (char, &'static str, Act) {
+    let base = st.pins().iter().any(|pin| pin.eq_ignore_ascii_case(id));
+    let followed = st.following_start_pin(id);
+    match (base, followed) {
+        (true, true) => (g::UNPIN, "Unpin independent bar pin", Act::Unpin(id.into())),
+        (false, true) => (g::PIN, "Keep independently on the bar", Act::Pin(id.into())),
+        (true, false) => (g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.into())),
+        (false, false) => (g::PIN, tr("Pin to the bar"), Act::Pin(id.into())),
+    }
+}
 /// What else can be done with an app: to run it, to have it at hand, to be rid of it.
 pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
     let mut run = vec![];
@@ -67,10 +78,9 @@ pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
         run.push((g::SETTINGS, tr("App settings"), Act::Url(format!("ms-settings:appsfeatures-app?{family}"))));
     }
     let mut v = vec![];
-    let start = st.cfg.bar.start_pins.as_deref().unwrap_or_else(|| st.pins()).iter().any(|p| p == id);
+    let start = st.cfg.bar.start_pins.as_deref().unwrap_or_else(|| st.pins()).iter().any(|p| p.eq_ignore_ascii_case(id));
     v.push(if start { (g::UNPIN, tr("Unpin from Start"), Act::StartPin(id.into(), false)) } else { (g::PIN, tr("Pin to Start"), Act::StartPin(id.into(), true)) });
-    let bar = st.pins().iter().any(|p| p == id);
-    v.push(if bar { (g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.into())) } else { (g::PIN, tr("Pin to the bar"), Act::Pin(id.into())) });
+    v.push(bar_pin_action(st, id));
     let gone = match st.app(id).map_or(&Remove::No, |a| &a.remove) {
         Remove::No => vec![],
         // Steam asks by itself, and the list of Windows has a button of its own.
@@ -246,6 +256,33 @@ mod tests {
         assert_eq!(first("shut"), "Shut down");
         assert_eq!(first("how tall is the eiffel tower"), "how tall is the eiffel tower");
         assert!(results(&st, "  ").is_empty());
+    }
+    #[test]
+    fn followed_start_pins_remain_independent_of_manual_and_native_pins() {
+        let mut st = state();
+        st.taskbar_pins = vec!["steam".into()];
+        st.cfg.bar.start_pins = Some(vec!["notepad".into(), "missing".into()]);
+        assert_eq!(st.pins(), &["steam".to_string()]);
+        assert_eq!(st.effective_pins(), vec!["steam", "notepad"]);
+        assert!(matches!(bar_pin_action(&st, "notepad").2, Act::Pin(id) if id == "notepad"));
+        assert!(matches!(bar_pin_action(&st, "steam").2, Act::Unpin(id) if id == "steam"));
+        let mut order = vec![];
+        let tasks = smooth_core::tasks::arrange(&mut order, &st.effective_pins(), &[], &[]);
+        assert!(tasks.iter().any(|t| t.id == "notepad" && t.pinned));
+        st.cfg.bar.start_pins = Some(vec![]);
+        let tasks = smooth_core::tasks::arrange(&mut order, &st.effective_pins(), &[], &[]);
+        assert!(tasks.iter().all(|t| t.id != "notepad"));
+        // Keeping a followed item manually survives deletion from Start.
+        st.cfg.bar.pins = Some(vec!["steam".into(), "notepad".into()]);
+        st.cfg.bar.start_pins = Some(vec![]);
+        assert_eq!(st.effective_pins(), vec!["steam", "notepad"]);
+        st.cfg.bar.pins = Some(vec!["steam".into()]);
+        st.cfg.bar.start_pins = Some(vec!["notepad".into()]);
+        st.cfg.bar.follow_start_pins = false;
+        assert_eq!(st.effective_pins(), vec!["steam"]);
+        st.cfg.bar.follow_start_pins = true;
+        st.cfg.bar.start_pins = None;
+        assert_eq!(st.effective_pins(), vec!["steam"], "inherited Start must not become its own source");
     }
     #[test]
     fn pinning_from_the_results_can_be_taken_back() {

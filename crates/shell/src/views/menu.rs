@@ -50,7 +50,11 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
                 v.push(i(g::APPS, tr("All windows"), Act::Windows(id.clone())));
             }
             v.push(None);
-            v.push(if t.is_some_and(|t| t.pinned) { i(g::UNPIN, tr("Unpin from the bar"), Act::Unpin(id.clone())) } else { i(g::PIN, tr("Pin to the bar"), Act::Pin(id.clone())) });
+            let (glyph, label, action) = search::bar_pin_action(st, id);
+            v.push(i(glyph, label, action));
+            if st.following_start_pin(id) {
+                v.push(i(g::UNPIN, tr("Unpin from Start"), Act::StartPin(id.clone(), false)));
+            }
             v.push(if st.cfg.bar.icons.contains_key(id) { i(g::RESTART, tr("Original icon"), Act::ResetIcon(id.clone())) } else { i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(id.clone())) });
             v.push(i(g::HIDE, tr("Hide from the bar"), Act::HideApp(id.clone())));
             if open {
@@ -127,6 +131,21 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             i(g::POWER, tr("Shut down"), Act::Session(Session::ShutDown)),
         ],
         Menu::Tray(pid) => vec![bad(g::STOP, tr("End task"), Act::EndProcess(*pid))],
+        Menu::TrayGroup(id) => {
+            let Some(group) = st.cfg.bar.tray_group(*id) else { return vec![] };
+            let mut v = vec![];
+            if group.icons.len() > 1 {
+                v.push(i(g::APPS, tr("Ungroup panel"), Act::TraySplit(*id)));
+            }
+            v.push(i(g::UNPIN, tr("Remove panel from bar"), Act::TrayRemove(*id)));
+            for n in super::quick::tray_group(st, *id) {
+                if let Some(key) = st.tray_keys.get(n) {
+                    let name = st.tray[n].tip.lines().next().filter(|s| !s.is_empty()).unwrap_or(tr("Background app"));
+                    v.push(i(g::CLOSE, &format!("{} {name}", tr("Remove")), Act::TrayUnpin(*id, key.clone())));
+                }
+            }
+            v
+        }
         Menu::Stash(id) => {
             let Some(x) = st.stash.items.iter().find(|i| i.id == *id) else { return vec![] };
             let mut v = vec![
@@ -144,7 +163,7 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
                 }
                 StashKind::Text(_) if x.link().is_some() => v.extend(x.link().map(|l| i(g::GLOBE, tr("Open link"), Act::Url(l.into())))),
                 StashKind::Image(p) => {
-                    v.extend([i(g::WINDOW, tr("Open"), Act::Url(p.clone())), i(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))])
+                    v.extend([i(g::WINDOW, tr("Open"), Act::Url(p.clone())), i(g::EDIT, tr("Edit a copy"), Act::Edit(p.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))])
                 }
                 _ => {}
             }

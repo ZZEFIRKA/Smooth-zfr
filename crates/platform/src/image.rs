@@ -97,6 +97,28 @@ fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<
         Ok(Pixels { w, h, bgra })
     }
 }
+/// The picture associated with the current app's Windows user. Never enumerate accounts
+/// or write a profile photo to disk. Returns None when the API is unavailable or denied.
+/// Call on the existing background image loader, not the UI thread.
+pub fn account_picture() -> Option<Pixels> {
+    use windows::Storage::Streams::DataReader;
+    use windows::System::{User, UserPictureSize};
+    let user = User::GetDefault().ok()?;
+    let picture = user.GetPictureAsync(UserPictureSize::Size208x208).ok()?.join().ok()?;
+    let stream = picture.OpenReadAsync().ok()?.join().ok()?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > 2 * 1024 * 1024 {
+        return None;
+    }
+    let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).ok()?).ok()?;
+    if u64::from(reader.LoadAsync(size as u32).ok()?.join().ok()?) != size {
+        return None;
+    }
+    let mut bytes = vec![0; size as usize];
+    reader.ReadBytes(&mut bytes).ok()?;
+    decode(&bytes, 128).ok()
+}
+
 /// Decode a picture file, scaled down so that its longer side is at most `max` (0: as it is).
 pub fn load(path: &str, max: u32) -> Result<Pixels> {
     unsafe {
@@ -233,6 +255,17 @@ pub fn trim(p: Pixels) -> Pixels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "Reads only the signed-in Windows account photo, in memory"]
+    fn current_account_picture_if_available() {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+        let picture = account_picture();
+        if let Some(p) = &picture {
+            assert!(p.w > 0 && p.h > 0 && p.w.max(p.h) <= 128);
+        }
+        println!("Current account photo available: {}", picture.is_some());
+        unsafe { CoUninitialize() };
+    }
     #[test]
     fn trimming_keeps_the_drawing() {
         let mut p = Pixels { w: 32, h: 32, bgra: vec![0; 32 * 32 * 4] };

@@ -16,6 +16,7 @@ macro_rules! choice {
 }
 
 choice!(Edge { Bottom, Top });
+choice!(IslandAnchor { Center, Left, Right });
 choice!(
     /// When the bar leaves by itself.
     Hide { Never, Covered, Always }
@@ -96,6 +97,8 @@ pub enum Island {
     Github,
     ScreenTime,
     Wallpaper,
+    /// A movable group of one or more notification-area icons.
+    TrayGroup(u16),
 }
 
 impl Island {
@@ -128,6 +131,8 @@ pub struct General {
     pub language: Lang,
     pub name: String,
     pub size: Size,
+    /// A continuous override; old named sizes still work when it is not set.
+    pub scale_percent: Option<u16>,
     pub replace_taskbar: bool,
     pub win_key: bool,
     pub alt_tab: bool,
@@ -152,6 +157,14 @@ pub struct Look {
     pub liquid: bool,
     pub blur: u8,
     pub compact: bool,
+    pub opacity: u8,
+    pub shadow: bool,
+    pub shadow_color: String,
+    pub shadow_opacity: u8,
+    pub outline: bool,
+    pub outline_color: String,
+    pub outline_opacity: u8,
+    pub outline_width: u8,
     /// `#rrggbb`; empty follows the wallpaper.
     pub accent: String,
     pub font: String,
@@ -159,6 +172,18 @@ pub struct Look {
     pub speed: MotionSpeed,
     pub marquee: bool,
     pub album_colour: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayGroup {
+    pub id: u16,
+    pub icons: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IslandPosition {
+    pub island: Island,
+    pub anchor: IslandAnchor,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,16 +202,35 @@ pub struct Bar {
     pub hidden_apps: Vec<String>,
     pub icons: BTreeMap<String, String>,
     pub start_pins: Option<Vec<String>>,
+    /// Project explicit Start app pins onto the Smooth bar; never write to Windows.
+    pub follow_start_pins: bool,
     pub folders: BTreeMap<String, Vec<String>>,
     pub avatar: String,
+    /// Follow the current Windows account picture when no custom avatar was chosen.
+    pub account_photo: bool,
     pub all_apps: bool,
+    /// Retained for backwards-compatible config files. Clipboard no longer shows a badge.
     pub badge: bool,
     pub icon_size: u16,
     pub spotify_only: bool,
+    /// Display name (and legacy selector) for the optional Bluetooth charge badge.
+    pub headset_battery: Option<String>,
+    /// Private Windows device identity. Old name-only selections resolve only if unique.
+    pub headset_battery_id: Option<String>,
     pub folders_enabled: bool,
-    pub player_width: u16,
+    pub rim_width:u16,pub rim_strength:u16,pub drag_delay:u64,pub player_width: u16,
     pub flat_bar: bool,
+    /// Independent edge-to-edge backing beneath the islands.
+    pub background: String,
+    pub background_opacity: u8,
+    pub background_blur: u8,
+    pub background_fade: bool,
+    /// How far the islands sit from their configured screen edge, in DIPs.
+    pub edge_offset: u8,
     pub tray_order: Vec<String>,
+    pub tray_groups: Vec<TrayGroup>,
+    /// Missing entries keep the old centred layout.
+    pub positions: Vec<IslandPosition>,
     pub split_controls: bool,
     pub classic_home: bool,
     pub switch_close: bool,
@@ -271,6 +315,7 @@ impl Default for General {
             language: Lang::Auto,
             name: String::new(),
             size: Size::Normal,
+            scale_percent: None,
             replace_taskbar: true,
             win_key: true,
             alt_tab: true,
@@ -283,6 +328,14 @@ impl Default for General {
         }
     }
 }
+impl General {
+    pub fn interface_percent(&self) -> u16 {
+        self.scale_percent.unwrap_or_else(|| (self.size.factor() * 100.0).round() as u16)
+    }
+    pub fn interface_scale(&self) -> f32 {
+        self.interface_percent() as f32 / 100.0
+    }
+}
 impl Default for Look {
     fn default() -> Self {
         Self {
@@ -293,6 +346,14 @@ impl Default for Look {
             liquid: true,
             blur: 8,
             compact: true,
+            opacity: 100,
+            shadow: true,
+            shadow_color: String::new(),
+            shadow_opacity: 52,
+            outline: true,
+            outline_color: String::new(),
+            outline_opacity: 100,
+            outline_width: 1,
             accent: String::new(),
             font: String::new(),
             style: MotionStyle::Springy,
@@ -317,24 +378,141 @@ impl Default for Bar {
             hidden_apps: vec![],
             icons: BTreeMap::new(),
             start_pins: None,
+            follow_start_pins: true,
             folders: BTreeMap::new(),
             avatar: String::new(),
+            account_photo: true,
             all_apps: false,
             badge: false,
             icon_size: 28,
             spotify_only: false,
+            headset_battery: None,
+            headset_battery_id: None,
             folders_enabled: true,
-            player_width: 254,
+            rim_width:15,rim_strength:28,drag_delay:450,player_width: 254,
             flat_bar: true,
+            background: String::new(),
+            background_opacity: 100,
+            background_blur: 0,
+            background_fade: false,
+            edge_offset: 5,
             tray_order: vec![],
+            tray_groups: vec![],
+            positions: vec![],
             split_controls: true,
             classic_home: false,
             switch_close: true,
-            preview_ms: 135,
+            preview_ms: 80,
             preview_size: 184,
         }
     }
 }
+impl Bar {
+    pub fn anchor(&self, island: Island) -> IslandAnchor {
+        self.positions.iter().find(|p| p.island == island).map_or(IslandAnchor::Center, |p| p.anchor)
+    }
+
+    pub fn set_anchor(&mut self, island: Island, anchor: IslandAnchor) {
+        self.positions.retain(|p| p.island != island);
+        if anchor != IslandAnchor::Center {
+            self.positions.push(IslandPosition { island, anchor });
+        }
+    }
+
+    /// Look up an existing group, including icons whose program is not currently running.
+    pub fn tray_group(&self, id: u16) -> Option<&TrayGroup> {
+        self.tray_groups.iter().find(|g| g.id == id)
+    }
+
+    fn next_tray_group(&self) -> Option<u16> {
+        (1..=u16::MAX).find(|id| self.tray_group(*id).is_none())
+    }
+
+    /// Move an icon into another group (or make a new standalone panel), without duplicating it.
+    pub fn place_tray_icon(&mut self, icon: String, target: Option<u16>, before: Option<&str>) -> Option<u16> {
+        if icon.is_empty() || before.is_some_and(|b| b == icon) {
+            return None;
+        }
+        let id = match target {
+            Some(id) if self.tray_group(id).is_some() => id,
+            Some(_) => return None,
+            None => self.next_tray_group()?,
+        };
+        // Validate the destination before touching the original group.
+        if self.tray_group(id).is_some_and(|g| g.icons.len() >= 12 && !g.icons.contains(&icon)) {
+            return None;
+        }
+        if target.is_none() {
+            self.tray_groups.push(TrayGroup { id, icons: vec![] });
+            self.order.push(Island::TrayGroup(id));
+        }
+        for g in &mut self.tray_groups {
+            g.icons.retain(|i| i != &icon);
+        }
+        let g = self.tray_groups.iter_mut().find(|g| g.id == id)?;
+        let at = before.and_then(|b| g.icons.iter().position(|i| i == b)).unwrap_or(g.icons.len());
+        g.icons.insert(at, icon);
+        self.clean_tray_groups();
+        Some(id)
+    }
+
+    pub fn remove_tray_icon(&mut self, id: u16, icon: &str) {
+        if let Some(g) = self.tray_groups.iter_mut().find(|g| g.id == id) {
+            g.icons.retain(|i| i != icon);
+        }
+        self.clean_tray_groups();
+    }
+
+    pub fn remove_tray_group(&mut self, id: u16) {
+        self.tray_groups.retain(|g| g.id != id);
+        self.clean_tray_groups();
+    }
+
+    /// Place all source items after the destination's items; a rejected merge leaves both panels intact.
+    pub fn merge_tray_groups(&mut self, source: u16, dest: u16) -> bool {
+        if source == dest {
+            return false;
+        }
+        let Some(source_group) = self.tray_group(source) else { return false };
+        let Some(dest_group) = self.tray_group(dest) else { return false };
+        if source_group.icons.len() + dest_group.icons.len() > 12 {
+            return false;
+        }
+        let icons = source_group.icons.clone();
+        self.remove_tray_group(source);
+        self.tray_groups.iter_mut().find(|g| g.id == dest).unwrap().icons.extend(icons);
+        true
+    }
+
+    pub fn split_tray_group(&mut self, id: u16) {
+        let Some(g) = self.tray_group(id).filter(|g| g.icons.len() > 1).cloned() else { return };
+        let anchor = self.anchor(Island::TrayGroup(id));
+        let Some(at) = self.order.iter().position(|i| *i == Island::TrayGroup(id)) else { return };
+        let ids: Vec<_> = (1..=u16::MAX).filter(|id| self.tray_group(*id).is_none()).take(g.icons.len() - 1).collect();
+        if ids.len() + 1 != g.icons.len() {
+            return;
+        }
+        // Keep the first item in the original panel, and place the rest next to it.
+        self.tray_groups.iter_mut().find(|x| x.id == id).unwrap().icons.truncate(1);
+        for (n, (new, icon)) in ids.into_iter().zip(g.icons.into_iter().skip(1)).enumerate() {
+            let island = Island::TrayGroup(new);
+            self.tray_groups.push(TrayGroup { id: new, icons: vec![icon] });
+            self.order.insert((at + n + 1).min(self.order.len()), island);
+            self.set_anchor(island, anchor);
+        }
+    }
+
+    fn clean_tray_groups(&mut self) {
+        self.tray_groups.retain(|g| !g.icons.is_empty());
+        let exists = |i: Island| match i {
+            Island::TrayGroup(id) => self.tray_groups.iter().any(|g| g.id == id),
+            _ => true,
+        };
+        self.order.retain(|i| exists(*i));
+        self.positions.retain(|p| exists(p.island));
+    }
+}
+
 impl Default for Home {
     fn default() -> Self {
         Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
@@ -416,19 +594,48 @@ impl Config {
         c
     }
     pub fn repair(&mut self) {
+        let (mut ids, mut icons) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        self.bar.tray_groups.retain_mut(|g| {
+            if g.id == 0 || !ids.insert(g.id) {
+                return false;
+            }
+            g.icons.retain(|i| !i.is_empty() && icons.insert(i.clone()));
+            g.icons.truncate(12);
+            !g.icons.is_empty()
+        });
+        self.bar.clean_tray_groups();
         let mut seen = std::collections::HashSet::new();
         self.bar.order.retain(|i| seen.insert(*i));
+        for g in &self.bar.tray_groups {
+            if seen.insert(Island::TrayGroup(g.id)) {
+                self.bar.order.push(Island::TrayGroup(g.id));
+            }
+        }
+        let mut positions = std::collections::HashSet::new();
+        self.bar.positions.retain(|p| p.anchor != IslandAnchor::Center && positions.insert(p.island));
         for (must, at) in [(Island::Pill, self.bar.order.len() / 2), (Island::Status, 0), (Island::Apps, usize::MAX)] {
             if !self.bar.order.contains(&must) {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);
             }
         }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
-        if !self.look.accent.is_empty() && Color::parse(&self.look.accent).is_none() {
-            self.look.accent.clear();
+        for hex in [&mut self.look.accent, &mut self.look.background, &mut self.look.shadow_color, &mut self.look.outline_color, &mut self.bar.background] {
+            if !hex.is_empty() && Color::parse(hex).is_none() {
+                hex.clear();
+            }
         }
+        self.general.scale_percent = self.general.scale_percent.map(|n| n.clamp(80, 140));
         self.look.blur = self.look.blur.min(30);
-        self.bar.preview_ms = self.bar.preview_ms.clamp(40, 1000);
+        self.look.opacity = self.look.opacity.min(100);
+        self.look.shadow_opacity = self.look.shadow_opacity.min(100);
+        self.look.outline_opacity = self.look.outline_opacity.min(100);
+        self.look.outline_width = self.look.outline_width.clamp(1, 5);
+        self.bar.icon_size = self.bar.icon_size.clamp(20, 30);
+        self.bar.player_width = self.bar.player_width.clamp(224, 320);
+        self.bar.background_opacity = self.bar.background_opacity.min(100);
+        self.bar.background_blur = self.bar.background_blur.min(30);
+        self.bar.edge_offset = self.bar.edge_offset.min(36);
+        self.bar.rim_width=self.bar.rim_width.min(40);self.bar.rim_strength=self.bar.rim_strength.min(100);self.bar.drag_delay=self.bar.drag_delay.min(2000);self.bar.preview_ms = self.bar.preview_ms.clamp(40, 1000);
         self.bar.preview_size = self.bar.preview_size.clamp(120, 260);
         if let Some(pins) = &self.bar.start_pins {
             let mut used = std::collections::HashSet::new();
@@ -458,6 +665,33 @@ impl Config {
 mod tests {
     use super::*;
     #[test]
+    fn headset_battery_selection_is_opt_in_and_persists() {
+        assert_eq!(Config::parse("[bar]\n").bar.headset_battery, None);
+        let mut config = Config::default();
+        config.bar.headset_battery = Some("Headphones".into());
+        let old = toml::to_string_pretty(&config).unwrap();
+        assert_eq!(Config::parse(&old).bar.headset_battery.as_deref(), Some("Headphones"));
+        assert_eq!(Config::parse(&old).bar.headset_battery_id, None);
+        config.bar.headset_battery_id = Some("container:sample".into());
+        let parsed = Config::parse(&toml::to_string_pretty(&config).unwrap());
+        assert_eq!(parsed.bar.headset_battery.as_deref(), Some("Headphones"));
+        assert_eq!(parsed.bar.headset_battery_id.as_deref(), Some("container:sample"));
+    }
+
+    #[test]
+    fn older_profiles_follow_only_their_explicit_start_pins() {
+        let c = Config::parse("[bar]\npins = ['native']\nstart_pins = ['custom']\n");
+        assert!(c.bar.follow_start_pins);
+        assert_eq!(c.bar.pins.as_deref(), Some(&["native".to_string()][..]));
+        assert_eq!(c.bar.start_pins.as_deref(), Some(&["custom".to_string()][..]));
+        let mut c = c;
+        c.bar.follow_start_pins = false;
+        let roundtrip = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert!(!roundtrip.bar.follow_start_pins);
+        assert_eq!(roundtrip.bar.pins, c.bar.pins);
+        assert_eq!(roundtrip.bar.start_pins, c.bar.start_pins);
+    }
+    #[test]
     fn private_folders_survive_restart_and_unpin() {
         let mut c = Config::default();
         c.bar.start_pins = Some(vec!["a".into(), "b".into()]);
@@ -471,12 +705,57 @@ mod tests {
         assert!(c.bar.folders.is_empty());
     }
     #[test]
+    fn appearance_preserves_legacy_scale_and_custom_colours() {
+        let mut c = Config::parse("[general]\nsize = \"larger\"\n[look]\nbackground = \"#465179\"\n[bar]\nbackground = \"#365170\"\n");
+        assert_eq!(c.general.interface_percent(), 130);
+        c.general.scale_percent = Some(125);
+        c.look.compact = !c.look.compact;
+        c.look.shadow_opacity = 250;
+        c.bar.edge_offset = 75;
+        c.repair();
+        let c = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(c.general.interface_percent(), 125);
+        assert_eq!(c.look.background, "#465179");
+        assert_eq!(c.bar.background, "#365170");
+        assert_eq!(c.look.shadow_opacity, 100);
+        assert_eq!(c.bar.edge_offset, 36);
+    }
+    #[test]
     fn round_trip() {
         let mut c = Config::default();
         c.bar.icons.insert("app".into(), "C:\\x.png".into());
         c.weather.town = Some(Town { name: "Łódź".into(), region: "PL".into(), lat: 51.7, lon: 19.4 });
         c.bar.pins = Some(vec!["a".into()]);
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+    }
+    #[test]
+    fn background_panels_round_trip_split_move_and_remove() {
+        let mut c = Config::default();
+        let a = c.bar.place_tray_icon("one".into(), None, None).unwrap();
+        let b = c.bar.place_tray_icon("two".into(), None, None).unwrap();
+        c.bar.set_anchor(Island::TrayGroup(a), IslandAnchor::Left);
+        assert_eq!(c.bar.place_tray_icon("two".into(), Some(a), Some("one")), Some(a));
+        assert!(c.bar.tray_group(b).is_none());
+        assert_eq!(c.bar.tray_group(a).unwrap().icons, ["two", "one"]);
+        assert_eq!(c.bar.place_tray_icon("two".into(), Some(99), None), None);
+        assert_eq!(c.bar.tray_group(a).unwrap().icons, ["two", "one"]);
+        let mut loaded = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(loaded.bar.order, c.bar.order);
+        assert_eq!(loaded.bar.tray_groups, c.bar.tray_groups);
+        assert_eq!(loaded.bar.anchor(Island::TrayGroup(a)), IslandAnchor::Left);
+        loaded.bar.split_tray_group(a);
+        assert_eq!(loaded.bar.tray_group(a).unwrap().icons, ["two"]);
+        let one = loaded.bar.tray_groups.iter().find(|g| g.id != a).unwrap().id;
+        assert_eq!(loaded.bar.anchor(Island::TrayGroup(one)), IslandAnchor::Left);
+        assert!(loaded.bar.merge_tray_groups(one, a));
+        assert!(loaded.bar.tray_group(one).is_none());
+        assert_eq!(loaded.bar.tray_group(a).unwrap().icons, ["two", "one"]);
+        loaded.bar.split_tray_group(a);
+        loaded.bar.remove_tray_icon(one, "one");
+        assert!(loaded.bar.tray_group(one).is_none());
+        loaded.bar.remove_tray_group(a);
+        assert!(loaded.bar.tray_groups.is_empty());
+        assert!(loaded.bar.positions.is_empty());
     }
     #[test]
     fn one_bad_value_costs_one_value() {

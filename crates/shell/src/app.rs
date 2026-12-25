@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Things that happen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tick {
+pub enum Tick {DragRestore,
     Outside,
     Minute,
     Spotify,
@@ -92,6 +92,33 @@ const GIVE_BACK: u32 = 3;
 const CODE: Duration = Duration::from_secs(45);
 /// How often to look for a new version, in milliseconds.
 const LOOK: u64 = 6 * 60 * 60_000;
+
+/// A pointer opening a panel does not need a foreground window, except when the panel
+/// immediately accepts text (Start or the clipboard search). The switcher uses its own key hook.
+fn takes_keyboard(what: &What, keyboard: bool) -> bool {
+    !matches!(what, What::Switcher) && (keyboard || matches!(what, What::Start | What::Clips | What::Welcome(_)))
+}
+
+/// In a game, the input HWND is deliberately hidden on every screen with no requested panel.
+/// Only a keyboard request for a panel or menu on this monitor may reveal it early.
+fn keyboard_input_allowed(game: bool, monitor: isize, panel: Option<isize>, menu: Option<isize>) -> bool {
+    !game || panel == Some(monitor) || menu == Some(monitor)
+}
+
+/// Settings are intentionally left open when the user switches apps.
+fn transient_panel(panel: Option<&What>) -> bool {
+    panel.is_some_and(|p| !matches!(p, What::Settings(_) | What::Welcome(_) | What::Switcher))
+}
+
+fn monitor_point(origin: (i32, i32), size: (i32, i32), at: (i32, i32)) -> Option<(i32, i32)> {
+    let x = at.0.checked_sub(origin.0)?;
+    let y = at.1.checked_sub(origin.1)?;
+    (x >= 0 && x < size.0 && y >= 0 && y < size.1).then_some((x, y))
+}
+
+fn new_outside_press(previous: u8, down: u8, inside: bool, dragging: bool) -> bool {
+    down & !previous != 0 && !inside && !dragging
+}
 
 /// What must be written to disk.
 #[derive(Default)]
@@ -173,6 +200,7 @@ pub struct App {
     /// Whose keyboard it was before a panel took it.
     before: isize,
     active: bool,
+    outside_buttons: u8,
     passing: Option<Passing>,
     // The world outside.
     /// Screens covered by something that is full screen, and those where a window reaches the bar.
@@ -200,7 +228,7 @@ pub struct App {
     /// The last version of a screenshot that is being drawn on.
     pub sketch: Option<u64>,
     /// What is being dragged into another program.
-    pub taking: Option<crate::clips::Taking>,
+    pub taking: Option<crate::clips::Taking>,pub drag_target:Option<isize>,settings_y:Option<f32>,
     /// Bring what is selected into view after the next painting.
     pub reveal: bool,
     apps_at: Option<Instant>,
@@ -237,6 +265,41 @@ fn import_calendar(dir: &std::path::Path, path: &std::path::Path, own: &mut Vec<
     }
     changed
 }
+#[test]
+fn pointer_popups_are_passive_but_keyboard_and_text_still_activate() {
+    for what in [What::Home, What::Music, What::Calendar, What::Quick(Quick::Main), What::Quick(Quick::Sound), What::Quick(Quick::Tray), What::Menu(Menu::Bar), What::Settings(Page::Look)] {
+        assert!(!takes_keyboard(&what, false), "{what:?}");
+        assert!(takes_keyboard(&what, true), "{what:?}");
+    }
+    assert!(takes_keyboard(&What::Start, false));
+    assert!(takes_keyboard(&What::Clips, false));
+    assert!(!takes_keyboard(&What::Switcher, true));
+    assert!(transient_panel(Some(&What::Music)));
+    assert!(!transient_panel(Some(&What::Settings(Page::Look))));
+    assert!(!transient_panel(Some(&What::Switcher)));
+}
+#[test]
+fn fullscreen_keyboard_requests_reveal_only_the_requested_screen() {
+    assert!(keyboard_input_allowed(false, 1, None, None));
+    // Win alone opens Start on the covered display; opening another monitor does not wake this one.
+    assert!(keyboard_input_allowed(true, 1, Some(1), None));
+    assert!(!keyboard_input_allowed(true, 2, Some(1), None));
+    assert!(keyboard_input_allowed(true, 2, Some(1), Some(2)));
+    assert!(!keyboard_input_allowed(true, 1, None, None));
+}
+
+#[test]
+fn outside_press_uses_its_monitor_origin_and_not_a_held_button() {
+    assert_eq!(monitor_point((-1920, -100), (1920, 1080), (-1, 979)), Some((1919, 1079)));
+    assert_eq!(monitor_point((0, 0), (1920, 1080), (-1, 20)), None);
+    assert_eq!(monitor_point((1920, 100), (3440, 1440), (2020, 200)), Some((100, 100)));
+    assert!(new_outside_press(0, 1, false, false));
+    assert!(new_outside_press(1, 3, false, false)); // a right click also counts
+    assert!(!new_outside_press(1, 1, false, false));
+    assert!(!new_outside_press(0, 1, true, false));
+    assert!(!new_outside_press(0, 1, false, true));
+}
+
 #[test]
 fn calendar_inbox_deduplicates() {
     let root = std::env::temp_dir().join(format!("smooth-calendar-test-{}", std::process::id()));
@@ -296,8 +359,10 @@ impl App {
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
         st.user = util::user_name();
+        st.current_user_picture = !run.hands_off;
         st.todos = store::load(&file("todos.json"));
         st.own = store::load(&file("events.json"));
+        st.hidden_events = store::load(&file("hidden-calendar-events.json"));
         st.stash = store::load(&file("stash.json"));
         st.screen = store::load(&file("screen.json"));
         st.opens = store::load(&file("opens.json"));
@@ -343,6 +408,7 @@ impl App {
             before: 0,
             passing: None,
             active: false,
+            outside_buttons: 0,
             covered: vec![],
             reached: vec![],
             revealed: None,
@@ -359,7 +425,7 @@ impl App {
             flight: None,
             shot_at: None,
             sketch: None,
-            taking: None,
+            taking: None,drag_target:None,settings_y:None,
             reveal: false,
             apps_at: None,
             memory: store::load(&crate::update::memory_file()),
@@ -484,7 +550,8 @@ impl App {
                 let _ = s.refresh(&self.st, self.motion, &self.shown, topic::ALL);
             }
         }
-        let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
+        if let Some(y)=self.settings_y.take(){for screen in &mut self.screens{let _=screen.with(&self.st,self.motion,Slot::Sheet,|cx,s|{if matches!(s.what,What::Settings(_)){let _=s.page.restore_y(cx,&s.what,y);}});}}
+let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.take_off();
         if std::mem::take(&mut self.reveal) {
             if let Some((n, slot)) = self.front() {
@@ -565,22 +632,7 @@ impl App {
 
     fn tick(&mut self, t: Tick) {
         match t {
-            Tick::Outside => {
-                if !self.active && matches!(self.panel(), Some(What::Music | What::Quick(Quick::Tray))) {
-                    use windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON;
-                    let (x, y) = self.pointer();
-                    if unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0
-                        && !self.screens.iter().any(|s| {
-                            let (x, y) = s.point(x, y);
-                            s.hit(&self.st, x, y).is_some()
-                        })
-                    {
-                        self.close(false);
-                    } else {
-                        self.after(Tick::Outside, 32);
-                    }
-                }
-            }
+            Tick::DragRestore=>self.restore_drag_target(),Tick::Outside => self.outside(),
             Tick::Inbox => {
                 if import_calendar(&file("calendar-inbox"), &file("events.json"), &mut self.st.own) {
                     self.dirty |= topic::AGENDA;
@@ -598,9 +650,9 @@ impl App {
                 self.dirty |= topic::MEDIA;
             }
             Tick::Spotify => {
-                if self.panel() == Some(&What::Music) && !self.st.external_media() {
+                if self.panel() == Some(&What::Music) { if !self.st.external_media(){
                     crate::spotify::request(&self.link, crate::spotify::Command::Read);
-                    self.after(Tick::Spotify, 12000);
+                    }self.after(Tick::Spotify, 12000);
                 }
             }
             Tick::Minute => {
@@ -608,6 +660,9 @@ impl App {
                 self.dirty |= topic::CLOCK | topic::AGENDA;
                 self.power();
                 self.screen_time();
+                if self.st.cfg.bar.headset_battery.is_some() {
+                    let _ = self.to.net.send(net::Cmd::BluetoothDevices);
+                }
                 self.after(Tick::Minute, (60 - self.st.now.rem_euclid(60)) as u64 * 1000 + 20);
             }
             Tick::Second => {
@@ -658,7 +713,13 @@ impl App {
                 self.look_around();
                 self.after(Tick::Look, 2000);
             }
-            Tick::Cover => taskbar::cover(),
+            Tick::Cover => {
+                taskbar::cover();
+                if self.st.cfg.general.replace_taskbar && !self.run.trial && !self.covered.is_empty() {
+                    // Explorer can re-show its bar after a fullscreen activation.
+                    self.after(Tick::Cover, 500);
+                }
+            }
             Tick::Tip => self.show_tip(),
             Tick::Unhover => {
                 if self.soft {
@@ -686,10 +747,13 @@ impl App {
                 }
             }
             Tick::Rescan => {
-                if matches!(self.panel(), Some(What::Quick(Quick::Wifi | Quick::Bluetooth))) {
-                    let _ = self.to.net.send(net::Cmd::Scan);
-                    self.after(Tick::Rescan, 10_000);
-                }
+                let cmd = match self.panel() {
+                    Some(What::Quick(Quick::Wifi)) => net::Cmd::Scan,
+                    Some(What::Quick(Quick::Bluetooth)) => net::Cmd::BluetoothDevices,
+                    _ => return,
+                };
+                let _ = self.to.net.send(cmd);
+                self.after(Tick::Rescan, 10_000);
             }
             Tick::Weather => {
                 if let Some(t) = &self.st.cfg.weather.town {
@@ -756,14 +820,20 @@ impl App {
                 if !self.screens.iter().any(|s| s.input == h) {
                     return;
                 }
-                self.active = on;
-                // Clicking anywhere else closes what is open.
-                if !on && matches!(self.panel(), Some(What::Music | What::Quick(Quick::Tray))) {
-                    self.after(Tick::Outside, 0);
-                } else if !on && !self.soft && self.shown.panel.is_some() && !matches!(self.panel(), Some(What::Switcher | What::Welcome(_))) {
-                    self.close(false);
-                } else if !on {
-                    self.close_menu();
+                // Old WM_ACTIVATE messages may arrive after moving between Smooth's monitors.
+                // An intentional return of the keyboard has already reset active.
+                let front_is_ours = self.has_keyboard();
+                if on && !front_is_ours {
+                    return;
+                }
+                let lost = !on && self.active && !front_is_ours;
+                self.active = front_is_ours;
+                if lost {
+                    if !self.soft && transient_panel(self.panel()) && !matches!(self.panel(), Some(What::Music | What::Quick(Quick::Tray))) {
+                        self.close(false);
+                    } else {
+                        self.close_menu();
+                    }
                 }
             }
             Ev::Shell(code, h) => self.shell(code, h),
@@ -909,6 +979,15 @@ impl App {
             return;
         }
         if self.st.active != h {
+            // A passive popup will not receive WM_ACTIVATE when the user switches apps.
+            // Do not confuse an intentional return to the recorded foreground with a new switch.
+            if !self.active && self.before != 0 && wins::root_owner(self.before) != h {
+                if transient_panel(self.panel()) && !self.soft {
+                    self.close(false);
+                } else if self.shown.menu.is_some() {
+                    self.close_menu();
+                }
+            }
             self.screen_time();
             self.st.active = h;
             if self.st.wins.iter().any(|w| w.hwnd == h && w.exe.to_lowercase().ends_with("\\spotify.exe")) {
@@ -937,6 +1016,21 @@ impl App {
                     Ok(()) => self.say("Spotify connected", "Open the player to browse your library."),
                     Err(e) => self.say("Spotify login", &e),
                 }
+            }
+            Msg::SpotifyVolume(id, source, result) => {
+                let latest = st.spotify_volume.finished(id);
+                match result {
+                    Ok(value) => {
+                        if let Some((current, level)) = &mut st.spotify.volume {
+                            if *current == source {
+                                *level = value;
+                            }
+                        }
+                    }
+                    Err(error) if latest => self.say("Spotify volume", &error),
+                    Err(_) => {}
+                }
+                self.dirty |= topic::MEDIA;
             }
             Msg::Spotify(snapshot) => {
                 if st.spotify != snapshot {
@@ -977,14 +1071,28 @@ impl App {
                 // While a slider is being dragged it knows better.
                 let mine = matches!(&self.grab, crate::input::Grab::Slide(Slide::Volume | Slide::Mic | Slide::App(_), ..));
                 if !mine && st.sound != s {
+                    let error = s.route_error.as_ref().filter(|error| st.sound.route_error.as_ref() != Some(*error)).map(|(_, text)| text.clone());
                     st.sound = s;
                     self.dirty |= topic::SOUND;
+                    if let Some(error) = error {
+                        self.say(tr("App output"), &error);
+                    }
                 }
             }
             Msg::Net(n) => {
+                let legacy_id = if st.cfg.bar.headset_battery_id.is_none() && n.bluetooth == Some(true) {
+                    st.cfg.bar.headset_battery.as_deref().and_then(|name| {
+                        n.selected_bluetooth(None, name).map(|d| d.id.clone())
+                    })
+                } else {
+                    None
+                };
                 if st.net != n {
                     st.net = n;
                     self.dirty |= topic::NET;
+                }
+                if let Some(id) = legacy_id {
+                    self.set(|cfg| cfg.bar.headset_battery_id = Some(id));
                 }
             }
             Msg::Screens(v) => {
@@ -1023,6 +1131,8 @@ impl App {
                 self.dirty |= topic::STATS;
             }
             Msg::Copied(c) => self.copied(c),
+            Msg::PictureEdit(Ok(())) => self.say(tr("Editing a copy"), tr("Save your edits in Pictures / Smooth edits. The original stays in the stash.")),
+            Msg::PictureEdit(Err(message)) => self.say(tr("Could not edit the picture"), tr(message)),
             Msg::Dragged => self.drag_on(),
             Msg::Taken(yes) => self.taken(yes),
             Msg::Icon(k, p) => {
@@ -1042,6 +1152,9 @@ impl App {
                 self.mend_pins();
                 self.windows();
                 self.dirty |= topic::APPS | topic::SEARCH;
+                if self.panel() == Some(&What::Settings(Page::Bar)) {
+                    self.dirty |= topic::VIEW;
+                }
             }
             Msg::Uninstalled(_, name, Err(e)) => self.say(&format!("{}: {name}", tr("That did not work")), &e),
             Msg::Uninstalled(id, name, Ok(())) => {
@@ -1061,11 +1174,18 @@ impl App {
                 self.apps_at = None;
                 self.say(&tr("{} is uninstalled").replace("{}", &name), "");
             }
-            Msg::Pins(v) => {
-                st.taskbar_pins = v.iter().map(|p| p.0.clone()).collect();
-                st.shortcuts = v;
-                self.mend_pins();
-                self.windows();
+            Msg::Pins(v, status) => {
+                use smooth_core::pins::ReadStatus;
+                st.native_pin_status = status;
+                if status != ReadStatus::Unavailable {
+                    st.taskbar_pins = v.iter().map(|p| p.0.clone()).collect();
+                    st.shortcuts = v;
+                    self.mend_pins();
+                    self.windows();
+                }
+                if self.panel() == Some(&What::Settings(Page::Bar)) {
+                    self.dirty |= topic::VIEW;
+                }
             }
             Msg::Name(exe, name) => {
                 st.names.insert(exe, name);
@@ -1151,6 +1271,7 @@ impl App {
                 st.wallpapers = v;
                 self.dirty |= topic::WALL;
             }
+            Msg::ChosenAvatar(path) => self.set(|c| c.bar.avatar = path),
             Msg::ChosenIcon(id, path) => self.set(move |c| {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
@@ -1248,6 +1369,11 @@ impl App {
         let _ = self.to.light.send(power::Cmd::Refresh);
     }
     pub fn start_over(&mut self) {
+        self.return_keyboard();
+        self.before = 0;
+        self.active = false;
+        self.soft = false;
+        self.cancel(Tick::Outside);
         (self.shown, self.hover, self.pointer, self.focus) = (Shown::default(), None, None, None);
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
@@ -1270,21 +1396,32 @@ impl App {
         self.look_around();
     }
 
-    /// Hide the taskbar, take the keys: whatever the settings say.
-    pub fn take_over(&mut self) {
+    /// Preserve a configured Smooth Start hotkey even in a fullscreen game, where the other keys are passed through.
+    fn take_keys(&self) {
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
-        keys::WIN.store(on && g.win_key, Relaxed);
-        keys::ALT_TAB.store(on && g.alt_tab, Relaxed);
-        keys::VOLUME.store(on && g.media_keys, Relaxed);
-        // The list of Windows does the job when ours has nothing to show.
-        let clips = g.clips_key && self.st.cfg.feeds.clipboard;
-        keys::CLIPS.store(on && clips, Relaxed);
-        if on && !self.game && (g.win_key || g.alt_tab || g.media_keys || clips) {
+        let normal = on && !self.game;
+        let win = on && g.win_key && (!self.game || g.replace_taskbar);
+        let clips = normal && g.clips_key && self.st.cfg.feeds.clipboard;
+        keys::WIN.store(win, Relaxed);
+        keys::WIN_ALONE.store(self.game, Relaxed);
+        keys::ALT_TAB.store(normal && g.alt_tab, Relaxed);
+        keys::VOLUME.store(normal && g.media_keys, Relaxed);
+        keys::CLIPS.store(clips, Relaxed);
+        if self.game {
+            keys::SWITCHING.store(false, Relaxed);
+        }
+        if win || clips || normal && (g.alt_tab || g.media_keys) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
         }
+    }
+    /// Hide or restore the taskbar according to the user's preference.
+    pub fn take_over(&mut self) {
+        self.take_keys();
+        let g = &self.st.cfg.general;
+        let on = !self.run.trial;
         if on && g.replace_taskbar {
             taskbar::hide();
             self.after(Tick::Cover, 500);
@@ -1295,6 +1432,7 @@ impl App {
             tray::stop();
             taskbar::give_back(Duration::ZERO);
             self.st.tray.clear();
+            self.st.tray_keys = Default::default();
         }
         self.reserve();
     }
@@ -1305,6 +1443,15 @@ impl App {
         let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
         for s in &mut self.screens {
             s.reserve(&self.st, on);
+        }
+    }
+
+    pub fn refresh_pin_snapshot(&mut self) {
+        use smooth_core::pins::ReadStatus;
+        if self.st.native_pin_status != ReadStatus::Reading {
+            self.st.native_pin_status = ReadStatus::Reading;
+            self.dirty |= topic::VIEW;
+            jobs::refresh_pin_snapshot(&self.link);
         }
     }
 
@@ -1347,7 +1494,7 @@ impl App {
             owner.insert(w.hwnd, id);
         }
         let pairs: Vec<(isize, String)> = list.iter().map(|w| (w.hwnd, owner[&w.hwnd].clone())).collect();
-        let pins = st.pins().to_vec();
+        let pins = st.effective_pins();
         if st.cfg.bar.pins.is_none() && self.pins_were != pins {
             // The taskbar's pins arrive after the first look at the windows, and again with better ids. An arrangement
             // of one's own is in the settings.
@@ -1413,13 +1560,8 @@ impl App {
             self.game = game;
             if game {
                 self.close(false);
-                keys::stop();
-            } else {
-                self.take_over();
             }
-            for s in &self.screens {
-                s.vanish(game);
-            }
+            self.take_keys();
             self.dirty |= topic::CLOCK;
         }
         if let Some(m) = self.revealed {
@@ -1431,6 +1573,9 @@ impl App {
             } else {
                 self.after(Tick::Look, 400);
             }
+        }
+        if !covered.is_empty() && self.st.cfg.general.replace_taskbar && !self.run.trial {
+            self.after(Tick::Cover, 0);
         }
         self.covered = covered;
         self.aside();
@@ -1458,7 +1603,7 @@ impl App {
             let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
             let side = Side::of(Scene {
                 away,
-                revealed: self.revealed == Some(id),
+                revealed: !full && self.revealed == Some(id),
                 used: panel == Some(false) && !shot || panel.is_none() && menu,
                 middle: panel == Some(true) || cargo,
                 news: pointed || shot || self.news(full),
@@ -1468,6 +1613,7 @@ impl App {
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
                 self.dirty |= topic::CLOCK;
             }
+            self.screens[n].vanish(self.game && panel.is_none() && !menu && !cargo);
             if pointed {
                 self.after(Tick::Look, 400);
             }
@@ -1544,9 +1690,15 @@ impl App {
         self.screens.iter().find(|s| s.m.id == id)
     }
 
-    /// Open a panel. `from`: what it belongs to; found out when not given.
+    /// Open from a global keyboard shortcut or an explicit request to show the app.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
-        self.close_menu();
+        self.open_with_keyboard(what, monitor, from, true);
+    }
+    /// A pointer-only popup stays a non-activating window. A typed field can claim the
+    /// keyboard later; this avoids wallpaper engines seeing our monitor-sized input HWND as
+    /// a foreground fullscreen application just because a volume slider or a menu opened.
+    pub fn open_with_keyboard(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, keyboard: bool) {
+        self.clear_menu();
         self.cancel(Tick::Unhover);
         // A screen that has just lost its bar cannot show anything.
         let monitor = monitor.filter(|m| self.screen(*m).is_some()).unwrap_or_else(|| match &self.shown.panel {
@@ -1565,6 +1717,9 @@ impl App {
             s.island(island).or_else(|| s.island(Island::Pill))
         });
         let fresh = self.panel() != Some(&what);
+        if fresh {
+            self.st.settings_choice = None;
+        }
         let was = std::mem::take(&mut self.soft);
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
         self.passing = None;
@@ -1576,28 +1731,119 @@ impl App {
             self.prepare(&what);
         }
         self.dirty |= topic::VIEW;
-        if what != What::Switcher && !self.run.hands_off {
+        self.remember_foreground();
+        if takes_keyboard(&what, keyboard) {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
-                let front = wins::foreground();
-                if front != h {
-                    if !self.screens.iter().any(|s| s.input == front) {
-                        self.before = front;
-                    }
-                    win::focus(h);
-                }
+                self.take_keyboard(h);
             }
+        } else {
+            self.return_keyboard();
         }
+        self.watch_outside();
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        self.remember_foreground();
+        self.return_keyboard();
         self.shown.panel = Some(Panel { what, monitor, from });
         self.shown.tip = None;
         self.soft = true;
         self.dirty |= topic::VIEW;
+        self.watch_outside();
+    }
+
+    fn has_keyboard(&self) -> bool {
+        let front = wins::foreground();
+        self.screens.iter().any(|s| s.input == front)
+    }
+    fn remember_foreground(&mut self) {
+        if self.run.hands_off {
+            return;
+        }
+        let front = wins::foreground();
+        if front != 0 && !self.screens.iter().any(|s| s.input == front) {
+            self.before = front;
+        }
+    }
+    /// Save who actually had focus even when a passive popup only takes the keyboard later.
+    pub fn take_keyboard(&mut self, h: isize) {
+        self.soft = false;
+        self.cancel(Tick::Unhover);
+        if self.run.hands_off {
+            return;
+        }
+        let Some(i) = self.screens.iter().position(|s| s.input == h) else { return };
+        let monitor = self.screens[i].m.id;
+        if !keyboard_input_allowed(self.game, monitor, self.shown.panel.as_ref().map(|p| p.monitor), self.shown.menu.as_ref().map(|p| p.monitor)) {
+            return;
+        }
+        self.remember_foreground();
+        // In fullscreen/game mode aside() normally unhides input windows on the next repaint.
+        // That is too late: Search is prepared as soon as Start opens and typing begins now.
+        // Make the requested input HWND visible without activating it, *then* claim the keyboard.
+        // The panel/menu is already recorded, so aside() will keep it visible until dismissal.
+        self.screens[i].vanish(false);
+        if wins::foreground() != h {
+            win::focus(h);
+        }
+        self.active = self.has_keyboard();
+        self.watch_outside();
+    }
+    fn return_keyboard(&mut self) {
+        if !self.run.hands_off && self.has_keyboard() && self.before != 0 && wins::exists(self.before) {
+            self.active = false;
+            // Do not restore a minimized external window merely because a popup became passive.
+            wins::front(self.before);
+            self.active = self.has_keyboard();
+        }
+    }
+    fn should_watch_outside(&self) -> bool {
+        !self.run.hands_off
+            && (self.shown.menu.is_some() || !self.soft && transient_panel(self.panel()) || !matches!(self.grab, crate::input::Grab::None))
+    }
+    pub fn watch_outside(&mut self) {
+        if self.should_watch_outside() {
+            if !self.waiting(Tick::Outside) {
+                // A held button that opened this popup is not a fresh outside click.
+                self.outside_buttons = win::mouse_buttons();
+                self.after(Tick::Outside, 32);
+            }
+        } else {
+            self.cancel(Tick::Outside);
+        }
+    }
+    fn outside(&mut self) {
+        if !self.should_watch_outside() {
+            return;
+        }
+        let down = win::mouse_buttons();
+        let previous = std::mem::replace(&mut self.outside_buttons, down);
+        if down == 0 && !matches!(self.grab, crate::input::Grab::None) {
+            // Windows may not deliver a release outside a background window's input region.
+            // End the gesture without invoking its click action when the button is no longer held.
+            win::capture(None);
+            self.let_go();
+        }
+        let at = self.pointer();
+        let inside = self.screens.iter().any(|s| {
+            let Some((x, y)) = monitor_point((s.m.x, s.m.y), (s.m.w, s.m.h), at) else { return false };
+            let (x, y) = s.point(x, y);
+            s.hit(&self.st, x, y).is_some()
+        });
+        if new_outside_press(previous, down, inside, !matches!(self.grab, crate::input::Grab::None)) {
+            if transient_panel(self.panel()) {
+                self.close(true);
+            } else {
+                self.close_menu();
+            }
+        }
+        if self.should_watch_outside() {
+            self.after(Tick::Outside, 32);
+        }
     }
     /// Have ready what a panel is going to show.
     fn prepare(&mut self, w: &What) {
-        let watch = matches!(w, What::Quick(Quick::Sound) | What::Music);
+        let watch = matches!(w, What::Quick(Quick::Sound));
         let _ = self.to.audio.send(audio::Cmd::Watch(watch));
         match w {
             What::Start => {
@@ -1626,9 +1872,11 @@ impl App {
                 self.later(Tick::Calendars, 0);
                 self.st.month = true;
                 self.st.day = self.st.today();
+                self.st.agenda_page = 0;
                 self.st.now = util::local_now();
             }
             What::Quick(q) => {
+                self.st.app_output_menu = None;
                 self.st.mode = power::mode();
                 self.st.plans = power::plans();
                 let _ = self.to.light.send(power::Cmd::Refresh);
@@ -1667,9 +1915,17 @@ impl App {
     }
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
-        self.close_menu();
+        self.clear_menu();
         self.shown.tip = None;
-        let Some(p) = self.shown.panel.take() else { return };
+        let Some(p) = self.shown.panel.take() else {
+            if back {
+                self.return_keyboard();
+            }
+            self.before = 0;
+            self.watch_outside();
+            return;
+        };
+        self.st.settings_choice = None;
         self.commit_field();
         self.set_field(None);
         self.forget_password();
@@ -1681,36 +1937,50 @@ impl App {
         self.soft = false;
         self.dirty |= topic::VIEW;
         self.later(Tick::Trim, 5000);
-        let mine = wins::foreground();
-        if back && self.before != 0 && self.screens.iter().any(|s| s.input == mine) && wins::exists(self.before) {
-            wins::activate(self.before);
+        if back {
+            self.return_keyboard();
         }
         self.before = 0;
+        self.watch_outside();
     }
     pub fn forget_password(&mut self) {
         self.st.wifi_ask = None;
         self.st.drafts.remove(&Field::WifiPassword);
     }
-    pub fn close_menu(&mut self) {
+    fn clear_menu(&mut self) -> bool {
         if self.shown.menu.take().is_some() {
             self.focus = None;
             self.dirty |= topic::VIEW;
+            true
+        } else {
+            false
         }
     }
+    pub fn close_menu(&mut self) {
+        if self.clear_menu() && self.shown.panel.is_none() {
+            self.return_keyboard();
+            self.before = 0;
+        }
+        self.watch_outside();
+    }
+    /// The direct calls from a mouse press open passive context menus.
     pub fn open_menu(&mut self, what: What, monitor: isize, x: f32, y: f32) {
+        self.open_menu_with_keyboard(what, monitor, x, y, false);
+    }
+    pub fn open_menu_with_keyboard(&mut self, what: What, monitor: isize, x: f32, y: f32, keyboard: bool) {
         self.shown.tip = None;
         self.cancel(Tick::Tip);
+        self.cancel(Tick::Unhover);
         self.focus = None;
         self.shown.menu = Some(Panel { what, monitor, from: rect(x, y, 0.0, 0.0) });
         self.dirty |= topic::VIEW;
-        if !self.run.hands_off {
+        self.remember_foreground();
+        if keyboard {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
-                if wins::foreground() != h {
-                    self.before = wins::foreground();
-                    win::focus(h);
-                }
+                self.take_keyboard(h);
             }
         }
+        self.watch_outside();
     }
     /// Whether this is already open, in any of its variants.
     pub fn is_open(&self, w: &What, monitor: isize) -> bool {
@@ -1785,6 +2055,10 @@ impl App {
                     icons.insert(format!("tray:{i}"), b);
                 }
                 drop(icons);
+                self.st.tray_keys = self.st.tray_keys.refresh(v.iter().map(|i| {
+                    let path = util::process_path(tray::owner_pid(i));
+                    i.group_identity(path.as_deref())
+                }), &self.st.cfg.bar);
                 self.st.tray = v;
                 self.dirty |= topic::TRAY;
             }
@@ -1957,11 +2231,17 @@ impl App {
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if (was.bar.headset_battery != now.bar.headset_battery || was.bar.headset_battery_id != now.bar.headset_battery_id) && now.bar.headset_battery.is_some() {
+            let _ = self.to.net.send(net::Cmd::BluetoothDevices);
+        }
         if was.bar.spotify_only != now.bar.spotify_only {
             media::SPOTIFY_ONLY.store(now.bar.spotify_only, std::sync::atomic::Ordering::Relaxed);
             let _ = self.to.media.send(media::Cmd::Sessions);
         }
-        if was.bar.flat_bar != now.bar.flat_bar || was.look != now.look || was.general.language != now.general.language {
+        if (was.bar.rim_width, was.bar.rim_strength, was.bar.flat_bar, &was.bar.background, was.bar.background_opacity, was.bar.background_blur, was.bar.background_fade, was.bar.edge)
+            != (now.bar.rim_width, now.bar.rim_strength, now.bar.flat_bar, &now.bar.background, now.bar.background_opacity, now.bar.background_blur, now.bar.background_fade, now.bar.edge)
+            || was.look != now.look || was.general.language != now.general.language
+        {
             if was.look.font != now.look.font {
                 self.gfx.shared.set_family(&now.look.font);
             }
@@ -1971,13 +2251,18 @@ impl App {
             }
             self.after(Tick::Restyle, 25);
         }
-        if was.general.size != now.general.size || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens || was.look.compact != now.look.compact {
+        if was.general.interface_percent() != now.general.interface_percent() || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
             let open = self.shown.panel.clone();
+            let keyboard = self.has_keyboard();
+self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|s|matches!(s.what,What::Settings(_))).map(|s|s.page.offset_y());
             self.start_over();
             // Stay in the settings while trying things out.
             if let Some(p) = open {
-                self.open(p.what, Some(p.monitor), None);
+                self.open_with_keyboard(p.what, Some(p.monitor), None, keyboard);
             }
+        } else if (was.bar.edge_offset, was.look.compact) != (now.bar.edge_offset, now.look.compact) {
+            self.reserve();
+            self.look_around();
         }
         let g = |c: &Config| {
             let g = &c.general;
@@ -2009,10 +2294,12 @@ impl App {
             self.st.github.clear();
             self.later(Tick::Github, 0);
         }
-        if was.bar.pins != now.bar.pins || was.bar.hidden_apps != now.bar.hidden_apps {
+        if was.bar.pins != now.bar.pins || was.bar.hidden_apps != now.bar.hidden_apps
+            || was.bar.follow_start_pins != now.bar.follow_start_pins
+            || was.bar.start_pins != now.bar.start_pins {
             self.windows();
         }
-        if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins {
+        if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins || was.bar.follow_start_pins != now.bar.follow_start_pins {
             crate::search::pins_changed(&mut self.st);
         }
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify {

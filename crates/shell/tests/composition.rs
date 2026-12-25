@@ -19,10 +19,15 @@ fn private_live_material() -> windows::core::Result<()> {
     let mut style = GlassStyle::new(&gfx, Backdrop::Live, 1.3, 1.0)?;
     style.liquid = true;
     style.blur = 10.4;
+    style.opacity = 0.55;
+    style.custom_outline = true;
     glass.style(&style, &Palette::new(true, rgb(0x7aa2f7), 0.48))?;
     glass.move_to(Shape { rect: rect(60.0, 900.0, 500.0, 46.0), radius: 23.0 }, None)?;
     glass.shine(Some((0.2, 0.7)))?;
     glass.shine(None)?;
-    glass.bar_style(&style, &Palette::new(true, rgb(0x7aa2f7), 0.48))?;
+    let mut light = Palette::new(false, rgb(0x7aa2f7), 0.48);
+    light.solid = rgb(0xf0f2f8);
+    glass.bar_style(&style, &light)?;
+    glass.outline(1.8)?;
     Ok(())
 }

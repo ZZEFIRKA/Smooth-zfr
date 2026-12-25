@@ -1,5 +1,6 @@
 //! Local Spotify Desktop integration. Only inspect the player controls and the queue.
 //! UI Automation objects stay on the background MTA thread.
+use crate::spotify_volume::Source;
 use smooth_platform::{util, wins};
 use std::time::Duration;
 use windows::{
@@ -17,6 +18,8 @@ type Element = IUIAutomationElement;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Read,
+    Transport(smooth_platform::media::Cmd),
+    Select(usize,usize,String),
     Queue,
     Shuffle,
     Repeat,
@@ -29,6 +32,7 @@ pub enum Command {
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
+pub web:bool,pub playing:bool,pub ids:std::collections::HashMap<(usize,usize),String>,
     pub art: std::collections::HashMap<(usize, usize), String>,
     pub library: Vec<(String, String)>,
     pub tracks: Vec<(String, String)>,
@@ -41,6 +45,8 @@ pub struct Snapshot {
     pub liked: bool,
     pub ready: bool,
     pub library_label: String,
+    /// The native player's volume, not the separately configurable Windows mixer.
+    pub volume: Option<(Source, u8)>,
 }
 fn window() -> Option<HWND> {
     unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
@@ -84,6 +90,57 @@ fn invoke_tab(el: &Element) -> Result<()> {
     }
     press(el)
 }
+fn player_bar(u: &IUIAutomation, root: &Element) -> Option<Element> {
+    ["Now playing bar", "Панель воспроизведения", "Сейчас играет", "Pasek odtwarzania"].iter().find_map(|n| find(u, root, UIA_NamePropertyId, n))
+}
+fn volume_range(u: &IUIAutomation, bar: &Element) -> Option<IUIAutomationRangeValuePattern> {
+    let sliders = list(u, bar, UIA_SliderControlTypeId).ok()?;
+    unsafe {
+        for i in 0..sliders.Length().ok()? {
+            let Ok(slider) = sliders.GetElement(i) else { continue };
+            // The same bar contains playback position. Never write to an unidentified slider.
+            let label = name(&slider).to_lowercase();
+            let id = slider.CurrentAutomationId().unwrap_or_default().to_string().to_lowercase();
+            if !["volume", "громкость", "głośność"].iter().any(|word| label.contains(word) || id.contains(word)) {
+                continue;
+            }
+            if let Ok(range) = slider.GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId) {
+                if range.CurrentIsReadOnly().is_ok_and(|v| !v.as_bool()) {
+                    return Some(range);
+                }
+            }
+        }
+    }
+    None
+}
+fn volume_value(range: &IUIAutomationRangeValuePattern) -> Option<u8> {
+    unsafe { crate::spotify_volume::percent(range.CurrentMinimum().ok()?, range.CurrentMaximum().ok()?, range.CurrentValue().ok()?) }
+}
+fn desktop_range() -> Option<IUIAutomationRangeValuePattern> {
+    unsafe {
+        let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let root = u.ElementFromHandle(window()?).ok()?;
+        volume_range(&u, &player_bar(&u, &root)?)
+    }
+}
+fn set_desktop_volume(percent: u8) -> std::result::Result<u8, String> {
+    let unavailable = "Spotify Desktop did not expose a writable volume slider.";
+    let range = desktop_range().ok_or(unavailable)?;
+    unsafe {
+        let min = range.CurrentMinimum().map_err(|_| unavailable)?;
+        let max = range.CurrentMaximum().map_err(|_| unavailable)?;
+        let target = crate::spotify_volume::target(min, max, percent).ok_or(unavailable)?;
+        range.SetValue(target).map_err(|_| unavailable)?;
+    }
+    // UI Automation can acknowledge before Chromium updates the exposed range value.
+    for _ in 0..6 {
+        if let Some(value) = volume_value(&range).filter(|v| v.abs_diff(percent) <= 1) {
+            return Ok(value);
+        }
+        std::thread::sleep(Duration::from_millis(45));
+    }
+    Err("Spotify Desktop did not confirm the volume change.".into())
+}
 fn read(cmd: &Command) -> Result<Snapshot> {
     let mut snap = Snapshot::default();
     let Some(h) = window() else {
@@ -93,11 +150,12 @@ fn read(cmd: &Command) -> Result<Snapshot> {
     unsafe {
         let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
         let root = u.ElementFromHandle(h)?;
-        let bar = ["Now playing bar", "Панель воспроизведения", "Сейчас играет"].iter().find_map(|n| find(&u, &root, UIA_NamePropertyId, n));
+        let bar = player_bar(&u, &root);
         let Some(bar) = bar else {
             snap.status = "Open the Spotify window, then refresh".into();
             return Ok(snap);
         };
+        snap.volume = volume_range(&u, &bar).as_ref().and_then(volume_value).map(|value| (Source::Desktop, value));
         let controls = bar.FindAll(TreeScope_Descendants, &u.CreateTrueCondition()?)?;
         snap.ready = true;
         let mut queue = None;
@@ -311,30 +369,98 @@ fn read(cmd: &Command) -> Result<Snapshot> {
     }
     Ok(snap)
 }
-pub fn request(link: &crate::jobs::Link, cmd: Command) {
-    use std::sync::mpsc::{sync_channel, SyncSender};
+type VolumeRequest = (u64, Source, u8);
+static VOLUME: std::sync::Mutex<Option<VolumeRequest>> = std::sync::Mutex::new(None);
+static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn worker(link: &crate::jobs::Link) -> &'static std::sync::mpsc::Sender<Option<Command>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::mpsc::{channel, Sender};
     use std::sync::OnceLock;
-    static TX: OnceLock<SyncSender<Command>> = OnceLock::new();
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = sync_channel(3);
+    static TX: OnceLock<Sender<Option<Command>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = channel();
         let link = link.clone();
         util::thread("spotify", move || {
             let mut web = crate::spotify_web::Library::default();
-            for cmd in rx {
-                if crate::app::file("spotify-session.dat").exists() {
-                    if !matches!(cmd, Command::Page(..)) {
-                        link.send(crate::jobs::Msg::Spotify(web.snapshot(&cmd)));
+            for job in rx {
+                let Some(cmd) = job else {
+                    let volume = VOLUME.lock().unwrap().take();
+                    if let Some((id, source, percent)) = volume {
+                        let result = match &source {
+                            Source::Desktop => set_desktop_volume(percent),
+                            Source::Web(device) => web.set_volume(device, percent),
+                        };
+                        link.send(crate::jobs::Msg::SpotifyVolume(id, source, result));
                     }
                     continue;
+                };
+                if matches!(cmd, Command::Read) {
+                    READING.store(false, Relaxed);
                 }
-                let result = read(&cmd).unwrap_or_else(|_| Snapshot { status: "Spotify did not respond. Refresh to retry.".into(), ..Snapshot::default() });
-                link.send(crate::jobs::Msg::Spotify(result));
+                if crate::app::file("spotify-session.dat").exists() {
+                    if !matches!(cmd, Command::Page(..)) {
+                        let mut snap = web.snapshot(&cmd);
+                        if snap.volume.is_none() {
+                            snap.volume = desktop_range().as_ref().and_then(volume_value).map(|value| (Source::Desktop, value));
+                        }
+                        link.send(crate::jobs::Msg::Spotify(snap));
+                    }
+                } else {
+                    web = Default::default();
+                    let result = read(&cmd).unwrap_or_else(|_| Snapshot { status: "Spotify did not respond. Refresh to retry.".into(), ..Snapshot::default() });
+                    link.send(crate::jobs::Msg::Spotify(result));
+                }
             }
         });
         tx
-    });
-    let _ = tx.try_send(cmd);
+    })
 }
+pub fn request(link: &crate::jobs::Link, cmd: Command) {
+    if matches!(cmd, Command::Read) && READING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let _ = worker(link).send(Some(cmd));
+}
+pub fn request_volume(link: &crate::jobs::Link, source: Source, percent: u8) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Relaxed);
+    // Repeated keyboard actions coalesce to the newest absolute value while a write is in flight.
+    let wake = VOLUME.lock().unwrap().replace((id, source, percent.min(100))).is_none();
+    if wake {
+        let _ = worker(link).send(None);
+    }
+    id
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Playback {
+    Native(bool),
+    Web(bool),
+    Unavailable,
+}
+impl Playback {
+    pub fn playing(self) -> bool {
+        matches!(self, Self::Native(true) | Self::Web(true))
+    }
+}
+pub fn playback(native: Option<bool>, web: bool, web_playing: bool) -> Playback {
+    match native {
+        Some(playing) => Playback::Native(playing),
+        None if web => Playback::Web(web_playing),
+        None => Playback::Unavailable,
+    }
+}
+
+#[test]
+fn native_transport_state_takes_priority_and_web_is_a_fallback() {
+    assert_eq!(playback(Some(false), true, true), Playback::Native(false));
+    assert_eq!(playback(Some(true), true, false), Playback::Native(true));
+    assert_eq!(playback(None, true, true), Playback::Web(true));
+    assert_eq!(playback(None, true, false), Playback::Web(false));
+    assert_eq!(playback(None, false, true), Playback::Unavailable);
+}
+
 pub fn preview() -> Snapshot {
     read(&Command::Read).unwrap_or_default()
 }

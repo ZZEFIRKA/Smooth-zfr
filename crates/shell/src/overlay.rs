@@ -9,6 +9,7 @@ use crate::win;
 use smooth_compose::parts::{Frame, Lens};
 use smooth_compose::play::{Away, Carrier, Held, Touch};
 use smooth_compose::{Backdrop, Bitmap, Gfx, GlassStyle, Layer, Thumbs};
+use smooth_core::color::Color;
 use smooth_core::config::{Edge, Island};
 use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
@@ -21,6 +22,7 @@ use windows::core::*;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
+use windows_numerics::{Vector2, Vector3};
 
 /// Something open on a screen.
 #[derive(Clone, Debug, PartialEq)]
@@ -101,7 +103,7 @@ pub struct Shown {
     pub menu: Option<Panel>,
     pub tip: Option<Panel>,
     /// An island under the pointer while it is being dragged, and the pointer's place.
-    pub held: Option<(Island, f32)>,
+    pub held: Option<(isize, Island, f32)>,
     pub cargo: Option<Cargo>,
 }
 
@@ -124,6 +126,7 @@ pub struct Overlay {
     _target: DesktopWindowTarget,
     /// The islands, and what opens above them.
     base: SpriteVisual,
+    base_blur: SpriteVisual,
     bars: ContainerVisual,
     panels: ContainerVisual,
     touch: Touch,
@@ -159,7 +162,15 @@ pub struct Overlay {
     unseen: bool,
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
+    game_input_hidden: bool,
     hide_at: Option<Instant>,
+}
+
+/// A preview moves in only 64 milliseconds. Both compositor surfaces share this one integer-pixel step.
+fn preview_step(elapsed: Duration, from: (f32, f32), scale: f32) -> (f32, f32, bool) {
+    let t = (elapsed.as_secs_f32() / 0.064).min(1.0);
+    let k = (1.0 - t).powi(3);
+    ((from.0 * k * scale).round(), (from.1 * k * scale).round(), t >= 1.0)
 }
 
 impl Overlay {
@@ -171,7 +182,7 @@ impl Overlay {
         })
     }
     fn inside(gfx: &Rc<Gfx>, st: &State, m: &Monitor, show: isize, input: isize) -> Result<Overlay> {
-        let scale = m.scale * st.cfg.general.size.factor();
+        let scale = m.scale * st.cfg.general.interface_scale();
         let c = &gfx.compositor;
         // Not the topmost layer: live pictures of windows go above it.
         let target = unsafe { c.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(smooth_platform::util::hwnd(show), false)? };
@@ -182,7 +193,9 @@ impl Overlay {
         let touch = Touch::new(gfx, (620.0 * scale, 150.0 * scale), glow.alpha(0.55))?;
         root.Children()?.InsertAtTop(&touch.visual)?;
         let base = c.CreateSpriteVisual()?;
-        base.SetBrush(&c.CreateColorBrushWithColor(smooth_compose::glass::ui_color(smooth_core::color::Color::BLACK))?)?;
+        let base_blur = c.CreateSpriteVisual()?;
+        base_blur.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&base_blur)?;
         root.Children()?.InsertAtTop(&base)?;
         root.Children()?.InsertAtTop(&bars)?;
         root.Children()?.InsertAtTop(&panels)?;
@@ -195,10 +208,11 @@ impl Overlay {
             gfx: gfx.clone(),
             _target: target,
             base,
+            base_blur,
             bars,
             panels,
             touch,
-            style: GlassStyle::new(gfx, Backdrop::Solid, scale, Self::shadow(st))?,
+            style: GlassStyle::with_shadow(gfx, Backdrop::Solid, scale, Self::shadow(st), ColourSetting::Shadow.color(st))?,
             wall: None,
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
@@ -221,6 +235,7 @@ impl Overlay {
             alone: false,
             unseen: false,
             kept_off: false,
+            game_input_hidden: false,
             hide_at: None,
         };
         win::visible(show, true);
@@ -228,11 +243,10 @@ impl Overlay {
         Ok(o)
     }
     fn shadow(st: &State) -> f32 {
-        if st.pal.dark {
-            1.0
-        } else {
-            0.55
+        if !st.cfg.look.shadow {
+            return 0.0;
         }
+        (if st.pal.dark { 1.0 } else { 0.62 }) * f32::from(st.cfg.look.shadow_opacity) / 100.0
     }
     /// Pixels of the window as units of the interface.
     pub fn point(&self, x: i32, y: i32) -> (f32, f32) {
@@ -253,14 +267,58 @@ impl Overlay {
             }
             None => Backdrop::Live,
         };
-        self.style = GlassStyle::new(&self.gfx, backdrop, self.scale, Self::shadow(st))?;
-        self.style.blur = st.cfg.look.blur as f32 * self.scale;
+        self.style = GlassStyle::with_shadow(&self.gfx, backdrop, self.scale, Self::shadow(st), ColourSetting::Shadow.color(st))?;
+        self.style.blur = f32::from(st.cfg.look.blur) * self.scale;
+        self.style.opacity = f32::from(st.cfg.look.opacity) / 100.0;
         self.style.liquid = st.cfg.look.liquid && !solid;
+        self.style_base(st)?;
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             s.redo(&cx, &self.style)?;
         }
         self.target = None;
+        Ok(())
+    }
+
+    fn style_base(&self, st: &State) -> Result<()> {
+        use smooth_compose::glass::{live_blur, ui_color};
+        let c = &self.gfx.compositor;
+        let cfg = &st.cfg.bar;
+        let col = st.bar_colour().alpha(f32::from(cfg.background_opacity) / 100.0);
+        let fade = |color: Color| -> Result<CompositionLinearGradientBrush> {
+            let g = c.CreateLinearGradientBrush()?;
+            let (edge, away) = match cfg.edge { Edge::Bottom => (1.0, 0.0), Edge::Top => (0.0, 1.0) };
+            g.SetStartPoint(Vector2 { X: 0.0, Y: edge })?;
+            g.SetEndPoint(Vector2 { X: 0.0, Y: away })?;
+            g.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(color))?)?;
+            g.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(color.alpha(0.0)))?)?;
+            Ok(g)
+        };
+        if cfg.background_fade {
+            self.base.SetBrush(&fade(col)?)?;
+        } else {
+            self.base.SetBrush(&c.CreateColorBrushWithColor(ui_color(col))?)?;
+        }
+        if cfg.flat_bar && cfg.background_blur > 0 && st.look.transparency {
+            let set_blur = || -> Result<()> {
+                let brush = live_blur(c, f32::from(cfg.background_blur) * self.scale, 1.0)?;
+                if cfg.background_fade {
+                    let mask = c.CreateMaskBrush()?;
+                    mask.SetMask(&fade(Color::WHITE)?)?;
+                    mask.SetSource(&brush)?;
+                    self.base_blur.SetBrush(&mask)?;
+                } else {
+                    self.base_blur.SetBrush(&brush)?;
+                }
+                Ok(())
+            };
+            // The system may block live composition on a remote desktop. In that case keep the tint.
+            if set_blur().is_err() {
+                self.base_blur.SetBrush(None::<&CompositionBrush>)?;
+            }
+        } else {
+            self.base_blur.SetBrush(None::<&CompositionBrush>)?;
+        }
         Ok(())
     }
 
@@ -297,9 +355,10 @@ impl Overlay {
                 p.1.x = ((self.ctx.w - p.1.w) / 2.0).round();
             }
         }
-        if let Some((i, x)) = shown.held {
+        let held_island = shown.held.filter(|h| h.0 == self.m.id);
+        if let Some((_, i, x)) = held_island {
             if let Some(p) = places.iter_mut().find(|p| p.0 == i) {
-                p.1.x = x - p.1.w / 2.0;
+                p.1.x = (x - p.1.w / 2.0).clamp(layout::MARGIN, (self.ctx.w - p.1.w - layout::MARGIN).max(layout::MARGIN));
             }
         }
         let bottom = st.cfg.bar.edge == Edge::Bottom;
@@ -315,7 +374,7 @@ impl Overlay {
             match old.iter().position(|b| b.0 == *i) {
                 Some(k) => {
                     let (_, mut s) = old.remove(k);
-                    let held = shown.held.is_some_and(|h| h.0 == *i);
+                    let held = held_island.is_some_and(|h| h.1 == *i);
                     let opens = matches!(s.what, What::Island(_)) && !matches!(what, What::Island(_));
                     // Growing swings a little, going back does not.
                     let spring = match panel {
@@ -375,8 +434,10 @@ impl Overlay {
             s.0 = s.0.min(available.w - 16.0);
             s.1 = s.1.min(available.h - 16.0);
             match &p.what {
+                What::Settings(_) => layout::settings(cx.ctx, s, st.settings_at),
                 w if in_the_middle(w) => layout::middle(cx.ctx, s),
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
+                What::Start => layout::start(st, cx.ctx, s),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
                 _ => layout::above(st, cx.ctx, p.from, s, 10.0),
@@ -388,7 +449,7 @@ impl Overlay {
             match (slot.as_mut(), want) {
                 (Some(s), Some(p)) => {
                     let r = rect_of(&p);
-                    let jump = matches!(p.what, What::Windows(_)) || matches!(p.what, What::Menu(_)) && s.what != p.what;
+                    let jump = matches!(p.what, What::Windows(_) | What::Settings(_)) || matches!(p.what, What::Menu(_)) && s.what != p.what;
                     s.update(&cx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| s.what == p.what).or(motion.panel()) })?;
                 }
                 (None, Some(p)) => {
@@ -425,6 +486,10 @@ impl Overlay {
             }
         } else {
             self.slide = None;
+            if old_preview.is_some() && !self.pop.as_ref().is_some_and(|s| matches!(s.what, What::Windows(_))) {
+                // Do not leave a live thumbnail from a previous preview above a newly opened panel.
+                self.thumbs.clear();
+            }
         }
         self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
         if self.cargo.is_none() {
@@ -516,7 +581,11 @@ impl Overlay {
         let list = self.wanted_pictures();
         if self.pop.as_ref().is_some_and(|s| matches!(s.what, What::Windows(_))) {
             self.thumbs_at = None;
-            if self.slide.is_none() {
+            // Update both the shell geometry and live thumbnail before returning to the message loop.
+            // Waiting for the first timer tick exposes the new frame with the old app's thumbnail.
+            if self.slide.is_some() {
+                self.step_preview(Instant::now());
+            } else {
                 self.thumbs.show(&list, 10.0 * self.scale);
             }
         } else if list.is_empty() {
@@ -527,8 +596,33 @@ impl Overlay {
         }
     }
     fn wanted_pictures(&self) -> Vec<(isize, Rect)> {
+        self.pictures_with_offset((0.0, 0.0))
+    }
+    fn pictures_with_offset(&self, offset: (f32, f32)) -> Vec<(isize, Rect)> {
         let k = self.scale;
-        [&self.sheet, &self.pop, &self.cargo].into_iter().flatten().flat_map(|s| s.page.out.thumbs.iter().map(move |(h, r)| (*h, px(r.offset(s.rect.x, s.rect.y), k)))).collect()
+        let fixed = (0.0, 0.0);
+        [(&self.sheet, fixed), (&self.pop, offset), (&self.cargo, fixed)]
+            .into_iter()
+            .filter_map(|(s, by)| Some((s.as_ref()?, by)))
+            .flat_map(|(s, by)| s.page.out.thumbs.iter().map(move |(h, r)| (*h, px(r.offset(s.rect.x, s.rect.y), k).offset(by.0, by.1))))
+            .collect()
+    }
+
+    fn step_preview(&mut self, now: Instant) -> Option<Instant> {
+        let ((start, dx, dy), s) = (self.slide?, self.pop.as_ref()?);
+        let (x, y, done) = preview_step(now.saturating_duration_since(start), (dx, dy), self.scale);
+        let mut shape = s.glass.target();
+        shape.rect = px(s.rect, self.scale).offset(x, y);
+        let _ = s.glass.move_to(shape, None);
+        // Both rounded glass and DWM live pictures use exactly the same pixel displacement.
+        let list = self.pictures_with_offset((x, y));
+        self.thumbs.show(&list, 10.0 * self.scale);
+        if done {
+            self.slide = None;
+            None
+        } else {
+            Some(now + Duration::from_millis(7))
+        }
     }
 
     /// Take clicks exactly where there is glass.
@@ -536,11 +630,27 @@ impl Overlay {
         // Match the physical appbar reservation exactly, including fractional scaling.
         let height = (layout::strip(st) * self.scale).round();
         let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h as f32 - height } else { 0.0 };
-        let _ = self.base.SetSize(windows_numerics::Vector2 { X: self.m.w as f32, Y: height });
-        let _ = self.base.SetOffset(windows_numerics::Vector3 { X: 0.0, Y: y, Z: 0.0 });
-        let _ = self.base.SetIsVisible(self.side == Side::Here && st.cfg.bar.flat_bar);
+        let shown = self.side == Side::Here && st.cfg.bar.flat_bar;
+        for (v, visible) in [(&self.base, shown), (&self.base_blur, shown && st.cfg.bar.background_blur > 0 && st.look.transparency)] {
+            let _ = v.SetSize(Vector2 { X: self.m.w as f32, Y: height });
+            let _ = v.SetOffset(Vector3 { X: 0.0, Y: y, Z: 0.0 });
+            let _ = v.SetIsVisible(visible);
+        }
         let k = self.scale;
         let mut v: Vec<_> = vec![];
+        let mask_rect = |r| {
+            let r = px(r, k);
+            (r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0)
+        };
+        if !self.kept_off {
+            v.push(mask_rect(self.desktop_corner()));
+        }
+        if self.side == Side::Here && !self.kept_off {
+            v.push(mask_rect(layout::edge_strip(st, self.ctx)));
+            for (_, s) in self.bar.iter().filter(|b| matches!(b.1.what, What::Island(_))) {
+                v.push(mask_rect(layout::island_grip(st, s.rect)));
+            }
+        }
         if self.side != Side::Here && !self.kept_off {
             // A thread at the edge brings the bar back.
             let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h - 2 } else { 0 };
@@ -601,6 +711,37 @@ impl Overlay {
             let (lx, ly) = f.local(x, y).or_else(below)?;
             Some((s, f.page.hit(lx, ly)))
         })
+    }
+    fn desktop_corner(&self) -> Rect {
+        let r = layout::desktop_corner(self.ctx);
+        if self.side == Side::Here {
+            r
+        } else {
+            // While hidden, leave almost all of the corner to the window underneath.
+            rect(r.right() - r.w.min(8.0), r.bottom() - r.h.min(12.0), r.w.min(8.0), r.h.min(12.0))
+        }
+    }
+    pub fn desktop_corner_at(&self, x: f32, y: f32) -> bool {
+        !self.kept_off && self.desktop_corner().contains(x, y)
+    }
+    pub fn edge_strip_at(&self, st: &State, x: f32, y: f32) -> bool {
+        self.side == Side::Here && !self.kept_off && layout::edge_strip(st, self.ctx).contains(x, y)
+    }
+    pub fn island_grip_at(&self, st: &State, x: f32, y: f32) -> Option<Island> {
+        if self.side != Side::Here || self.kept_off {
+            return None;
+        }
+        self.bar.iter().find_map(|(i, s)| {
+            (matches!(s.what, What::Island(_)) && layout::island_grip(st, s.rect).contains(x, y)).then_some(*i)
+        })
+    }
+    /// Remove the tray pane immediately, not after the exit animation, before a native tray menu opens.
+    pub fn clear_tray_popup(&mut self, st: &State) {
+        if self.pop.as_ref().is_some_and(|s| s.what == What::Quick(Quick::Tray)) {
+            let s = self.pop.take().unwrap();
+            let _ = self.panels.Children().and_then(|p| p.Remove(&s.glass.root));
+            self.mask(st);
+        }
     }
     pub fn spot(&self, s: Slot, p: Place) -> Option<(&Spot, Rect)> {
         let f = self.surface(s)?;
@@ -770,15 +911,12 @@ impl Overlay {
         self.flights.push((v, Instant::now() + time));
         Some(time)
     }
-    /// Something has landed in an island: it gives way for a moment.
-    pub fn land(&self, i: Island, motion: Motion) {
-        if let Some(s) = self.surface(Slot::Bar(i)).filter(|_| !motion.reduced && self.side.shows(i)) {
-            let _ = s.glass.press(true, None).and_then(|_| s.glass.press(false, motion.bounce()));
+    /// For games: not even the thread at the edge stays. A keyboard-opened panel may wake
+    /// its own input HWND here before the next paint, so focus never targets a hidden HWND.
+    pub fn vanish(&mut self, gone: bool) {
+        if std::mem::replace(&mut self.game_input_hidden, gone) != gone {
+            win::visible(self.input, !gone);
         }
-    }
-    /// For games: not even the thread at the edge stays.
-    pub fn vanish(&self, gone: bool) {
-        win::visible(self.input, !gone);
     }
 
     /// Finish what was scheduled. Returns when to look again.
@@ -805,25 +943,7 @@ impl Overlay {
             }
             keep
         });
-        if let (Some((start, dx, dy)), Some(s)) = (self.slide, &self.pop) {
-            let t = (now.saturating_duration_since(start).as_secs_f32() / 0.064).min(1.0);
-            let k = (1.0 - t).powi(3);
-            let x = (dx * k * self.scale).round();
-            let y = (dy * k * self.scale).round();
-            let mut shape = s.glass.target();
-            shape.rect = px(s.rect, self.scale).offset(x, y);
-            let _ = s.glass.move_to(shape, None);
-            let mut list = self.wanted_pictures();
-            for (_, r) in &mut list {
-                *r = r.offset(x, y);
-            }
-            self.thumbs.show(&list, 10.0 * self.scale);
-            if t < 1.0 {
-                soon(Some(now + Duration::from_millis(7)));
-            } else {
-                self.slide = None;
-            }
-        }
+        soon(self.step_preview(now));
         if self.thumbs_at.is_some_and(|t| now >= t) {
             self.thumbs_at = None;
             let list = self.wanted_pictures();
@@ -867,6 +987,14 @@ impl Drop for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn window_preview_moves_on_a_shared_pixel_grid() {
+        let from = (-40.0, 6.0);
+        assert_eq!(preview_step(Duration::ZERO, from, 1.25), (-50.0, 8.0, false));
+        assert_eq!(preview_step(Duration::from_millis(32), from, 1.25), (-6.0, 1.0, false));
+        assert_eq!(preview_step(Duration::from_millis(64), from, 1.25), (0.0, 0.0, true));
+        assert_eq!(preview_step(Duration::from_secs(1), from, 1.25), (0.0, 0.0, true));
+    }
     #[test]
     fn the_bar_leaves_only_when_nobody_needs_it() {
         let away = Scene { away: true, ..Default::default() };

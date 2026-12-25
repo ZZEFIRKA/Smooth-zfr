@@ -277,16 +277,22 @@ pub fn preview(path: &str, px: i32) -> Option<Pixels> {
         p
     }
 }
-/// Open a picture where it can be drawn on: in the Snipping Tool, or in whatever edits pictures here.
-pub fn draw_on(path: &str) -> bool {
-    unsafe {
-        let snip = || -> Result<u32> {
-            let m: IApplicationActivationManager = CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_ALL)?;
-            let one: IShellItemArray = SHCreateShellItemArrayFromShellItem(&item(path)?)?;
-            m.ActivateForFile(w!("Microsoft.ScreenSketch_8wekyb3d8bbwe!App"), &one, w!("open"))
-        };
-        snip().is_ok() || crate::util::edit(path)
-    }
+/// The actual Pictures known folder, including redirected or localized folder locations.
+pub fn pictures() -> Result<PathBuf> {
+    let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None)? };
+    Ok(PathBuf::from(take(path)))
+}
+
+/// Pass the file itself to an editor. Activating Snipping Tool with a fixed app ID can succeed
+/// without opening the picture on newer Windows builds. Prefer Paint's supported file argument;
+/// when Paint is unavailable, use the file type's registered Edit handler.
+pub fn draw_on(path: &Path) -> bool {
+    let paint = [
+        std::env::var_os("SystemRoot").map(|p| PathBuf::from(p).join(r"System32\mspaint.exe")),
+        std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(r"Microsoft\WindowsApps\mspaint.exe")),
+    ];
+    paint.into_iter().flatten().any(|exe| std::process::Command::new(exe).arg(path).spawn().is_ok())
+        || crate::util::edit(&path.to_string_lossy())
 }
 /// What a program that sends notifications calls itself; empty if nobody knows.
 pub fn sender_name(id: &str) -> String {
@@ -330,22 +336,60 @@ pub fn launch(id: &str, admin: bool) -> bool {
 }
 
 /// What is pinned to the Windows taskbar, in its order: the id, and the program if the shortcut only starts one.
+/// The shell's existing read-only Taskband inspection is best effort; it is not a Windows pinning API.
 pub fn taskbar_pins() -> Vec<(String, String)> {
-    let blob = reg_bytes(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband", "Favorites").unwrap_or_default();
+    taskbar_pin_snapshot().0
+}
+
+/// The read status separates recognized entries from unavailable/partially understood native data.
+pub fn taskbar_pin_snapshot() -> (Vec<(String, String)>, smooth_core::pins::ReadStatus) {
+    use smooth_core::pins::ReadStatus;
+    let Some(blob) = reg_bytes(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband", "Favorites") else {
+        return (vec![], ReadStatus::Unavailable);
+    };
+    decode_taskbar_pins(&blob, pin)
+}
+
+fn decode_taskbar_pins(blob: &[u8], item: impl Fn(&[u8]) -> Option<(String, String)>) -> (Vec<(String, String)>, smooth_core::pins::ReadStatus) {
+    use smooth_core::pins::ReadStatus;
     let mut out: Vec<(String, String)> = vec![];
     let mut at = 0;
+    let mut all_recognized = true;
     // Records of: one byte, a length, an item id list. 0xFF ends them.
-    while at + 5 <= blob.len() && blob[at] != 0xFF {
-        let n = u32::from_le_bytes(blob[at + 1..at + 5].try_into().unwrap()) as usize;
-        let Some(list) = blob.get(at + 5..at + 5 + n) else { break };
-        if let Some(p) = pin(list) {
-            if !out.iter().any(|o| o.0 == p.0) {
+    loop {
+        if blob.get(at) == Some(&0xFF) {
+            return (out, if all_recognized { ReadStatus::Read } else { ReadStatus::Partial });
+        }
+        let Some(len) = blob.get(at + 1..at + 5) else { break };
+        let n = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+        let Some(end) = (at + 5).checked_add(n) else { break };
+        let Some(list) = blob.get(at + 5..end) else { break };
+        if let Some(p) = item(list) {
+            if !out.iter().any(|o| o.0.eq_ignore_ascii_case(&p.0)) {
                 out.push(p);
             }
+        } else {
+            all_recognized = false;
         }
-        at += 5 + n;
+        at = end;
     }
-    out
+    (out, ReadStatus::Partial)
+}
+#[cfg(test)]
+mod taskbar_snapshot_tests {
+    use super::*;
+    use smooth_core::pins::ReadStatus;
+
+    #[test]
+    fn distinction_between_empty_recognized_and_incomplete_snapshot_is_preserved() {
+        let resolve = |entry: &[u8]| (entry == [42]).then(|| ("id".into(), "".into()));
+        assert_eq!(decode_taskbar_pins(&[0xff], resolve), (vec![], ReadStatus::Read));
+        let record = [0, 1, 0, 0, 0, 42, 0xff];
+        assert_eq!(decode_taskbar_pins(&record, resolve), (vec![("id".into(), "".into())], ReadStatus::Read));
+        assert_eq!(decode_taskbar_pins(&record[..6], resolve).1, ReadStatus::Partial);
+        assert_eq!(decode_taskbar_pins(&record[..4], resolve).1, ReadStatus::Partial);
+        assert_eq!(decode_taskbar_pins(&[0, 1, 0, 0, 0, 43, 0xff], resolve), (vec![], ReadStatus::Partial));
+    }
 }
 fn pin(list: &[u8]) -> Option<(String, String)> {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;

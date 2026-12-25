@@ -15,8 +15,7 @@ pub fn tray(st: &State) -> Vec<usize> {
     let mut v: Vec<_> = st.tray.iter().enumerate().filter(|(_, i)| !i.hidden && !i.of_windows() && i.image.is_some()).map(|(i, _)| i).collect();
     if !st.cfg.bar.tray_order.is_empty() {
         v.sort_by_cached_key(|i| {
-            let key = tray_key(&st.tray[*i]);
-            st.cfg.bar.tray_order.iter().position(|k| *k == key).unwrap_or(usize::MAX)
+            st.tray_keys.get(*i).map_or(usize::MAX, |key| st.tray_keys.order_index(&st.cfg.bar, key))
         });
     }
     v
@@ -29,12 +28,11 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
         Quick::Main => {
             let sliders = (!st.cfg.bar.split_controls) as u8 as f32 + brightness(st, ctx).is_some() as u8 as f32;
-            let n = if st.cfg.bar.split_controls { 0 } else { tray(st).len() }.div_ceil(TRAY_COLS) as f32;
-            PAD * 2.0 + 2.0 * 62.0 + 8.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + if n > 0.0 { 28.0 + n * 42.0 + 8.0 } else { 0.0 } + 36.0
+            PAD * 2.0 + 62.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + 36.0
         }
         Quick::Tray => PAD * 2.0 + 28.0 + tray(st).len().div_ceil(TRAY_COLS).max(1) as f32 * 42.0,
         Quick::Wifi | Quick::Bluetooth => 440.0,
-        Quick::Sound => (PAD * 2.0 + 136.0 + 56.0 + (st.sound.inputs.len() + st.sound.devices.len()) as f32 * 44.0 + 44.0 + st.sound.sessions.len().max(1) as f32 * 56.0).min(620.0),
+        Quick::Sound => (PAD*2.+136.+sound_rows(st)).min(620.),
         Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
     };
     (W, h.min(ctx.h - 24.0))
@@ -67,16 +65,31 @@ pub fn draw(ui: &mut Ui, q: Quick) {
                 s.value = value;
                 s.glow = None;
             }
-            ui.out.body = Some((a, 56.0 + (st.sound.inputs.len() + st.sound.devices.len()) as f32 * 44.0 + 44.0 + st.sound.sessions.len().max(1) as f32 * 56.0));
+            ui.out.body=Some((a,sound_rows(st)));
         }
         Quick::Power => power(ui, a),
     }
 }
 
+fn sound_rows(st: &State) -> f32 {
+    let s = &st.sound;
+    let devices = (s.inputs.len() + s.devices.len()) as f32 * 44.0;
+    let apps = s.sessions.len().max(1) as f32 * 56.0;
+    let routing = if s.routing {
+        let rows = s.sessions.iter().filter(|app| !app.exe.is_empty()).count();
+        let options = s.sessions.iter().find(|app| Some(&app.exe) == st.app_output_menu.as_ref()).map_or(0, |app| {
+            s.devices.iter().filter(|d| app.output.as_ref() != Some(&d.id)).count()
+        });
+        rows as f32 * 37.0 + options as f32 * 38.0 + 24.0
+    } else {
+        0.0
+    };
+    62.0 + 56.0 + devices + 44.0 + apps + routing
+}
 fn head(ui: &mut Ui, a: &mut Rect, title: &str, switch: Option<(bool, Act)>) {
     let mut h = a.cut_top(36.0);
     a.cut_top(12.0);
-    ui.icon_button(h.cut_left(34.0).center(32.0, 32.0), g::BACK, tr("Back"), Act::Open(What::Quick(Quick::Main)));
+    ui.icon_button(h.cut_left(34.0).center(32.0, 32.0), g::BACK, tr("Back"), Act::Open(What::Quick(if title=="Bluetooth"{Quick::Sound}else{Quick::Main})));
     h.cut_left(8.0);
     if let Some((on, act)) = switch {
         ui.toggle(h.cut_right(46.0), on, title, act);
@@ -145,34 +158,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
             w.map(|_| Act::Open(What::Quick(Quick::Wifi))),
         ),
     }
-    let bt = n.bluetooth.unwrap_or(false);
-    let sub = match n.devices.iter().find(|d| d.connected) {
-        _ if n.bluetooth.is_none() => tr("Not available"),
-        _ if !bt => tr("Off"),
-        Some(d) => &d.name,
-        None => tr("On"),
-    };
-    wide(ui, row[1], g::BLUETOOTH, "Bluetooth", sub, bt, Act::Bluetooth(!bt), n.bluetooth.map(|_| Act::Open(What::Quick(Quick::Bluetooth))));
-    a.cut_top(8.0);
-    let row = a.cut_top(62.0).columns(2, 8.0);
-    if st.cfg.bar.split_controls {
-        wide(ui, row[0], '\u{E70E}', tr("In the background"), "", false, Act::Open(What::Quick(Quick::Tray)), None);
-    } else {
-        let out = st.sound.devices.iter().find(|d| d.id == st.sound.device);
-        wide(
-            ui,
-            row[0],
-            if out.is_some_and(|d| d.headphones) { g::HEADPHONES } else { g::SPEAKER },
-            tr("Sound"),
-            out.map_or(tr("No output"), |d| &d.name),
-            !st.sound.muted && out.is_some(),
-            Act::Mute,
-            Some(Act::Open(What::Quick(Quick::Sound))),
-        );
-    }
-    let plan = st.mode.map(mode_name).or(st.plans.iter().find(|p| p.active).map(|p| p.name.as_str())).unwrap_or("");
-    let saver = st.battery.is_some_and(|b| b.saver) || st.mode == Some(Mode::Efficiency);
-    wide(ui, row[1], if saver { g::LEAF } else { g::SPEED }, tr("Power"), plan, saver, Act::Open(What::Quick(Quick::Power)), Some(Act::Open(What::Quick(Quick::Power))));
+wide(ui,row[1],if st.sound.devices.iter().any(|d|d.id==st.sound.device && d.headphones){g::HEADPHONES}else{g::SPEAKER},tr("Sound"),"Mixer & Bluetooth",false,Act::Open(What::Quick(Quick::Sound)),None);
     a.cut_top(12.0);
     if let Some(s) = brightness(st, ui.ctx) {
         ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.monitor));
@@ -207,12 +193,7 @@ fn main(ui: &mut Ui, mut a: Rect) {
         a.cut_top(8.0);
     }
     a.cut_top(4.0);
-    if !st.cfg.bar.split_controls {
-        draw_tray(ui, a);
-        a.cut_top(36.0 + tray(st).len().div_ceil(TRAY_COLS) as f32 * 42.0);
-    }
     let mut foot = a.cut_top(36.0);
-    ui.icon_button(foot.cut_right(36.0), g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power)));
     ui.icon_button(foot.cut_right(36.0), g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General)));
     ui.icon_button(foot.cut_right(36.0), g::LOCK, tr("Lock"), Act::Session(Session::Lock));
     if let Some(b) = &st.battery {
@@ -254,6 +235,7 @@ fn bluetooth(ui: &mut Ui, mut a: Rect) {
     let foot = a.cut_bottom(36.0);
     ui.button(foot, Some(g::ADD), tr("Devices"), Kind::Normal, Act::Url("ms-settings:bluetooth".into()));
     a.cut_bottom(10.0);
+    ui.text(tr("Pin a device to show its reported battery on the bar."), a.cut_top(20.0).inset(2.0, 0.0), 11.0, 400, ui.c.dim);
     if !on {
         ui.empty(a, g::BLUETOOTH, tr("Bluetooth is off"), "");
     } else if st.net.devices.is_empty() {
@@ -297,7 +279,10 @@ fn power(ui: &mut Ui, mut a: Rect) {
         choice(ui, r, &p.name, p.active, Act::Plan(p.id));
     }
     a.cut_top(8.0);
-    ui.button(a.cut_top(36.0), None, tr("Power settings"), Kind::Normal, Act::Url("ms-settings:powersleep".into()));
+    let mut foot = a.cut_top(36.0);
+    ui.icon_button(foot.cut_right(38.0), g::POWER, tr("Power menu"), Act::Open(What::Menu(Menu::Power)));
+    foot.cut_right(8.0);
+    ui.button(foot, None, tr("Power settings"), Kind::Normal, Act::Url("ms-settings:powersleep".into()));
 }
 
 fn choice(ui: &mut Ui, r: Rect, label: &str, on: bool, act: Act) {
@@ -348,26 +333,55 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 let mut r = a.cut_top(48.0).inset(12.0, 2.0);
                 ui.p.icon(g::BLUETOOTH, r.cut_left(20.0), 15.0, if d.connected { c.accent } else { c.dim });
                 r.cut_left(12.0);
+                let selected = st.cfg.bar.headset_battery.as_deref().and_then(|name| {
+                    st.net.selected_bluetooth(st.cfg.bar.headset_battery_id.as_deref(), name)
+                }).is_some_and(|pinned| pinned.id == d.id);
+                let name = d.name.clone();
+                let id = d.id.clone();
+                let button = if selected { tr("Unpin") } else { tr("Pin") };
+                let toggle = Act::Set(Rc::new(move |cfg| {
+                    cfg.bar.headset_battery = if selected { None } else { Some(name.clone()) };
+                    cfg.bar.headset_battery_id = if selected { None } else { Some(id.clone()) };
+                }));
+                ui.button(r.cut_right(69.0).center(67.0, 29.0), None, button, Kind::Normal, toggle).detail = format!("{button} {}: {}", tr("battery"), d.name);
                 if let Some(b) = d.battery {
                     ui.right(&format!("{b}%"), r.cut_right(44.0), 12.5, 600, c.dim);
                 }
-                ui.text(&d.name, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
-                ui.text(if d.connected { tr("Connected") } else { tr("Paired") }, rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
+                let mut same: Vec<_> = st.net.devices.iter().filter(|other| other.name.eq_ignore_ascii_case(&d.name)).collect();
+                same.sort_by(|a, b| a.id.cmp(&b.id));
+                let label = if same.len() > 1 { format!("{} · {} {}", d.name, tr("Device"), same.iter().position(|other| other.id == d.id).unwrap_or(0) + 1) } else { d.name.clone() };
+                ui.text(&label, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
+                let sub = if d.connected && d.battery.is_none() { tr("Connected · battery unavailable") } else if d.connected { tr("Connected") } else { tr("Paired") };
+                ui.text(sub, rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
             }
         }
         Quick::Sound => {
-            ui.text(tr("Play through"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
-            for d in &st.sound.devices {
-                let r = a.cut_top(44.0).inset(0.0, 2.0);
-                choice(ui, r, &d.name, d.id == st.sound.device, Act::Output(d.id.clone()));
-            }
-            ui.text("Microphone", a.cut_top(28.).inset(4., 0.), 12.5, 600, c.dim);
-            for d in &st.sound.inputs {
-                choice(ui, a.cut_top(44.).inset(0., 2.), &d.name, d.id == st.sound.input, Act::Output(d.id.clone()));
+let n=&st.net;
+    let bt = n.bluetooth.unwrap_or(false);
+    let sub = match n.devices.iter().find(|d| d.connected) {
+        _ if n.bluetooth.is_none() => tr("Not available"),
+        _ if !bt => tr("Off"),
+        Some(d) => &d.name,
+        None => tr("On"),
+    };
+    wide(ui, a.cut_top(54.0), g::BLUETOOTH, "Bluetooth", sub, bt, Act::Bluetooth(!bt), n.bluetooth.map(|_| Act::Open(What::Quick(Quick::Bluetooth))));
+
+            a.cut_top(8.0);
+            for (label, devices, id) in [
+                (tr("Play through"), &st.sound.devices, &st.sound.device),
+                (tr("Microphone"), &st.sound.inputs, &st.sound.input),
+            ] {
+                ui.text(label, a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
+                for d in devices {
+                    choice(ui, a.cut_top(44.0).inset(0.0, 2.0), &d.name, d.id == *id, Act::Output(d.id.clone()));
+                }
             }
             a.cut_top(12.0);
             ui.text(tr("Apps"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
             a.cut_top(4.0);
+            if st.sound.routing {
+                ui.text(tr("Some apps switch when playback restarts."), a.cut_top(24.0).inset(4.0, 0.0), 11.0, 400, c.faint);
+            }
             if st.sound.sessions.is_empty() {
                 ui.text(tr("Nothing is playing"), a.cut_top(40.0).inset(4.0, 0.0), 13.0, 400, c.faint);
             }
@@ -391,10 +405,36 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 ui.p.fill(b, 3.0, c.track);
                 ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, c.accent);
                 ui.p.circle(b.x + 6.0 + (b.w - 12.0) * v, b.cy(), 7.0, c.accent.mix(c.text, 0.35));
-                let s = ui.spot(line, &name, 0.0, Act::Slide(Slide::App(s.exe.clone())));
-                s.role = Role::Slider;
-                s.glow = None;
-                s.value = v;
+                let slider = ui.spot(line, &name, 0.0, Act::Slide(Slide::App(s.exe.clone())));
+                slider.role = Role::Slider;
+                slider.glow = None;
+                slider.value = v;
+                if st.sound.routing && !s.exe.is_empty() {
+                    let expanded = st.app_output_menu.as_ref() == Some(&s.exe);
+                    let mut route = a.cut_top(37.0).inset(4.0, 3.0);
+                    route.cut_left(44.0);
+                    if s.output.is_some() {
+                        let reset = route.cut_right(32.0);
+                        ui.icon_button(reset.center(27.0, 27.0), g::CLOSE, tr("Use Windows default output"), Act::AppOutput(s.exe.clone(), None));
+                        route.cut_right(4.0);
+                    }
+                    let label = match &s.output {
+                        Some(id) => st.sound.devices.iter().find(|d| d.id == *id).map_or(tr("Unavailable device"), |d| d.name.as_str()),
+                        None => tr("Windows default"),
+                    };
+                    ui.p.fill(route, 8.0, c.card);
+                    let mut inner = route.inset(9.0, 0.0);
+                    ui.p.icon(if expanded { '\u{E70E}' } else { g::DOWN }, inner.cut_right(20.0), 11.0, c.dim);
+                    ui.text(label, inner, 11.5, 500, c.text);
+                    ui.spot(route, &format!("{name} · {}: {label}", tr("Audio output")), 8.0, Act::AppOutputMenu(s.exe.clone())).tip = Some(label.into());
+                    if expanded {
+                        for d in st.sound.devices.iter().filter(|d| s.output.as_ref() != Some(&d.id)) {
+                            let mut option = a.cut_top(38.0).inset(4.0, 1.0);
+                            option.cut_left(44.0);
+                            choice(ui, option, &d.name, false, Act::AppOutput(s.exe.clone(), Some(d.id.clone())));
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -413,7 +453,7 @@ fn draw_tray(ui: &mut Ui, mut a: Rect) {
                 let q = r.center(38.0, 38.0);
                 let tip = if t.tip.is_empty() { tr("App in the background").to_string() } else { t.tip.replace(['\r', '\n'], " ") };
                 let s = ui.spot(q, &tip, 11.0, Act::Tray(*i));
-                s.drag = Some(tray_key(t));
+                s.drag = st.tray_keys.get(*i).cloned();
                 s.alt = Act::TrayMenu(*i);
                 s.tip = Some(tip);
                 ui.picture(&IconRef::File(format!("tray:{i}")), q.center(20.0, 20.0));
@@ -422,6 +462,18 @@ fn draw_tray(ui: &mut Ui, mut a: Rect) {
         a.cut_top(8.0);
     }
 }
-pub fn tray_key(i: &smooth_platform::tray::Icon) -> String {
-    format!("{}:{}", smooth_platform::util::process_path(smooth_platform::tray::owner_pid(i)).unwrap_or_else(|| i.tip.clone()), i.uid)
+/// Look up current icons in saved display order, without retaining a stale tray index.
+pub fn tray_group(st: &State, id: u16) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::new();
+    st.cfg.bar
+        .tray_group(id)
+        .into_iter()
+        .flat_map(|g| &g.icons)
+        .filter_map(|saved| {
+            let key = st.tray_keys.resolve(saved);
+            let n = st.tray_keys.index(key)?;
+            let i = st.tray.get(n)?;
+            (st.tray_keys.group_of(&st.cfg.bar, key) == Some(id) && !i.hidden && !i.of_windows() && i.image.is_some() && seen.insert(n)).then_some(n)
+        })
+        .collect()
 }

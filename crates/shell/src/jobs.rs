@@ -24,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub enum Msg {
     SpotifyLogin(std::result::Result<(), String>),
     Spotify(crate::spotify::Snapshot),
+    SpotifyVolume(u64, crate::spotify_volume::Source, Result<u8, String>),
     Key(os::keys::Key),
     Track(Option<os::media::Track>),
     Levels([f32; os::audio::BANDS]),
@@ -36,6 +37,7 @@ pub enum Msg {
     Windows(os::wins::Change),
     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
     Copied(Copied),
+    PictureEdit(Result<(), &'static str>),
     /// The pointer moves with something dragged out of the stash.
     Dragged,
     /// It has been let go; `true` when somebody took it.
@@ -45,7 +47,7 @@ pub enum Msg {
     Uninstalled(String, String, Result<(), String>),
     Apps(Vec<os::apps::App>),
     /// What is pinned to the taskbar: the id and the program.
-    Pins(Vec<(String, String)>),
+    Pins(Vec<(String, String)>, smooth_core::pins::ReadStatus),
     Name(String, String),
     Recent(Vec<(String, String)>),
     Files(String, Vec<os::files::Hit>),
@@ -65,6 +67,7 @@ pub enum Msg {
     Wallpaper(Pixels, Option<Color>, Vec<(isize, Pixels)>),
     Wallpapers(Vec<String>),
     ChosenIcon(String, String),
+    ChosenAvatar(String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
 }
@@ -158,6 +161,28 @@ pub fn clips(link: &Link) -> Sender<()> {
     });
     tx
 }
+/// The editor works on a copy; the clipboard stash remains content-addressed and immutable.
+pub fn edit_picture(link: &Link, source: String) {
+    let link = link.clone();
+    thread("picture editor", move || {
+        let edit = || {
+            let source = std::path::Path::new(&source);
+            if !source.is_file() {
+                return Err("The picture was moved or deleted.");
+            }
+            let folder = os::apps::pictures().map_err(|_| "Smooth could not open the Pictures folder.")?.join("Smooth edits");
+            let path = smooth_core::stash::edit_copy(source, &folder, os::util::local_now()).map_err(|_| "Smooth could not create an editing copy.")?;
+            if os::apps::draw_on(&path) {
+                Ok(())
+            } else {
+                let _ = std::fs::remove_file(path);
+                Err("No picture editor opened. Install Paint or set an Edit app for pictures.")
+            }
+        };
+        link.send(Msg::PictureEdit(edit()));
+    });
+}
+
 /// The longer side of a picture that is looked at closely.
 pub const BIG: u32 = 720;
 /// Save a picture that was copied. It gets a name that says something wherever it is dragged to, in a
@@ -209,10 +234,18 @@ pub fn stats(link: &Link) -> Sender<Option<bool>> {
     tx
 }
 
+pub fn refresh_pin_snapshot(link: &Link) {
+    let link = link.clone();
+    thread("taskbar pins", move || {
+        let (pins, status) = os::apps::taskbar_pin_snapshot();
+        link.send(Msg::Pins(pins, status));
+    });
+}
 pub fn apps(link: &Link) {
     let link = link.clone();
     thread("apps", move || {
-        link.send(Msg::Pins(os::apps::taskbar_pins()));
+        let (pins, status) = os::apps::taskbar_pin_snapshot();
+        link.send(Msg::Pins(pins, status));
         let mut v = os::apps::installed();
         for g in os::apps::steam() {
             // Steam puts shortcuts of its own into the Start menu.
@@ -307,7 +340,8 @@ pub fn calendars(link: &Link, urls: Vec<String>) {
         let _ = std::fs::create_dir_all(&dir);
         let mut all = vec![];
         for u in &urls {
-            let copy = dir.join(format!("{:016x}.ics", hash(u)));
+            let source = hash(u);
+            let copy = dir.join(format!("{source:016x}.ics"));
             let text = match os::web::get(u) {
                 Ok(t) if t.contains("BEGIN:VCALENDAR") => {
                     let _ = smooth_core::store::write_atomic(&copy, t.as_bytes());
@@ -315,7 +349,7 @@ pub fn calendars(link: &Link, urls: Vec<String>) {
                 }
                 _ => std::fs::read_to_string(&copy).unwrap_or_default(),
             };
-            all.extend(ics::events(&text, today.add(-60), today.add(370), &to_local));
+            all.extend(ics::subscription(&text, source, today.add(-60), today.add(370), &to_local));
         }
         all.sort_by_key(|e| e.start);
         link.send(Msg::Events(all));
@@ -464,6 +498,16 @@ pub fn choose_icon(link: &Link, id: String) {
     thread("icon", move || {
         if let Some(p) = crate::pick::file() {
             link.send(Msg::ChosenIcon(id, p));
+        }
+    });
+}
+
+/// Choose a local override for the Start panel without changing the Windows account.
+pub fn choose_avatar(link: &Link) {
+    let link = link.clone();
+    thread("avatar", move || {
+        if let Some(p) = crate::pick::file() {
+            link.send(Msg::ChosenAvatar(p));
         }
     });
 }

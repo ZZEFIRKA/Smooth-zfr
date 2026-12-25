@@ -11,6 +11,8 @@ use smooth_core::{rect, Rect};
 const W: f32 = 456.0;
 const PAD: f32 = 18.0;
 const LIST: f32 = 186.0;
+const AGENDA_PAGE: usize = 4;
+const AGENDA_NAV: f32 = 30.0;
 
 fn tabs(st: &State) -> Vec<Tab> {
     let h = &st.cfg.home;
@@ -34,7 +36,7 @@ fn agenda_height(st: &State) -> f32 {
     if n == 0 {
         40.0
     } else {
-        n.min(4) as f32 * 40.0
+        n.min(AGENDA_PAGE) as f32 * 40.0 + if n > AGENDA_PAGE { AGENDA_NAV } else { 0.0 }
     }
 }
 
@@ -365,26 +367,37 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
     if list.is_empty() {
         ui.text(tr("Nothing planned"), a.cut_top(40.0).inset(4.0, 0.0), 13.0, 400, c.dim);
     }
-    for (i, (start, end, title, place, own)) in list.iter().take(4).enumerate() {
+    let pages = list.len().div_ceil(AGENDA_PAGE);
+    let page = st.agenda_page.min(pages.saturating_sub(1));
+    for e in list.iter().skip(page * AGENDA_PAGE).take(AGENDA_PAGE) {
         let mut r = a.cut_top(40.0).inset(0.0, 2.0);
         ui.p.fill(r, 11.0, c.card);
-        let all_day = end - start >= 86400 || minutes(*start) == 0 && (own.is_some() || end > start && minutes(*end) == 0);
-        let past = if all_day { st.day < today } else { *end.max(start) < st.now };
+        let past = if e.all_day { st.day < today } else { e.end.max(e.start) < st.now };
         ui.p.fill(rect(r.x + 7.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, if past { c.faint } else { c.accent });
         r.cut_left(18.0);
-        let when = if all_day { tr("All day").to_string() } else { clock(minutes(*start), st.h24()) };
+        let when = if e.all_day { tr("All day").to_string() } else { clock(minutes(e.start), st.h24()) };
         ui.text(&when, r.cut_left(62.0), 12.5, 600, c.dim);
-        if let Some(k) = own {
-            ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::EventDelete(*k));
+        if let Some(k) = e.own {
+            ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::EventDelete(k));
+        } else if let Some(key) = e.key {
+            ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::HIDE, tr("Hide event from Smooth"), Act::EventHide(key.clone()));
         }
-        if i == 3 && list.len() > 4 {
-            ui.right(&format!("+{}", list.len() - 4), r.cut_right(34.0).inset(6.0, 0.0), 12.0, 600, c.dim);
+        let w = ui.p.measure(e.title, 13.0, 400).min(r.w);
+        ui.text(e.title, r, 13.0, 400, if past { c.dim } else { c.text });
+        if !e.place.is_empty() && r.w - w > 60.0 {
+            ui.text(e.place, rect(r.x + w + 10.0, r.y, r.w - w - 18.0, r.h), 12.0, 400, c.faint);
         }
-        let w = ui.p.measure(title, 13.0, 400).min(r.w);
-        ui.text(title, r, 13.0, 400, if past { c.dim } else { c.text });
-        if !place.is_empty() && r.w - w > 60.0 {
-            ui.text(place, rect(r.x + w + 10.0, r.y, r.w - w - 18.0, r.h), 12.0, 400, c.faint);
+    }
+    if pages > 1 {
+        let mut nav = a.cut_top(AGENDA_NAV);
+        let (left, right) = (nav.cut_left(30.0), nav.cut_right(30.0));
+        if page > 0 {
+            ui.icon_button(left.center(26.0, 26.0), g::LEFT, tr("Previous events"), Act::AgendaPage(page - 1));
         }
+        if page + 1 < pages {
+            ui.icon_button(right.center(26.0, 26.0), g::RIGHT, tr("More events"), Act::AgendaPage(page + 1));
+        }
+        ui.center(&format!("{} / {}", page + 1, pages), nav, 12.0, 600, c.dim);
     }
     a.cut_top(8.0);
     let hint = if st.day == today { tr("Add to today: lunch 13:00") } else { tr("Add to this day: lunch 13:00") };
@@ -474,7 +487,8 @@ pub fn music(ui: &mut Ui) {
                 ui.spot(tab, label, 8.0, Act::Spotify(cmd));
             }
             let row = list.cut_top(34.0).inset(6.0, 0.0);
-            ui.text(if q.history { "History" } else { "Up next" }, row, 12.0, 600, c.dim);
+            let status=if !q.status.is_empty(){q.status.as_str()}else if q.history{"History"}else{"Up next"};
+ui.text(status,row,11.5,600,if q.status.is_empty(){c.dim}else{c.warn});
         } else {
             ui.text(
                 if col == 0 {
@@ -513,10 +527,10 @@ pub fn music(ui: &mut Ui) {
             if selected {
                 ui.p.fill(row, 7.0, c.track);
             }
-            let act = match col {
+            let act = if let Some(id)=q.ids.get(&(col,i)){Select(col,i,id.clone())}else{match col {
                 0 => Browse(name.clone()),
                 1 => Pick(if artist.is_empty() { name.clone() } else { format!("{name} by {artist}") }),
-                _ => Play(i, name.clone()),
+                _ => Play(i, name.clone()),}
             };
             ui.spot(row, name, 8.0, Act::Spotify(act)).tip = Some(name.clone());
             let tile = row.cut_left(38.0).center(29.0, 29.0);
@@ -545,7 +559,7 @@ pub fn music(ui: &mut Ui) {
         ui.p.fill(art, 7.0, c.track);
         ui.p.icon(g::PLAY, art, 15.0, c.dim);
     }
-    let like = left.cut_right(31.0).center(28.0, 28.0);
+    let like = left.cut_right(34.0).center(34.0, 36.0);
     ui.p.circle(like.cx(), like.cy(), 9.0, if q.liked { green } else { c.track });
     ui.p.icon(if q.liked { g::CHECK } else { g::ADD }, like, 11.0, if q.liked { rgb(0x111111) } else { c.text });
     ui.spot(like, "Save to library", 14.0, Act::Spotify(Like)).tip = Some(q.library_label.clone());
@@ -553,15 +567,16 @@ pub fn music(ui: &mut Ui) {
     let mut title = left.center(left.w, 38.0);
     ui.text(t.map_or("Spotify", |s| &s.title), title.cut_top(20.0), 12.0, 600, c.text);
     ui.text(t.map_or("Not playing", |s| &s.artist), title, 11.0, 400, c.dim);
-    let mut keys = bottom.cut_top(40.0).center(198.0, 38.0);
+    let playing = crate::spotify::playback(t.map(|s| s.playing), q.web, q.playing).playing();
+let mut keys = bottom.cut_top(40.0).center(195.0, 40.0);
     for (gl, label, act, on) in [
         ('\u{E8B1}', "Shuffle", Act::Spotify(Shuffle), q.shuffle),
         (g::PREV, "Previous", Act::Media(Cmd::Prev), false),
-        (if t.is_some_and(|s| s.playing) { g::PAUSE } else { g::PLAY }, "Play / Pause", Act::Media(Cmd::Toggle), false),
+        (if playing { g::PAUSE } else { g::PLAY }, "Play / Pause", Act::Media(Cmd::Toggle), false),
         (g::NEXT, "Next", Act::Media(Cmd::Next), false),
         ('\u{E8EE}', "Repeat", Act::Spotify(Repeat), q.repeat),
     ] {
-        let k = keys.cut_left(39.0).center(34.0, 34.0);
+        let k = keys.cut_left(39.0);
         let main = gl == g::PLAY || gl == g::PAUSE;
         if main {
             ui.p.circle(k.cx(), k.cy(), 16.0, c.text);
@@ -582,7 +597,7 @@ pub fn music(ui: &mut Ui) {
                 c.text
             },
         );
-        ui.spot(k, label, 17.0, act).tip = Some(label.into());
+        if on {ui.p.circle(k.cx(),k.bottom()-3.,2.,green);}ui.spot(k, label, 17.0, act).tip = Some(label.into());
     }
     if let Some(t) = t.filter(|t| t.duration > 0.0) {
         ui.center(&countdown(t.now() as i64), bottom.cut_left(41.0), 10.5, 400, c.dim);
@@ -590,13 +605,16 @@ pub fn music(ui: &mut Ui) {
         player_line(ui, bottom, (t.now() / t.duration) as f32, Slide::Seek, "Seek");
     }
     right.cut_left(14.0);
-    if let Some(session) = st.sound.sessions.iter().find(|s| s.exe.rsplit('\\').next().is_some_and(|n| n.eq_ignore_ascii_case("spotify.exe"))) {
-        let v = if session.muted { 0.0 } else { session.volume };
-        let glyph = if session.muted { g::MUTE } else { g::VOLUME[(v * 3.0).ceil().min(3.0) as usize] };
-        ui.icon_button(right.cut_left(32.0).center(30.0, 30.0), glyph, "Mute Spotify", Act::MuteApp(session.exe.clone(), !session.muted));
-        player_line(ui, right.inset(7.0, 23.0), v, Slide::App(session.exe.clone()), "Spotify volume");
+    if let Some((source, actual)) = &q.volume {
+        let percent = st.spotify_volume.shown(source, *actual);
+        let v = f32::from(percent) / 100.0;
+        let (glyph, label, target) =
+            if percent == 0 { (g::MUTE, "Unmute Spotify", st.spotify_volume.unmute(source)) } else { (g::VOLUME[(v * 3.0).ceil() as usize], "Mute Spotify", 0) };
+        ui.icon_button(right.cut_left(32.0).center(30.0, 30.0), glyph, label, Act::SpotifyVolume(source.clone(), target));
+        ui.right(&format!("{percent}%"), right.cut_right(35.0), 11.0, 500, c.dim);
+        player_line(ui, right.inset(7.0, 23.0), v, Slide::SpotifyVolume(source.clone()), "Spotify player volume");
     } else {
         ui.p.icon(g::VOLUME[0], right.cut_left(32.0), 14.0, c.dim);
-        ui.p.fill(right.center(right.w - 16.0, 3.0), 1.5, c.track);
+        ui.text("Volume unavailable", right, 10.5, 400, c.dim);
     }
 }

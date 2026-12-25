@@ -1,7 +1,7 @@
 //! A piece of glass together with what is in it. Painting happens only here; everything that
 //! moves is handed to the compositor.
-use crate::state::{Field, State, What};
-use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
+use crate::state::{Act, Field, State, What};
+use crate::ui::{draw_sprite, Ctx, Drawn, Out, Role, Spot, Sprite, Ui};
 use crate::views;
 use smooth_compose::glass::{fade, go, scale, zoom};
 use smooth_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave};
@@ -121,21 +121,7 @@ impl Body {
                 kids.InsertAtBottom(&l.visual)?;
             }
         }
-        match self.out.ring {
-            Some((r, q)) => {
-                if self.ring.is_none() {
-                    let f = Frame::new(cx.gfx, (self.area.w * k, self.total * k), (2.0 * k).round(), cx.st.pal.accent)?;
-                    kids.InsertAtTop(&f.visual)?;
-                    self.ring = Some(f);
-                }
-                self.ring.as_ref().unwrap().go(px(r, k), q * k, if matches!(w, What::Clips) { None } else { cx.motion.follow() }, Duration::ZERO)?;
-            }
-            None => {
-                if let Some(f) = self.ring.take() {
-                    kids.Remove(&f.visual)?;
-                }
-            }
-        }
+        self.update_ring(cx, w)?;
         match (self.out.caret, &self.caret) {
             (Some(r), Some(c)) => c.place(px(r, k))?,
             (Some(r), None) => {
@@ -151,6 +137,32 @@ impl Body {
             }
         }
         Ok(())
+    }
+    fn update_ring(&mut self, cx: &Cx, w: &What) -> Result<()> {
+        let k = cx.scale;
+        let kids = self.scroller.Children()?;
+        match self.out.ring {
+            Some((r, q)) => {
+                if self.ring.is_none() {
+                    let f = Frame::new(cx.gfx, (self.area.w * k, self.total * k), (2.0 * k).round(), cx.st.pal.accent)?;
+                    kids.InsertAtTop(&f.visual)?;
+                    self.ring = Some(f);
+                }
+                self.ring.as_ref().unwrap().go(px(r, k), q * k, if matches!(w, What::Clips) { None } else { cx.motion.follow() }, Duration::ZERO)?;
+            }
+            None => {
+                if let Some(f) = self.ring.take() {
+                    kids.Remove(&f.visual)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Hover changes selection metadata and the separate ring, not the expensive list textures.
+    fn select_clip(&mut self, cx: &Cx) -> Result<()> {
+        let selected = cx.st.clips.get(cx.st.selected).copied();
+        self.out.ring = clip_selection(&mut self.out.spots, selected);
+        self.update_ring(cx, &What::Clips)
     }
     /// Scroll no further than it takes to see all of `r`.
     fn show(&mut self, cx: &Cx, w: &What, r: Rect) -> Result<()> {
@@ -196,12 +208,36 @@ impl Body {
     }
 }
 
+fn clip_selection(spots: &mut [Spot], selected: Option<u64>) -> Option<(Rect, f32)> {
+    let mut ring = None;
+    for s in spots {
+        if let Act::Paste(id) = s.act {
+            let on = selected == Some(id);
+            s.role = Role::Radio(on);
+            if on {
+                ring = Some((s.r, s.glow.unwrap_or(14.0)));
+            }
+        }
+    }
+    ring
+}
+
 /// A sprite on screen. A picture has two parts: the outer one glides to its place and grows under
 /// the pointer, the picture inside gives way and hops.
 struct Live {
     sprite: Sprite,
+    theme: Option<(Color, Color)>,
     pic: Option<(ContainerVisual, Layer)>,
     dot: Option<Frame>,
+}
+
+/// A palette-only change redraws themed art, but never reloads an unchanged app bitmap.
+fn sprite_colors(d: &Drawn, palette: &smooth_core::color::Palette) -> Option<(Color, Color)> {
+    match d {
+        Drawn::Mark => Some((palette.accent, palette.text)),
+        Drawn::Letter(_) => Some((palette.track, palette.dim)),
+        _ => None,
+    }
 }
 
 /// What can happen to a picture.
@@ -275,6 +311,9 @@ impl Page {
 
     /// `at`: the glass' target in units of the interface.
     fn paint(&mut self, cx: &Cx, glass: &Glass, w: &What, at: Rect) -> Result<()> {
+        self.paint_with_body(cx, glass, w, at, true)
+    }
+    fn paint_with_body(&mut self, cx: &Cx, glass: &Glass, w: &What, at: Rect, redraw_body: bool) -> Result<()> {
         let k = cx.scale;
         let p = px(at, k);
         if (p.w, p.h) != (self.size.w, self.size.h) {
@@ -289,15 +328,20 @@ impl Page {
         let mut out = Out::default();
         self.chrome.paint(at.w, at.h, k, |p| {
             let mut ui = Ui::new(p, cx.st, cx.ctx);
+            if matches!(w, What::Island(_)) {
+                ui.c = cx.st.island_palette();
+            }
             views::draw(&mut ui, w);
             out = ui.out;
         })?;
         self.out = out;
         self.parts(cx)?;
-        self.sprites(cx)?;
+        let sprite_palette = if matches!(w, What::Island(_)) { cx.st.island_palette() } else { cx.st.pal };
+        self.sprites(cx, &sprite_palette)?;
         match self.out.body {
             Some((area, total)) => {
-                if self.body.as_ref().is_none_or(|b| b.area != area || b.total != total) {
+                let rebuild = self.body.as_ref().is_none_or(|b| b.area != area || b.total != total);
+                if rebuild {
                     let was = self.body.take();
                     if let Some(b) = &was {
                         self.drop_part(&b.clip);
@@ -311,7 +355,12 @@ impl Page {
                     b.mark(k, None)?;
                     self.body = Some(b);
                 }
-                self.body.as_mut().unwrap().paint(cx, w, true)?;
+                let body = self.body.as_mut().unwrap();
+                if redraw_body || rebuild {
+                    body.paint(cx, w, true)?;
+                } else {
+                    body.select_clip(cx)?;
+                }
             }
             None => {
                 if let Some(b) = self.body.take() {
@@ -403,7 +452,7 @@ impl Page {
     }
 
     /// Match the sprites on screen with the ones the view declared: move, change, add, remove.
-    fn sprites(&mut self, cx: &Cx) -> Result<()> {
+    fn sprites(&mut self, cx: &Cx, palette: &smooth_core::color::Palette) -> Result<()> {
         let k = cx.scale;
         let kids = self.above.Children()?;
         let list = std::mem::take(&mut self.out.sprites);
@@ -413,7 +462,8 @@ impl Page {
             let r = px(s.r, k);
             let was = old.remove(&s.key);
             let fresh = was.is_none();
-            let mut live = was.unwrap_or(Live { sprite: s.clone(), pic: None, dot: None });
+            let theme = sprite_colors(&s.draw, palette);
+            let mut live = was.unwrap_or(Live { sprite: s.clone(), theme, pic: None, dot: None });
             let q = r.h / 2.0;
             match &s.draw {
                 Drawn::Dot(col) => {
@@ -429,7 +479,7 @@ impl Page {
                     d.go(r, q, cx.motion.follow(), cx.motion.content_in())?;
                 }
                 _ => {
-                    let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w;
+                    let changed = live.sprite.draw != s.draw || live.sprite.r.w != s.r.w || live.theme != theme;
                     if live.pic.is_none() {
                         let (holder, l) = (cx.gfx.compositor.CreateContainerVisual()?, cx.gfx.layer()?);
                         holder.Children()?.InsertAtTop(&l.visual)?;
@@ -442,7 +492,7 @@ impl Page {
                         let more = if s.magnify { 2.0 } else { 1.0 };
                         l.paint(s.r.w, s.r.h, k * more, |p| {
                             let a = p.area();
-                            draw_sprite(p, &cx.st.pal, &s.draw, a)
+                            draw_sprite(p, palette, &s.draw, a)
                         })?;
                         l.stretch()?;
                         l.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
@@ -469,6 +519,7 @@ impl Page {
                 }
             }
             live.sprite = s.clone();
+            live.theme = theme;
             self.sprites.insert(s.key.clone(), live);
         }
         let out = cx.motion.popover();
@@ -720,6 +771,8 @@ impl Page {
         }
     }
 
+    pub fn offset_y(&self)->f32{self.body.as_ref().map_or(0.,|b|b.scroll)}
+pub fn restore_y(&mut self,cx:&Cx,w:&What,y:f32)->Result<()>{if let Some(b)=self.body.as_mut(){b.go(cx,w,y,None)?;}Ok(())}
     fn leave(&self, time: Duration) -> Result<()> {
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
         fade(&self.above, None, 0.0, time, Duration::ZERO)
@@ -751,11 +804,28 @@ pub struct Surface {
 }
 
 fn apply_material(glass: &Glass, style: &GlassStyle, cx: &Cx, what: &What) -> Result<()> {
-    if cx.st.cfg.bar.flat_bar && matches!(what, What::Island(_)) {
-        glass.bar_style(style, &cx.st.pal)
+    let cfg = &cx.st.cfg;
+    let custom = Color::parse(&cfg.look.outline_color);
+    let mut style = style.clone();
+    let island = matches!(what, What::Island(_));
+    let mut pal = if island { cx.st.island_palette() } else { cx.st.pal };
+    style.custom_outline = custom.is_some() || island || !cfg.look.outline || cfg.look.outline_opacity != 100;
+    let (width, strength) = if island {
+        (f32::from(cfg.bar.rim_width) * 0.1, f32::from(cfg.bar.rim_strength) / 100.0)
+    } else if cfg.look.outline {
+        let alpha = custom.map_or(pal.rim.a, |c| c.a);
+        (f32::from(cfg.look.outline_width), alpha * f32::from(cfg.look.outline_opacity) / 100.0)
     } else {
-        glass.style(style, &cx.st.pal)
+        (0.0, 0.0)
+    };
+    let default = if pal.dark { Color::WHITE } else { Color::BLACK };
+    pal.rim = custom.unwrap_or(default).alpha(strength);
+    if island && cfg.bar.flat_bar {
+        glass.bar_style(&style, &pal)?;
+    } else {
+        glass.style(&style, &pal)?;
     }
+    glass.outline(width * cx.scale)
 }
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
@@ -810,7 +880,8 @@ impl Surface {
             was.leave(out)?;
             self.old.push((was, Instant::now() + out));
         } else if sized || other || dirty & views::topics(what) != 0 {
-            self.page.paint(cx, &self.glass, what, r)?;
+            let only_selection = matches!(what, What::Clips) && !sized && !other && dirty & views::topics(what) == views::topic::CLIP_SELECTION;
+            self.page.paint_with_body(cx, &self.glass, what, r, !only_selection)?;
         }
         self.rect = r;
         self.glass.move_to(self.shape(cx, r), spring)
@@ -823,6 +894,7 @@ impl Surface {
         }
         let mut next = Page::new(cx, &self.glass)?;
         next.paint(cx, &self.glass, &self.what, self.rect)?;
+if matches!(self.what,What::Settings(_)){next.restore_y(cx,&self.what,self.page.offset_y())?;}
         std::mem::replace(&mut self.page, next).remove(&self.glass);
         Ok(())
     }
@@ -841,5 +913,40 @@ impl Surface {
         let a = self.glass.tick(now).ok().flatten();
         let b = self.page.tick(now);
         self.old.iter().map(|o| o.1).chain(a).chain(b).min()
+    }
+}
+
+#[cfg(test)]
+mod hover_tests {
+    use super::*;
+
+    #[test]
+    fn themed_sprite_cache_keys_change_with_the_actual_colours() {
+        let (blue, red) = (smooth_core::color::rgb(0x7aa2f7), smooth_core::color::rgb(0xcf183e));
+        let dark = smooth_core::color::Palette::new(true, blue, 0.7);
+        let light = smooth_core::color::Palette::new(false, blue, 0.7);
+        let tinted = smooth_core::color::Palette::new(true, red, 0.7);
+        assert_ne!(sprite_colors(&Drawn::Mark, &dark), sprite_colors(&Drawn::Mark, &light));
+        assert_ne!(sprite_colors(&Drawn::Mark, &dark), sprite_colors(&Drawn::Mark, &tinted));
+        assert_ne!(sprite_colors(&Drawn::Letter("A".into()), &dark), sprite_colors(&Drawn::Letter("A".into()), &light));
+        assert_eq!(sprite_colors(&Drawn::Dot(blue), &dark), None);
+        let icon = Drawn::Icon(smooth_compose::Bitmap::new(1, 1, vec![0; 4]), 1.0);
+        assert_eq!(sprite_colors(&icon, &light), None);
+        assert_eq!(sprite_colors(&icon, &dark), None);
+    }
+    #[test]
+    fn clipboard_selection_only_changes_row_metadata_and_ring() {
+        let row = |id, y| Spot {
+            r: rect(2.0, y, 100.0, 50.0), act: Act::Paste(id), alt: Act::None, label: id.to_string(),
+            detail: String::new(), role: Role::Radio(false), glow: Some(14.0), value: 0.0,
+            tip: None, drag: None, take: Some(id), pic: None,
+        };
+        let mut spots = [row(7, 0.0), row(11, 55.0)];
+        assert_eq!(clip_selection(&mut spots, Some(7)), Some((spots[0].r, 14.0)));
+        assert_eq!(clip_selection(&mut spots, Some(11)), Some((spots[1].r, 14.0)));
+        assert_eq!(spots[0].role, Role::Radio(false));
+        assert_eq!(spots[1].role, Role::Radio(true));
+        assert!(matches!(spots[1].act, Act::Paste(11)));
+        assert_eq!(spots[1].take, Some(11));
     }
 }

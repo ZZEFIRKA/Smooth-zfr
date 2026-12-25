@@ -17,6 +17,16 @@ use windows::Win32::System::Threading::{GetCurrentProcessId, CREATE_NO_WINDOW};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Match Explorer's reversible Show Desktop command, without injecting a keyboard shortcut.
+pub fn toggle_desktop() {
+    crate::util::thread("show desktop", || unsafe {
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER, CLSCTX_INPROC_SERVER};
+        if let Ok(shell) = CoCreateInstance::<_, IShellDispatch4>(&Shell, None, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER) {
+            let _ = shell.ToggleDesktop();
+        }
+    });
+}
+
 fn note() -> PathBuf {
     data_dir().join("taskbar.txt")
 }

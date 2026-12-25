@@ -44,25 +44,39 @@ pub struct GlassStyle {
     pub shadow_reach: f32,
     pub blur: f32,
     pub liquid: bool,
+    pub opacity: f32,
+    pub custom_outline: bool,
 }
 
 impl GlassStyle {
     pub fn new(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32) -> Result<GlassStyle> {
+        Self::with_shadow(gfx, backdrop, scale, strength, Color::BLACK)
+    }
+    pub fn with_shadow(gfx: &Rc<Gfx>, backdrop: Backdrop, scale: f32, strength: f32, color: Color) -> Result<GlassStyle> {
         let (reach, corner) = ((34.0 * scale).round(), (22.0 * scale).round());
         let inset = reach + corner;
         let n = (inset * 2.0) as u32 + 2;
-        let px = shadow_pixels(n, reach, corner, strength);
+        let px = shadow_pixels(n, reach, corner, strength, color);
         let layer = gfx.layer()?;
         layer.paint(n as f32, n as f32, 1.0, |p| p.raw(n, n, &px))?;
         layer.stretch()?;
         let nine = gfx.compositor.CreateNineGridBrush()?;
         nine.SetInsets(inset)?;
         nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach, blur: 0.0, liquid: false })
+        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach, blur: 0.0, liquid: false, opacity: 1.0, custom_outline: false })
     }
 }
 
-fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
+pub fn live_blur(c: &Compositor, blur: f32, saturation: f32) -> Result<CompositionEffectBrush> {
+    let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
+    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, saturation);
+    let fx = if blur > 0.0 { Effect::blur(fx.cast::<IGraphicsEffectSource>()?, blur) } else { fx };
+    let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
+    brush.SetSourceParameter(h!("behind"), &c.CreateHostBackdropBrush()?)?;
+    Ok(brush)
+}
+
+fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32, color: Color) -> Vec<u8> {
     let half = n as f32 / 2.0;
     let edge = half - reach;
     let mut out = Vec::with_capacity((n * n * 4) as usize);
@@ -74,8 +88,9 @@ fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
             // A wide soft fall-off plus a tight contact shadow.
             let soft = (1.0 - (d / reach + 0.12).clamp(0.0, 1.0)).powi(3) * 0.62;
             let tight = (1.0 - (d / (reach * 0.22)).clamp(0.0, 1.0)).powi(2) * 0.30;
-            let a = ((soft + tight) * strength).clamp(0.0, 1.0);
-            out.extend_from_slice(&[0, 0, 0, (a * 255.0).round() as u8]);
+            let a = ((soft + tight) * strength * color.a).clamp(0.0, 1.0);
+            let byte = |v: f32| (v * a * 255.0).round() as u8;
+            out.extend_from_slice(&[byte(color.b), byte(color.g), byte(color.r), byte(1.0)]);
         }
     }
     out
@@ -93,6 +108,7 @@ pub struct Glass {
     gfx: Rc<Gfx>,
     pub root: ContainerVisual,
     props: CompositionPropertySet,
+    material: ContainerVisual,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
     sheen: SpriteVisual,
@@ -144,11 +160,13 @@ impl Glass {
         let body = c.CreateContainerVisual()?;
         body.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
         body.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
+        let material = c.CreateContainerVisual()?;
+        body.Children()?.InsertAtTop(&material)?;
         let (backdrop, tint) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
         for v in [&backdrop, &tint] {
             v.StartAnimation(h!("Offset"), &pos3)?;
             v.StartAnimation(h!("Size"), &size)?;
-            body.Children()?.InsertAtTop(v)?;
+            material.Children()?.InsertAtTop(v)?;
         }
         let sheen = c.CreateSpriteVisual()?;
         let highlight = c.CreateRadialGradientBrush()?;
@@ -159,7 +177,7 @@ impl Glass {
         sheen.SetOpacity(0.0)?;
         sheen.StartAnimation(h!("Offset"), &pos3)?;
         sheen.StartAnimation(h!("Size"), &size)?;
-        body.Children()?.InsertAtTop(&sheen)?;
+        material.Children()?.InsertAtTop(&sheen)?;
         let content = c.CreateContainerVisual()?;
         body.Children()?.InsertAtTop(&content)?;
         let above = c.CreateContainerVisual()?;
@@ -184,6 +202,7 @@ impl Glass {
             gfx: gfx.clone(),
             root,
             props,
+            material,
             backdrop,
             tint,
             sheen,
@@ -220,31 +239,26 @@ impl Glass {
         Ok(x)
     }
 
+    pub fn outline(&self, width: f32) -> Result<()> {
+        self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeThickness(width)
+    }
     pub fn bar_style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
         let mut style = s.clone();
         style.backdrop = Backdrop::Solid;
         style.liquid = false;
         style.blur = 0.0;
         let mut plain = *p;
-        let black = Color::BLACK;
-        plain.solid = black;
-        plain.tint = (black, black);
-        plain.rim = Color::WHITE.alpha(0.16);
-        self.style(&style, &plain)?;
-        self.shadow.SetIsVisible(false)
+        plain.tint = (p.solid, p.solid);
+        plain.rim = p.rim;
+        self.style(&style, &plain)
     }
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
         self.shadow.SetIsVisible(true)?;
+        self.material.SetOpacity(s.opacity)?;
         let c = &self.gfx.compositor;
         match &s.backdrop {
             Backdrop::Live => {
-                // Raw blur washes colours out; put some life back.
-                let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
-                let fx = if s.blur > 0.0 { Effect::blur(fx.cast::<IGraphicsEffectSource>()?, s.blur) } else { fx };
-                let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
-                brush.SetSourceParameter(h!("behind"), &c.CreateHostBackdropBrush()?)?;
-                self.backdrop.SetBrush(&brush)?;
+                self.backdrop.SetBrush(&live_blur(c, s.blur, if p.dark { 1.55 } else { 1.35 })?)?;
             }
             Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
             Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
@@ -287,7 +301,7 @@ impl Glass {
         rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
         rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
         rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
-        if s.liquid {
+        if s.liquid && !s.custom_outline {
             rim.ColorStops()?.GetAt(0)?.SetColor(ui_color(Color::WHITE.alpha(if p.dark { 0.42 } else { 0.85 })))?;
             rim.ColorStops()?.InsertAt(1, &c.CreateColorGradientStopWithOffsetAndColor(0.48, ui_color(p.rim.alpha(0.08)))?)?;
             rim.ColorStops()?.GetAt(2)?.SetColor(ui_color(p.rim.alpha(0.24)))?;
@@ -543,4 +557,17 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 /// Quick start, long soft landing.
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coloured_shadows_are_premultiplied_and_can_be_disabled() {
+        let vivid = shadow_pixels(14, 4.0, 2.0, 0.52, Color::from_hsl(180.0, 1.0, 0.5));
+        assert!(vivid.chunks_exact(4).any(|p| p[3] > 0 && p[2] == 0 && p[0] == p[3]));
+        assert!(vivid.chunks_exact(4).all(|p| p[..3].iter().all(|c| *c <= p[3])));
+        assert!(shadow_pixels(14, 4.0, 2.0, 0.0, Color::WHITE).iter().all(|v| *v == 0));
+    }
 }

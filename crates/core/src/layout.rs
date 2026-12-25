@@ -1,5 +1,6 @@
 //! Where the islands go: side by side, the whole row in the middle of the screen.
 
+use crate::config::IslandAnchor;
 use crate::{rect, Rect};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,6 +26,37 @@ pub fn row<K: Copy>(items: &[Item<K>], width: f32, gap: f32) -> Vec<Placed<K>> {
         x += i.w + gap;
     }
     out
+}
+
+/// Dock edge groups to the margins, keeping the centre group centered as far as available space allows.
+pub fn anchored_row<K: Copy>(items: &[Item<K>], width: f32, gap: f32, margin: f32, anchor: impl Fn(K) -> IslandAnchor) -> Vec<Placed<K>> {
+    let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+    for &i in items {
+        let n = match anchor(i.kind) {
+            IslandAnchor::Left => 0,
+            IslandAnchor::Center => 1,
+            IslandAnchor::Right => 2,
+        };
+        groups[n].push(i);
+    }
+    if groups[0].is_empty() && groups[2].is_empty() {
+        return row(items, width, gap);
+    }
+    let extent = |items: &[Item<K>]| (items.iter().map(|i| i.w + gap).sum::<f32>() - gap).max(0.0);
+    let [left, mid, right] = groups.each_ref().map(|v| extent(v));
+    let low = margin + if groups[0].is_empty() { 0.0 } else { left + gap };
+    let high = width - margin - mid - if groups[2].is_empty() { 0.0 } else { right + gap };
+    if low > high {
+        return row(items, width, gap);
+    }
+    let positions = [margin, ((width - mid) / 2.0).round().clamp(low, high), width - margin - right];
+    groups.into_iter().zip(positions).flat_map(|(g, mut x)| {
+        g.into_iter().map(move |i| {
+            let p = Placed { kind: i.kind, x, w: i.w };
+            x += i.w + gap;
+            p
+        })
+    }).collect()
 }
 
 /// One island of a row takes a different width and the others make room for it. `hold` says which
@@ -116,6 +148,22 @@ mod tests {
             assert!(even(&p) && p.len() == items.len(), "{p:?}");
             assert!((p[0].x - (1920.0 - last.x - last.w)).abs() <= 1.0, "{p:?}");
         }
+    }
+    #[test]
+    fn anchored_groups_stay_apart_and_at_the_edges() {
+        let items = [it('l', 220.0), it('p', 210.0), it('q', 180.0), it('r', 112.0)];
+        let side = |k| match k {
+            'l' => IslandAnchor::Left,
+            'r' => IslandAnchor::Right,
+            _ => IslandAnchor::Center,
+        };
+        let p = anchored_row(&items, 1000.0, 8.0, 8.0, side);
+        assert_eq!(p[0].x, 8.0);
+        assert_eq!(p[3].x + p[3].w, 992.0);
+        assert_eq!((p[1].x + p[2].x + p[2].w) / 2.0, 500.0);
+        let tight = anchored_row(&items, 770.0, 8.0, 8.0, side);
+        assert!(tight.windows(2).all(|w| w[0].x + w[0].w + 8.0 <= w[1].x));
+        assert_eq!(anchored_row(&items, 1000.0, 8.0, 8.0, |_| IslandAnchor::Center), row(&items, 1000.0, 8.0));
     }
     #[test]
     fn neighbours_step_back_from_the_one_that_grows() {

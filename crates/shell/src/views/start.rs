@@ -13,6 +13,16 @@ const ROW: f32 = 50.0;
 const CARD: f32 = 198.0;
 const LINE: f32 = 34.0;
 
+fn avatar_key(st: &State) -> Option<&str> {
+    if !st.cfg.bar.avatar.is_empty() {
+        Some(&st.cfg.bar.avatar)
+    } else if st.current_user_picture && st.cfg.bar.account_photo {
+        Some(crate::icons::ACCOUNT)
+    } else {
+        None
+    }
+}
+
 /// What is pinned in Start: the user's choice, or else the taskbar's pins.
 pub fn pinned(st: &State) -> Vec<String> {
     match &st.cfg.bar.start_pins {
@@ -82,7 +92,7 @@ pub fn draw(ui: &mut Ui) {
     ui.p.fill(pic, 15.0, c.accent);
     let name = if st.cfg.general.name.trim().is_empty() { &st.user } else { &st.cfg.general.name };
     let initial: String = name.chars().next().unwrap_or('S').to_uppercase().collect();
-    if let Some(photo) = (!st.cfg.bar.avatar.is_empty()).then(|| st.icon(&st.cfg.bar.avatar)).flatten() {
+    if let Some(photo) = avatar_key(st).and_then(|key| st.icon(key)) {
         ui.p.image(&photo, pic, 15.0, 1.0);
     } else {
         ui.center(&initial, pic, 13.5, 600, c.on_accent);
@@ -306,4 +316,18 @@ fn pins_grow_to_five_rows() {
     assert_eq!(tiles(&st).len(), 59);
     st.folder = Some("Tools".into());
     assert_eq!(tiles(&st).len(), 2);
+}
+
+#[test]
+fn windows_avatar_is_opted_in_only_for_real_shell_and_custom_overrides_win() {
+    let mut st = State::new(smooth_core::config::Config::default(), smooth_platform::util::SystemLook { dark: false, transparency: true, animations: true, h24: true, polish: false });
+    assert_eq!(avatar_key(&st), None); // demo/offscreen rendering cannot load the account photo
+    st.current_user_picture = true;
+    assert_eq!(avatar_key(&st), Some(crate::icons::ACCOUNT));
+    st.cfg.bar.account_photo = false;
+    assert_eq!(avatar_key(&st), None); // initials
+    st.cfg.bar.avatar = "C:\\Example\\avatar.png".into();
+    assert_eq!(avatar_key(&st), Some(st.cfg.bar.avatar.as_str()));
+    st.cfg.bar.avatar.clear();
+    assert_eq!(avatar_key(&st), None);
 }

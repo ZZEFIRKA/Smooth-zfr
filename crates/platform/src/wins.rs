@@ -382,10 +382,26 @@ pub fn fullscreen(h: isize) -> Option<isize> {
         if style.contains(WS_CAPTION) && style.contains(WS_MAXIMIZE) {
             return None;
         }
-        let q = i.rcMonitor;
-        (r.left <= q.left && r.top <= q.top && r.right >= q.right && r.bottom >= q.bottom).then_some(m.0 as isize)
+        covers_monitor(r, i.rcMonitor, style.contains(WS_CAPTION)).then_some(m.0 as isize)
     }
 }
+/// Auto-hide on some Explorer configurations leaves a thin physical activation strip.
+fn covers_monitor(r: RECT, q: RECT, captioned: bool) -> bool {
+    let margin = if captioned { 0 } else { 2 };
+    r.left <= q.left + margin && r.top <= q.top + margin && r.right >= q.right - margin && r.bottom >= q.bottom - margin
+}
+
+#[cfg(test)]
+#[test]
+fn near_fullscreen_borderless_windows_keep_the_edge() {
+    let monitor = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+    let almost = RECT { bottom: 1078, ..monitor };
+    assert!(covers_monitor(monitor, monitor, true));
+    assert!(covers_monitor(almost, monitor, false));
+    assert!(!covers_monitor(almost, monitor, true));
+    assert!(!covers_monitor(RECT { bottom: 1024, ..monitor }, monitor, false));
+}
+
 /// Does what is visible of a window reach into this part of a monitor (`left, top, right, bottom`)?
 pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> bool {
     unsafe {

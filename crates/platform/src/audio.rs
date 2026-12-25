@@ -12,6 +12,9 @@ use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 
+#[path = "audio_route.rs"]
+mod route;
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Device {
     pub id: String,
@@ -25,6 +28,8 @@ pub struct Session {
     pub volume: f32,
     pub muted: bool,
     pub playing: bool,
+    /// Preferred Windows playback endpoint. None follows the system default.
+    pub output: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Sound {
@@ -38,6 +43,9 @@ pub struct Sound {
     pub device: String,
     pub devices: Vec<Device>,
     pub sessions: Vec<Session>,
+    pub routing: bool,
+    /// Report a failed user action once, even if the surrounding snapshot is delayed.
+    pub route_error: Option<(u64, String)>,
 }
 #[derive(Clone, Debug)]
 pub enum Cmd {
@@ -51,6 +59,7 @@ pub enum Cmd {
     Device(String),
     Session(String, f32),
     SessionMute(String, bool),
+    Route(String, Option<String>),
     /// Keep the per-app list fresh; only while someone is looking at it.
     Watch(bool),
 }
@@ -85,9 +94,11 @@ impl IMMNotificationClient_Impl for Listener_Impl {
         Ok(())
     }
     fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        let _ = self.0.send(Cmd::Refresh);
         Ok(())
     }
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        let _ = self.0.send(Cmd::Refresh);
         Ok(())
     }
     fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
@@ -117,40 +128,86 @@ fn devices(e: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<Vec<Device>> {
     }
 }
 
-type Control = (IAudioSessionControl2, ISimpleAudioVolume, String);
+type Control = (IAudioSessionControl2, ISimpleAudioVolume, String, u32);
 fn controls(d: &IMMDevice) -> Result<Vec<Control>> {
     unsafe {
         let m: IAudioSessionManager2 = d.Activate(CLSCTX_ALL, None)?;
         let l = m.GetSessionEnumerator()?;
         let mut out = vec![];
         for i in 0..l.GetCount()? {
-            let c: IAudioSessionControl2 = l.GetSession(i)?.cast()?;
-            if c.GetState()? == AudioSessionStateExpired {
+            let Ok(c) = l.GetSession(i).and_then(|s| s.cast::<IAudioSessionControl2>()) else { continue };
+            if !c.GetState().is_ok_and(|state| state != AudioSessionStateExpired) {
                 continue;
             }
-            let exe = if c.IsSystemSoundsSession().0 == 0 { String::new() } else { c.GetProcessId().ok().and_then(process_path).unwrap_or_default() };
-            if exe.is_empty() && c.IsSystemSoundsSession().0 != 0 {
+            let system = c.IsSystemSoundsSession().0 == 0;
+            let pid = c.GetProcessId().unwrap_or_default();
+            let exe = if system { String::new() } else { process_path(pid).unwrap_or_default() };
+            if exe.is_empty() && !system {
                 continue;
             }
-            let v = c.cast()?;
-            out.push((c, v, exe));
+            let Ok(v) = c.cast() else { continue };
+            out.push((c, v, exe, pid));
         }
         Ok(out)
     }
 }
-fn sessions(d: &IMMDevice) -> Vec<Session> {
+fn all_controls(e: &IMMDeviceEnumerator, outputs: &[Device], default: &str) -> Vec<Control> {
+    let mut sorted: Vec<_> = outputs.iter().collect();
+    sorted.sort_by_key(|d| d.id != default);
+    sorted
+        .into_iter()
+        .filter_map(|d| unsafe { e.GetDevice(&HSTRING::from(&d.id)).ok() })
+        .flat_map(|d| controls(&d).unwrap_or_default())
+        .collect()
+}
+
+fn sessions(controls: &[Control], policy: Option<&route::Policy>) -> Vec<Session> {
     let mut out: Vec<Session> = vec![];
-    for (c, v, exe) in controls(d).unwrap_or_default() {
+    for (c, v, exe, pid) in controls {
         unsafe {
-            let s = Session { exe, volume: v.GetMasterVolume().unwrap_or(1.0), muted: v.GetMute().is_ok_and(|m| m.as_bool()), playing: c.GetState().is_ok_and(|s| s == AudioSessionStateActive) };
-            match out.iter_mut().find(|o| o.exe == s.exe) {
-                Some(o) => o.playing |= s.playing,
-                None => out.push(s),
+            let playing = c.GetState().is_ok_and(|s| s == AudioSessionStateActive);
+            if let Some(existing) = out.iter_mut().find(|o| o.exe.eq_ignore_ascii_case(exe)) {
+                if !existing.playing && playing {
+                    existing.volume = v.GetMasterVolume().unwrap_or(1.0);
+                    existing.muted = v.GetMute().is_ok_and(|m| m.as_bool());
+                }
+                existing.playing |= playing;
+                continue;
             }
+            let output = policy.filter(|_| *pid != 0 && !exe.is_empty()).and_then(|p| p.preferred(*pid).ok().flatten());
+            out.push(Session {
+                exe: exe.clone(),
+                volume: v.GetMasterVolume().unwrap_or(1.0),
+                muted: v.GetMute().is_ok_and(|m| m.as_bool()),
+                playing,
+                output,
+            });
         }
     }
     out.sort_by_key(|s| (s.exe.is_empty(), !s.playing, s.exe.to_lowercase()));
     out
+}
+
+fn route_app(policy: Option<&route::Policy>, controls: &[Control], outputs: &[Device], exe: &str, id: Option<&str>) -> std::result::Result<(), String> {
+    let policy = policy.ok_or(smooth_core::i18n::tr("This Windows build does not expose per-app audio routing."))?;
+    if id.is_some_and(|id| !outputs.iter().any(|d| d.id == id)) {
+        return Err(smooth_core::i18n::tr("That output is no longer available.").into());
+    }
+    if exe.is_empty() {
+        return Err(smooth_core::i18n::tr("System sounds use the Windows default output.").into());
+    }
+    let mut pids: Vec<_> = controls
+        .iter()
+        .filter(|(_, _, path, _)| path.eq_ignore_ascii_case(exe))
+        .map(|(_, _, _, pid)| *pid)
+        .filter(|&pid| pid != 0 && process_path(pid).is_some_and(|path| path.eq_ignore_ascii_case(exe)))
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.is_empty() {
+        return Err(smooth_core::i18n::tr("The app is no longer in the mixer. Play sound in it, then try again.").into());
+    }
+    policy.change(&pids, id).map_err(|error| format!("{}: {}", smooth_core::i18n::tr("Windows did not change the app’s output"), error.message()))
 }
 
 /// Runs until the sender is dropped.
@@ -162,6 +219,9 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
         let on_volume: IAudioEndpointVolumeCallback = Listener(own.clone()).into();
         let on_device: IMMNotificationClient = Listener(own.clone()).into();
         let _ = e.RegisterEndpointNotificationCallback(&on_device);
+        let policy = route::Policy::open().ok();
+        let mut route_serial = 0_u64;
+        let mut route_error = None;
         let mut open: Option<(IMMDevice, IAudioEndpointVolume, String)> = None;
         let mut last = Sound::default();
         let mut watch = false;
@@ -182,7 +242,16 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     }
                 }
             }
-            if let Some((d, v, _)) = &open {
+            if let Cmd::Watch(w) = &next {
+                watch = *w;
+            }
+            let outputs = devices(&e, eRender).unwrap_or_default();
+            let controls = if watch || matches!(next, Cmd::Session(..) | Cmd::SessionMute(..) | Cmd::Route(..)) {
+                all_controls(&e, &outputs, &id)
+            } else {
+                vec![]
+            };
+            if let Some((_, v, _)) = &open {
                 match &next {
                     Cmd::Volume(x) => {
                         let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
@@ -198,17 +267,6 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                         let m = v.GetMute().is_ok_and(|m| m.as_bool());
                         let _ = v.SetMute(!m, std::ptr::null());
                     }
-                    Cmd::Session(exe, x) => {
-                        for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
-                            let _ = s.SetMasterVolume(x.clamp(0.0, 1.0), std::ptr::null());
-                            let _ = s.SetMute(false, std::ptr::null());
-                        }
-                    }
-                    Cmd::SessionMute(exe, m) => {
-                        for (_, s, _) in controls(d).unwrap_or_default().iter().filter(|c| c.2 == *exe) {
-                            let _ = s.SetMute(*m, std::ptr::null());
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -221,10 +279,24 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                         }
                     }
                 }
-                Cmd::Watch(w) => watch = *w,
+                Cmd::Session(exe, x) => {
+                    for (_, s, _, _) in controls.iter().filter(|c| c.2.eq_ignore_ascii_case(exe)) {
+                        let _ = s.SetMasterVolume(x.clamp(0.0, 1.0), std::ptr::null());
+                        let _ = s.SetMute(false, std::ptr::null());
+                    }
+                }
+                Cmd::SessionMute(exe, m) => {
+                    for (_, s, _, _) in controls.iter().filter(|c| c.2.eq_ignore_ascii_case(exe)) {
+                        let _ = s.SetMute(*m, std::ptr::null());
+                    }
+                }
+                Cmd::Route(exe, output) => {
+                    route_serial = route_serial.wrapping_add(1);
+                    route_error = route_app(policy.as_ref(), &controls, &outputs, exe, output.as_deref()).err().map(|error| (route_serial, error));
+                }
                 _ => {}
             }
-            let mut now = Sound { device: id, devices: devices(&e, eRender).unwrap_or_default(), ..Default::default() };
+            let mut now = Sound { device: id, devices: outputs, routing: policy.is_some(), route_error: route_error.clone(), ..Default::default() };
             if watch || matches!(next, Cmd::ToggleMic | Cmd::Mic(_)) {
                 now.inputs = devices(&e, eCapture).unwrap_or_default();
                 if let Ok(d) = e.GetDefaultAudioEndpoint(eCapture, eMultimedia) {
@@ -246,12 +318,12 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     }
                 }
             }
-            if let Some((d, v, _)) = &open {
+            if let Some((_, v, _)) = &open {
                 now.volume = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
                 now.muted = v.GetMute().is_ok_and(|m| m.as_bool());
-                if watch {
-                    now.sessions = sessions(d);
-                }
+            }
+            if watch {
+                now.sessions = sessions(&controls, policy.as_ref());
             }
             if now != last {
                 last = now.clone();
@@ -402,6 +474,22 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "read-only Windows 11 probe; requires at least one application with an audio session"]
+    fn live_policy_reads_without_changing_routing() {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
+        let policy = route::Policy::open().expect("Windows must expose the expected audio routing interface");
+        let e = enumerator().unwrap();
+        let outputs = devices(&e, eRender).unwrap();
+        let queries: Vec<_> = all_controls(&e, &outputs, "")
+            .into_iter()
+            .filter(|(_, _, exe, pid)| !exe.is_empty() && *pid > 0)
+            .map(|(_, _, _, pid)| policy.preferred(pid))
+            .collect();
+        println!("lookups: {}, rejected: {:?}", queries.len(), queries.iter().filter_map(|r| r.as_ref().err().map(|error| error.code())).collect::<Vec<_>>());
+        assert!(queries.iter().any(|r| r.as_ref().is_ok_and(|id| id.as_ref().is_none_or(|s| !s.is_empty()))));
+    }
+
     #[test]
     #[ignore = "inspect local Windows audio devices"]
     fn live_devices() {

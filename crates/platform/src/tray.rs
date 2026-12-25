@@ -26,6 +26,10 @@ pub struct Icon {
 }
 
 impl Icon {
+    /// Native GUIDs survive window recreation; process path and UID are a fallback only.
+    pub fn group_identity(&self, process_path: Option<&str>) -> smooth_core::tray_keys::Identity {
+        smooth_core::tray_keys::Identity::new(self.guid, process_path, &self.tip, self.uid)
+    }
     /// Volume, network, battery and notifications, which Windows itself puts there.
     pub fn of_windows(&self) -> bool {
         (0x7820_AE73..=0x7820_AE76).contains(&(self.guid as u32))
@@ -93,7 +97,17 @@ const SETVERSION: u32 = 4;
 /// Apply a request. Returns whether the list changed, or `None` if there was no such icon.
 fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>) -> Option<bool> {
     let by_guid = r.flags & NIF_GUID.0 != 0 && r.guid != 0;
-    let at = list.iter().position(|i| if by_guid { i.guid == r.guid } else { i.hwnd == r.hwnd && i.uid == r.uid });
+    let at = if by_guid {
+        list.iter().position(|i| i.guid == r.guid)
+    } else {
+        let mut matching = list.iter().enumerate().filter(|(_, i)| i.hwnd == r.hwnd && i.uid == r.uid);
+        let first = matching.next().map(|(n, _)| n);
+        // A non-GUID message cannot pick between two icons sharing HWND and UID.
+        if matching.next().is_some() {
+            return None;
+        }
+        first
+    };
     match r.what {
         DELETE => at.map(|i| {
             list.remove(i);
@@ -371,6 +385,24 @@ mod tests {
         assert_eq!(go(&mut l, named(ADD, 67296, NIS_HIDDEN.0)), Some(true));
         assert_eq!(go(&mut l, named(MODIFY, 0, 0)), Some(true), "it comes out of hiding");
         assert_eq!((l.len(), l[0].hwnd, l[0].hidden), (1, 67296, false));
+    }
+    #[test]
+    fn native_guid_icons_with_the_same_uid_keep_distinct_group_keys() {
+        let native = |guid: u128| {
+            let mut bytes = wire(ADD, 7, NIF_GUID.0 | NIF_TIP.0, "the same app");
+            bytes[8 + 936..8 + 952].copy_from_slice(&guid.to_le_bytes());
+            parse(&bytes).unwrap()
+        };
+        let mut l = vec![];
+        assert_eq!(apply(&mut l, &native(0x123), |_| None), Some(true));
+        assert_eq!(apply(&mut l, &native(0x456), |_| None), Some(true));
+        assert_eq!(l.len(), 2);
+        // Neither a tooltip nor plain HWND/UID is enough to choose between these icons.
+        let keys = smooth_core::tray_keys::Keys::new(l.iter().map(|i| i.group_identity(Some("C:/Apps/Example.exe"))));
+        assert_ne!(keys.get(0).unwrap(), keys.get(1).unwrap());
+        assert_eq!(keys.resolve("C:/Apps/Example.exe:7"), "C:/Apps/Example.exe:7");
+        assert_eq!(apply(&mut l, &parse(&wire(MODIFY, 7, NIF_TIP.0, "ambiguous")).unwrap(), |_| None), None);
+        assert!(l.iter().all(|i| i.tip == "the same app"));
     }
     #[test]
     fn rubbish_is_refused() {

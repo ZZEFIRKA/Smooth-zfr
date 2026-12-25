@@ -26,7 +26,7 @@ fn geometry(n: usize, aspect: f32, ctx: Ctx, preferred: f32) -> (usize, f32, f32
     (cols, w + 12.0, (w / ratio).round() + 42.0)
 }
 fn aspect(w: &Win) -> f32 {
-    w.extent.0 as f32 / w.extent.1.max(1) as f32
+    if w.extent.0 <= 0 || w.extent.1 <= 0 { 16.0 / 9.0 } else { w.extent.0 as f32 / w.extent.1 as f32 }
 }
 #[test]
 fn ultrawide_cards_use_the_width_without_side_cropping() {

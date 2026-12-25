@@ -14,6 +14,7 @@ mod pick;
 mod render;
 mod search;
 mod spotify;
+mod spotify_volume;
 mod spotify_web;
 mod state;
 mod surface;

@@ -8,12 +8,17 @@ pub static SIZE: AtomicI32 = AtomicI32::new(64);
 
 /// Pictures that came with notifications.
 pub const FACE: &str = "face:";
+/// Current Windows account photo; there is no filename or account-specific path in this key.
+pub const ACCOUNT: &str = "account-photo:";
 
 /// Pictures to look at closely: only a few of them are kept.
 pub const BIG: &str = "big:";
 
 /// Slow; runs on a worker thread.
 pub fn load(key: &str) -> Option<Pixels> {
+    if key == ACCOUNT {
+        return image::account_picture();
+    }
     if ["https://i.scdn.co/", "https://mosaic.scdn.co/", "https://image-cdn-ak.spotifycdn.com/", "https://image-cdn-fa.spotifycdn.com/"].iter().any(|p| key.starts_with(p)) {
         let bytes = smooth_platform::web::fetch(key, 4 * 1024 * 1024, |_| {}).ok()?;
         return image::decode(&bytes, 96).ok();

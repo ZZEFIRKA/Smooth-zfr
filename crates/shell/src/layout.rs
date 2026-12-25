@@ -4,7 +4,7 @@ use crate::ui::Ctx;
 use crate::views::bar;
 use smooth_compose::painter::Shared;
 use smooth_core::config::{Edge, Island};
-use smooth_core::layout::{fit_apps, grow, row, Item, Placed};
+use smooth_core::layout::{anchored_row, fit_apps, grow, Item, Placed};
 use smooth_core::{rect, Rect};
 use std::cmp::Ordering;
 
@@ -12,7 +12,7 @@ pub const GAP: f32 = 8.0;
 pub const MARGIN: f32 = 8.0;
 /// The strip kept free for the bar.
 pub fn strip(st: &State) -> f32 {
-    bar::pill_rest(st) + 10.0
+    bar::pill_rest(st) + 5.0 + f32::from(st.cfg.bar.edge_offset)
 }
 
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
@@ -20,7 +20,11 @@ pub fn strip(st: &State) -> f32 {
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
     let order = &st.cfg.bar.order;
     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
-    let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
+    let mut items: Vec<_> = order
+        .iter()
+        .map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } })
+        .filter(|i| !matches!(i.kind, Island::TrayGroup(_)) || i.w > 0.0)
+        .collect();
     // The apps take what the others leave.
     let n = st.tasks.len();
     loop {
@@ -38,7 +42,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = bar::size(st, sh, *ctx, Island::Apps).0;
     }
-    let mut placed = row(&items, ctx.w, GAP);
+    let mut placed = anchored_row(&items, ctx.w, GAP, MARGIN, |i| st.cfg.bar.anchor(i));
     if let Some((i, s)) = grown {
         // A panel stays over its island, and one from the side opens away from the pill.
         let at = order.iter().position(|o| *o == i).unwrap_or(mid);
@@ -50,7 +54,8 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         placed = grow(&placed, i, s.0, hold, ctx.w, GAP, MARGIN);
     }
     let bottom = st.cfg.bar.edge == Edge::Bottom;
-    let line = if bottom { ctx.h - 5.0 - bar::pill_rest(st) / 2.0 } else { 5.0 + bar::pill_rest(st) / 2.0 };
+    let gap = f32::from(st.cfg.bar.edge_offset);
+    let line = if bottom { ctx.h - gap - bar::pill_rest(st) / 2.0 } else { gap + bar::pill_rest(st) / 2.0 };
     let place = |p: Placed<Island>| {
         let rest = if p.kind == Island::Pill { bar::pill_rest(st) } else { bar::height(st) };
         let h = match grown {
@@ -64,11 +69,50 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     placed.into_iter().map(place).collect()
 }
 
+/// The strip under and between the islands; not an input target when the bar hides.
+pub fn edge_strip(st: &State, ctx: Ctx) -> Rect {
+    let h = strip(st).min(ctx.h);
+    rect(0.0, if st.cfg.bar.edge == Edge::Bottom { ctx.h - h } else { 0.0 }, ctx.w, h)
+}
+
+/// Reversible Show Desktop lives in the bottom-right corner, even when the islands are on top.
+pub fn desktop_corner(ctx: Ctx) -> Rect {
+    let w = 14.0_f32.min(ctx.w);
+    let h = 36.0_f32.min(ctx.h);
+    rect(ctx.w - w, ctx.h - h, w, h)
+}
+
+/// The content-side edge of each panel is an easy-to-hit grip outside its buttons.
+pub fn island_grip(st: &State, r: Rect) -> Rect {
+    let h = 8.0;
+    let y = if st.cfg.bar.edge == Edge::Bottom { r.y - h } else { r.bottom() };
+    rect(r.x, y, r.w, h)
+}
+
+pub fn anchor_at(x: f32, width: f32) -> smooth_core::config::IslandAnchor {
+    use smooth_core::config::IslandAnchor;
+    let zone = (width * 0.15).min(112.0);
+    if x < zone {
+        IslandAnchor::Left
+    } else if x > width - zone {
+        IslandAnchor::Right
+    } else {
+        IslandAnchor::Center
+    }
+}
+
+/// Start is visually independent of the icon that invoked it.
+pub fn start(st: &State, ctx: Ctx, s: (f32, f32)) -> Rect {
+    let x = ((ctx.w - s.0) / 2.0).round().max(MARGIN);
+    let y = (ctx.h - strip(st) - 10.0 - s.1).max(MARGIN);
+    rect(x, y, s.0, s.1)
+}
+
 /// A panel of size `s` that floats next to `from`, away from the edge.
 pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect {
     let x = (from.cx() - s.0 / 2.0).clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN));
-    let bottom = ctx.h - MARGIN - bar::pill_rest(st);
-    let y = if st.cfg.bar.edge == Edge::Bottom { from.y.min(bottom) - gap - s.1 } else { from.bottom().max(MARGIN + bar::pill_rest(st)) + gap };
+    let inset = 3.0 + f32::from(st.cfg.bar.edge_offset) + bar::pill_rest(st);
+    let y = if st.cfg.bar.edge == Edge::Bottom { from.y.min(ctx.h - inset) - gap - s.1 } else { from.bottom().max(inset) + gap };
     rect(x, y.clamp(MARGIN, (ctx.h - s.1 - MARGIN).max(MARGIN)), s.0, s.1)
 }
 /// A menu at a point: beside the pointer, or next to the bar, never off the screen.
@@ -85,6 +129,17 @@ pub fn middle(ctx: Ctx, s: (f32, f32)) -> Rect {
     rect(((ctx.w - s.0) / 2.0).round(), ((ctx.h - s.1) / 2.0 - 12.0).max(MARGIN).round(), s.0, s.1)
 }
 
+/// Keep the title bar reachable after dragging and on monitors of different sizes.
+pub fn settings(ctx: Ctx, size: (f32, f32), at: Option<(isize, f32, f32)>) -> Rect {
+    let Some((_, x, y)) = at.filter(|(m, _, _)| *m == ctx.monitor) else { return middle(ctx, size) };
+    rect(
+        (ctx.w * x - size.0 / 2.0).round().clamp(MARGIN, (ctx.w - size.0 - MARGIN).max(MARGIN)),
+        (ctx.h * y - size.1 / 2.0).round().clamp(MARGIN, (ctx.h - size.1 - MARGIN).max(MARGIN)),
+        size.0,
+        size.1,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,6 +150,15 @@ mod tests {
     }
     fn shared() -> Shared {
         Gfx::fonts().unwrap()
+    }
+    #[test]
+    fn moved_settings_are_clamped_to_their_monitor() {
+        let (ctx, _) = screen(1100.0, 700.0);
+        let size = (880.0, 600.0);
+        let p = settings(ctx, size, Some((0, 1.0, 1.0)));
+        assert_eq!(p.right(), ctx.w - MARGIN);
+        assert_eq!(p.bottom(), ctx.h - MARGIN);
+        assert_eq!(settings(ctx, size, Some((123, 1.0, 1.0))), middle(ctx, size));
     }
     #[test]
     fn private_popovers_leave_toggle_targets_exposed() {
@@ -151,6 +215,24 @@ mod tests {
             let (first, last) = (v[0].1, v[v.len() - 1].1);
             assert!(first.x >= MARGIN && (first.x - (w - last.right())).abs() <= 1.0, "{first:?} {last:?} on {w}");
         }
+    }
+    #[test]
+    fn start_and_desktop_corner_follow_the_screen_not_the_bar_button() {
+        let (ctx, mut st) = screen(1366.0, 768.0);
+        let r = start(&st, ctx, (506.0, 550.0));
+        assert_eq!(r.cx(), 683.0);
+        assert_eq!(r.bottom(), 768.0 - strip(&st) - 10.0);
+        assert!(desktop_corner(ctx).contains(1365.0, 767.0));
+        assert!(!desktop_corner(ctx).contains(0.0, 767.0));
+        assert!(edge_strip(&st, ctx).contains(0.0, 767.0));
+        let bar = rect(20.0, 700.0, 400.0, 46.0);
+        assert_eq!(island_grip(&st, bar).bottom(), bar.y);
+        st.cfg.bar.edge = Edge::Top;
+        assert_eq!(start(&st, ctx, (506.0, 550.0)), r);
+        assert!(!edge_strip(&st, ctx).contains(0.0, 767.0));
+        assert_eq!(island_grip(&st, bar).y, bar.bottom());
+        use smooth_core::config::IslandAnchor::*;
+        assert_eq!([0.0, 350.0, 1000.0].map(|x| anchor_at(x, 1024.0)), [Left, Center, Right]);
     }
     #[test]
     fn panels_and_menus_stay_on_the_screen() {

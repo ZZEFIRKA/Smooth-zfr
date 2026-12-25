@@ -197,10 +197,10 @@ pub fn start(post: Post<Option<Track>>) -> Sender<Cmd> {
             if let Some(w) = &watch {
                 let s = &w.session;
                 let _ = match cmd {
-                    Cmd::Toggle => s.TryTogglePlayPauseAsync().map(|_| ()),
-                    Cmd::Next => s.TrySkipNextAsync().map(|_| ()),
-                    Cmd::Prev => s.TrySkipPreviousAsync().map(|_| ()),
-                    Cmd::Seek(t) => s.TryChangePlaybackPositionAsync((t * TICKS) as i64).map(|_| ()),
+                    Cmd::Toggle => s.TryTogglePlayPauseAsync().and_then(|a|a.join()).map(|_| ()),
+                    Cmd::Next => s.TrySkipNextAsync().and_then(|a|a.join()).map(|_| ()),
+                    Cmd::Prev => s.TrySkipPreviousAsync().and_then(|a|a.join()).map(|_| ()),
+                    Cmd::Seek(t) => s.TryChangePlaybackPositionAsync((t * TICKS) as i64).and_then(|a|a.join()).map(|_| ()),
                     _ => Ok(()),
                 };
                 if cmd == Cmd::Song {

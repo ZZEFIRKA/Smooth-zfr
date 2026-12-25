@@ -17,7 +17,7 @@ use smooth_core::i18n::tr;
 use smooth_core::rect;
 use smooth_core::stash::{is_shot, Picture, Sort, StashKind};
 use smooth_platform::image::Pixels;
-use smooth_platform::{apps, clipboard, keys, util, wins};
+use smooth_platform::{clipboard, keys, util, wins};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -172,7 +172,7 @@ impl App {
         let Some(Act::Paste(id)) = self.screens.iter().find(|s| s.input == h).and_then(|s| s.spot(slot, place)).map(|(s, _)| s.act.clone()) else { return };
         if let Some(i) = self.st.clips.iter().position(|c| *c == id).filter(|i| *i != self.st.selected) {
             self.st.selected = i;
-            self.dirty |= topic::VIEW;
+            self.dirty |= topic::CLIP_SELECTION;
         }
     }
     /// The keyboard in the list; `false` when the key means nothing there.
@@ -327,9 +327,7 @@ impl App {
         let Some(s) = self.st.shot.as_mut().filter(|s| s.away) else { return };
         s.away = false;
         self.dirty |= topic::PILL;
-        for s in &self.screens {
-            s.land(Island::Pill, self.motion);
-        }
+        // The image flies into its own reserved place; do not make the whole player bounce.
     }
     /// Its time is up, unless somebody is busy with it.
     pub fn shot_expires(&mut self) {
@@ -359,9 +357,7 @@ impl App {
         self.expect();
         self.close(false);
         self.drop_shot();
-        util::thread("edit", move || {
-            apps::draw_on(&path);
-        });
+        crate::jobs::edit_picture(&self.link, path);
     }
 
     // Dragging it into another program.

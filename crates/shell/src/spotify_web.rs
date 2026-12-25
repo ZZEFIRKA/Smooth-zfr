@@ -14,7 +14,7 @@ use windows::Win32::{
     Security::Cryptography::*,
 };
 const SESSION: &str = "spotify-session.dat";
-const REDIRECT: &str = "http://127.0.0.1:43827/callback";
+pub const REDIRECT: &str = "http://127.0.0.1:43827/callback";
 type Result<T> = std::result::Result<T, String>;
 fn random() -> Result<String> {
     let mut bytes = [0; 32];
@@ -124,15 +124,19 @@ fn token() -> Result<String> {
     }
     Ok(t["access_token"].as_str().ok_or("Reconnect Spotify")?.into())
 }
+fn decode_success(method: &str, bytes: &[u8]) -> Result<Value> {
+    // WinHTTP already checked the status; writes do not promise a JSON response.
+    if method != "GET" || bytes.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(bytes).map_err(|_| "Spotify response error".into())
+}
 struct Api(String);
 impl Api {
     fn send(&self, path: &str, method: &str, body: &str) -> Result<Value> {
         let bytes = web::request(&format!("https://api.spotify.com/v1/{path}"), 8 << 20, |_| {}, method, &format!("Authorization: Bearer {}\r\nContent-Type: application/json\r\n", self.0), body)
             .map_err(|e| format!("Spotify: {}", e.message()))?;
-        if bytes.is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&bytes).map_err(|_| "Spotify response error".into())
+        decode_success(method, &bytes)
     }
     fn get(&self, path: &str) -> Result<Value> {
         self.send(path, "GET", "")
@@ -171,7 +175,7 @@ impl Row {
         Some(Self { uri, label, artist, image })
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Library {
     lists: Vec<Row>,
     tracks: Vec<Row>,
@@ -182,10 +186,115 @@ pub struct Library {
     player: Value,
     liked: bool,
     backoff: i64,
+    transport_stale: bool,
 }
+// Use the native album/playlist context whenever possible. Other lists need an explicit continuation.
+fn playback(rows:&[Row],index:usize,expected:&str,context:&str)->Result<Value>{
+let row=rows.get(index).filter(|r|r.uri==expected).ok_or("List changed. Select the track again.")?;
+if !row.uri.starts_with("spotify:track:"){return Err("This item cannot be played from the Web API".into());}
+if !context.is_empty(){return Ok(json!({"context_uri":context,"offset":{"uri":row.uri}}));}
+let uris:Vec<_>=rows[index..].iter().filter(|r|r.uri.starts_with("spotify:track:")).take(100).map(|r|&r.uri).collect();
+Ok(json!({"uris":uris}))
+}
+fn transport(control: &smooth_platform::media::Cmd, playing: Option<bool>) -> Result<(&'static str, String)> {
+    use smooth_platform::media::Cmd;
+    match control {
+        Cmd::Toggle => Ok(("PUT", if playing.ok_or("Start Spotify playback on a device first.")? { "pause" } else { "play" }.into())),
+        Cmd::Prev => Ok(("POST", "previous".into())),
+        Cmd::Next => Ok(("POST", "next".into())),
+        Cmd::Seek(seconds) if seconds.is_finite() && *seconds >= 0.0 => Ok(("PUT", format!("seek?position_ms={}", (seconds * 1000.0) as u64))),
+        _ => Err("Unsupported command".into()),
+    }
+}
+fn volume_device(device: &Value) -> Option<(&str, u8)> {
+    if device["supports_volume"] != true || device["is_restricted"] == true {
+        return None;
+    }
+    let id = device["id"].as_str().filter(|s| !s.is_empty())?;
+    let percent = device["volume_percent"].as_u64().filter(|value| *value <= 100)? as u8;
+    Some((id, percent))
+}
+#[derive(Debug, PartialEq, Eq)]
+enum RunOutcome {
+    Fresh,
+    TransportAcceptedStale(String),
+}
+
+/// Commit a transport command once. Refresh is read-only and transactional; its failure
+/// must not turn a successful playback command into a failed command or retry the write.
+fn accepted_then_refresh<T: Clone>(
+    state: &mut T,
+    write: impl FnOnce(&mut T) -> Result<()>,
+    refresh: impl FnOnce(&mut T) -> Result<()>,
+) -> Result<RunOutcome> {
+    write(state)?;
+    let mut copy = state.clone();
+    match refresh(&mut copy) {
+        Ok(()) => {
+            *state = copy;
+            Ok(RunOutcome::Fresh)
+        }
+        Err(error) => Ok(RunOutcome::TransportAcceptedStale(error)),
+    }
+}
+
 impl Library {
-    fn run(&mut self, cmd: &Command) -> Result<()> {
+    pub fn set_volume(&mut self, expected_device: &str, percent: u8) -> Result<u8> {
+        if self.backoff > util::now() {
+            return Err("Spotify rate limit. Retry later.".into());
+        }
+        let result: Result<u8> = (|| {
+            let api = Api(token()?);
+            let player = api.get("me/player")?;
+            let (device, _) = volume_device(&player["device"]).ok_or("Start playback on a Spotify device that supports remote volume.")?;
+            if device != expected_device {
+                return Err("Spotify playback moved to another device. Refresh and try again.".into());
+            }
+            let percent = percent.min(100);
+            api.send(&format!("me/player/volume?volume_percent={percent}&device_id={}", encode(device)), "PUT", "")?;
+            self.player["device"] = player["device"].clone();
+            self.player["device"]["volume_percent"] = json!(percent);
+            Ok(percent)
+        })();
+        if result.as_ref().is_err_and(|error| error.contains("429")) {
+            self.backoff = util::now() + 120;
+        }
+        result
+    }
+
+    fn run(&mut self, cmd: &Command) -> Result<RunOutcome> {
         let api = Api(token()?);
+        if let Command::Transport(control) = cmd {
+            return accepted_then_refresh(
+                self,
+                |lib| {
+                    let current = if *control == smooth_platform::media::Cmd::Toggle { api.get("me/player")?["is_playing"].as_bool() } else { None };
+                    let (verb, endpoint) = transport(control, current)?;
+                    api.send(&format!("me/player/{endpoint}"), verb, "")?;
+                    if let Some(playing) = current {
+                        lib.player["is_playing"] = json!(!playing);
+                    }
+                    Ok(())
+                },
+                |copy| {
+                    std::thread::sleep(Duration::from_millis(220));
+                    copy.refresh_snapshot(&api, &Command::Read)
+                },
+            );
+        }
+        if matches!(cmd, Command::Read) {
+            // A background retry may fail again midway through reading the library. Keep the
+            // last complete snapshot, not a partially cleared/reloaded set of rows.
+            let mut copy = self.clone();
+            copy.refresh_snapshot(&api, cmd)?;
+            *self = copy;
+        } else {
+            self.refresh_snapshot(&api, cmd)?;
+        }
+        Ok(RunOutcome::Fresh)
+    }
+
+    fn refresh_snapshot(&mut self, api: &Api, cmd: &Command) -> Result<()> {
         if self.refresh <= util::now() {
             let mut lists = vec![Row { label: "Liked Songs".into(), artist: "Library".into(), ..Row::default() }];
             lists.extend(api.pages("me/playlists", "Playlist")?);
@@ -196,21 +305,21 @@ impl Library {
             self.tracks.clear();
         }
         match cmd {
-            Command::Browse(name) => {
-                self.selected = self.lists.iter().position(|x| x.label == *name).ok_or("Playlist changed")?;
-                self.tracks.clear();
-            }
-            Command::Pick(_) | Command::Play(..) => {
-                let row = match cmd {
-                    Command::Pick(name) => self.tracks.iter().find(|x| format!("{} by {}", x.label, x.artist) == *name || x.label == *name),
-                    Command::Play(i, name) => self.queue.get(*i).filter(|x| x.label == *name),
-                    _ => None,
-                }
-                .ok_or("List changed")?;
-                let context = &self.lists[self.selected].uri;
-                let payload = if matches!(cmd, Command::Pick(_)) && !context.is_empty() { json!({"context_uri":context,"offset":{"uri":row.uri}}) } else { json!({"uris":[row.uri]}) };
-                api.send("me/player/play", "PUT", &payload.to_string())?;
-            }
+Command::Select(col,index,id)=>{
+if *col==0{
+self.lists.get(*index).filter(|r|r.uri==*id).ok_or("Library changed. Try again.")?;
+if self.selected!=*index || self.tracks.is_empty(){self.tracks.clear();}
+self.selected=*index;
+
+}else{
+let rows=if *col==1{&self.tracks}else{&self.queue};
+let context=if *col==1{self.lists[self.selected].uri.as_str()}else{""};
+let body=playback(rows,*index,id,context)?;
+api.send("me/player/play","PUT",&body.to_string())?;
+self.history=false;
+}
+}
+Command::Browse(name)=>{self.selected=self.lists.iter().position(|x|x.label==*name).ok_or("Playlist changed")?;self.tracks.clear();}
             Command::Queue => self.history = false,
             Command::History => self.history = true,
             Command::Shuffle => {
@@ -234,6 +343,9 @@ impl Library {
             }
             _ => {}
         }
+if matches!(cmd,Command::Select(1|2,..)|Command::Shuffle|Command::Repeat|Command::Like){
+std::thread::sleep(Duration::from_millis(220));
+}
         if self.tracks.is_empty() {
             let list = &self.lists[self.selected];
             let id = list.uri.rsplit(':').next().unwrap_or_default();
@@ -251,7 +363,10 @@ impl Library {
                 }
             }
         }
-        let player = api.get("me/player")?;
+        let mut player = api.get("me/player")?;
+let current=api.get("me/player/queue")?;
+if player.is_null(){player=json!({});}
+if current["currently_playing"]["uri"].is_string(){player["item"]=current["currently_playing"].clone();}
         if self.player["item"]["uri"] != player["item"]["uri"] {
             self.liked = false;
             if let Some(uri) = player["item"]["uri"].as_str() {
@@ -259,30 +374,56 @@ impl Library {
             }
         }
         self.player = player;
-        let (path, key) = if self.history { ("me/player/recently-played?limit=50", "items") } else { ("me/player/queue", "queue") };
-        let queue = api.get(path)?;
+        let (queue,key)=if self.history{(api.get("me/player/recently-played?limit=50")?,"items")}else{(current,"queue")};
         self.queue = queue[key].as_array().into_iter().flatten().filter_map(|v| Row::from(v.get("track").unwrap_or(v), "Track")).collect();
         Ok(())
     }
-    pub fn snapshot(&mut self, cmd: &Command) -> Snapshot {
-        let status = if self.backoff > util::now() { "Spotify rate limit. Retry later.".into() } else { self.run(cmd).err().unwrap_or_default() };
-        if status.contains("429") {
-            self.backoff = util::now() + 120;
+    fn outcome_status(&mut self, cmd: &Command, outcome: Result<RunOutcome>, now: i64) -> String {
+        match outcome {
+            Ok(RunOutcome::Fresh) => {
+                self.transport_stale = false;
+                String::new()
+            }
+            Ok(RunOutcome::TransportAcceptedStale(error)) => {
+                self.transport_stale = true;
+                if error.contains("429") {
+                    self.backoff = now + 120;
+                    "Playback accepted; refresh later".into()
+                } else {
+                    "Playback accepted; library stale".into()
+                }
+            }
+            Err(error) => {
+                if error.contains("429") {
+                    self.backoff = now + 120;
+                }
+                if self.transport_stale && matches!(cmd, Command::Read) {
+                    "Playback accepted; refresh later".into()
+                } else {
+                    error
+                }
+            }
         }
-        let mut q = Snapshot {
+    }
+
+    pub fn snapshot(&mut self, cmd: &Command) -> Snapshot {
+        let outcome = if self.backoff > util::now() { Err("Spotify rate limit. Retry later.".into()) } else { self.run(cmd) };
+        let status = self.outcome_status(cmd, outcome, util::now());
+        let mut q = Snapshot {web:true,playing:self.player["is_playing"]==true,
             heading: self.lists.get(self.selected).map(|l| l.label.clone()).unwrap_or_default(),
             liked: self.liked,
             ready: true,
             history: self.history,
             status,
             library_label: if self.liked { "Remove from Liked Songs" } else { "Save to Liked Songs" }.into(),
+            volume: volume_device(&self.player["device"]).map(|(device, percent)| (crate::spotify_volume::Source::Web(device.into()), percent)),
             shuffle: self.player["shuffle_state"] == true,
             repeat: matches!(self.player["repeat_state"].as_str(), Some("context" | "track")),
             ..Default::default()
         };
         for (col, (rows, out)) in [(&self.lists, &mut q.library), (&self.tracks, &mut q.tracks), (&self.queue, &mut q.items)].into_iter().enumerate() {
             for (i, r) in rows.iter().enumerate() {
-                out.push((r.label.clone(), r.artist.clone()));
+                q.ids.insert((col,i),r.uri.clone());out.push((r.label.clone(), r.artist.clone()));
                 if !r.image.is_empty() {
                     q.art.insert((col, i), r.image.clone());
                 }
@@ -292,9 +433,76 @@ impl Library {
     }
 }
 #[test]
+fn accepted_transport_survives_failed_library_refresh_without_retrying_mutation() {
+    let mut state = Library {
+        tracks: vec![Row { label: "Previous snapshot".into(), ..Default::default() }],
+        player: json!({"is_playing":true}),
+        ..Default::default()
+    };
+    let mut writes = 0;
+    let result = accepted_then_refresh(
+        &mut state,
+        |lib| {
+            writes += 1;
+            lib.player["is_playing"] = json!(false);
+            Ok(())
+        },
+        |copy| {
+            copy.tracks.clear(); // A paged library read may fail after modifying local lists.
+            copy.player = json!({"is_playing":true});
+            Err("HTTP 429".into())
+        },
+    );
+    assert_eq!(result.as_ref().unwrap(), &RunOutcome::TransportAcceptedStale("HTTP 429".into()));
+    assert_eq!(state.outcome_status(&Command::Transport(smooth_platform::media::Cmd::Toggle), result, 10), "Playback accepted; refresh later");
+    assert_eq!(state.backoff, 130);
+    assert_eq!(state.outcome_status(&Command::Read, Err("Library unavailable".into()), 131), "Playback accepted; refresh later");
+    assert_eq!(writes, 1);
+    assert_eq!(state.player["is_playing"], false);
+    assert_eq!(state.tracks[0].label, "Previous snapshot");
+    let mut reads = 0;
+    let failed = accepted_then_refresh(&mut state, |_| Err("Transport rejected".into()), |_| { reads += 1; Ok(()) });
+    assert_eq!(failed.unwrap_err(), "Transport rejected");
+    assert_eq!(reads, 0);
+}
+
+#[test]
+fn successful_empty_and_non_json_mutations_are_not_json_errors() {
+    assert_eq!(decode_success("PUT", b"").unwrap(), Value::Null);
+    assert_eq!(decode_success("POST", b"Accepted").unwrap(), Value::Null);
+    assert_eq!(decode_success("DELETE", b"").unwrap(), Value::Null);
+    assert_eq!(decode_success("GET", b"").unwrap(), Value::Null);
+    assert_eq!(decode_success("GET", br#"{"is_playing":true}"#).unwrap()["is_playing"], true);
+    assert!(decode_success("GET", b"Not JSON").is_err());
+}
+
+#[test]
+fn provider_transport_uses_current_playback_and_refuses_to_guess() {
+    use smooth_platform::media::Cmd;
+    assert_eq!(transport(&Cmd::Toggle, Some(true)).unwrap(), ("PUT", "pause".into()));
+    assert_eq!(transport(&Cmd::Toggle, Some(false)).unwrap(), ("PUT", "play".into()));
+    assert!(transport(&Cmd::Toggle, None).is_err());
+    assert_eq!(transport(&Cmd::Next, None).unwrap(), ("POST", "next".into()));
+    assert_eq!(transport(&Cmd::Seek(1.5), None).unwrap(), ("PUT", "seek?position_ms=1500".into()));
+    assert!(transport(&Cmd::Seek(f64::NAN), None).is_err());
+    assert!(transport(&Cmd::Other, None).is_err());
+}
+
+#[test]
+fn web_volume_requires_a_supported_unrestricted_device() {
+    assert_eq!(volume_device(&json!({"id":"active","supports_volume":true,"volume_percent":0})), Some(("active", 0)));
+    assert!(volume_device(&json!({"id":"active","supports_volume":false,"volume_percent":50})).is_none());
+    assert!(volume_device(&json!({"id":"active","supports_volume":true,"is_restricted":true,"volume_percent":50})).is_none());
+    assert!(volume_device(&json!({"id":null,"supports_volume":true,"volume_percent":50})).is_none());
+    assert!(volume_device(&json!({"id":"active","supports_volume":true,"volume_percent":101})).is_none());
+}
+#[test]
 #[ignore = "personal read-only Spotify check"]
 fn connected() {
-    let mut lib = Library::default();
+    let api=Api(token().unwrap());
+let state=api.get("me/player").unwrap();
+println!("Spotify session present {} restricted {} playing {} active {} shuffle {} repeat {}",!state.is_null(),state["device"]["is_restricted"],state["is_playing"],state["device"]["is_active"],state["shuffle_state"],state["repeat_state"]);
+let mut lib = Library::default();
     let q = lib.snapshot(&Command::Read);
     println!("Library {} Tracks {} Queue {} Covers {} Status {}", q.library.len(), q.tracks.len(), q.items.len(), q.art.len(), q.status);
     assert!(!q.tracks.is_empty() && !q.art.is_empty());
@@ -306,4 +514,12 @@ fn connected() {
     let q = lib.snapshot(&Command::Browse(list));
     println!("Playlist tracks {} status {}", q.tracks.len(), q.status);
     assert!(!q.tracks.is_empty());
+}
+
+#[test]
+fn playback_keeps_following_tracks_and_native_context(){
+ let rows:Vec<_>=["a","b","c"].into_iter().map(|id|Row{uri:format!("spotify:track:{id}"),..Default::default()}).collect();
+ assert_eq!(playback(&rows,1,"spotify:track:b","").unwrap(),json!({"uris":["spotify:track:b","spotify:track:c"]}));
+ assert_eq!(playback(&rows,1,"spotify:track:b","spotify:album:abc").unwrap(),json!({"context_uri":"spotify:album:abc","offset":{"uri":"spotify:track:b"}}));
+ assert!(playback(&rows,1,"spotify:track:c","").is_err());
 }

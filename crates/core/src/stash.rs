@@ -131,6 +131,34 @@ pub fn is_picture(path: &str) -> bool {
     matches!(end.as_deref(), Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "avif" | "ico"))
 }
 
+/// Copy a picture out of the content-addressed stash before opening it in an editor. Never
+/// modify the source or replace another edit, even when two requests arrive in the same second.
+pub fn edit_copy(source: &std::path::Path, folder: &std::path::Path, now: i64) -> std::io::Result<std::path::PathBuf> {
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, ErrorKind};
+    let ext = source.extension().and_then(|s| s.to_str()).filter(|_| source.to_str().is_some_and(is_picture))
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "not a picture"))?;
+    let mut input = File::open(source)?;
+    fs::create_dir_all(folder)?;
+    let stamp = crate::date::stamp(now);
+    for i in 0..1000 {
+        let path = folder.join(format!("Smooth edit {stamp}-{i:03}.{ext}"));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let copy = io::copy(&mut input, &mut file).and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(error) = copy {
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
+        return Ok(path);
+    }
+    Err(io::Error::new(ErrorKind::AlreadyExists, "too many edits with the same timestamp"))
+}
+
 /// Did a picture on the clipboard come from a program that takes screenshots? Windows does some of it
 /// through helpers; for those `keys` counts, the seconds since the keys for a screenshot were pressed.
 pub fn is_shot(program: &str, keys: Option<u64>) -> bool {
@@ -286,6 +314,25 @@ mod tests {
         assert!(s.push(image(3), 3, big).is_empty(), "what is pinned does not count");
         assert_eq!(s.push(image(4), 4, big), ["2.png"]);
         assert_eq!(s.push(image(5), 5, Some(Picture { bytes: Stash::PICTURE_BYTES * 2, ..SHOT })), ["3.png", "4.png"], "the newest stays, whatever it weighs");
+    }
+    #[test]
+    fn an_edit_preserves_the_stash_and_does_not_overwrite_other_edits() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("smooth-edit-copy-{}", std::process::id()));
+        let input = root.join("Pic with spaces (тест).PNG");
+        assert!(edit_copy(&input, &root.join("bad"), 0).is_err());
+        assert!(!root.join("bad").exists());
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&input, b"original").unwrap();
+        let out = root.join("Edits");
+        let first = edit_copy(&input, &out, 0).unwrap();
+        fs::write(&first, b"edited").unwrap();
+        let second = edit_copy(&input, &out, 0).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read(&first).unwrap(), b"edited");
+        assert_eq!(fs::read(&second).unwrap(), b"original");
+        assert_eq!(fs::read(&input).unwrap(), b"original");
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn a_picture_stays_a_screenshot() {
