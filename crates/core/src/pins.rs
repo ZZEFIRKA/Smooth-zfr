@@ -310,39 +310,78 @@ pub fn reconcile_start_history(
     local_alias_changes
 }
 
+/// A user action made while the v2 restoration queue awaits its first complete
+/// source. The catalogue ID is retained if no exact native raw ID is known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartRestoreEdit {
+    pub key: String,
+    pub on: bool,
+}
+
+fn unique_observation<'a>(mut matching: impl Iterator<Item = &'a NativePinObservation>) -> Option<&'a NativePinObservation> {
+    let first = matching.next()?;
+    matching.next().is_none().then_some(first)
+}
+
+fn restored_key<'a>(current: &'a [NativePinObservation], former: &[NativePinObservation], key: &str) -> Option<&'a str> {
+    if let Some(exact) = current.iter().find(|n| n.raw.eq_ignore_ascii_case(key)) { return Some(exact.raw.as_str()); }
+    let old = former.iter().find(|n| n.raw.eq_ignore_ascii_case(key))
+        .or_else(|| unique_observation(former.iter().filter(|n| n.names(key))));
+    let matched = if let Some(old) = old {
+        current.iter().find(|n| n.raw.eq_ignore_ascii_case(&old.raw)).or_else(|| {
+            unique_observation(current.iter().filter(|n| old.compatible(n)
+                && !former.iter().any(|p| !p.raw.eq_ignore_ascii_case(&old.raw)
+                    && p.raw.eq_ignore_ascii_case(&n.raw))))
+        })
+    } else {
+        unique_observation(current.iter().filter(|n| n.names(key)))
+    };
+    matched.map(|n| n.raw.as_str())
+}
+
+/// Map recent unpins with exactly the regular exclusion identity rules. Unmatched
+/// local-only edits are not future native exclusions if this complete source
+/// proves they are absent. Ambiguous replacement shortcuts remain protected.
+fn present_exclusions(current: &[NativePinObservation], former: &[NativePinObservation], mut keys: Vec<String>) -> Vec<String> {
+    let mut old = Some(former.to_vec());
+    let mut added = Vec::new();
+    let mut protect = false;
+    reconcile_start_history(current.to_vec(), &[], &mut added, &mut keys, &mut old, &mut protect);
+    keys.retain(|key| current.iter().any(|now| now.raw.eq_ignore_ascii_case(key)));
+    keys
+}
+
 /// Consume one v2 restoration list only after a complete native observation.
 /// The old v2 list did not distinguish inferred legacy exclusions from explicit
 /// removals. Restore only present raw IDs or unique compatible identity evidence.
-/// Ambiguous replacement shortcuts are not a reason to restore unrelated pins.
-/// Explicit user edits in the meantime revoke their eligibility in the action path.
+/// A newer explicit exclusion may normalize to the same raw ID as a queued old
+/// alias; protect it, and replay all newer actions in order after the import.
 pub fn restore_v2_start_once(
     current: &[NativePinObservation], former: Option<&[NativePinObservation]>,
-    hidden: &mut Vec<String>, pending: &mut Option<Vec<String>>,
+    hidden: &mut Vec<String>, previous_hidden: &[String],
+    pending: &mut Option<Vec<String>>, edits: &mut Vec<StartRestoreEdit>,
 ) {
     let Some(candidates) = pending.take() else { return };
     let former = former.unwrap_or_default();
-    fn unique<'a>(mut matching: impl Iterator<Item = &'a NativePinObservation>) -> Option<&'a NativePinObservation> {
-        let first = matching.next()?;
-        matching.next().is_none().then_some(first)
-    }
-    let restored: Vec<_> = candidates.iter().filter_map(|key| {
-        if let Some(exact) = current.iter().find(|n| n.raw.eq_ignore_ascii_case(key)) { return Some(exact.raw.as_str()); }
-        let old = former.iter().find(|n| n.raw.eq_ignore_ascii_case(key))
-            .or_else(|| unique(former.iter().filter(|n| n.names(key))));
-        let matched = if let Some(old) = old {
-            current.iter().find(|n| n.raw.eq_ignore_ascii_case(&old.raw)).or_else(|| {
-                unique(current.iter().filter(|n| old.compatible(n)
-                    && !former.iter().any(|p| !p.raw.eq_ignore_ascii_case(&old.raw)
-                        && p.raw.eq_ignore_ascii_case(&n.raw))))
-            })
-        } else {
-            unique(current.iter().filter(|n| n.names(key)))
-        };
-        matched.map(|n| n.raw.as_str())
-    }).collect();
+    let restored: Vec<_> = candidates.iter().filter_map(|key| restored_key(current, former, key)).collect();
+    let protected = present_exclusions(current, former, previous_hidden.iter()
+        .filter(|key| !contains(&candidates, key)).cloned().collect());
     // Actual exclusions are already normalized by reconciliation. No-longer-
     // present, unmatched or ambiguous tombstones aren't part of the restore.
-    hidden.retain(|id| !contains(&restored, id));
+    hidden.retain(|id| !contains(&restored, id) || contains(&protected, id));
+    // Only this pending import consumes the queue. New user intent is strongest,
+    // including aliases which a stale pre-upgrade observation could not resolve.
+    for edit in std::mem::take(edits) {
+        if edit.on {
+            if let Some(raw) = restored_key(current, former, &edit.key) {
+                hidden.retain(|id| !id.eq_ignore_ascii_case(raw));
+            }
+        } else {
+            for raw in present_exclusions(current, former, vec![edit.key]) {
+                if !contains(hidden, &raw) { hidden.push(raw); }
+            }
+        }
+    }
 }
 
 /// Explicit Smooth-only change to a synchronized Start; both override lists and
@@ -608,12 +647,12 @@ mod tests {
         let mut protect = false;
         let mut pending = Some(ids(&["oldRaw", "absent"]));
         reconcile_start_history(after.clone(), &[], &mut added, &mut hidden, &mut previous, &mut protect);
-        restore_v2_start_once(&after, Some(&before), &mut hidden, &mut pending);
+        restore_v2_start_once(&after, Some(&before), &mut hidden, &ids(&["oldRaw", "distinctRaw", "absent"]), &mut pending, &mut vec![]);
         assert!(pending.is_none());
         assert_eq!(hidden, ids(&["distinctRaw", "absent"]));
         assert_eq!(observed_start_layout(&after, &BTreeMap::new(), &[], &hidden).pins, ["renamedRaw"]);
         hidden.push("renamedRaw".into());
-        restore_v2_start_once(&after, Some(&after), &mut hidden, &mut pending);
+        restore_v2_start_once(&after, Some(&after), &mut hidden, &[], &mut pending, &mut vec![]);
         assert!(observed_start_layout(&after, &BTreeMap::new(), &[], &hidden).pins.is_empty());
     }
 
@@ -624,9 +663,31 @@ mod tests {
         let current = NativeStart { pins: vec![launcher("newOne"), launcher("newTwo")], folders: None }.observations(&[]);
         let mut hidden = ids(&["newOne", "newTwo"]);
         let mut pending = Some(ids(&["old"]));
-        restore_v2_start_once(&current, Some(&former), &mut hidden, &mut pending);
+        restore_v2_start_once(&current, Some(&former), &mut hidden, &ids(&["old"]), &mut pending, &mut vec![]);
         assert_eq!(hidden, ids(&["newOne", "newTwo"]));
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn newer_unpin_alias_and_newer_repin_have_priority_over_once_restore() {
+        let former = [NativePinObservation { raw: "oldRaw".into(), aliases: ids(&["oldCanonical", "oldRaw"]), target: "same".into(), arguments: "--same".into() }];
+        let current = [NativePinObservation { raw: "newRaw".into(), aliases: ids(&["newCanonical", "newRaw"]), target: "same".into(), arguments: "--same".into() }];
+        let previous_hidden = ids(&["oldRaw", "newCanonical"]);
+        let mut hidden = ids(&["newRaw"]);
+        let mut pending = Some(ids(&["oldRaw"]));
+        let mut edits = vec![];
+        restore_v2_start_once(&current, Some(&former), &mut hidden, &previous_hidden, &mut pending, &mut edits);
+        assert_eq!(hidden, ["newRaw"], "non-pending newer tombstone overlaps the old candidate");
+        assert!(pending.is_none());
+        let mut pending = Some(ids(&["oldRaw"]));
+        let mut edits = vec![
+            StartRestoreEdit { key: "oldRaw".into(), on: false },
+            StartRestoreEdit { key: "newCanonical".into(), on: true },
+            StartRestoreEdit { key: "absentLocalOnly".into(), on: false },
+        ];
+        restore_v2_start_once(&current, Some(&former), &mut hidden, &previous_hidden, &mut pending, &mut edits);
+        assert!(hidden.is_empty(), "latest explicit repin wins; absent local-only edit isn't future exclusion");
+        assert!(pending.is_none() && edits.is_empty());
     }
 
     #[test]

@@ -925,9 +925,17 @@ impl State {
         if let Some(pending) = &mut cfg.bar.start_restore_v2_once {
             // A post-upgrade action is new user intent, even if Windows has
             // not yet returned a complete read. Never undo it in migration.
-            pending.retain(|x| !x.eq_ignore_ascii_case(id)
-                && !aliases.iter().any(|alias| alias.eq_ignore_ascii_case(x))
-                && !native_key.as_ref().is_some_and(|key| key.eq_ignore_ascii_case(x)));
+            let same = |x: &str| x.eq_ignore_ascii_case(id)
+                || aliases.iter().any(|alias| alias.eq_ignore_ascii_case(x))
+                || native_key.as_ref().is_some_and(|key| key.eq_ignore_ascii_case(x));
+            pending.retain(|x| !same(x));
+            // Alias churn may conceal a pending-era edit from the old history.
+            // Preserve its latest exact action across restart, and resolve it
+            // against the first complete new observation instead of guessing.
+            cfg.bar.start_restore_v2_edits.retain(|edit| !same(&edit.key));
+            cfg.bar.start_restore_v2_edits.push(smooth_core::pins::StartRestoreEdit {
+                key: native_key.clone().unwrap_or_else(|| id.to_owned()), on,
+            });
         }
         // Manual fallback is never seeded with the entire live Windows layout.
         let mut pins = cfg.bar.start_pins.take().unwrap_or_default();
@@ -951,13 +959,14 @@ impl State {
         let mut proposed = self.cfg.clone();
         let bar = &mut proposed.bar;
         let former = bar.start_restore_v2_once.as_ref().and_then(|_| bar.start_native_seen.clone());
+        let previous_hidden = if bar.start_restore_v2_once.is_some() { bar.start_local_hidden.clone() } else { Vec::new() };
         let current = source.observations(&apps);
         let local_alias_changes = smooth_core::pins::reconcile_start_history(current,
             bar.start_pins.as_deref().unwrap_or_default(), &mut bar.start_local_added,
             &mut bar.start_local_hidden, &mut bar.start_native_seen, &mut bar.start_protect_legacy);
         if let Some(current) = &bar.start_native_seen {
             smooth_core::pins::restore_v2_start_once(current, former.as_deref(), &mut bar.start_local_hidden,
-                &mut bar.start_restore_v2_once);
+                &previous_hidden, &mut bar.start_restore_v2_once, &mut bar.start_restore_v2_edits);
         }
         bar.start_native_folders_seen = source.folders.clone();
         // The same proven local identity remap applies to its saved fallback

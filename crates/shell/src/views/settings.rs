@@ -520,6 +520,7 @@ fn page_rows(l: &mut List, p: Page) {
                 c.bar.start_local_added.clear();
                 c.bar.start_local_hidden.clear();
                 c.bar.start_restore_v2_once = None;
+                c.bar.start_restore_v2_edits.clear();
                 c.bar.start_protect_legacy = false;
             })));
             l.section(tr("Search"));

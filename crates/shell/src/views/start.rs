@@ -865,3 +865,53 @@ fn cached_native_folder_evidence_survives_restart_and_only_complete_sources_repl
     assert!(pinned(&next).is_empty(), "intentionally empty native cache is not missing history");
     assert_eq!(next.cfg.bar.start_pins.unwrap(), ["saved"]);
 }
+
+#[test]
+fn v2_restore_cannot_undo_post_upgrade_unpin_of_renamed_launcher_before_export() {
+    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+    let launcher = |raw: &str| NativeStart {
+        pins: vec![NativePin { id: raw.into(), target: r"C:\Example\same.exe".into(), arguments: "--same".into(), ..Default::default() }],
+        folders: None,
+    };
+    let former = launcher("oldRaw");
+    let fresh = launcher("newRaw");
+    let old_app = [NativePin { id: "oldCanonical".into(), target: r"C:\Example\same.exe".into(), arguments: "--same".into(), ..Default::default() }];
+    let mut cfg = Config::default();
+    cfg.bar.start_pins = Some(Vec::new());
+    cfg.bar.native_start_pins = false;
+    cfg.bar.start_native_seen = Some(former.observations(&old_app));
+    cfg.bar.start_local_hidden = vec!["oldRaw".into()];
+    cfg.bar.start_restore_v2_once = Some(vec!["oldRaw".into()]);
+    let mut st = State::new(cfg, look);
+    // The new installed catalogue has a different canonical launcher identity
+    // before Windows has exported its renamed native shortcut.
+    st.apps = vec![smooth_platform::apps::App {
+        id: "newCanonical".into(), name: "New name".into(), target: r"C:\Example\same.exe".into(),
+        native: NativePin { arguments: "--same".into(), ..Default::default() }, ..Default::default()
+    }];
+    let act = |st: &mut State, on: bool| {
+        let (_, _, Act::StartPin(id, action)) = crate::search::start_pin_action(st, "newCanonical") else { panic!("missing pin action") };
+        assert_eq!(action,on);
+        let mut cfg = st.cfg.clone();
+        st.change_start_pin(&mut cfg, &id, action);
+        st.cfg = cfg;
+        st.rebuild_native_start();
+    };
+    act(&mut st,true);
+    act(&mut st,false);
+    assert!(pinned(&st).is_empty());
+    // The new policy has not consumed the old, unrelated-by-name queue before
+    // this action. Its later launch evidence must not override that new unpin.
+    let path = std::env::temp_dir().join(format!("smooth-start-restore-rename-{}.toml", std::process::id()));
+    st.cfg.save(&path).unwrap();
+    let saved = Config::load(&path);
+    std::fs::remove_file(&path).unwrap();
+    let mut restarted = State::new(saved, look);
+    restarted.apps = st.apps;
+    restarted.cfg.bar.native_start_pins = true;
+    restarted.accept_native_start(Some(fresh), ReadStatus::Read);
+    restarted.cfg = restarted.reconciled_start_config().unwrap();
+    restarted.rebuild_native_start();
+    assert!(pinned(&restarted).is_empty(), "late one-time restore revived a post-upgrade unpin");
+}

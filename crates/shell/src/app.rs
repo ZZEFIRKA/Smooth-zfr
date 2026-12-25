@@ -2810,7 +2810,8 @@ self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|
             || was.bar.start_local_added != now.bar.start_local_added || was.bar.start_local_hidden != now.bar.start_local_hidden
             || was.bar.start_protect_legacy != now.bar.start_protect_legacy || was.bar.start_native_seen != now.bar.start_native_seen
             || was.bar.start_native_folders_seen != now.bar.start_native_folders_seen
-            || was.bar.start_restore_v2_once != now.bar.start_restore_v2_once;
+            || was.bar.start_restore_v2_once != now.bar.start_restore_v2_once
+            || was.bar.start_restore_v2_edits != now.bar.start_restore_v2_edits;
         let pins_changed = source_changed || was.bar.pins != now.bar.pins || local_start_changed || was.bar.follow_start_pins != now.bar.follow_start_pins;
         if source_changed || local_start_changed {
             self.st.rebuild_native_start();

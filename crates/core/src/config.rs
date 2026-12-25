@@ -230,6 +230,9 @@ pub struct Bar {
     /// One-time v2 upgrade candidates. Captured only from the already-migrated
     /// profile; edits while an export is pending remove a candidate immediately.
     pub start_restore_v2_once: Option<Vec<String>>,
+    /// New policy-3 user actions while the one-time import is still pending.
+    /// Retain even when an older observation cannot identify a renamed pin.
+    pub start_restore_v2_edits: Vec<crate::pins::StartRestoreEdit>,
     pub start_protect_legacy: bool,
     /// Project explicit Start app pins onto the Smooth bar; never write to Windows.
     pub follow_start_pins: bool,
@@ -509,6 +512,7 @@ impl Default for Bar {
             start_native_seen: None,
             start_native_folders_seen: None,
             start_restore_v2_once: None,
+            start_restore_v2_edits: vec![],
             start_protect_legacy: false,
             follow_start_pins: false,
             pin_policy_version: 3,
@@ -752,6 +756,14 @@ impl Config {
         c
     }
     pub fn repair(&mut self) {
+        if self.bar.start_restore_v2_once.is_none() {
+            self.bar.start_restore_v2_edits.clear();
+        } else {
+            let mut latest = std::collections::HashSet::new();
+            self.bar.start_restore_v2_edits.reverse();
+            self.bar.start_restore_v2_edits.retain(|edit| !edit.key.is_empty() && latest.insert(edit.key.to_ascii_lowercase()));
+            self.bar.start_restore_v2_edits.reverse();
+        }
         let (mut ids, mut icons) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         self.bar.tray_groups.retain_mut(|g| {
             if g.id == 0 || !ids.insert(g.id) {
