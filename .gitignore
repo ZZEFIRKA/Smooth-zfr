@@ -1,0 +1,14 @@
+/target/
+*.pdb
+/out/
+
+*.exe
+*.dat
+*.ics
+*.log
+.env*
+spotify-client.txt
+config.toml
+private.toml
+*.url
+*.json

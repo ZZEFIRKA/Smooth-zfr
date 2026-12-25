@@ -1,0 +1,309 @@
+//! Optional personal Spotify Web API session. No client secret or shared backend.
+use crate::app::file;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use serde_json::{json, Value};
+use smooth_core::search::encode;
+use smooth_platform::{util, web};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::{LocalFree, HLOCAL},
+    Security::Cryptography::*,
+};
+const SESSION: &str = "spotify-session.dat";
+const REDIRECT: &str = "http://127.0.0.1:43827/callback";
+type Result<T> = std::result::Result<T, String>;
+fn random() -> Result<String> {
+    let mut bytes = [0; 32];
+    unsafe { BCryptGenRandom(None, &mut bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok().map_err(|_| "Random source unavailable")?;
+    Ok(B64.encode(bytes))
+}
+fn seal(mut bytes: Vec<u8>, encrypt: bool) -> Result<Vec<u8>> {
+    let input = CRYPT_INTEGER_BLOB { cbData: bytes.len() as u32, pbData: bytes.as_mut_ptr() };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        if encrypt {
+            CryptProtectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        } else {
+            CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+        }
+        .map_err(|_| "Reconnect Spotify")?;
+        let data = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(out.pbData.cast())));
+        Ok(data)
+    }
+}
+fn client() -> Result<String> {
+    let id = std::fs::read_to_string(file("spotify-client.txt")).unwrap_or_default().trim().to_owned();
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Set your Spotify client ID".into());
+    }
+    Ok(id)
+}
+fn exchange(id: &str, params: &str, previous: &str) -> Result<Value> {
+    let data = web::request("https://accounts.spotify.com/api/token", 65536, |_| {}, "POST", "Content-Type: application/x-www-form-urlencoded\r\n", &format!("client_id={id}&{params}"))
+        .map_err(|_| "Reconnect Spotify")?;
+    let mut t: Value = serde_json::from_slice(&data).map_err(|_| "Bad token response")?;
+    if t["refresh_token"].is_null() {
+        t["refresh_token"] = json!(previous);
+    }
+    if t["refresh_token"] == "" || !t["access_token"].is_string() {
+        return Err("Reconnect Spotify".into());
+    }
+    t["expires"] = json!(util::now() + t["expires_in"].as_i64().unwrap_or(3600) - 90);
+    t["client"] = json!(id);
+    smooth_core::store::write_atomic(&file(SESSION), &seal(t.to_string().into_bytes(), true)?).map_err(|_| "Cannot save Spotify session")?;
+    Ok(t)
+}
+fn callback(line: &str, state: &str) -> Option<String> {
+    let query = line.strip_prefix("GET /callback?")?.split_once(" HTTP/")?.0;
+    let get = |name: &str| query.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == name).map(|(_, v)| v);
+    if get("state")? != state {
+        return None;
+    }
+    Some(get("code").unwrap_or_default().to_string())
+}
+pub fn login() -> Result<()> {
+    let id = client()?;
+    let state = random()?;
+    let verifier = random()?;
+    let mut digest = [0; 32];
+    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, verifier.as_bytes(), &mut digest) }.ok().map_err(|_| "Cannot start login")?;
+    let scope = encode("user-library-read user-library-modify playlist-read-private playlist-read-collaborative user-read-playback-state user-modify-playback-state user-read-recently-played");
+    let redirect = encode(REDIRECT);
+    let listener = TcpListener::bind("127.0.0.1:43827").map_err(|_| "Spotify port in use")?;
+    listener.set_nonblocking(true).map_err(|_| "Cannot start login")?;
+    util::open(&format!(
+        "https://accounts.spotify.com/authorize?response_type=code&client_id={id}&redirect_uri={redirect}&scope={scope}&state={state}&code_challenge_method=S256&code_challenge={}",
+        B64.encode(digest)
+    ));
+    let until = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < until {
+        let Ok((mut stream, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(80));
+            continue;
+        };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut line = String::new();
+        let mut reader = BufReader::new((&stream).take(16384));
+        if reader.read_line(&mut line).is_err() {
+            continue;
+        }
+        let Some(code) = callback(&line, &state) else { continue };
+        let result = if code.is_empty() {
+            Err("Access denied".into())
+        } else {
+            exchange(&id, &format!("grant_type=authorization_code&code={code}&code_verifier={verifier}&redirect_uri={redirect}"), "").map(|_| ())
+        };
+        let message = if result.is_ok() { "Spotify connected. You can return to Smooth-zfr." } else { "Could not connect. Please retry from Smooth-zfr." };
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{message}");
+        return result;
+    }
+    Err("Login timed out".into())
+}
+#[test]
+fn callback_checks_state() {
+    assert_eq!(callback("GET /callback?code=a&state=b HTTP/1.1", "b").as_deref(), Some("a"));
+    assert_eq!(callback("GET /callback?code=a&state=b HTTP/1.1", "x"), None);
+}
+use crate::spotify::{Command, Snapshot};
+fn token() -> Result<String> {
+    let id = client()?;
+    let raw = std::fs::read(file(SESSION)).map_err(|_| "Sign in to Spotify")?;
+    let mut t: Value = serde_json::from_slice(&seal(raw, false)?).map_err(|_| "Reconnect Spotify")?;
+    if t["client"] != id {
+        return Err("Reconnect Spotify".into());
+    }
+    if t["expires"].as_i64().unwrap_or(0) <= util::now() {
+        let rt = t["refresh_token"].as_str().ok_or("Reconnect Spotify")?;
+        t = exchange(&id, &format!("grant_type=refresh_token&refresh_token={}", encode(rt)), rt)?;
+    }
+    Ok(t["access_token"].as_str().ok_or("Reconnect Spotify")?.into())
+}
+struct Api(String);
+impl Api {
+    fn send(&self, path: &str, method: &str, body: &str) -> Result<Value> {
+        let bytes = web::request(&format!("https://api.spotify.com/v1/{path}"), 8 << 20, |_| {}, method, &format!("Authorization: Bearer {}\r\nContent-Type: application/json\r\n", self.0), body)
+            .map_err(|e| format!("Spotify: {}", e.message()))?;
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| "Spotify response error".into())
+    }
+    fn get(&self, path: &str) -> Result<Value> {
+        self.send(path, "GET", "")
+    }
+    fn pages(&self, path: &str, kind: &str) -> Result<Vec<Row>> {
+        let mut rows = vec![];
+        for offset in (0..10000).step_by(50) {
+            let v = self.get(&format!("{path}?limit=50&offset={offset}"))?;
+            let items = v["items"].as_array().ok_or("Missing Spotify items")?;
+            for item in items {
+                let v = item.get("item").or_else(|| item.get("track")).or_else(|| item.get("album").filter(|_| item.get("uri").is_none())).unwrap_or(item);
+                if let Some(r) = Row::from(v, kind) {
+                    rows.push(r)
+                }
+            }
+            if v["next"].is_null() || items.is_empty() {
+                break;
+            }
+        }
+        Ok(rows)
+    }
+}
+#[derive(Default, Clone)]
+struct Row {
+    label: String,
+    artist: String,
+    uri: String,
+    image: String,
+}
+impl Row {
+    fn from(v: &Value, kind: &str) -> Option<Self> {
+        let uri = v["uri"].as_str()?.to_owned();
+        let label = v["name"].as_str()?.to_owned();
+        let artist = v["artists"].as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| kind.into());
+        let image = v["album"]["images"].as_array().or_else(|| v["images"].as_array()).and_then(|images| images.last()).and_then(|x| x["url"].as_str()).unwrap_or_default().to_owned();
+        Some(Self { uri, label, artist, image })
+    }
+}
+#[derive(Default)]
+pub struct Library {
+    lists: Vec<Row>,
+    tracks: Vec<Row>,
+    queue: Vec<Row>,
+    selected: usize,
+    history: bool,
+    refresh: i64,
+    player: Value,
+    liked: bool,
+    backoff: i64,
+}
+impl Library {
+    fn run(&mut self, cmd: &Command) -> Result<()> {
+        let api = Api(token()?);
+        if self.refresh <= util::now() {
+            let mut lists = vec![Row { label: "Liked Songs".into(), artist: "Library".into(), ..Row::default() }];
+            lists.extend(api.pages("me/playlists", "Playlist")?);
+            lists.extend(api.pages("me/albums", "Album")?);
+            self.selected = self.lists.get(self.selected).and_then(|old| lists.iter().position(|l| l.uri == old.uri)).unwrap_or_default();
+            self.lists = lists;
+            self.refresh = util::now() + 300;
+            self.tracks.clear();
+        }
+        match cmd {
+            Command::Browse(name) => {
+                self.selected = self.lists.iter().position(|x| x.label == *name).ok_or("Playlist changed")?;
+                self.tracks.clear();
+            }
+            Command::Pick(_) | Command::Play(..) => {
+                let row = match cmd {
+                    Command::Pick(name) => self.tracks.iter().find(|x| format!("{} by {}", x.label, x.artist) == *name || x.label == *name),
+                    Command::Play(i, name) => self.queue.get(*i).filter(|x| x.label == *name),
+                    _ => None,
+                }
+                .ok_or("List changed")?;
+                let context = &self.lists[self.selected].uri;
+                let payload = if matches!(cmd, Command::Pick(_)) && !context.is_empty() { json!({"context_uri":context,"offset":{"uri":row.uri}}) } else { json!({"uris":[row.uri]}) };
+                api.send("me/player/play", "PUT", &payload.to_string())?;
+            }
+            Command::Queue => self.history = false,
+            Command::History => self.history = true,
+            Command::Shuffle => {
+                api.send(&format!("me/player/shuffle?state={}", self.player["shuffle_state"] != true), "PUT", "")?;
+            }
+            Command::Repeat => {
+                let mode = match self.player["repeat_state"].as_str() {
+                    Some("context") => "track",
+                    Some("track") => "off",
+                    _ => "context",
+                };
+                api.send(&format!("me/player/repeat?state={mode}"), "PUT", "")?;
+            }
+            Command::Like => {
+                let uri = self.player["item"]["uri"].as_str().ok_or("Play a track first")?;
+                api.send(&format!("me/library?uris={}", encode(uri)), if self.liked { "DELETE" } else { "PUT" }, "")?;
+                self.liked = !self.liked;
+                if self.selected == 0 {
+                    self.tracks.clear();
+                }
+            }
+            _ => {}
+        }
+        if self.tracks.is_empty() {
+            let list = &self.lists[self.selected];
+            let id = list.uri.rsplit(':').next().unwrap_or_default();
+            let path = if list.uri.starts_with("spotify:playlist:") {
+                format!("playlists/{id}/items")
+            } else if id.is_empty() {
+                "me/tracks".into()
+            } else {
+                format!("albums/{id}/tracks")
+            };
+            self.tracks = api.pages(&path, "Track")?;
+            for r in &mut self.tracks {
+                if r.image.is_empty() {
+                    r.image.clone_from(&list.image);
+                }
+            }
+        }
+        let player = api.get("me/player")?;
+        if self.player["item"]["uri"] != player["item"]["uri"] {
+            self.liked = false;
+            if let Some(uri) = player["item"]["uri"].as_str() {
+                self.liked = api.get(&format!("me/library/contains?uris={}", encode(uri))).is_ok_and(|r| r[0] == true);
+            }
+        }
+        self.player = player;
+        let (path, key) = if self.history { ("me/player/recently-played?limit=50", "items") } else { ("me/player/queue", "queue") };
+        let queue = api.get(path)?;
+        self.queue = queue[key].as_array().into_iter().flatten().filter_map(|v| Row::from(v.get("track").unwrap_or(v), "Track")).collect();
+        Ok(())
+    }
+    pub fn snapshot(&mut self, cmd: &Command) -> Snapshot {
+        let status = if self.backoff > util::now() { "Spotify rate limit. Retry later.".into() } else { self.run(cmd).err().unwrap_or_default() };
+        if status.contains("429") {
+            self.backoff = util::now() + 120;
+        }
+        let mut q = Snapshot {
+            heading: self.lists.get(self.selected).map(|l| l.label.clone()).unwrap_or_default(),
+            liked: self.liked,
+            ready: true,
+            history: self.history,
+            status,
+            library_label: if self.liked { "Remove from Liked Songs" } else { "Save to Liked Songs" }.into(),
+            shuffle: self.player["shuffle_state"] == true,
+            repeat: matches!(self.player["repeat_state"].as_str(), Some("context" | "track")),
+            ..Default::default()
+        };
+        for (col, (rows, out)) in [(&self.lists, &mut q.library), (&self.tracks, &mut q.tracks), (&self.queue, &mut q.items)].into_iter().enumerate() {
+            for (i, r) in rows.iter().enumerate() {
+                out.push((r.label.clone(), r.artist.clone()));
+                if !r.image.is_empty() {
+                    q.art.insert((col, i), r.image.clone());
+                }
+            }
+        }
+        q
+    }
+}
+#[test]
+#[ignore = "personal read-only Spotify check"]
+fn connected() {
+    let mut lib = Library::default();
+    let q = lib.snapshot(&Command::Read);
+    println!("Library {} Tracks {} Queue {} Covers {} Status {}", q.library.len(), q.tracks.len(), q.items.len(), q.art.len(), q.status);
+    assert!(!q.tracks.is_empty() && !q.art.is_empty());
+    unsafe {
+        windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).ok().unwrap();
+    }
+    assert!(crate::icons::load(&q.art[&(1, 0)]).is_some());
+    let list = q.library[1].0.clone();
+    let q = lib.snapshot(&Command::Browse(list));
+    println!("Playlist tracks {} status {}", q.tracks.len(), q.status);
+    assert!(!q.tracks.is_empty());
+}

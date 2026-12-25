@@ -1,0 +1,6 @@
+# Releasing Smooth-zfr
+
+1. Merge changes from fursonek/smooth on a review branch. Preserve the fork's update channel and data directory. Record the base tag and commit in README.md, UPSTREAM in crates/core/src/release.rs and the description in crates/shell/build.rs.
+2. Bump workspace.package.version in Cargo.toml and regenerate Cargo.lock. Run the workspace tests and Clippy. Test the executable with --try and verify --version.
+3. Build a release on Windows x64 with local source paths remapped. Check for personal strings in source and binary. Keep the Windows profile, logs, screenshots, tokens, PDBs and calendar feeds out of Git and release assets.
+4. Draft a stable vMAJOR.MINOR.PATCH release from main. Include the upstream version and attach smooth.exe. Check the GitHub SHA-256 digest against Get-FileHash before publishing. Publishing a newer stable version starts automatic rollout to enabled installations.
