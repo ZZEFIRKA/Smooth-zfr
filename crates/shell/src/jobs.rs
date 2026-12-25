@@ -32,6 +32,7 @@ pub enum Msg {
     Levels([f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
     Net(os::net::Net),
+    RadioDevices(Vec<os::radio_battery::Device>),
     Screens(Vec<os::power::Screen>),
     InUse(os::privacy::InUse),
     Notes(os::notify::Event),
@@ -218,6 +219,20 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
         small: shot.then(|| p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
         kind: StashKind::Image(path.to_string_lossy().into_owned()),
     })
+}
+
+/// USB receiver telemetry is separate from Bluetooth/Wi-Fi and never blocks either the UI
+/// or their worker. A scan in progress can accumulate at most one refresh request.
+pub fn radio_devices(link: &Link) -> std::sync::mpsc::SyncSender<()> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let link = link.clone();
+    thread("receiver batteries", move || {
+        while rx.recv().is_ok() {
+            while rx.try_recv().is_ok() {}
+            link.send(Msg::RadioDevices(os::radio_battery::scan()));
+        }
+    });
+    tx
 }
 
 /// Measures the computer when asked: `Some(true)` also lists what takes the most memory, `Some(false)` processor.

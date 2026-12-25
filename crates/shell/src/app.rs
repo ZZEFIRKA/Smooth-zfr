@@ -70,6 +70,7 @@ pub enum Tick {DragRestore,
     Files,
     Towns,
     Rescan,
+    RadioBattery,
     Pins,
     Weather,
     Calendars,
@@ -181,6 +182,7 @@ pub struct Services {
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
     pub net: Sender<net::Cmd>,
+    pub radio_devices: std::sync::mpsc::SyncSender<()>,
     pub notes: Sender<notify::Cmd>,
     pub light: Sender<power::Cmd>,
     pub stats: Sender<Option<bool>>,
@@ -279,6 +281,7 @@ pub struct App {
     /// Bring what is selected into view after the next painting.
     pub reveal: bool,
     apps_at: Option<Instant>,
+    radio_read_at: Option<Instant>,
     pins_pending: bool,
     pins_at: Option<Instant>,
     start_pending: bool,
@@ -447,6 +450,7 @@ impl App {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track)),
             net: net::start(link.post(Msg::Net)),
+            radio_devices: jobs::radio_devices(&link),
             notes: notify::start(link.post(Msg::Notes)),
             light: power::brightness(link.post(Msg::Screens)),
             stats: jobs::stats(&link),
@@ -514,6 +518,7 @@ impl App {
             taking: None,drag_target:None,settings_y:None,
             reveal: false,
             apps_at: None,
+            radio_read_at: None,
             pins_pending: false,
             pins_at: None,
             start_pending: false,
@@ -533,6 +538,7 @@ impl App {
         os::privacy::watch(a.link.post(Msg::InUse));
         a.refresh_apps();
         a.after(Tick::Pins, 0);
+        a.after(Tick::RadioBattery, 0);
         a.wallpaper();
         a.power();
         let now = Instant::now();
@@ -872,6 +878,24 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Tick::Pins => {
                 self.poll_pin_snapshot(false);
                 self.after(Tick::Pins, if self.panel() == Some(&What::Start) { 5_000 } else { 10_000 });
+            }
+            Tick::RadioBattery => {
+                // Never keep a disconnected or stalled receiver's last charge indefinitely.
+                if self.radio_read_at.is_some_and(|at| at.elapsed() >= Duration::from_secs(90)) {
+                    self.radio_read_at = None;
+                    if self.st.radio_devices.take().is_some() {
+                        self.dirty |= topic::NET;
+                    }
+                }
+                let open = self.panel() == Some(&What::Quick(Quick::Bluetooth));
+                if open || self.radio_battery_pinned() {
+                    let _ = self.to.radio_devices.try_send(());
+                    self.after(Tick::RadioBattery, if open { 15_000 } else { 30_000 });
+                } else if let Some(at) = self.radio_read_at {
+                    // Keep an expiry even if the sheet closes before the next scheduled scan.
+                    let expires = Duration::from_secs(90).saturating_sub(at.elapsed());
+                    self.after(Tick::RadioBattery, (expires.as_millis() as u64).max(1));
+                }
             }
             Tick::Rescan => {
                 let cmd = match self.panel() {
@@ -1385,6 +1409,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 if let Some(id) = legacy_id {
                     self.set(|cfg| cfg.bar.headset_battery_id = Some(id));
+                }
+            }
+            Msg::RadioDevices(v) => {
+                self.radio_read_at = Some(Instant::now());
+                if st.radio_devices.as_ref() != Some(&v) {
+                    st.radio_devices = Some(v);
+                    self.dirty |= topic::NET;
                 }
             }
             Msg::Screens(v) => {
@@ -2376,6 +2407,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     Quick::Wifi | Quick::Bluetooth => {
                         self.forget_password();
                         self.after(Tick::Rescan, 0);
+                        if *q == Quick::Bluetooth {
+                            self.after(Tick::RadioBattery, 0);
+                        }
                     }
                     Quick::Main => {
                         let _ = self.to.net.send(net::Cmd::Refresh);
@@ -2717,6 +2751,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.dirty |= topic::TIMER;
     }
 
+    fn radio_battery_pinned(&self) -> bool {
+        let bar = &self.st.cfg.bar;
+        bar.headset_battery.is_some() && bar.headset_battery_id.as_deref().is_some_and(|id| id.starts_with("receiver:"))
+    }
+
     // Settings and files.
 
     /// Change the settings and do whatever follows from the change.
@@ -2730,8 +2769,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
-        if (was.bar.headset_battery != now.bar.headset_battery || was.bar.headset_battery_id != now.bar.headset_battery_id) && now.bar.headset_battery.is_some() {
-            let _ = self.to.net.send(net::Cmd::BluetoothDevices);
+        if was.bar.headset_battery != now.bar.headset_battery || was.bar.headset_battery_id != now.bar.headset_battery_id {
+            if self.radio_battery_pinned() || self.panel() == Some(&What::Quick(Quick::Bluetooth)) {
+                self.after(Tick::RadioBattery, 0);
+            }
+            if now.bar.headset_battery.is_some() && !self.radio_battery_pinned() {
+                let _ = self.to.net.send(net::Cmd::BluetoothDevices);
+            }
         }
         if was.bar.spotify_only != now.bar.spotify_only {
             media::SPOTIFY_ONLY.store(now.bar.spotify_only, std::sync::atomic::Ordering::Relaxed);

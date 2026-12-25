@@ -46,6 +46,9 @@ pub fn run(args: &[String]) -> Result<()> {
         if has("headset-battery") {
             st.cfg.bar.headset_battery = Some("Headphones".into());
         }
+        if has("device-batteries") {
+            device_batteries(&mut st, !has("bluetooth-off"));
+        }
         if has("app-output") {
             st.app_output_menu = st.sound.sessions.first().map(|s| s.exe.clone());
         }
@@ -97,6 +100,21 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         Ok(())
     }
+}
+
+fn device_batteries(st: &mut State, bluetooth_on: bool) {
+    use os::radio_battery::{Device, Kind, Source};
+    st.radio_devices = Some(vec![
+        Device { id: "receiver:preview-mouse".into(), name: "Wireless Mouse".into(), kind: Kind::Mouse, battery: Some(78),
+            charging: None, source: Source::Hidpp, container: None, estimated: true },
+        Device { id: "receiver:preview-headset".into(), name: "Wireless Headset".into(), kind: Kind::Headset, battery: Some(38),
+            charging: Some(true), source: Source::WindowsProperty, container: None, estimated: false },
+        Device { id: "receiver:preview-keyboard".into(), name: "Wireless Keyboard".into(), kind: Kind::Keyboard, battery: None,
+            charging: None, source: Source::WindowsProperty, container: None, estimated: false },
+    ]);
+    st.net.bluetooth = Some(bluetooth_on);
+    st.cfg.bar.headset_battery = Some("Wireless Mouse".into());
+    st.cfg.bar.headset_battery_id = Some("receiver:preview-mouse".into());
 }
 
 fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
