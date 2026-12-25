@@ -59,7 +59,7 @@ fn normalize(src: &str, style: DecimalStyle) -> Option<String> {
 
 pub fn eval(src: &str) -> Option<f64> { eval_locale(src, DecimalStyle::Unknown) }
 pub fn eval_locale(src: &str, style: DecimalStyle) -> Option<f64> {
-    let s = normalize(src.trim().trim_end_matches('='), style)?.replace('x', "*").replace('÷', "/").replace(" of ", "*").replace(" z ", "*");
+    let s = normalize(src.trim().trim_end_matches('='), style)?.replace('×', "*").replace('÷', "/").replace(" of ", "*").replace(" z ", "*");
     if !s.chars().any(|c| c.is_ascii_digit()) && !s.contains("pi") {
         return None;
     }
@@ -208,6 +208,8 @@ mod tests {
     fn works() {
         let ok = |s: &str, v: &str| assert_eq!(eval(s).map(show).as_deref(), Some(v), "{s}");
         ok("2*(3+4)", "14");
+        ok("2×3", "6");
+        ok("8÷2", "4");
         ok("2+3*4-1", "13");
         ok("-2^2", "-4");
         ok("15% of 80", "12");
