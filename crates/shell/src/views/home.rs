@@ -103,6 +103,7 @@ pub fn draw(ui: &mut Ui) {
         ui.segments(a.cut_top(36.0), &items);
         a.cut_top(10.0);
         let mut list = a.cut_top(LIST);
+        if on == Tab::Stash && h.stash { ui.out.stash_drop = Some(list); }
         a.cut_top(10.0);
         if on == Tab::Todo {
             ui.field(list.cut_bottom(36.0), Field::Todo, tr("Add a to-do"), Some(g::ADD), 13.0);

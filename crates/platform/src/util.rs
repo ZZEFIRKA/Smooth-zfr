@@ -176,6 +176,17 @@ pub fn cycle_layout(){
     }
 }
 
+/// User's regional decimal separator, not the display language or keyboard.
+/// Windows resolves custom user-locale overrides; failure leaves ambiguity unknown.
+pub fn decimal_style() -> smooth_core::calc::DecimalStyle {
+    use smooth_core::calc::DecimalStyle;
+    use windows::Win32::Globalization::{GetLocaleInfoW, GetUserDefaultLCID, LOCALE_SDECIMAL};
+    let mut b = [0u16; 8];
+    let n = unsafe { GetLocaleInfoW(GetUserDefaultLCID(), LOCALE_SDECIMAL, Some(&mut b)) };
+    if n <= 1 { return DecimalStyle::Unknown; }
+    match text(&b).as_str() { "." => DecimalStyle::Dot, "," => DecimalStyle::Comma, _ => DecimalStyle::Unknown }
+}
+
 pub fn system_look() -> SystemLook {
     const P: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
     unsafe {

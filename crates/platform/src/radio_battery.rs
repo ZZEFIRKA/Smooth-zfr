@@ -19,11 +19,14 @@ use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::IO::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
+#[path = "radio_battery_headsetcontrol.rs"]
+mod headsetcontrol;
+pub use headsetcontrol::ApprovedHeadsetControl;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Kind { Mouse, Keyboard, Headset, #[default] Other }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub enum Source { #[default] WindowsProperty, HidBattery, Hidpp, Vendor }
+pub enum Source { #[default] WindowsProperty, HidBattery, Hidpp, Vendor, HeadsetControl }
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Device {
     pub id: String,
@@ -139,6 +142,7 @@ fn usb_parent(mut node: u32, vid: u16, pid: u16) -> Option<u32> {
 struct Collection {
     path: Vec<u16>,
     vid: u16, pid: u16,
+    usb_node: u32,
     container: Option<String>,
     physical_id: String,
     model: String,
@@ -167,7 +171,7 @@ fn standard_feature(pp: &Preparsed, caps: &HIDP_CAPS) -> Option<StandardFeature>
     Some(StandardFeature { report: v.ReportID, link: v.LinkCollection, len: caps.FeatureReportByteLength,
         min: v.LogicalMin, max: v.LogicalMax })
 }
-fn collect() -> Vec<Collection> {
+fn collect(include_headsetcontrol: bool) -> Vec<Collection> {
     let guid = unsafe { HidD_GetHidGuid() };
     let Ok(set) = (unsafe { SetupDiGetClassDevsW(Some(&guid), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) }) else { return vec![] };
     let set = InfoSet(set);
@@ -205,10 +209,10 @@ fn collect() -> Vec<Collection> {
             .or_else(|| node_text(parent, &DEVPKEY_Device_BusReportedDeviceDesc)).unwrap_or_default();
         let product = product(&h);
         let Some((pp,caps)) = preparsed(&h) else { continue };
-        if !radio_name(&model) && !radio_name(&product) { continue; }
+        if !radio_name(&model) && !radio_name(&product) && !(include_headsetcontrol && headsetcontrol::supports(a.VendorID,a.ProductID)) { continue; }
         let feature = standard_feature(&pp, &caps);
         let reported = node_battery(dev.DevInst).or_else(|| node_battery(parent));
-        out.push(Collection { path, vid:a.VendorID, pid:a.ProductID, container, physical_id,
+        out.push(Collection { path, vid:a.VendorID, pid:a.ProductID, usb_node:parent, container, physical_id,
             model, product, page:caps.UsagePage, usage:caps.Usage, input:caps.InputReportByteLength,
             output:caps.OutputReportByteLength, feature, reported });
     }
@@ -494,7 +498,7 @@ fn vendor_status()->Vec<Device>{
     parse_vendor(&bytes)
 }
 fn confidence(d:&Device)->u8{
-    let base=match d.source{Source::HidBattery=>4,Source::Hidpp=>3,Source::WindowsProperty=>2,Source::Vendor=>1};
+    let base=match d.source{Source::HidBattery=>4,Source::Hidpp=>3,Source::WindowsProperty=>2,Source::Vendor|Source::HeadsetControl=>1};
     (if d.battery.is_some(){8}else{0})+(if !d.estimated{4}else{0})+base
 }
 /// Merge verified identities only. Conflicting generic battery reports within one
@@ -527,8 +531,8 @@ impl SnapshotRows {
         }
         // Strongest measurement first. Charging is preferred for the same verified
         // HID++ unit seen over cable as well as radio; stable metadata breaks ties.
-        fn rank(d:&Device)->(u8,u8,bool,&str,Option<&str>){
-            (confidence(d),match d.charging{Some(true)=>2,Some(false)=>1,None=>0},d.kind!=Kind::Other,&d.name,d.container.as_deref())
+        fn rank(d:&Device)->(u8,u8,bool,bool,&str,Option<&str>){
+            (confidence(d),match d.charging{Some(true)=>2,Some(false)=>1,None=>0},d.kind!=Kind::Other,d.source==Source::HeadsetControl,&d.name,d.container.as_deref())
         }
         match self.rows.entry(id){
             std::collections::btree_map::Entry::Vacant(v)=>{v.insert(d);}
@@ -542,15 +546,17 @@ impl SnapshotRows {
         for (id,d) in &mut rows {
             if ambiguous.contains(id) {d.battery=None;d.charging=None;d.estimated=false;}
             if ambiguous_role.contains(id){d.kind=Kind::Other;}
-            else if let Some(kind)=seen_role.get(id){d.kind=*kind;}
+            else if let Some(kind)=seen_role.get(id){d.kind = *kind;}
         }
         rows
     }
 }
 /// Read-only snapshot, independent from Bluetooth radio state. No background cache
 /// for vanished/sleeping peripherals, no estimated charge from device presence.
-pub fn scan()->Vec<Device>{
-    let collections=collect();
+pub fn scan()->Vec<Device>{scan_with_headsetcontrol(None)}
+/// Optional explicit provider, disabled by default; suitable only for a background worker.
+pub fn scan_with_headsetcontrol(config:Option<&ApprovedHeadsetControl>)->Vec<Device>{
+    let collections=collect(config.is_some());
     #[cfg(test)]
     if TRACE_HOST_PROBE.load(Relaxed){println!("radio collection candidates={}, exact G703 long collections={}",collections.len(),collections.iter().filter(|c|g703(c)&&long_collection(c)).count());}
     let mut out=SnapshotRows::new();
@@ -569,6 +575,7 @@ pub fn scan()->Vec<Device>{
         else if let Some(d)=generic(c){out.merge(d);}
     }
     for d in vendor_status(){out.merge(d);}
+    if let Some(config)=config{for d in headsetcontrol::scan(config,&collections){out.merge(d);}}
     let mut rows:Vec<_>=out.finish().into_values().collect();
     rows.sort_by_key(|d|(d.name.to_ascii_lowercase(),d.id.clone()));
     rows
@@ -662,6 +669,16 @@ mod tests{
             for i in order{set.merge(consistent[i].clone());}
             let rows=set.finish();assert_eq!(rows["receiver:fixture"].battery,Some(70));
             assert_eq!(rows["receiver:fixture"].kind,Kind::Mouse);assert_eq!(rows["receiver:fixture"].source,Source::HidBattery);
+        }
+    }
+    #[test]
+    fn same_confidence_external_sources_keep_deterministic_provenance(){
+        let row=|source,battery|Device{id:"receiver:fixture".into(),name:"Fixture headset".into(),kind:Kind::Headset,battery:Some(battery),source,..Default::default()};
+        let vendor=row(Source::Vendor,50);let headset=row(Source::HeadsetControl,60);
+        assert_eq!(confidence(&vendor),confidence(&headset));
+        for (first,second) in [(&vendor,&headset),(&headset,&vendor)]{
+            let mut rows=SnapshotRows::new();rows.merge(first.clone());rows.merge(second.clone());
+            let result=rows.finish();assert_eq!(result["receiver:fixture"].source,Source::HeadsetControl);assert_eq!(result["receiver:fixture"].battery,Some(60));
         }
     }
     #[test]

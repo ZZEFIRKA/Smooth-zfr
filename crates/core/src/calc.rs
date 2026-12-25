@@ -1,7 +1,65 @@
 //! The calculator inside search: `2*(3+4)`, `sqrt(2)`, `15% of 80`.
 
-pub fn eval(src: &str) -> Option<f64> {
-    let s = src.trim().trim_end_matches('=').replace(',', ".").replace('×', "*").replace('÷', "/").replace(" of ", "*").replace(" z ", "*");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecimalStyle { Dot, Comma, Unknown }
+
+/// A conventional grouped integer: 1-3 nonzero-leading digits, then groups
+/// of exactly three. A zero-leading "0,100" remains an unambiguous decimal.
+fn grouped(s: &str, separator: char) -> Option<String> {
+    let mut parts = s.split(separator);
+    let first = parts.next()?;
+    if first.is_empty() || first.len() > 3 || first.starts_with('0') || !first.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let mut out = first.to_string();
+    let mut count = 0;
+    for p in parts {
+        if p.len() != 3 || !p.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        out.push_str(p); count += 1;
+    }
+    (count > 0).then_some(out)
+}
+
+fn number(s: &str, style: DecimalStyle) -> Option<String> {
+    let (decimal, thousand) = match style { DecimalStyle::Dot => ('.',','), DecimalStyle::Comma => (',','.'), DecimalStyle::Unknown => ('\0','\0') };
+    let dots = s.matches('.').count(); let commas = s.matches(',').count();
+    if dots == 0 && commas == 0 { return Some(s.into()); }
+    if dots > 0 && commas > 0 {
+        if style == DecimalStyle::Unknown { return None; }
+        let (left,right) = s.split_once(decimal)?;
+        if right.is_empty() || !right.bytes().all(|b|b.is_ascii_digit()) { return None; }
+        return Some(format!("{}.{}",grouped(left,thousand)?,right));
+    }
+    let sep = if dots > 0 { '.' } else { ',' };
+    let count = dots + commas;
+    if sep == decimal { return (count == 1).then(||s.replace(sep,".")); }
+    if let Some(g) = grouped(s,sep) {
+        // A single group could also be a decimal with 3 places. Only a known
+        // regional preference chooses the interpretation; no hidden guess.
+        if style == DecimalStyle::Unknown { return None; }
+        return Some(g);
+    }
+    // Retain the existing alternate decimal spelling for input such as 1,5
+    // and 0.1. Multiple malformed separators are not a number.
+    (count == 1).then(||s.replace(sep,"."))
+}
+
+fn normalize(src: &str, style: DecimalStyle) -> Option<String> {
+    if !src.contains(['.', ',']) { return Some(src.into()); }
+    let mut out = String::new();
+    let mut run = String::new();
+    for c in src.chars() {
+        if c.is_ascii_digit() || matches!(c,'.'|',') { run.push(c); }
+        else {
+            if !run.is_empty() { out.push_str(&number(&run,style)?); run.clear(); }
+            out.push(c);
+        }
+    }
+    if !run.is_empty() { out.push_str(&number(&run,style)?); }
+    Some(out)
+}
+
+pub fn eval(src: &str) -> Option<f64> { eval_locale(src, DecimalStyle::Unknown) }
+pub fn eval_locale(src: &str, style: DecimalStyle) -> Option<f64> {
+    let s = normalize(src.trim().trim_end_matches('='), style)?.replace('×', "*").replace('÷', "/").replace(" of ", "*").replace(" z ", "*");
     if !s.chars().any(|c| c.is_ascii_digit()) && !s.contains("pi") {
         return None;
     }
@@ -138,9 +196,20 @@ impl P {
 mod tests {
     use super::*;
     #[test]
+    fn many_digit_separators_follow_explicit_regional_format_not_a_guess() {
+        let check = |text,style,want| assert_eq!(eval_locale(text,style).map(show).as_deref(),want,"{text} {style:?}");
+        for (text,want) in [("5,000+500",Some("5500")),("1,000,000+1",Some("1000001")),("1,234.50*2",Some("2469")),("1,5 * 2",Some("3")),("0,100+1",Some("1.1")),("1,23,456+1",None)] { check(text,DecimalStyle::Dot,want); }
+        for (text,want) in [("5,000+500",Some("505")),("1.000+2",Some("1002")),("1.234,50*2",Some("2469")),("0.1+0.2",Some("0.3")),("1,000,000+1",None)] { check(text,DecimalStyle::Comma,want); }
+        check("1,500*2",DecimalStyle::Unknown,None);
+        check("1.500*2",DecimalStyle::Unknown,None);
+        check("1,5*2",DecimalStyle::Unknown,Some("3"));
+    }
+    #[test]
     fn works() {
         let ok = |s: &str, v: &str| assert_eq!(eval(s).map(show).as_deref(), Some(v), "{s}");
         ok("2*(3+4)", "14");
+        ok("2×3", "6");
+        ok("8÷2", "4");
         ok("2+3*4-1", "13");
         ok("-2^2", "-4");
         ok("15% of 80", "12");

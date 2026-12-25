@@ -300,8 +300,11 @@ const DEVICE_GAP: f32 = 8.0;
 fn bluetooth(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     head_to(ui, &mut a, tr("Wireless devices"), Quick::Sound, None);
-    let foot = a.cut_bottom(36.0);
-    ui.button(foot, Some(g::ADD), tr("Device settings"), Kind::Normal, Act::Url("ms-settings:bluetooth".into()));
+    let mut foot = a.cut_bottom(36.0);
+    let device = foot.cut_left((foot.w - 6.0) / 2.0);
+    foot.cut_left(6.0);
+    ui.button(device, None, tr("Device settings"), Kind::Normal, Act::Url("ms-settings:bluetooth".into()));
+    ui.button(foot, None, tr("Battery sources"), Kind::Normal, Act::HeadsetControlSettings);
     a.cut_bottom(10.0);
     ui.text(tr("Pin a device to show its reported battery on the bar."), a.cut_top(20.0).inset(2.0, 0.0), 11.0, 400, ui.c.dim);
     let (receiver, bluetooth) = device_battery::rows(st);
@@ -425,7 +428,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
         Quick::Wifi => {
             for w in &st.net.networks {
                 let r = a.cut_top(48.0).inset(0.0, 2.0);
-                let ask = w.secure && !w.known;
+                let ask = w.secure && (!w.known || st.net.failed.as_deref() == Some(w.ssid.as_str()));
                 ui.spot(r, &w.ssid, 12.0, if w.connected { Act::Disconnect } else { Act::Connect(w.ssid.clone(), ask) }).role = Role::Radio(w.connected);
                 let mut r = r.inset(12.0, 0.0);
                 ui.p.icon(g::WIFI[(w.signal as usize / 25).clamp(1, 4)], r.cut_left(20.0), 16.0, if w.connected { c.accent } else { c.text });

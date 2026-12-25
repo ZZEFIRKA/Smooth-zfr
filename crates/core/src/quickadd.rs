@@ -39,7 +39,30 @@ fn time(tok: &str) -> Option<i64> {
         Some(_) => return None,
         None => h,
     };
-    ((0..24).contains(&h) && (0..60).contains(&m)).then_some(h * 60 + m)
+    ((0..24).contains(&h) && (0..60).contains(&m)).then(|| h * 60 + m)
+}
+
+fn day_word(low: &str, today: Date) -> Option<Date> {
+    match low {
+        "today" | "сегодня" | "dzisiaj" | "dziś" | "dzis" => Some(today),
+        "tomorrow" | "завтра" | "jutro" => Some(today.add(1)),
+        "pojutrze" | "послезавтра" => Some(today.add(2)),
+        _ => DAYS.iter().position(|n| n.contains(&low)).map(|wd| {
+            let ahead = (wd as i64 - today.weekday() as i64).rem_euclid(7);
+            today.add(if ahead == 0 { 7 } else { ahead })
+        }),
+    }
+}
+
+/// Dots often belong to prices or version numbers. Interpret one as a clock
+/// only next to a day marker, a time joiner, or an explicit AM/PM marker.
+fn clock_context(low: &str, previous: Option<&str>, next: Option<&str>, today: Date) -> bool {
+    if !low.contains('.') || low.ends_with("am") || low.ends_with("pm") { return true; }
+    let normalize = |s: &str| s.trim_matches([',',';']).to_lowercase();
+    let prev = previous.map(normalize);
+    let next = next.map(normalize);
+    prev.as_deref().is_some_and(|word| ["at","o","в","@"].contains(&word) || day_word(word,today).is_some())
+        || next.as_deref().is_some_and(|word| day_word(word,today).is_some())
 }
 
 pub fn parse(text: &str, today: Date) -> Option<Entry> {
@@ -62,22 +85,18 @@ pub fn parse(text: &str, today: Date) -> Option<Entry> {
                     continue;
                 }
             }
-            if let Some(m) = time(&low) {
-                minutes = Some(m);
-                drop_joiner(&mut words);
-                continue;
+            let previous = i.checked_sub(2).and_then(|at| toks.get(at)).copied();
+            let next = toks.get(i).copied();
+            if clock_context(&low, previous, next, today) {
+                if let Some(m) = time(&low) {
+                    minutes = Some(m);
+                    drop_joiner(&mut words);
+                    continue;
+                }
             }
         }
         if day == today {
-            let hit = match low.as_str() {
-                "today" | "сегодня" | "dzisiaj" | "dziś" | "dzis" => Some(today),
-                "tomorrow" | "завтра" | "jutro" => Some(today.add(1)),
-                "pojutrze" | "послезавтра" => Some(today.add(2)),
-                _ => DAYS.iter().position(|n| n.contains(&low.as_str())).map(|wd| {
-                    let ahead = (wd as i64 - today.weekday() as i64).rem_euclid(7);
-                    today.add(if ahead == 0 { 7 } else { ahead })
-                }),
-            };
+            let hit = day_word(&low, today);
             if let Some(d) = hit {
                 day = d;
                 drop_joiner(&mut words);
@@ -156,6 +175,35 @@ mod tests {
         assert_eq!(p("Buy 2 tickets"), Some(("Buy 2 tickets".into(), t, None)));
         assert_eq!(p("15:00"), None);
         assert_eq!(p("  "), None);
+    }
+    #[test]
+    fn dotted_amount_is_text_unless_clock_context_is_explicit() {
+        let t=Date::new(2026,12,24);
+        for title in ["Pay 12.50","Buy milk 2.50","Version 1.02"] {
+            let e=parse(title,t).unwrap(); assert_eq!((e.title,e.minutes),(title.into(),None));
+        }
+        let e=parse("Tomorrow pay groceries 2.50",t).unwrap();
+        assert_eq!((e.title,e.day,e.minutes),("pay groceries 2.50".into(),t.add(1),None));
+        for (text,title,min) in [("Appointment at 12.50","Appointment",770),("Dentist 2.30pm","Dentist",870),("Dentist 12.30 tomorrow","Dentist",750),("Obiad w czwartek 12.00","Obiad",720),("Встреча в 12.30","Встреча",750),("Appointment 12:50","Appointment",770)] {
+            let e=parse(text,t).unwrap(); assert_eq!((e.title,e.minutes),(title.into(),Some(min)),"{text}");
+        }
+    }
+    #[test]
+    fn invalid_clock_times_do_not_overflow_or_consume_the_title() {
+        let t = Date::new(2026, 12, 24);
+        for value in ["9223372036854775807:00", "-9223372036854775808:00",
+            "9223372036854775807.59", "9223372036854775807pm",
+            "24:00", "-1:30", "10:60"] {
+            assert_eq!(time(value), None, "{value}");
+            let title = format!("Appointment {value}");
+            let entry = parse(&title, t).expect("malformed clock is part of the title");
+            assert_eq!(entry.title, title);
+            assert_eq!(entry.minutes, None);
+        }
+        assert_eq!(time("00:00"), Some(0));
+        assert_eq!(time("23:59"), Some(1439));
+        assert_eq!(time("12am"), Some(0));
+        assert_eq!(time("12pm"), Some(720));
     }
     #[test]
     fn durations() {

@@ -91,12 +91,52 @@ pub fn alone() -> bool {
         ours
     }
 }
-/// Wait for a process to end, but not for longer than that.
+/// The caller's exact creation timestamp guards against PID reuse during
+/// handover; it is not a substitute for a verified process handle.
+pub fn current_creation() -> Option<u64> {
+    creation(unsafe { GetCurrentProcess() })
+}
+fn creation(p: HANDLE) -> Option<u64> {
+    let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    unsafe { GetProcessTimes(p, &mut c, &mut e, &mut k, &mut u).ok()?; }
+    Some((c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64)
+}
+fn absent_process_error(e: &windows::core::Error) -> bool {
+    e.code().0 as u32 == (0x8007_0000 | ERROR_INVALID_PARAMETER.0)
+}
+/// Wait for a process to end, but not for longer than that. Access denied or
+/// another query failure is NOT proof the original process no longer exists.
 pub fn ended(pid: u32, time: Duration) -> bool {
+    ended_exact(pid, None, time)
+}
+pub fn ended_exact(pid: u32, expected_creation: Option<u64>, time: Duration) -> bool {
+    if pid == 0 { return false; }
     unsafe {
-        let Ok(p) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return true };
-        let gone = WaitForSingleObject(p, time.as_millis() as u32) == WAIT_OBJECT_0;
+        let access = PROCESS_SYNCHRONIZE | if expected_creation.is_some() { PROCESS_QUERY_LIMITED_INFORMATION } else { Default::default() };
+        let p = match OpenProcess(access, false, pid) {
+            Ok(handle) => handle,
+            Err(e) => return absent_process_error(&e),
+        };
+        let gone = if let Some(expected) = expected_creation {
+            match creation(p) {
+                Some(actual) if actual != expected => true, // PID reused: original exited.
+                Some(_) => WaitForSingleObject(p, time.as_millis().min(u32::MAX as u128 - 1) as u32) == WAIT_OBJECT_0,
+                None => false,
+            }
+        } else {
+            WaitForSingleObject(p, time.as_millis().min(u32::MAX as u128 - 1) as u32) == WAIT_OBJECT_0
+        };
         let _ = CloseHandle(p);
         gone
     }
+}
+
+#[test]
+fn access_denied_is_not_process_exit() {
+    let no_pid = windows::core::Error::from_hresult(windows::core::HRESULT(0x80070057u32 as i32));
+    let denied = windows::core::Error::from_hresult(windows::core::HRESULT(0x80070005u32 as i32));
+    assert!(absent_process_error(&no_pid));
+    assert!(!absent_process_error(&denied));
+    assert!(!ended(0, Duration::ZERO));
+    assert!(!ended_exact(std::process::id(), current_creation(), Duration::ZERO));
 }

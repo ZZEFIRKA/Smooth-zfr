@@ -77,6 +77,15 @@ impl App {
                 self.dirty |= topic::VIEW;
                 self.set(|c| c.general.language = language);
             }
+            Act::HeadsetControlSettings => {
+                self.open_with_keyboard(What::Settings(Page::Bar), Some(at.monitor), None, at.keyboard);
+                self.st.drafts.insert(Field::SettingsSearch, TextBox::new("HeadsetControl"));
+                self.settings_y = Some(0.0);
+                self.dirty |= topic::VIEW;
+            }
+            Act::ChooseHeadsetControl => self.choose_headsetcontrol(at.monitor),
+            Act::ApproveHeadsetControl => self.approve_headsetcontrol(),
+            Act::RemoveHeadsetControl => self.remove_headsetcontrol(),
             Act::SettingsColour(k, hex) => self.settings_colour(k, hex),
             Act::SettingsHue(k) => {
                 let (dx, dy) = (at.x - at.from.cx(), at.y - at.from.cy());
@@ -88,6 +97,12 @@ impl App {
                 }
             }
             Act::Open(What::Menu(m)) => {
+                if self.panel() == Some(&What::Start) {
+                    if let Some(i) = crate::views::start::menu_result_index(&self.st, &m) {
+                        self.st.selected = i;
+                        self.dirty |= topic::SEARCH;
+                    }
+                }
                 // A menu of the bar has nothing to do with the panel that is open next to it.
                 if matches!(at.slot, Slot::Bar(i) if self.panel().is_some_and(|p| grows_from(p) != Some(i))) {
                     // The old panel may have borrowed keyboard focus. Restore its previous
@@ -205,16 +220,18 @@ impl App {
                     self.say(tr("Windows did not allow it"), "");
                 }
             }
-            Act::Window(h) => self.select_window(h, at.monitor),
+            Act::Window(h) => {
+                if at.slot == Slot::Sheet && self.panel() == Some(&What::Switcher) {
+                    if let Some(target) = self.live_switch_target(h) { self.select_window_for_pid(h, at.monitor, Some(target.pid)); }
+                } else { self.select_window(h, at.monitor); }
+            }
             Act::CloseWindow(h) => {
-                if self.panel() == Some(&What::Switcher) {
-                    self.st.switch.retain(|x| *x != h);
-                    self.switch_all.retain(|x| *x != h);
-                    self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
-                    self.dirty |= topic::VIEW;
+                if at.slot == Slot::Sheet && self.panel() == Some(&What::Switcher) {
+                    self.close_switch_window(h);
+                } else {
+                    wins::close(h);
+                    self.after(Tick::Windows, 200);
                 }
-                wins::close(h);
-                self.after(Tick::Windows, 200);
             }
 
             Act::SpotifyLogin => {
@@ -575,13 +592,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 self.dirty |= topic::VIEW | topic::LIMITS;
             }
             Act::LookForUpdate => self.look_for_update(),
-            Act::Update => {
-                if let (Some(r), false) = (self.st.update.newer().cloned(), self.st.update.busy()) {
-                    self.st.update.stage = Stage::Fetching(0.0);
-                    self.dirty |= topic::UPDATE;
-                    crate::update::fetch(&self.link, r, self.run.trial);
-                }
-            }
+            Act::Update => self.install_update(self.run.trial),
             Act::ColorPicker => {
                 self.close(false);
                 crate::pick::colour(&self.link);
@@ -619,6 +630,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str, monitor: isize) {
         if self.run.hands_off { return; }
+        self.cancel_switch_for_action();
         let w = self.windows_of(id);
         let current = wins::root_owner(wins::foreground());
         let external = if self.screens.iter().any(|s| s.input == current) { wins::root_owner(self.before()) } else { current };

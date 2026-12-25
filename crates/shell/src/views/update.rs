@@ -34,7 +34,7 @@ fn places<'a>(sh: &Shared, r: &'a Release, w: f32) -> (Vec<(&'a Note, Rect)>, f3
 /// Room for what went wrong, if something did.
 fn trouble(st: &State, sh: &Shared) -> f32 {
     match &st.update.stage {
-        Stage::Failed(e) => 16.0 + sh.measure(e, 12.5, 400, Some(W - 2.0 * PAD)).1.ceil().min(68.0),
+        Stage::Failed(e) | Stage::CheckFailed(e) => 16.0 + sh.measure(e, 12.5, 400, Some(W - 2.0 * PAD)).1.ceil().min(68.0),
         _ => 0.0,
     }
 }
@@ -43,6 +43,29 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx) -> (f32, f32) {
     let notes = st.update.release.as_ref().map_or(0.0, |r| places(sh, r, W - 2.0 * PAD).1);
     let notes = if notes > 0.0 { notes.min(NOTES) + 16.0 } else { 0.0 };
     (W, (PAD + HEAD + notes + trouble(st, sh) + 18.0 + FOOT + PAD - 4.0).min(ctx.h - 24.0))
+}
+
+fn update_subtitle(u: &Update, own: Version) -> String {
+    match &u.stage {
+        Stage::Looking => tr("Looking for a new version…").into(),
+        Stage::CheckFailed(_) => tr("The update check is unavailable.").into(),
+        _ if u.newer().is_some() => tr("You have {}").replace("{}", &own.to_string()),
+        _ if u.looked.is_some() => tr("No newer version at last check").into(),
+        _ => tr("Not checked yet").into(),
+    }
+}
+
+#[test]
+fn update_status_never_claims_latest_for_unchecked_or_failed_request() {
+    let own = Version::own();
+    let mut u = Update::default();
+    assert_eq!(update_subtitle(&u, own), tr("Not checked yet"));
+    u.looked = Some(1);
+    assert_eq!(update_subtitle(&u, own), tr("No newer version at last check"));
+    u.stage = Stage::CheckFailed("HTTP 403".into());
+    assert_eq!(update_subtitle(&u, own), tr("The update check is unavailable."));
+    u.stage = Stage::Looking;
+    assert_eq!(update_subtitle(&u, own), tr("Looking for a new version…"));
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -59,16 +82,12 @@ pub fn draw(ui: &mut Ui) {
     let newer = u.newer().is_some();
     let shown = u.release.as_ref().map_or(own, |r| r.version);
     ui.text(&format!("{} {shown}", smooth_core::APP), rect(head.x, head.y + 1.0, head.w, 25.0), 19.0, 600, c.text);
-    let sub = match (&u.stage, newer) {
-        (_, true) => tr("You have {}").replace("{}", &own.to_string()),
-        (Stage::Looking, _) => tr("Looking for a new version…").into(),
-        _ => tr("This is the newest version").into(),
-    };
+    let sub = update_subtitle(u, own);
     ui.text(&sub, rect(head.x, head.y + 26.0, head.w, 18.0), 12.5, 400, c.dim);
 
     let mut foot = a.cut_bottom(FOOT);
     a.cut_bottom(18.0);
-    if let Stage::Failed(e) = &u.stage {
+    if let Stage::Failed(e) | Stage::CheckFailed(e) = &u.stage {
         let r = a.cut_bottom(trouble(st, ui.p.shared()));
         ui.para(e, rect(r.x, r.y + 16.0, r.w, r.h - 16.0), 12.5, c.bad);
     }
@@ -113,6 +132,9 @@ pub fn draw(ui: &mut Ui) {
     if newer {
         last(if matches!(u.stage, Stage::Failed(_)) { tr("Try again") } else { tr("Update Smooth-zfr") }, Kind::Primary, Act::Update);
         last(tr("Later"), Kind::Quiet, Act::Close);
+    } else if matches!(u.stage, Stage::CheckFailed(_)) {
+        last(tr("Look again"), Kind::Primary, Act::LookForUpdate);
+        last(tr("Close"), Kind::Quiet, Act::Close);
     } else {
         last(tr("Close"), Kind::Normal, Act::Close);
     }

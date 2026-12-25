@@ -45,6 +45,7 @@ pub enum Tick {DragRestore,
     Stats,
     /// Something the pill shows has run out.
     Pill,
+    WaveIdle,
     Windows,
     /// Is anything covering a screen?
     Look,
@@ -269,7 +270,7 @@ pub struct Services {
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
     pub net: Sender<net::Cmd>,
-    pub radio_devices: std::sync::mpsc::SyncSender<()>,
+    pub radio_devices: crate::headsetcontrol::Worker,
     pub notes: Sender<notify::Cmd>,
     pub light: Sender<power::Cmd>,
     pub stats: Sender<Option<bool>>,
@@ -286,6 +287,21 @@ pub struct Run {
     pub hands_off: bool,
     /// Only on these screens: the first is bit 0. None of them means whatever the settings say.
     pub screens: u32,
+}
+
+impl Run {
+    /// A trial or hands-off diagnostic copy must not replace executables,
+    /// consume the normal update memory, or launch a background update check.
+    fn updates_allowed(self) -> bool { crate::update::runtime_updates_allowed(self.trial, self.hands_off) }
+}
+
+#[test]
+fn updater_is_disabled_in_trial_and_hands_off_modes() {
+    for (trial, hands_off, allowed) in [(false, false, true), (true, false, false),
+        (false, true, false), (true, true, false)] {
+        let run = Run { trial, hands_off, screens: 0 };
+        assert_eq!(run.updates_allowed(), allowed);
+    }
 }
 
 pub struct App {
@@ -305,7 +321,7 @@ pub struct App {
     lister: wins::Lister,
     walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
-    used_up: HashMap<(String, String, i64), f32>,
+    used_up: HashMap<(String, String, i64), usage::Observation>,
     /// When T3 Code last wrote something.
     agents_at: Option<(u64, std::time::SystemTime)>,
     // The pointer and the keyboard.
@@ -345,7 +361,7 @@ pub struct App {
     pub revealed: Option<isize>,
     pub game: bool,
     visible: bool,
-    listening: bool,
+    level_feed: crate::level_feed::LevelFeed,
     used: (String, i64),
     /// The last notification shown, and when.
     said: (String, Instant),
@@ -355,7 +371,7 @@ pub struct App {
     pub tray_click: Option<(usize, Instant)>,
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
-    pub switch_all: Vec<isize>,
+    pub(crate) switch_session: crate::switch_session::SwitchSession,
     // What was copied; see `clips`.
     pub pasting: Option<crate::clips::Pasting>,
     pub flight: Option<crate::clips::Flight>,
@@ -364,11 +380,12 @@ pub struct App {
     /// The last version of a screenshot that is being drawn on.
     pub sketch: Option<u64>,
     /// What is being dragged into another program.
-    pub taking: Option<crate::clips::Taking>,pub drag_target:Option<isize>,pub settings_y:Option<f32>,
+    pub taking: Option<crate::clips::Taking>,pub(crate) drag_hover:crate::drop_policy::HoverGesture,pub settings_y:Option<f32>,
     /// Bring what is selected into view after the next painting.
     pub reveal: bool,
     apps_at: Option<Instant>,
     radio_expires_at: Option<Instant>,
+    headsetcontrol: crate::headsetcontrol::Consent,
     pins_pending: bool,
     pins_at: Option<Instant>,
     start_pending: bool,
@@ -539,7 +556,7 @@ impl App {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track)),
             net: net::start(link.post(Msg::Net)),
-            radio_devices: jobs::radio_devices(&link),
+            radio_devices: crate::headsetcontrol::Worker::start(&link),
             notes: notify::start(link.post(Msg::Notes)),
             light: power::brightness(link.post(Msg::Screens)),
             stats: jobs::stats(&link),
@@ -592,22 +609,23 @@ impl App {
             revealed: None,
             game: false,
             visible: true,
-            listening: false,
+            level_feed: Default::default(),
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
             failed: 0,
             last_tray_open:None,
             tray_click: None,
             starting: vec![],
-            switch_all: vec![],
+            switch_session: Default::default(),
             pasting: None,
             flight: None,
             shot_at: None,
             sketch: None,
-            taking: None,drag_target:None,settings_y:None,
+            taking: None,drag_hover:Default::default(),settings_y:None,
             reveal: false,
             apps_at: None,
             radio_expires_at: None,
+            headsetcontrol: Default::default(),
             pins_pending: false,
             pins_at: None,
             start_pending: false,
@@ -619,6 +637,7 @@ impl App {
             pins_were: vec![],
             quit: false,
         };
+        a.update_drop_access();
         a.tidy();
         a.look();
         a.windows();
@@ -629,6 +648,7 @@ impl App {
         os::privacy::watch(a.link.post(Msg::InUse));
         a.refresh_apps();
         a.after(Tick::Pins, 0);
+        a.configure_headsetcontrol();
         a.after(Tick::RadioBattery, 0);
         if a.unsaved.config { a.after(Tick::Save, 400); }
         a.wallpaper();
@@ -818,15 +838,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.at(Tick::Pill, t);
         }
         let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave());
-        if dance != self.listening {
-            self.listening = dance;
+        if let Some(generation) = self.level_feed.transition(dance) {
+            self.cancel(Tick::WaveIdle);
+            let idle = [0.0; audio::BANDS];
+            self.st.levels = idle;
+            for s in &self.screens {
+                s.levels(&idle, if dance { Duration::ZERO } else { Duration::from_millis(250) });
+            }
             if dance {
-                audio::listen(self.link.post(Msg::Levels));
+                let link = self.link.clone();
+                audio::listen(std::sync::Arc::new(move |values| link.send(Msg::Levels(generation, Instant::now(), values))));
             } else {
                 audio::stop_listening();
-                for s in &self.screens {
-                    s.levels(&[0.0; 5], Duration::from_millis(250));
-                }
             }
         }
     }
@@ -903,6 +926,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 self.shot_expires();
                 self.dirty |= topic::PILL | topic::NOTES;
+            }
+            Tick::WaveIdle => {
+                if self.level_feed.expire(Instant::now()) {
+                    let idle = [0.0; audio::BANDS];
+                    self.st.levels = idle;
+                    for s in &self.screens { s.levels(&idle, Duration::from_millis(250)); }
+                } else if let Some(at) = self.level_feed.deadline() {
+                    self.at(Tick::WaveIdle, at);
+                }
             }
             Tick::Paste => self.go_on_pasting(),
             Tick::Land => self.land(),
@@ -981,7 +1013,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 let open = self.panel() == Some(&What::Quick(Quick::Bluetooth));
                 if open || self.radio_battery_pinned() {
-                    let _ = self.to.radio_devices.try_send(());
+                    self.to.radio_devices.request(&self.headsetcontrol, true);
                     self.after(Tick::RadioBattery, if open { 15_000 } else { 30_000 });
                 }
                 if let Some(expires) = self.radio_expires_at {
@@ -1034,12 +1066,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.dirty |= topic::APPS | topic::PILL;
             }
             Tick::Update => {
-                if self.st.cfg.general.updates && !self.st.update.busy() {
-                    crate::update::look(&self.link);
-                    self.after(Tick::Update, LOOK);
-                }
+                if self.st.cfg.general.updates { self.check_update(false); }
             }
-            Tick::Clean if self.st.update.busy() => {}
+            Tick::Clean if !self.run.updates_allowed() => {},
+            Tick::Clean if self.st.update.busy() => self.after(Tick::Clean, 5000),
             Tick::Clean => crate::update::clean(),
             Tick::Save => self.save(),
             Tick::Restyle => self.restyle(),
@@ -1133,6 +1163,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Ev::Visible(on) => {
                 self.screen_time();
                 self.visible = on;
+                self.update_drop_access();
                 if on { self.after(Tick::Cover, 0); }
                 else {
                     self.focus_request = None;
@@ -1164,8 +1195,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Ev::Call(Call::Quit) => self.quit(),
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
-            Ev::Drop(h, files, text) => self.dropped(h, files, text),
-            Ev::Drag(h, at) => self.dragged(h, at),
+            Ev::Drop(origin,payload) => self.dropped(origin,payload),
+            Ev::Drag(origin,at,policy,intent) => self.dragged(origin,at,policy,intent),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
             e => self.input(e),
         }
@@ -1235,9 +1266,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// A click on the dock, Start result, thumbnail or completed switcher is explicit consent to
     /// focus this one target. If restore is still queued, try again without emulating more input.
     pub fn select_window(&mut self, handle: isize, monitor: isize) {
+        self.select_window_for_pid(handle, monitor, None);
+    }
+    pub(crate) fn select_window_for_pid(&mut self, handle: isize, monitor: isize, expected: Option<u32>) {
         if self.run.hands_off { return; }
         let pid = wins::pid(util::hwnd(handle));
-        if handle == 0 || pid == 0 { return; }
+        if handle == 0 || pid == 0 || expected.is_some_and(|p| p != pid) { return; }
+        self.cancel_switch_for_action();
         self.accept_click_activation();
         os::shell_trace::note("choose.window", [handle as i64, pid as i64, monitor as i64, wins::foreground() as i64, 0]);
         let serial = self.begin_focus_request(FocusTarget::Window { handle, pid }, Duration::from_millis(900));
@@ -1271,6 +1306,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     pub fn launch_requested(&mut self, id: String, admin: bool, monitor: isize) {
         if self.run.hands_off { return; }
+        self.cancel_switch_for_action();
         self.accept_click_activation();
         os::shell_trace::note("choose.launch", [monitor as i64, admin as i64, wins::foreground() as i64, 0, 0]);
         // Windows can grant the newly launched process focus when we hold it from this click.
@@ -1476,22 +1512,32 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 st.track = t;
                 self.dirty |= topic::MEDIA;
             }
-            Msg::Levels(v) => {
-                st.levels = v;
-                for s in self.screens.iter().filter(|s| s.has_wave()) {
-                    s.levels(&v, Duration::from_millis(60));
+            Msg::Levels(generation, captured, v) => {
+                let wanted = self.visible && !self.game && !self.motion.reduced
+                    && st.track.as_ref().is_some_and(|t| t.playing);
+                if let Some(v) = self.level_feed.sample_at(generation, wanted, captured, Instant::now(), v) {
+                    st.levels = v;
+                    for s in self.screens.iter().filter(|s| s.has_wave()) {
+                        s.levels(&v, Duration::from_millis(60));
+                    }
+                    // Keep the earliest watchdog wake; it reschedules from the
+                    // latest accepted sample if playback is still arriving.
+                    if let Some(at) = self.level_feed.deadline() { self.at(Tick::WaveIdle, at); }
+                    else { self.cancel(Tick::WaveIdle); }
                 }
             }
             Msg::Sound(s) => {
                 // While a slider is being dragged it knows better.
                 let mine = matches!(&self.grab, crate::input::Grab::Slide(Slide::Volume | Slide::Mic | Slide::App(_), ..));
+                // The warning belongs to an explicit routing action, not to the
+                // slider snapshot: even a locally-owned value must not hide it.
+                let error = st.sound.accept_route_notice(&s);
                 if !mine && st.sound != s {
-                    let error = s.route_error.as_ref().filter(|error| st.sound.route_error.as_ref() != Some(*error)).map(|(_, text)| text.clone());
                     st.sound = s;
                     self.dirty |= topic::SOUND;
-                    if let Some(error) = error {
-                        self.say(tr("App output"), &error);
-                    }
+                }
+                if let Some(error) = error {
+                    self.say(tr("App output"), &error);
                 }
             }
             Msg::Net(n) => {
@@ -1510,18 +1556,41 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.set(|cfg| cfg.bar.headset_battery_id = Some(id));
                 }
             }
-            Msg::RadioDevices(started, v) => {
-                if let Some(expires) = receiver_battery_deadline(started, Instant::now()) {
-                    self.radio_expires_at = Some(expires);
-                    if st.radio_devices.as_ref() != Some(&v) {
-                        st.radio_devices = Some(v);
-                        self.dirty |= topic::NET;
+            Msg::HeadsetControlPicked(picked) => {
+                if let Some(status) = self.headsetcontrol.picked(picked, st.cfg.bar.headsetcontrol.is_some()) {
+                    st.headsetcontrol_status = status;
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Msg::RadioDevices(snapshot) => {
+                // Disable/reselection invalidates every old queued and in-flight batch.
+                if !self.headsetcontrol.accepts(snapshot.generation) {
+                    return;
+                }
+                if let Some(verified) = snapshot.verified {
+                    if let Some(status) = self.headsetcontrol.verified_status(snapshot.generation, verified) {
+                        if st.headsetcontrol_status != status {
+                            st.headsetcontrol_status = status;
+                            self.dirty |= topic::VIEW;
+                        }
                     }
-                    // A reply received after closing the sheet still needs its own expiry.
-                    self.at(Tick::RadioBattery, expires);
-                    if self.radio_battery_pinned() {
-                        // This scan may have just identified a verified receiver for a Bluetooth pin.
-                        self.after(Tick::RadioBattery, 30_000);
+                    if !verified {
+                        self.clear_headsetcontrol_rows();
+                    }
+                }
+                if let Some(v) = snapshot.devices {
+                    if let Some(expires) = receiver_battery_deadline(snapshot.started, Instant::now()) {
+                        self.radio_expires_at = Some(expires);
+                        if self.st.radio_devices.as_ref() != Some(&v) {
+                            self.st.radio_devices = Some(v);
+                            self.dirty |= topic::NET;
+                        }
+                        // A reply received after closing the sheet still needs its own expiry.
+                        self.at(Tick::RadioBattery, expires);
+                        if self.radio_battery_pinned() {
+                            // This scan may have just identified a verified receiver for a Bluetooth pin.
+                            self.after(Tick::RadioBattery, 30_000);
+                        }
                     }
                 }
             }
@@ -1689,24 +1758,26 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Msg::Release(a) => self.newest(a),
             Msg::Fetched(v) => {
-                if st.update.busy() {
+                if self.run.updates_allowed() && st.update.busy() {
                     st.update.stage = Stage::Fetching(v);
                     self.dirty |= topic::UPDATE;
                 }
             }
-            Msg::Updated(Ok(())) => {
+            Msg::Updated(Ok(())) if self.run.updates_allowed() => {
                 st.update.stage = Stage::Ready;
                 self.dirty |= topic::UPDATE;
                 self.keep_timer();
                 self.quit();
             }
-            Msg::Updated(Err(e)) => {
+            Msg::Updated(Err(e)) if self.run.updates_allowed() => {
                 if self.panel() != Some(&What::Update) {
                     self.say(tr("That did not work"), &e);
                 }
                 self.st.update.stage = Stage::Failed(e);
+                if self.st.cfg.general.updates { self.later(Tick::Update, 30 * 60_000); }
                 self.dirty |= topic::UPDATE;
             }
+            Msg::Updated(_) => {}
             Msg::Agents(now) => {
                 if now != st.agents {
                     self.agents(now);
@@ -1833,6 +1904,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let _ = self.to.light.send(power::Cmd::Refresh);
     }
     pub fn start_over(&mut self) {
+        win::set_drop_access(false,false);
+        self.drag_hover.suspend();
+        self.cancel(Tick::DragRestore);
         self.finish_click_activation();
         self.focus_request = None;
         self.cancel(Tick::FocusRequest);
@@ -1845,6 +1919,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
         if self.build().is_ok() {
+            self.update_drop_access();
             let recovered = self.failed >= GIVE_BACK;
             self.failed = 0;
             if recovered {
@@ -1869,7 +1944,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let g = &self.st.cfg.general;
         static MEDIUM_UI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let medium = *MEDIUM_UI.get_or_init(|| wins::confirmed_elevated(std::process::id()) == Some(false));
-        medium && !self.run.trial && !self.run.hands_off && self.failed < GIVE_BACK && g.elevated_input
+        medium && !self.st.update.installing() && !self.run.trial && !self.run.hands_off && self.failed < GIVE_BACK && g.elevated_input
             && (g.win_key || g.clips_key && self.st.cfg.feeds.clipboard)
     }
 
@@ -2087,6 +2162,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.set(|c| (c.bar.pins, c.bar.start_pins, c.bar.folders) = (bar, start, folders));
     }
 
+    /// A switcher action validates against an actual current enumeration without
+    /// running the unrelated window-arrival/focus bookkeeping in windows().
+    pub(crate) fn refresh_switch_targets_only(&mut self) {
+        if !self.switch_session.active() { return; }
+        let list = self.lister.list();
+        let live = list.iter().filter_map(|w| {
+            let pid = wins::pid(util::hwnd(w.hwnd));
+            (pid != 0).then_some(crate::switch_session::Target { hwnd: w.hwnd, pid })
+        });
+        if self.switch_session.retain_live(live,&mut self.st.switch,&mut self.st.switch_selected) { self.dirty |= topic::VIEW; }
+    }
+
     /// Read the list of windows and match them with apps.
     pub fn windows(&mut self) {
         let list = self.lister.list();
@@ -2139,6 +2226,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             if window.is_none() && when.elapsed().as_secs()<4 && list.iter().any(|w|w.pid==*pid && w.hwnd==front && !w.minimized) {*window=Some(front);}
         }
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        if self.switch_session.active() {
+            let live = st.wins.iter().filter_map(|w| {
+                // A Store app's listed pid can belong to its hosted content;
+                // compare the actual HWND owner PID in both snapshots.
+                let pid = wins::pid(util::hwnd(w.hwnd));
+                (pid != 0).then_some(crate::switch_session::Target { hwnd: w.hwnd, pid })
+            });
+            if self.switch_session.retain_live(live, &mut st.switch, &mut st.switch_selected) { self.dirty |= topic::VIEW; }
+        }
         if counted {
             self.unsaved.opens = true;
             self.after(Tick::Save, 1500);
@@ -2341,6 +2437,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// keyboard later; this avoids wallpaper engines seeing our monitor-sized input HWND as
     /// a foreground fullscreen application just because a volume slider or a menu opened.
     pub fn open_with_keyboard(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, keyboard: bool) {
+        if what != What::Switcher && (self.switch_session.active() || self.panel() == Some(&What::Switcher)) {
+            self.end_switch();
+        }
         self.clear_menu();
         self.cancel(Tick::Unhover);
         // A screen that has just lost its bar cannot show anything.
@@ -2578,7 +2677,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }
-            What::Settings(_) => {
+            What::Settings(page) => {
+                if *page == Page::Bar && self.headsetcontrol.approved().is_some() {
+                    // Merely opening Settings may check the approved file, never run it.
+                    self.st.headsetcontrol_status = crate::headsetcontrol::Status::Checking;
+                    self.to.radio_devices.request(&self.headsetcontrol, false);
+                }
                 let c = &self.st.cfg;
                 for (f, t) in [(Field::Background, &c.look.background), (Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
                     self.st.drafts.insert(f, TextBox::new(t));
@@ -2625,6 +2729,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.watch_outside();
             return;
         };
+        // Dismissal of Alt+Tab is final; the later physical Alt-up cannot choose a
+        // window from a switcher that the user has already closed.
+        if p.what == What::Switcher { self.end_switch(); }
         self.st.settings_choice = None;
         self.commit_field();
         self.set_field(None);
@@ -2786,10 +2893,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let mut news = vec![];
         for (p, seat) in self.st.accounts.iter().zip(seats) {
             for w in &p.windows {
-                let is = w.current(now);
-                let was = self.used_up.insert((p.id.clone(), w.label.clone(), w.length), is.used);
-                if let Some(t) = was.and_then(|was| usage::turn(was, is.used)).filter(|_| seat != Seat::Hidden) {
-                    news.push((p.name.clone(), t, is));
+                let key = (p.id.clone(), w.label.clone(), w.length);
+                if let Some((reading, change)) = usage::observe(self.used_up.get(&key).copied(), p.seen, w, now) {
+                    self.used_up.insert(key, reading);
+                    if let Some(t) = change.filter(|_| seat != Seat::Hidden) {
+                        news.push((p.name.clone(), t, w.clone()));
+                    }
                 }
             }
         }
@@ -2802,7 +2911,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                         self.say(&format!("{name}: {}", tr("limit nearly used up")), &format!("{what}: {}, {} {}", limit(w.used), tr("resets in"), smooth_core::date::span(w.resets_at - now)))
                     }
                     Turn::NearlyOut => self.say(&format!("{name}: {}", tr("limit nearly used up")), &format!("{what}: {}", limit(w.used))),
-                    Turn::Fresh => self.say(&format!("{name}: {}", tr("limit is back")), &what),
+                    Turn::Fresh => self.say(&format!("{name}: {}", tr("measured usage decreased")), &format!("{what}: {}", limit(w.used))),
                 }
             }
         }
@@ -2839,12 +2948,20 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.st.timer = Some(Timer { total: t.total, ends: Instant::now() + left, paused: t.paused.then_some(left), focus: t.focus });
             }
         }
+        if !self.run.updates_allowed() { return; }
         let was = self.memory.clone();
         let own = Version::own();
         let news = self.memory.begin(own);
         if self.memory != was {
             crate::install::refresh();
             let _ = store::save(&crate::update::memory_file(), &self.memory);
+        }
+        // Restore only revalidated public metadata and the actual last-success
+        // time. A persisted failed/backoff state is not "already newest".
+        self.st.update.release = self.memory.check.cached();
+        self.st.update.looked = self.memory.check.checked_at.filter(|_| self.st.update.release.is_some()).map(util::to_local);
+        if let Some(issue) = self.memory.check.issue {
+            self.st.update.stage = Stage::CheckFailed(crate::update::check_message(issue, self.memory.check.wait_seconds(util::now())));
         }
         // Whoever has just updated may ask at once what is new. Otherwise there is no hurry, and maybe no network yet.
         self.after(Tick::Update, if news == Some(News::Updated) { 1000 } else { 40_000 });
@@ -2865,45 +2982,87 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             t.until += Duration::from_secs(6);
         }
     }
-    pub fn look_for_update(&mut self) {
-        if !self.st.update.busy() {
-            self.st.update.stage = Stage::Looking;
+    pub fn look_for_update(&mut self) { self.check_update(true); }
+
+    fn check_update(&mut self, asked: bool) {
+        if !self.run.updates_allowed() || !self.st.update.can_begin_check(asked) { return; }
+        let wait = self.memory.check.wait_seconds(util::now());
+        if wait > 0 {
+            // A user click during a rate limit or short success cooldown uses
+            // the existing result. It cannot serialize into another request.
+            if let Some(issue) = self.memory.check.issue {
+                self.st.update.stage = Stage::CheckFailed(crate::update::check_message(issue, wait));
+            } else if let Some(release) = self.memory.check.cached() {
+                self.st.update.release = Some(release);
+                self.st.update.looked = self.memory.check.checked_at.map(util::to_local);
+                self.st.update.stage = Stage::Rest;
+            } else {
+                self.st.update.stage = Stage::CheckFailed(crate::update::check_message(smooth_core::release::CheckIssue::Unavailable, wait));
+            }
+            if self.st.cfg.general.updates {
+                self.later(Tick::Update, (wait as u64).saturating_mul(1000).min(LOOK));
+            }
             self.dirty |= topic::UPDATE;
-            crate::update::look(&self.link);
-        }
-    }
-    fn newest(&mut self, a: Answer) {
-        let u = &mut self.st.update;
-        if u.busy() {
             return;
         }
-        let asked = u.stage == Stage::Looking;
-        u.stage = Stage::Rest;
-        match a {
-            Answer::Newest(r) => (u.release, u.looked) = (Some(r), Some(util::local_now())),
-            Answer::Nothing => u.looked = Some(util::local_now()),
-            Answer::Silence => {
-                if asked {
-                    u.stage = Stage::Failed(tr("GitHub does not answer").into());
-                }
-                self.later(Tick::Update, 30 * 60_000);
+        self.st.update.stage = Stage::Looking;
+        self.st.update.check_requested = asked;
+        self.dirty |= topic::UPDATE;
+        crate::update::look(&self.link, self.memory.check.clone());
+    }
+
+    pub fn install_update(&mut self, trial: bool) {
+        if trial || !self.run.updates_allowed() || self.st.update.busy() { return; }
+        let Some(r) = self.st.update.newer().cloned() else { return };
+        let now = util::now();
+        if self.memory.check.checked_at.is_none_or(|at| now.saturating_sub(at) > smooth_core::release::NORMAL_CHECK) {
+            let wait = self.memory.check.wait_seconds(now);
+            if wait > 0 {
+                let issue = self.memory.check.issue.unwrap_or(smooth_core::release::CheckIssue::Unavailable);
+                self.st.update.stage = Stage::CheckFailed(crate::update::check_message(issue, wait));
+                self.dirty |= topic::UPDATE;
+            } else { self.check_update(true); }
+            return;
+        }
+        self.st.update.stage = Stage::Fetching(0.0);
+        // The scoped high-input process must exit normally before any binary
+        // replacement; never force-kill it or obtain elevation for an update.
+        self.stop_elevated_input();
+        self.dirty |= topic::UPDATE;
+        crate::update::fetch(&self.link, r, trial);
+    }
+
+    fn newest(&mut self, a: Answer) {
+        if !self.run.updates_allowed() || self.st.update.stage != Stage::Looking { return; }
+        let asked = std::mem::take(&mut self.st.update.check_requested);
+        self.memory.check = a.cache;
+        let _ = store::save(&crate::update::memory_file(), &self.memory);
+        self.dirty |= topic::UPDATE;
+        match a.result {
+            Err(issue) => {
+                let wait = self.memory.check.wait_seconds(util::now());
+                self.st.update.stage = Stage::CheckFailed(crate::update::check_message(issue, wait));
+                if self.st.cfg.general.updates { self.later(Tick::Update, (wait.max(1) as u64).saturating_mul(1000).min(LOOK)); }
+                // Never use previously returned metadata to auto-fetch after
+                // an unavailable/invalid/rate-limited check.
+                return;
+            }
+            Ok(r) => {
+                self.st.update.release = Some(r);
+                self.st.update.looked = self.memory.check.checked_at.map(util::to_local);
+                self.st.update.stage = Stage::Rest;
+                if self.st.cfg.general.updates { self.later(Tick::Update, LOOK); }
             }
         }
-        self.dirty |= topic::UPDATE;
-        // Told once for each version, and not while somebody wants quiet. A later look tells it then.
         let Some(v) = self.st.update.newer().map(|r| r.version) else { return };
-        if !asked && self.st.cfg.general.updates && !self.game && !self.run.trial && self.memory.failed != v.to_string() {
-            let r = self.st.update.newer().unwrap().clone();
-            self.st.update.stage = Stage::Fetching(0.0);
-            crate::update::fetch(&self.link, r, false);
+        if !asked && self.st.cfg.general.updates && !self.game && self.run.updates_allowed() && self.memory.auto_allowed(v) {
+            self.install_update(false);
             return;
         }
         let looking = asked || matches!(self.panel(), Some(What::Update));
         if (looking || !self.quiet() && !self.game) && self.memory.tell(v) {
             let _ = store::save(&crate::update::memory_file(), &self.memory);
-            if looking {
-                return;
-            }
+            if looking { return; }
             self.say_update(&tr("Smooth {} is here").replace("{}", &v.to_string()), tr("Click to see what is new"));
         }
     }
@@ -2929,19 +3088,82 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         crate::views::device_battery::track_pinned_receiver(&self.st)
     }
 
+    fn clear_headsetcontrol_rows(&mut self) {
+        if let Some(devices) = &mut self.st.radio_devices {
+            if crate::headsetcontrol::strip_adapter_rows(devices) {
+                self.dirty |= topic::NET;
+            }
+        }
+    }
+
+    fn configure_headsetcontrol(&mut self) {
+        // Diagnostic/hands-off processes must not run persisted external providers.
+        let allow = !self.run.hands_off && !self.run.trial;
+        let cfg = allow.then(|| self.st.cfg.bar.headsetcontrol.as_ref()).flatten();
+        let scan = self.radio_battery_pinned() || self.panel() == Some(&What::Quick(Quick::Bluetooth));
+        self.st.headsetcontrol_status = self.headsetcontrol.configure(cfg);
+        if !allow {
+            self.st.headsetcontrol_status = crate::headsetcontrol::Status::PreviewDisabled;
+        }
+        self.clear_headsetcontrol_rows();
+        self.dirty |= topic::VIEW;
+        self.to.radio_devices.request(&self.headsetcontrol, scan);
+    }
+
+    pub fn choose_headsetcontrol(&mut self, monitor: isize) {
+        if self.run.hands_off || self.run.trial || !self.headsetcontrol.begin_choose(self.st.cfg.bar.headsetcontrol.is_some()) {
+            return;
+        }
+        self.st.headsetcontrol_status = crate::headsetcontrol::Status::Choosing;
+        self.dirty |= topic::VIEW;
+        let owner = self.screen(monitor).map_or(0, |s| s.input);
+        crate::headsetcontrol::choose(&self.link, owner, tr("Choose official HeadsetControl executable"));
+    }
+
+    pub fn approve_headsetcontrol(&mut self) {
+        if self.run.hands_off || self.run.trial { return; }
+        if let Some(approval) = self.headsetcontrol.accept(self.st.cfg.bar.headsetcontrol.is_some()) {
+            self.set(|c| c.bar.headsetcontrol = Some(approval));
+        }
+    }
+
+    pub fn remove_headsetcontrol(&mut self) {
+        if self.run.hands_off || self.run.trial { return; }
+        if self.st.cfg.bar.headsetcontrol.is_some() {
+            self.set(|c| c.bar.headsetcontrol = None);
+        } else {
+            self.headsetcontrol.discard_candidate();
+            self.st.headsetcontrol_status = crate::headsetcontrol::Status::Disabled;
+            self.dirty |= topic::VIEW;
+        }
+    }
+
     // Settings and files.
+
+    fn update_drop_access(&mut self) {
+        // The overlay map independently rejects each hidden/covered monitor;
+        // an active fullscreen game must not disable an intentional drop on another.
+        let live=self.visible && !self.run.hands_off;
+        win::set_drop_access(live && self.st.cfg.home.stash,live && self.st.cfg.bar.drag_delay>0);
+        if !live {self.drag_hover.suspend();self.cancel(Tick::DragRestore);}
+        else if self.st.cfg.bar.drag_delay==0 {self.drag_hover.clear_hover();self.cancel(Tick::DragRestore);}
+    }
 
     /// Change the settings and do whatever follows from the change.
     pub fn set(&mut self, f: impl FnOnce(&mut Config)) {
         let was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        self.update_drop_access();
         let now = self.st.cfg.clone();
         if was == now {
             return;
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if was.bar.headsetcontrol != now.bar.headsetcontrol {
+            self.configure_headsetcontrol();
+        }
         if was.bar.headset_battery != now.bar.headset_battery || was.bar.headset_battery_id != now.bar.headset_battery_id {
             if self.radio_battery_pinned() || self.panel() == Some(&What::Quick(Quick::Bluetooth)) {
                 self.after(Tick::RadioBattery, 0);

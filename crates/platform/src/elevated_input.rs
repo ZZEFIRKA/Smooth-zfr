@@ -157,8 +157,8 @@ fn level_matches(p: HANDLE, high: bool) -> bool {
         if high { (0x3000..0x4000).contains(&rid) } else { (0x2000..0x3000).contains(&rid) }
     })
 }
-/// An explicit native-editor command may only originate in the normal,
-/// medium-integrity UI; the elevated keyboard helper is never its input broker.
+/// Native editor shortcuts and executable-update operations may only
+/// originate in the normal medium-integrity UI, never the elevated helper.
 pub fn medium_process() -> bool {
     level_matches(unsafe { GetCurrentProcess() }, false)
 }
@@ -319,6 +319,8 @@ struct Shared {
     focus: SyncSender<(isize, Instant)>,
 }
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Remains true until the verified elevated helper process has actually exited.
+pub fn broker_active() -> bool { ACTIVE.load(SeqCst) }
 struct Active;
 impl Drop for Active { fn drop(&mut self) { ACTIVE.store(false, SeqCst); } }
 

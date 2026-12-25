@@ -409,6 +409,10 @@ pub enum Act {
     SettingsColour(ColourSetting, String),
     SettingsHue(ColourSetting),
     SettingsGrip,
+    HeadsetControlSettings,
+    ChooseHeadsetControl,
+    ApproveHeadsetControl,
+    RemoveHeadsetControl,
     Autostart(bool),
     ClaudeSetup,
     /// Ask for a new version now.
@@ -476,6 +480,8 @@ pub struct Update {
     pub stage: Stage,
     /// When GitHub answered last, in local time.
     pub looked: Option<i64>,
+    /// A manual request may join (but never duplicate) an automatic check.
+    pub check_requested: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Stage {
@@ -486,15 +492,44 @@ pub enum Stage {
     /// In place; this copy is about to end.
     Ready,
     Failed(String),
+    CheckFailed(String),
 }
 impl Update {
     /// A version newer than this one.
     pub fn newer(&self) -> Option<&Release> {
+        if matches!(self.stage, Stage::CheckFailed(_)) { return None; }
         self.release.as_ref().filter(|r| r.version > Version::own())
     }
-    pub fn busy(&self) -> bool {
+    pub fn installing(&self) -> bool {
         matches!(self.stage, Stage::Fetching(_) | Stage::Ready)
     }
+    /// Manual clicks during an automatic check join its single request.
+    pub fn can_begin_check(&mut self, asked: bool) -> bool {
+        if self.stage == Stage::Looking {
+            self.check_requested |= asked;
+            return false;
+        }
+        !self.installing()
+    }
+    pub fn busy(&self) -> bool {
+        self.installing() || self.stage == Stage::Looking
+    }
+}
+
+#[test]
+fn manual_check_joins_existing_request_without_launching_another() {
+    let mut update = Update::default();
+    assert!(update.can_begin_check(false));
+    update.stage = Stage::Looking;
+    assert!(!update.can_begin_check(false));
+    assert!(!update.check_requested);
+    assert!(!update.can_begin_check(true));
+    assert!(update.check_requested);
+    assert!(!update.can_begin_check(true));
+    update.stage = Stage::Fetching(0.5);
+    assert!(!update.can_begin_check(true));
+    update.stage = Stage::Rest;
+    assert!(update.can_begin_check(true));
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -593,6 +628,7 @@ pub struct State {
     pub net: os::net::Net,
     /// None until the first receiver scan (or after its readings expire).
     pub radio_devices: Option<Vec<os::radio_battery::Device>>,
+    pub headsetcontrol_status: crate::headsetcontrol::Status,
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
     pub mode: Option<os::power::Mode>,
@@ -647,11 +683,13 @@ pub struct State {
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
     pub sort: Sort,
-    /// Which of them, in search, in that list and in the switcher.
+    /// Which of them, in search or the clipboard list.
     pub selected: usize,
     pub screen_day: i64,
     pub wifi_ask: Option<String>,
     pub switch: Vec<isize>,
+    /// Independent Alt+Tab selection; no-selection is valid while the gesture stays open.
+    pub switch_selected: usize,
     pub monitor: isize,
     pub claude_ready: bool,
     pub autostart: bool,
@@ -732,6 +770,7 @@ impl State {
             app_output_menu: None,
             net: Default::default(),
             radio_devices: None,
+            headsetcontrol_status: Default::default(),
             battery: None,
             screens: vec![],
             mode: None,
@@ -782,6 +821,7 @@ impl State {
             screen_day: 0,
             wifi_ask: None,
             switch: vec![],
+            switch_selected: crate::switch_session::NO_SELECTION,
             monitor: 0,
             claude_ready: false,
             autostart: false,

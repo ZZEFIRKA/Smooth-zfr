@@ -36,6 +36,8 @@ pub enum Grab {
     /// The slider and its box, and whether it is one of the thick ones.
     Slide(Slide, Rect, bool),
     Text(Field, Slot),
+    /// A captured independent body gutter, never a launch/control press.
+    Scrollbar { win:isize, slot:Slot, what:What, key:String, grip:f32 },
     /// Drag the centre of Settings, keeping the point originally under the pointer.
     Settings(f32, f32),
     /// An app being moved along the bar.
@@ -187,6 +189,10 @@ impl App {
                     _ => {}
                 }
             }
+            Grab::Scrollbar { win,slot,what,key,grip } => {
+                let (win,slot,what,key,grip)=(*win,*slot,what.clone(),key.clone(),*grip);
+                if win!=h || !self.drag_scrollbar(n,slot,&what,&key,y,grip) {win::capture(None);self.let_go();}
+            }
             Grab::Slide(s, r, thick) => {
                 let (s, r, thick) = (s.clone(), *r, *thick);
                 self.slide(&s, r, thick, x);
@@ -307,13 +313,7 @@ impl App {
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
         win::text_cursor(spot.as_ref().is_some_and(|s| s.role == Role::Field));
-        // Pointing chooses in the switcher.
-        if let (Some(What::Switcher), Some(Act::Window(w))) = (self.panel(), spot.as_ref().map(|s| &s.act)) {
-            if let Some(i) = self.st.switch.iter().position(|x| x == w).filter(|i| *i != self.st.selected) {
-                self.st.selected = i;
-                self.dirty |= topic::VIEW;
-            }
-        }
+        // Hover is visual feedback only; Alt+Tab/arrow/digit selection is independent of it.
         self.previews(hit, spot.map(|s| (s.act, s.tip)));
     }
 
@@ -387,6 +387,7 @@ impl App {
     }
 
     fn press(&mut self, h: isize, button: Button, x: i32, y: i32) {
+        if matches!(self.grab,Grab::Scrollbar{..}) {return;}
         let Some(n) = self.index(h) else { return };
         if matches!(self.grab, Grab::Window) {
             // Any other button means "never mind".
@@ -402,6 +403,24 @@ impl App {
             self.close_menu();
             // The menu was in the way of whatever is under it: this click only closed it.
             return;
+        }
+        if button==Button::Left {
+            let scrollbar=hit.and_then(|(slot,_)| {
+                let s=self.screens[n].surface(slot)?;
+                let (lx,ly)=s.local(x,y)?;
+                Some((slot,s.what.clone(),s.page.scrollbar_at(lx,ly)?))
+            });
+            if let Some((slot,what,grip))=scrollbar {
+                // The rail is a passive blank margin and does not activate or
+                // launch underlying content, including on mouse-up elsewhere.
+                self.reveal=false;
+                win::capture(Some(h));
+                let key=crate::views::key(&self.st,&what);
+                self.grab=Grab::Scrollbar{win:h,slot,what:what.clone(),key:key.clone(),grip};
+                self.drag_scrollbar(n,slot,&what,&key,y,grip);
+                self.watch_outside();
+                return;
+            }
         }
         let grip = self.screens[n].island_grip_at(&self.st, x, y);
         let blank_bar = hit.is_none() && self.screens[n].edge_strip_at(&self.st, x, y);
@@ -470,6 +489,20 @@ impl App {
         };
         self.watch_outside();
     }
+    fn drag_scrollbar(&mut self,n:usize,slot:Slot,what:&What,key:&str,y:f32,grip:f32)->bool {
+        if crate::views::key(&self.st,what)!=key {return false;}
+        if self.screens[n].surface(slot).is_none_or(|s| &s.what!=what) {return false;}
+        self.screens[n].with(&self.st,self.motion,slot,|cx,s| {
+            let local_y=y-s.rect.y;
+            s.page.drag_scrollbar(cx,what,local_y,grip)
+        }).is_some_and(|r|r.unwrap_or(false))
+    }
+    fn end_scrollbar(&mut self,win:isize,slot:Slot,what:&What,key:&str) {
+        if crate::views::key(&self.st,what)!=key {return;}
+        if let Some(n)=self.index(win) {
+            if let Some(s)=self.screens[n].surface(slot).filter(|s|&s.what==what) {let _=s.page.release_scrollbar();}
+        }
+    }
     /// What was pressed gives way and lights up at that point; `None` when it is let go.
     fn feel(&mut self, n: usize, slot: Slot, place: Place, at: Option<(f32, f32)>) {
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
@@ -495,6 +528,7 @@ impl App {
     }
 
     fn release(&mut self, h: isize, button: Button, x: i32, y: i32) {
+        if button!=Button::Left && matches!(self.grab,Grab::Scrollbar{..}) {return;}
         self.release_inner(h, button, x, y);
         self.finish_click_activation();
     }
@@ -547,6 +581,10 @@ impl App {
             Grab::Press { slot, place, .. } => {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
+            }
+            Grab::Scrollbar{win,slot,what,key,grip} => {
+                if win==h && button==Button::Left {self.drag_scrollbar(n,slot,&what,&key,y,grip);}
+                self.end_scrollbar(win,slot,&what,&key);
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::Pin(id) => {
@@ -613,6 +651,7 @@ impl App {
                     self.feel(n, slot, place, None);
                 }
             }
+            Grab::Scrollbar{win,slot,what,key,..} => self.end_scrollbar(win,slot,&what,&key),
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, win) => {
                 if let Some(n) = self.index(win) {
@@ -882,6 +921,7 @@ let _=self.to.media.send(cmd);
     }
 
     fn wheel(&mut self, h: isize, delta: i32, x: i32, y: i32) {
+        if matches!(self.grab,Grab::Scrollbar{..}) {return;}
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].point(x, y);
         let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
@@ -1010,6 +1050,7 @@ let _=self.to.media.send(cmd);
         self.st.drafts[&f].text != before
     }
     pub fn typed(&mut self, c: char) {
+        if matches!(self.grab,Grab::Scrollbar{..}) {return;}
         if c.is_control() || win::held(VK_CONTROL) && !win::held(VK_MENU) {
             return;
         }
@@ -1055,6 +1096,10 @@ let _=self.to.media.send(cmd);
 
     fn key_down(&mut self, k: u16) {
         let k = VIRTUAL_KEY(k);
+        if matches!(self.grab,Grab::Scrollbar{..}) {
+            if k==VK_ESCAPE {win::capture(None);self.let_go();}
+            return;
+        }
         let (ctrl, shift) = (win::held(VK_CONTROL), win::held(VK_SHIFT));
         if self.shown.panel.is_none() && self.shown.menu.is_none() {
             return;
@@ -1085,6 +1130,14 @@ let _=self.to.media.send(cmd);
                 return;
             }
             _ if self.clips_key(k, ctrl) => return,
+            VK_PRIOR | VK_NEXT if !menu && self.st.field.is_none() && self.focus.is_none() => {
+                if let Some((n,slot))=self.front() {
+                    let scrolled=self.screens[n].with(&self.st,self.motion,slot,|cx,s| {
+                        let what=s.what.clone(); s.page.page_scroll(cx,&what,k==VK_NEXT)
+                    }).is_some_and(|r|r.unwrap_or(false));
+                    if scrolled {self.reveal=false;return;}
+                }
+            }
             VK_TAB => return self.step(if shift { -1 } else { 1 }),
             VK_UP | VK_DOWN if menu => return self.step(if k == VK_UP { -1 } else { 1 }),
             VK_UP | VK_DOWN if searching && self.focus.is_none() => {
@@ -1327,36 +1380,49 @@ let _=self.to.media.send(cmd);
                 self.volume_shown();
             }
             Key::Switch(back) => {
-                if self.st.switch.is_empty() {
+                if self.switch_session.needs_seed() {
+                    let foreground = wins::foreground();
+                    let owner = wins::root_owner(foreground);
+                    let fallback = self.screens.iter().any(|s| s.input == foreground || s.input == owner)
+                        .then_some(self.st.active);
                     self.windows();
-                    self.switch_all = self.st.wins.iter().map(|w| w.hwnd).collect();
-                    self.st.switch = self.switch_all.clone();
-                    self.st.selected = 0;
+                    let targets: Vec<_> = self.st.wins.iter().filter_map(|w| {
+                        let pid = wins::pid(util::hwnd(w.hwnd));
+                        (pid != 0).then_some(crate::switch_session::Target { hwnd: w.hwnd, pid })
+                    }).collect();
+                    let (order, selected) = crate::views::switcher::seed_switch(
+                        targets.iter().map(|w| w.hwnd).collect(), foreground, owner, fallback, back);
+                    self.switch_session.begin(order.iter().filter_map(|h| targets.iter().find(|t| t.hwnd == *h).copied()).collect());
+                    self.st.switch = order;
+                    self.st.switch_selected = selected;
                     self.st.drafts.remove(&Field::Filter);
+                    self.dirty |= topic::VIEW;
                     // A quick press switches at once, without showing anything.
                     self.after(Tick::Switcher, 90);
+                } else {
+                    self.choose(if back { -1 } else { 1 });
                 }
-                self.choose(if back { -1 } else { 1 });
             }
             Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
             Key::SwitchDone => {
-                let to = self.st.switch.get(self.st.selected).copied();
+                // Capture the actual chosen identity before refreshing, so a
+                // disappearing selection cannot become a different target.
+                let to = self.st.switch.get(self.st.switch_selected).copied().and_then(|h| self.live_switch_target(h));
+                let monitor = self.shown.panel.as_ref().filter(|p| p.what == What::Switcher)
+                    .map(|p| p.monitor).unwrap_or_else(|| self.here());
                 self.end_switch();
-                if let Some(h) = to {
-                    self.select_window(h, self.here());
+                if let Some(target) = to {
+                    self.select_window_for_pid(target.hwnd, monitor, Some(target.pid));
                 }
             }
         }
     }
     fn choose(&mut self, by: isize) {
-        let n = self.st.switch.len();
-        if n > 0 {
-            self.st.selected = (self.st.selected as isize + by).rem_euclid(n as isize) as usize;
-            self.dirty |= topic::VIEW;
-        }
+        let next = crate::switch_session::cycle(self.st.switch_selected,self.st.switch.len(),by);
+        if next != self.st.switch_selected { self.st.switch_selected = next; self.dirty |= topic::VIEW; }
     }
     pub fn open_switcher(&mut self) {
-        if keys::SWITCHING.load(Relaxed) && !self.switch_all.is_empty() {
+        if keys::SWITCHING.load(Relaxed) && self.switch_session.has_targets() {
             self.open(What::Switcher, Some(self.here()), None);
         }
     }
@@ -1364,12 +1430,42 @@ let _=self.to.media.send(cmd);
         self.cancel(Tick::Switcher);
         keys::SWITCHING.store(false, Relaxed);
         self.st.switch.clear();
-        self.switch_all.clear();
+        self.st.switch_selected = crate::switch_session::NO_SELECTION;
+        self.switch_session.end();
         if self.panel() == Some(&What::Switcher) {
             self.close(false);
         }
     }
+    pub fn remove_switch_window(&mut self, h: isize) {
+        if self.st.switch_selected == crate::switch_session::NO_SELECTION {
+            self.st.switch.retain(|x| *x != h);
+        } else {
+            self.st.switch_selected = crate::views::switcher::remove_switch_window(&mut self.st.switch, self.st.switch_selected, h);
+        }
+        self.switch_session.remove(h);
+        self.dirty |= topic::VIEW;
+    }
+    pub(crate) fn live_switch_target(&mut self, h: isize) -> Option<crate::switch_session::Target> {
+        let target = self.switch_session.target(h).filter(|_| self.st.switch.contains(&h))?;
+        self.refresh_switch_targets_only();
+        (self.switch_session.target(h) == Some(target) && self.st.switch.contains(&h)
+            && wins::pid(util::hwnd(h)) == target.pid).then_some(target)
+    }
+    pub(crate) fn close_switch_window(&mut self, h: isize) {
+        if let Some(target) = self.live_switch_target(h) {
+            self.remove_switch_window(h);
+            if wins::pid(util::hwnd(h)) == target.pid { wins::close(h); }
+            self.after(Tick::Windows, 200);
+        }
+    }
+    /// An explicit app action wins over a still-held Alt or a queued switcher popup.
+    pub fn cancel_switch_for_action(&mut self) {
+        if keys::SWITCHING.load(Relaxed) || self.switch_session.active() || self.panel() == Some(&What::Switcher) {
+            self.end_switch();
+        }
+    }
     fn switch_key(&mut self, k: VIRTUAL_KEY) {
+        if !self.switch_session.active() { return; }
         let filter = !self.st.draft(Field::Filter).is_empty();
         match k {
             VK_ESCAPE => return self.end_switch(),
@@ -1377,12 +1473,8 @@ let _=self.to.media.send(cmd);
             VK_RIGHT => return self.choose(1),
             VK_UP | VK_DOWN => return self.go_switcher(if k == VK_UP { -1.0 } else { 1.0 }),
             VK_DELETE => {
-                if let Some(h) = self.st.switch.get(self.st.selected).copied() {
-                    wins::close(h);
-                    self.st.switch.retain(|x| *x != h);
-                    self.switch_all.retain(|x| *x != h);
-                    self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
-                    self.dirty |= topic::VIEW;
+                if let Some(h) = self.st.switch.get(self.st.switch_selected).copied() {
+                    self.close_switch_window(h);
                 }
                 return;
             }
@@ -1390,7 +1482,7 @@ let _=self.to.media.send(cmd);
             VIRTUAL_KEY(0x31..=0x39) if !filter => {
                 let i = (k.0 - VK_1.0) as usize;
                 if i < self.st.switch.len() {
-                    self.st.selected = i;
+                    self.st.switch_selected = i;
                     self.key(keys::Key::SwitchDone);
                 }
                 return;
@@ -1406,15 +1498,13 @@ let _=self.to.media.send(cmd);
     }
     /// One row up or down.
     fn go_switcher(&mut self, dy: f32) {
+        if self.st.switch_selected >= self.st.switch.len() { self.choose(if dy < 0.0 { -1 } else { 1 }); return; }
         let Some((n, slot)) = self.front() else { return };
         let Some(s) = self.screens[n].surface(slot) else { return };
-        let Some(here) = s.page.out.spots.get(self.st.selected).map(|s| s.r) else { return };
-        let best = s.page.out.spots.iter().enumerate().filter(|(_, s)| (s.r.y - here.y) * dy > 1.0).min_by(|a, b| {
-            let d = |r: &Rect| (r.y - here.y).abs() * 10.0 + (r.cx() - here.cx()).abs();
-            d(&a.1.r).total_cmp(&d(&b.1.r))
-        });
-        if let Some((i, _)) = best {
-            self.st.selected = i;
+        let best = crate::views::switcher::vertical_neighbor(&self.st.switch, self.st.switch_selected,
+            s.page.out.spots.iter().map(|spot| (&spot.act, spot.r)), dy);
+        if let Some(i) = best {
+            self.st.switch_selected = i;
             self.dirty |= topic::VIEW;
         }
     }
@@ -1426,68 +1516,82 @@ let _=self.to.media.send(cmd);
             let app = st.owner.get(h).map(|o| st.app_name(o)).unwrap_or_default();
             q.is_empty() || smooth_core::search::score(&q, &app).max(smooth_core::search::score(&q, &w.title)).is_some()
         };
-        let v: Vec<isize> = self.switch_all.iter().filter(|h| fits(h)).copied().collect();
+        let v: Vec<isize> = self.switch_session.handles().filter(|h| fits(h)).collect();
+        self.st.switch_selected = crate::switch_session::select_filtered(&self.st.switch, self.st.switch_selected, &v);
         self.st.switch = v;
-        self.st.selected = 0;
         self.dirty |= topic::VIEW | topic::EDIT;
         if self.waiting(Tick::Switcher) {
             self.later(Tick::Switcher, 0);
         }
     }
 
-    // Dragging from other programs.
-
-    fn drag_window(&self,n:usize,x:f32,y:f32)->Option<isize>{
-let s=&self.screens[n];
-let (slot,place)=s.hit(&self.st,x,y)?;
-match &s.spot(slot,place?)?.0.act{
-Act::App(id)=>self.st.tasks.iter().find(|t|t.id==*id)?.windows.first().copied(),
-Act::Window(h)=>Some(*h),
-_=>None
-}
-}
-pub fn restore_drag_target(&mut self){
-let Some(h)=self.drag_target else{return};
-let(x,y)=self.pointer();
-if unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)}>=0{return;}
-for(n,s)in self.screens.iter().enumerate(){
-if util::monitor_at(x,y)!=s.m.id{continue;}
-let(x,y)=s.point(x-s.m.x,y-s.m.y);
-if self.drag_window(n,x,y)==Some(h){wins::activate(h);}
-break;
-}
-}
-    pub fn dragged(&mut self, h: isize, at: Option<(i32, i32)>) {
-        let Some(n) = self.index(h) else { return };
-        match at {
-            Some((x, y)) => {
-                self.at_the_edge(n);
-                let (x, y) = self.screens[n].point(x, y);
-                let target=self.drag_window(n,x,y);
-if target!=self.drag_target{
-self.cancel(Tick::DragRestore);self.drag_target=target;
-if target.is_some()&&self.st.cfg.bar.drag_delay>0{self.after(Tick::DragRestore,self.st.cfg.bar.drag_delay);}
-}
-let on_pill = matches!(self.screens[n].hit(&self.st, x, y), Some((Slot::Bar(Island::Pill), _)));
-                if on_pill && self.shown.panel.is_none() && self.st.cfg.home.stash {
-                    (self.st.tab, self.st.day) = (Tab::Stash, self.st.today());
-                    if let (m, Some(r)) = (self.screens[n].m.id, self.screens[n].island(Island::Pill)) {
-                        self.open_soft(What::Home, m, r);
-                    }
-                }
-                self.cancel(Tick::Unhover);
-            }
-            None => {self.drag_target=None;self.cancel(Tick::DragRestore);self.after(Tick::Unhover,350);},
-        }
+    // Dragging from other programs. A real OLE gesture may hover over a live
+    // app without ever reading or consuming the dragged file/text.
+    fn drag_window(&self,n:usize,x:f32,y:f32)->Option<crate::drop_policy::Target> {
+        let s=&self.screens[n];let (slot,place)=s.hit(&self.st,x,y)?;
+        let hwnd=match &s.spot(slot,place?)?.0.act {
+            Act::App(id)=>self.st.tasks.iter().find(|t|t.id==*id)?.windows.first().copied()?,
+            Act::Window(h)=>*h,
+            _=>return None,
+        };
+        let listed=self.st.wins.iter().find(|w|w.hwnd==hwnd)?;
+        if !wins::matches_listed_pid(hwnd,listed.pid){return None;}
+        let pid=wins::pid(util::hwnd(hwnd));
+        (pid!=0).then_some(crate::drop_policy::Target{hwnd,pid})
     }
-    pub fn dropped(&mut self, _h: isize, files: Vec<String>, text: Option<String>) {
-        use smooth_core::stash::StashKind;
-        if !files.is_empty() {
-            self.keep(StashKind::Files(files));
-        } else if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
-            self.keep(StashKind::Text(t));
+    pub fn restore_drag_target(&mut self) {
+        use crate::drop_policy::Policy;
+        let Some((origin,target))=self.drag_hover.fire() else{return;};
+        if self.run.hands_off || self.st.cfg.bar.drag_delay==0 || unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)}>=0{return;}
+        let (x,y)=self.pointer();
+        let Some(n)=self.index(origin.win) else{return;};
+        let s=&self.screens[n];
+        if util::monitor_at(x,y)!=s.m.id || win::drop_at(origin.win,x-s.m.x,y-s.m.y)!=Policy::Hover{return;}
+        let (x,y)=s.point(x-s.m.x,y-s.m.y);
+        if self.drag_window(n,x,y)==Some(target){let _=wins::drag_restore(target.hwnd,target.pid);}
+    }
+    pub(crate) fn dragged(&mut self,origin:crate::drop_policy::Origin,at:Option<(i32,i32)>,policy:crate::drop_policy::Policy,intent:bool) {
+        use crate::drop_policy::{Policy,Change};
+        let Some((px,py))=at else {
+            if self.drag_hover.leave(origin){self.cancel(Tick::DragRestore);self.after(Tick::Unhover,350);}
+            return;
+        };
+        let Some(n)=self.index(origin.win) else{return;};
+        let (x,y)=self.screens[n].point(px,py);
+        let target=if policy==Policy::Hover && !self.run.hands_off && self.st.cfg.bar.drag_delay>0
+            && win::drop_at(origin.win,px,py)==Policy::Hover {self.drag_window(n,x,y)} else {None};
+        match self.drag_hover.observe(origin,target) {
+            Change::Ignored=>return,
+            Change::Changed=>{self.cancel(Tick::DragRestore);if target.is_some(){self.after(Tick::DragRestore,self.st.cfg.bar.drag_delay);}},
+            Change::Same=>{},
         }
-        self.after(Tick::Unhover, 1200);
+        // Only the current genuine held OLE drag may reveal the passive edge;
+        // a queued event from a cancelled gesture cannot reveal anything.
+        if intent && !self.run.hands_off && win::drag_interaction_enabled() {
+            self.last=(self.screens[n].m.x+px,self.screens[n].m.y+py);
+            self.at_the_edge(n);
+        }
+        if policy==Policy::Pill && self.st.cfg.home.stash && self.shown.panel.is_none()
+            && win::drop_at(origin.win,px,py)==Policy::Pill {
+            (self.st.tab,self.st.day)=(Tab::Stash,self.st.today());
+            if let Some(r)=self.screens[n].island(Island::Pill){self.open_soft(What::Home,self.screens[n].m.id,r);}
+        }
+        if policy==Policy::Reject {self.after(Tick::Unhover,350);}else{self.cancel(Tick::Unhover);}
+    }
+    pub(crate) fn dropped(&mut self,origin:crate::drop_policy::Origin,payload:crate::drop_policy::Payload) {
+        use crate::drop_policy::Payload;
+        use smooth_core::stash::StashKind;
+        // A queued event has exactly one live OLE origin, already destination-
+        // checked before reading. Respect a user disabling Stash before delivery.
+        if !self.drag_hover.claim_drop(origin){return;}
+        self.cancel(Tick::DragRestore);
+        if !self.st.cfg.home.stash || self.run.hands_off{return;}
+        match payload {
+            Payload::Files(f) if !f.is_empty()=>self.keep(StashKind::Files(f)),
+            Payload::Text(t) if !t.trim().is_empty()=>self.keep(StashKind::Text(t)),
+            _=>{},
+        }
+        self.after(Tick::Unhover,1200);
     }
     /// Asked for by a screen reader.
     pub fn asked(&mut self, h: isize, id: usize, what: Ask) {
