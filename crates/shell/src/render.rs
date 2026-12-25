@@ -151,6 +151,29 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.results = crate::search::results(st, "no");
             What::Start
         }
+        "search-file" => {
+            // Fully synthetic selected-file fixture. No user file or actual
+            // directory is read by this screenshot; the thumbnail is seeded.
+            let path = r"C:\Preview\Design references\Selected image.png";
+            st.drafts.insert(Field::Search, TextBox::new("image"));
+            st.field = Some(Field::Search);
+            st.results = vec![crate::search::file_hit(&os::files::Hit {
+                name: "Selected image.png".into(), path: path.into(), folder: false
+            })];
+            st.selected = 0;
+            let mut px = Vec::new();
+            for y in 0..60 {
+                for x in 0..80 {
+                    px.extend_from_slice(if y < 36 && x < 54 { &[115, 166, 80, 255] }
+                        else if y < 36 { &[192, 146, 92, 255] }
+                        else { &[53, 83, 136, 255] });
+                }
+            }
+            let thumbnail = Bitmap::new(80, 60, px);
+            st.icons.borrow_mut().insert(format!("preview:{path}"), Some(thumbnail.clone()));
+            st.icons.borrow_mut().insert(path.into(), Some(thumbnail));
+            What::Start
+        }
         "code" => What::Code,
         "update" | "updating" | "updated" | "stuck" => {
             st.update = new_version(name != "updated");

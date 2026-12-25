@@ -88,6 +88,12 @@ impl App {
                 }
             }
             Act::Open(What::Menu(m)) => {
+                if self.panel() == Some(&What::Start) {
+                    if let Some(i) = crate::views::start::menu_result_index(&self.st, &m) {
+                        self.st.selected = i;
+                        self.dirty |= topic::SEARCH;
+                    }
+                }
                 // A menu of the bar has nothing to do with the panel that is open next to it.
                 if matches!(at.slot, Slot::Bar(i) if self.panel().is_some_and(|p| grows_from(p) != Some(i))) {
                     // The old panel may have borrowed keyboard focus. Restore its previous

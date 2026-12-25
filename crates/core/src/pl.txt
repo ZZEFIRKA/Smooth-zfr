@@ -616,3 +616,5 @@ Windows folder names and membership are not exported; Smooth folders are local. 
 Press Ctrl+Esc to open Windows Start, then return to Smooth to refresh. = Naciśnij Ctrl+Esc, aby otworzyć menu Start Windows, a następnie wróć do Smooth w celu odświeżenia.
 Show Desktop = Pokaż pulpit
 Press Win+D to show the desktop. = Naciśnij Win+D, aby pokazać pulpit.
+
+Result actions = Akcje wyniku

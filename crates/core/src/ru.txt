@@ -878,3 +878,5 @@ Windows folder names and membership are not exported; Smooth folders are local. 
 Press Ctrl+Esc to open Windows Start, then return to Smooth to refresh. = Нажмите Ctrl+Esc, чтобы открыть «Пуск» Windows, затем вернитесь в Smooth для обновления.
 Show Desktop = Показать рабочий стол
 Press Win+D to show the desktop. = Нажмите Win+D, чтобы показать рабочий стол.
+
+Result actions = Действия с результатом
