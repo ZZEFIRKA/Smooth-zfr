@@ -367,6 +367,14 @@ pub fn toggle_native_desktop(expected: isize) -> bool {
             let cleanup = native_desktop_cleanup(sent);
             if !cleanup.is_empty() {
                 cleaned = SendInput(&cleanup, size_of::<INPUT>() as i32);
+                // If the lone-Win mask itself was wholly rejected, allow one
+                // bounded cleanup-only retry in the same permitted foreground.
+                // Never replay the D press. If this also fails, the emergency
+                // Win-up avoids leaving our injected modifier held.
+                if sent == 1 && cleaned == 0 && GetForegroundWindow() == front
+                    && crate::elevated_input::medium_can_send_to(crate::wins::pid(front)) {
+                    cleaned = SendInput(&cleanup, size_of::<INPUT>() as i32);
+                }
                 let remaining = desktop_cleanup_remaining(sent, cleaned);
                 if !remaining.is_empty() { let _ = SendInput(&remaining, size_of::<INPUT>() as i32); }
             }
