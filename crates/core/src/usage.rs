@@ -7,7 +7,7 @@ use serde_json::Value;
 pub struct Window {
     /// What is limited, when it is not simply everything: a model, a feature.
     pub label: String,
-    /// Per cent.
+    /// Per cent; -1 for an explicitly present but unmeasured window.
     pub used: f32,
     /// Unix seconds; 0 for a reported measurement without a rolling boundary, -1 if a required boundary is unknown.
     pub resets_at: i64,
@@ -193,7 +193,9 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
         let mut windows = vec![];
         for k in ["primary", "secondary"] {
             let Some(w) = limits.get(k).filter(|w| w.is_object()) else { continue };
-            let Some(used) = num(w, &["used_percent", "usedPercent"]) else { continue };
+            // Keep the slot when a row exists but its percentage is missing.
+            // Otherwise Session/Fullest can silently display the weekly value.
+            let used = num(w, &["used_percent", "usedPercent"]).filter(|v| v.is_finite() && (0.0..=100.0).contains(v)).unwrap_or(-1.0);
             let long = num(w, &["window_minutes", "windowDurationMins"]).map(|m| length(Some(m))).unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
             // Codex reports rolling windows. Without a valid boundary we cannot
             // keep an old observation looking fresh indefinitely.
@@ -305,8 +307,11 @@ mod tests {
         let f = r#"{"timestamp":"1970-01-01T00:00:05Z","payload":{"rate_limits":{"primary":{"window_minutes":300},"secondary":{"used_percent":60,"window_minutes":10080,"resets_in_seconds":20}}}}"#;
         let p = codex(f, 100).unwrap();
         assert_eq!(p.seen, 5, "last token-count event, not later file modification");
-        assert_eq!(p.windows, [win(60.0, 25, 7 * DAY)]);
-        assert_eq!(p.windows[0].measured(100), None);
+        assert_eq!(p.windows.len(), 2, "a present malformed primary remains visible as unknown");
+        assert_eq!(p.main(Number::Fullest, 10).unwrap().measured(10), None);
+        assert_eq!(p.main(Number::Session, 10).unwrap().measured(10), None);
+        assert_eq!(p.main(Number::Week, 10).unwrap(), win(60.0, 25, 7 * DAY));
+        assert_eq!(p.main(Number::Week, 100).unwrap().measured(100), None);
     }
     #[test]
     fn codex_missing_reset_cannot_leave_a_rolling_quota_valid_forever() {
