@@ -283,7 +283,8 @@ fn attach_battery(devices: &[Bluetooth], evidence: &mut [BatteryEvidence], drive
         }
         (idx, false)
     };
-    if devices[idx].connected {
+    // Even a unique legacy name cannot distinguish duplicate stable identities.
+    if devices[idx].connected && devices.iter().filter(|d| d.id == devices[idx].id).count() == 1 {
         if let Some(target) = evidence.get_mut(idx) {
             target.observe(authoritative, raw);
         }
@@ -541,6 +542,11 @@ mod tests {
         let mut devices = [a.clone(), a.clone()];
         let mut evidence = [super::BatteryEvidence::default(); 2];
         super::attach_battery(&devices, &mut evidence, Some("container:fixture"), "Headphones", 90);
+        super::apply_batteries(&mut devices, &evidence);
+        assert!(devices.iter().all(|d| d.battery.is_none()));
+        // Even different friendly names do not make a duplicate identity safe.
+        devices[1].name = "Other Headset".into();
+        super::attach_battery(&devices, &mut evidence, None, "Headphones", 74);
         super::apply_batteries(&mut devices, &evidence);
         assert!(devices.iter().all(|d| d.battery.is_none()));
         let mut devices = [a];
