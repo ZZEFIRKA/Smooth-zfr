@@ -490,6 +490,11 @@ impl App {
     }
 
     fn release(&mut self, h: isize, button: Button, x: i32, y: i32) {
+        self.release_inner(h, button, x, y);
+        self.finish_click_activation();
+    }
+
+    fn release_inner(&mut self, h: isize, button: Button, x: i32, y: i32) {
         let Some(n) = self.index(h) else { return };
         if matches!(self.grab, Grab::Window) {
             self.moved(h, x, y);
@@ -625,6 +630,7 @@ impl App {
                 self.dirty |= topic::SEARCH;
             }
         }
+        self.finish_click_activation();
     }
 
     fn slide(&mut self, s: &Slide, r: Rect, thick: bool, x: f32) {
@@ -1284,6 +1290,7 @@ let _=self.to.media.send(cmd);
         };
         match k {
             Key::Win => {
+                smooth_platform::shell_trace::focused("app.win");
                 if self.st.cfg.general.replace_taskbar && !self.run.trial {
                     smooth_platform::taskbar::cover();
                     self.after(Tick::Cover, 0);
@@ -1294,6 +1301,7 @@ let _=self.to.media.send(cmd);
                     toggle(self, What::Start)
                 }
             }
+            Key::WinBlocked(pid) => self.elevated_win_blocked(pid),
             Key::Search => toggle(self, What::Start),
             Key::Clips => toggle(self, What::Clips),
             Key::Quick => toggle(self, What::Quick(Quick::Main)),

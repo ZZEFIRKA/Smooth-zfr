@@ -55,6 +55,28 @@ pub fn in_the_middle(w: &What) -> bool {
     matches!(w, What::Settings(_) | What::Welcome(_) | What::Switcher)
 }
 
+/// Only actions which deliberately take the user to an app or Start. Middle click
+/// is a new app window only on a dock App spot; preview middle-click closes a window.
+fn explicit_click_policy(act: &Act) -> win::ClickPolicy {
+    use win::ClickPolicy::*;
+    match act {
+        Act::App(_) => App,
+        Act::FocusApp(_) | Act::Window(_) | Act::Launch(_) | Act::Admin(_) | Act::NewWindow(_)
+        | Act::Open(What::Start) | Act::Toggle(What::Start) => Left,
+        _ => Passive,
+    }
+}
+fn click_policy(st: &State, act: &Act) -> win::ClickPolicy {
+    if let Act::Result(i) = act {
+        st.results.get(*i).map_or(win::ClickPolicy::Passive, |result| match explicit_click_policy(&result.act) {
+            win::ClickPolicy::Passive => win::ClickPolicy::Passive,
+            _ => win::ClickPolicy::Left, // Middle-click on Result doesn't perform the result action.
+        })
+    } else {
+        explicit_click_policy(act)
+    }
+}
+
 /// How much of the bar a screen shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -145,6 +167,8 @@ pub struct Overlay {
     pop: Option<Surface>,
     sheet: Option<Surface>,
     menu: Option<Surface>,
+    /// A context menu anywhere makes a click outside it dismiss-only.
+    click_menu_open: bool,
     tip: Option<Surface>,
     /// The picture under the pointer, and the outline and the shade of the place the window goes to.
     cargo: Option<Surface>,
@@ -225,6 +249,7 @@ impl Overlay {
             pop: None,
             sheet: None,
             menu: None,
+            click_menu_open: false,
             tip: None,
             cargo: None,
             target: None,
@@ -352,6 +377,7 @@ impl Overlay {
 
     /// Bring everything on this screen in line with the state.
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
+        self.click_menu_open = shown.menu.is_some();
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.tip));
@@ -680,6 +706,23 @@ impl Overlay {
             win::region(self.input, &v);
             self.region = v;
         }
+        self.publish_click_map(st);
+    }
+
+    fn publish_click_map(&self, st: &State) {
+        let layers = self.hit_slots().into_iter()
+            // A click *outside* an open menu only dismisses it, even if a lower
+            // island is under the pointer. This mirrors App::press.
+            .filter(|slot| !self.click_menu_open || *slot == Slot::Menu)
+            .filter_map(|slot| {
+            let f = self.surface(slot)?;
+            Some(win::ClickLayer {
+                rect: f.rect,
+                edge: matches!(f.what, What::Island(_)).then(|| self.to_the_edge(st, f.rect)),
+                page: f.page.click_page(|act| click_policy(st, act)),
+            })
+        }).collect();
+        win::publish_click_map(self.input, win::ClickMap { scale: self.scale, layers });
     }
 
     /// The part between the middle of an island and the edge of the screen. It belongs to the island
@@ -708,15 +751,25 @@ impl Overlay {
             Slot::Pop => self.pop.as_mut(),
             Slot::Bar(i) => self.bar.iter_mut().find(|b| b.0 == i).map(|b| &mut b.1),
         }?;
-        Some(f(&cx, surface))
+        let scroll = surface.page.offset_y();
+        let result = f(&cx, surface);
+        if scroll != surface.page.offset_y() {
+            // Hover and feedback don't alter hit geometry; scrolling/focus/reveal can.
+            // Refresh immediately instead of waiting for a later Draw.
+            self.publish_click_map(st);
+        }
+        Some(result)
     }
-    /// What is at a point, from the top layer down.
-    pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
+    fn hit_slots(&self) -> Vec<Slot> {
         let mut slots = vec![Slot::Menu, Slot::Sheet, Slot::Pop];
         // An open panel covers its neighbours.
         let (open, rest): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.side.shows(b.0)).partition(|b| !matches!(b.1.what, What::Island(_)));
         slots.extend(open.into_iter().chain(rest).map(|b| Slot::Bar(b.0)));
-        slots.into_iter().find_map(|s| {
+        slots
+    }
+    /// What is at a point, from the top layer down.
+    pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
+        self.hit_slots().into_iter().find_map(|s| {
             let f = self.surface(s)?;
             let below = || matches!(f.what, What::Island(_)).then(|| self.to_the_edge(st, f.rect)).filter(|e| e.contains(x, y)).map(|_| (x - f.rect.x, f.rect.h / 2.0));
             let (lx, ly) = f.local(x, y).or_else(below)?;
@@ -998,6 +1051,18 @@ impl Drop for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn foreground_click_actions_are_narrow() {
+        use win::ClickPolicy::*;
+        assert_eq!(explicit_click_policy(&Act::App("a".into())), App);
+        for act in [Act::FocusApp("a".into()), Act::Launch("a".into()), Act::Admin("a".into()), Act::NewWindow("a".into()), Act::Window(1), Act::Open(What::Start), Act::Toggle(What::Start)] {
+            assert_eq!(explicit_click_policy(&act), Left);
+        }
+        for act in [Act::None, Act::Close, Act::CloseWindow(1), Act::Mute, Act::Tray(0)] {
+            assert_eq!(explicit_click_policy(&act), Passive);
+        }
+    }
+
     #[test]
     fn window_preview_moves_on_a_shared_pixel_grid() {
         let from = (-40.0, 6.0);

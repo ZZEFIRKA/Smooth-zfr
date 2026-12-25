@@ -467,19 +467,22 @@ pub fn end(pid: u32) -> bool {
         r
     }
 }
-pub fn elevated(pid: u32) -> bool {
+/// `None` means the token could not be inspected. Never ask for UAC on that assumption alone.
+pub fn confirmed_elevated(pid: u32) -> Option<bool> {
     use windows::Win32::Security::*;
     unsafe {
-        let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return true };
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut t = HANDLE::default();
         let mut e = TOKEN_ELEVATION::default();
         let mut n = 0;
         let ok = OpenProcessToken(p, TOKEN_QUERY, &mut t).is_ok() && GetTokenInformation(t, TokenElevation, Some(&mut e as *mut _ as _), size_of::<TOKEN_ELEVATION>() as u32, &mut n).is_ok();
         let _ = CloseHandle(t);
         let _ = CloseHandle(p);
-        !ok || e.TokenIsElevated != 0
+        ok.then_some(e.TokenIsElevated != 0)
     }
 }
+
+pub fn elevated(pid: u32) -> bool { confirmed_elevated(pid).unwrap_or(true) }
 
 /// The monitor a window covers completely, taskbar area included.
 pub fn fullscreen(h: isize) -> Option<isize> {
@@ -579,7 +582,10 @@ pub fn watch(post: Post<Change>) {
             return;
         }
         let what = match ev {
-            EVENT_SYSTEM_FOREGROUND => return follow(h),
+            EVENT_SYSTEM_FOREGROUND => {
+                crate::shell_trace::foreground("foreground", h);
+                return follow(h);
+            }
             EVENT_SYSTEM_MOVESIZEEND if !FOLLOW.load(Relaxed) => return,
             EVENT_SYSTEM_MOVESIZEEND => Change::Moved,
             EVENT_OBJECT_LOCATIONCHANGE => {

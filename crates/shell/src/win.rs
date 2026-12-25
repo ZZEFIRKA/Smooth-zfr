@@ -2,14 +2,15 @@
 //! reads it later, so nothing is ever called back in the middle of something else.
 use smooth_platform::util::{hwnd, id};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use smooth_core::Rect;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::*;
 use windows::Win32::System::RemoteDesktop::*;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -33,6 +34,9 @@ pub enum Ev {
     Key(u16),
     Char(char),
     Active(isize, bool),
+    /// A real click intended to open an app temporarily requested foreground activation.
+    /// Preserve the actual external foreground before Windows changes it.
+    ClickActivation(isize, isize),
     /// The shell hook: code and window.
     Shell(u32, isize),
     Clipboard,
@@ -68,6 +72,181 @@ thread_local! {
     static CALLED: Cell<bool> = const { Cell::new(false) };
     static WATCHED: Cell<isize> = const { Cell::new(0) };
     static IDS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
+    static CLICK_MAPS: RefCell<HashMap<isize, ClickMap>> = RefCell::new(HashMap::new());
+    static CLICK_PENDING: Cell<Option<(isize, Button)>> = const { Cell::new(None) };
+}
+
+/// A copy of the page's hit geometry, without callbacks or model borrows in WndProc.
+/// Later spots are on top, and even a passive spot blocks any underneath.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClickPolicy {
+    Passive,
+    Left,
+    App,
+}
+impl ClickPolicy {
+    fn allows(self, button: Button) -> bool {
+        matches!((self, button), (Self::Left | Self::App, Button::Left) | (Self::App, Button::Middle))
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) struct ClickSpot {
+    pub rect: Rect,
+    pub policy: ClickPolicy,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct ClickBody {
+    pub area: Rect,
+    pub scroll: f32,
+    pub spots: Vec<ClickSpot>,
+}
+#[derive(Clone, Debug)]
+pub(crate) struct ClickPage {
+    pub chrome: Vec<ClickSpot>,
+    pub body: Option<ClickBody>,
+}
+impl ClickPage {
+    fn allows(&self, x: f32, y: f32, button: Button) -> bool {
+        let (spots, x, y) = match self.body.as_ref().filter(|b| b.area.contains(x, y)) {
+            Some(b) => (&b.spots, x - b.area.x, y - b.area.y + b.scroll),
+            None => (&self.chrome, x, y),
+        };
+        spots.iter().rev().find(|s| s.rect.contains(x, y)).is_some_and(|s| s.policy.allows(button))
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) struct ClickLayer {
+    pub rect: Rect,
+    /// The same extra edge hit strip as Overlay::hit for a resting island.
+    pub edge: Option<Rect>,
+    pub page: ClickPage,
+}
+impl ClickLayer {
+    fn point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
+        if self.rect.contains(x, y) {
+            Some((x - self.rect.x, y - self.rect.y))
+        } else if self.edge.is_some_and(|r| r.contains(x, y)) {
+            Some((x - self.rect.x, self.rect.h / 2.0))
+        } else {
+            None
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub(crate) struct ClickMap {
+    pub scale: f32,
+    /// Exactly the same first-to-last hit order as Overlay::hit.
+    pub layers: Vec<ClickLayer>,
+}
+impl ClickMap {
+    fn allows(&self, x: i32, y: i32, button: Button) -> bool {
+        if self.scale <= 0.0 || !self.scale.is_finite() { return false; }
+        let (x, y) = (x as f32 / self.scale, y as f32 / self.scale);
+        self.layers.iter().find_map(|layer| layer.point(x, y).map(|(x, y)| layer.page.allows(x, y, button))).unwrap_or(false)
+    }
+}
+pub(crate) fn publish_click_map(input: isize, map: ClickMap) {
+    CLICK_MAPS.with_borrow_mut(|maps| { maps.insert(input, map); });
+}
+fn click_allowed(input: isize, x: i32, y: i32, button: Button) -> bool {
+    CLICK_MAPS.with_borrow(|maps| maps.get(&input).is_some_and(|map| map.allows(x, y, button)))
+}
+fn forget_click_map(h: isize) {
+    CLICK_MAPS.with_borrow_mut(|maps| { maps.remove(&h); });
+    if CLICK_PENDING.get().is_some_and(|(input, _)| input == h) { CLICK_PENDING.set(None); }
+}
+
+/// Explicit pointer interaction with an app's icon/launch target can actually take
+/// foreground control from an elevated app (where SendInput is refused) or a
+/// fullscreen app. All passive widget, hover, ordinary click and context-menu
+/// behavior is left unchanged.
+fn wants_click_foreground(front: HWND) -> bool {
+    if front.is_invalid() { return false; }
+    unsafe {
+        let pid = smooth_platform::wins::pid(front);
+        pid != 0 && pid != GetCurrentProcessId()
+            && (smooth_platform::wins::elevated(pid) || smooth_platform::wins::fullscreen(id(front)).is_some())
+    }
+}
+fn activation_button(message: u32) -> Option<Button> {
+    match message {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => Some(Button::Left),
+        WM_MBUTTONDOWN => Some(Button::Middle),
+        _ => None,
+    }
+}
+unsafe fn click_foreground_if_requested(h: HWND, button: Button, x: i32, y: i32) {
+    let me = id(h);
+    let requested = CLICK_PENDING.take() == Some((me, button));
+    if !click_allowed(me, x, y, button) { return; }
+    unsafe {
+        let previous = GetForegroundWindow();
+        if !requested {
+            // WS_EX_NOACTIVATE is retained for passive content. Some pointer paths
+            // can omit WM_MOUSEACTIVATE entirely, so also recognize the real
+            // button-down itself, without manufacturing a mouse/keyboard event.
+            if !GetCapture().is_invalid() || !wants_click_foreground(previous) { return; }
+            push(Ev::ClickActivation(me, id(previous)));
+        }
+        // MA_ACTIVATE normally does this through the real pointer gesture. If Windows
+        // hasn't switched yet, retry on that very button-down, not by injecting input.
+        if previous != h { let _ = SetForegroundWindow(h); }
+    }
+}
+
+#[cfg(test)]
+mod click_activation_tests {
+    use super::*;
+    use smooth_core::rect;
+    fn spot(r: Rect, policy: ClickPolicy) -> ClickSpot { ClickSpot { rect: r, policy } }
+    fn page(spots: Vec<ClickSpot>) -> ClickPage { ClickPage { chrome: spots, body: None } }
+    #[test]
+    fn left_app_and_launch_clicks_activate_but_passive_and_middle_close_do_not() {
+        let p = page(vec![
+            spot(rect(0., 0., 20., 20.), ClickPolicy::App),
+            spot(rect(20., 0., 20., 20.), ClickPolicy::Left),
+            spot(rect(40., 0., 20., 20.), ClickPolicy::Passive),
+        ]);
+        assert!(p.allows(10., 10., Button::Left));
+        assert!(p.allows(10., 10., Button::Middle));
+        assert!(p.allows(30., 10., Button::Left));
+        assert!(!p.allows(30., 10., Button::Middle));
+        assert!(!p.allows(50., 10., Button::Left));
+        assert!(!p.allows(10., 10., Button::Right));
+        assert_eq!(activation_button(WM_RBUTTONDOWN), None);
+        assert_eq!(activation_button(WM_MOUSEWHEEL), None);
+    }
+    #[test]
+    fn top_layer_and_body_scroll_occlude_other_actions_even_on_blank_space() {
+        let below = ClickLayer { rect: rect(0., 0., 100., 100.), edge: None,
+            page: page(vec![spot(rect(0., 0., 100., 100.), ClickPolicy::App)]) };
+        let above = ClickLayer { rect: rect(10., 10., 50., 50.), edge: None,
+            page: ClickPage {
+                chrome: vec![spot(rect(0., 0., 50., 50.), ClickPolicy::Passive)],
+                body: Some(ClickBody { area: rect(5., 10., 40., 20.), scroll: 30.,
+                    spots: vec![
+                        spot(rect(0., 30., 40., 10.), ClickPolicy::Left),
+                        spot(rect(20., 30., 20., 10.), ClickPolicy::Passive),
+                    ] }),
+            } };
+        let map = ClickMap { scale: 2., layers: vec![above, below] };
+        assert!(map.allows(40, 44, Button::Left), "scrolled body spot");
+        assert!(!map.allows(78, 44, Button::Left), "later passive spot");
+        assert!(!map.allows(40, 76, Button::Left), "blank body cannot hit chrome or backing app");
+        assert!(!map.allows(40, 100, Button::Left), "top passive chrome covers lower app");
+        assert!(map.allows(160, 160, Button::Left), "uncovered lower app");
+        assert!(!map.allows(220, 220, Button::Left));
+    }
+    #[test]
+    fn island_edge_hits_only_its_real_horizontal_action() {
+        let map = ClickMap { scale: 1.5, layers: vec![ClickLayer {
+            rect: rect(20., 60., 50., 20.), edge: Some(rect(20., 70., 50., 30.)),
+            page: page(vec![spot(rect(0., 0., 20., 20.), ClickPolicy::App)])
+        }] };
+        assert!(map.allows(40, 140, Button::Left));
+        assert!(!map.allows(90, 140, Button::Left));
+        assert!(!map.allows(110, 140, Button::Left));
+    }
 }
 
 pub const WAKE: u32 = WM_APP + 1;
@@ -131,9 +310,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 WATCHED.set(0);
                 push(Ev::Leave(me));
             }
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => push(Ev::Press(me, Button::Left, x, y)),
-            WM_RBUTTONDOWN => push(Ev::Press(me, Button::Right, x, y)),
-            WM_MBUTTONDOWN => push(Ev::Press(me, Button::Middle, x, y)),
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                click_foreground_if_requested(h, Button::Left, x, y);
+                push(Ev::Press(me, Button::Left, x, y));
+            }
+            WM_RBUTTONDOWN => {
+                CLICK_PENDING.set(None);
+                push(Ev::Press(me, Button::Right, x, y));
+            }
+            WM_MBUTTONDOWN => {
+                click_foreground_if_requested(h, Button::Middle, x, y);
+                push(Ev::Press(me, Button::Middle, x, y));
+            }
             WM_LBUTTONUP => push(Ev::Release(me, Button::Left, x, y)),
             WM_RBUTTONUP => push(Ev::Release(me, Button::Right, x, y)),
             WM_MBUTTONUP => push(Ev::Release(me, Button::Middle, x, y)),
@@ -149,7 +337,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
                 return LRESULT(1);
             }
-            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_MOUSEACTIVATE => {
+                CLICK_PENDING.set(None);
+                if let Some(button) = activation_button(((l.0 >> 16) & 0xffff) as u32) {
+                    let mut at = POINT::default();
+                    if GetCapture().is_invalid() && GetCursorPos(&mut at).is_ok() && ScreenToClient(h, &mut at).as_bool() && click_allowed(me, at.x, at.y, button) {
+                        let previous = GetForegroundWindow();
+                        if wants_click_foreground(previous) {
+                            // Explicit click, not hover: let Windows activate this input HWND
+                            // itself and remember the real foreground for a cancelled gesture.
+                            CLICK_PENDING.set(Some((me, button)));
+                            push(Ev::ClickActivation(me, id(previous)));
+                            return LRESULT(MA_ACTIVATE as isize);
+                        }
+                    }
+                }
+                return LRESULT(MA_NOACTIVATE as isize);
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 push(Ev::Key(w.0 as u16));
                 // Alt+F4 must reach nobody, F10 must not open a menu.
@@ -294,6 +498,7 @@ pub fn raise(h: isize) {
     }
 }
 pub fn destroy(h: isize) {
+    forget_click_map(h);
     unsafe {
         let _ = DestroyWindow(hwnd(h));
     }

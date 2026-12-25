@@ -318,6 +318,7 @@ pub enum Act {
     NewWindow(String),
     Pin(String),
     RefreshPinSnapshot,
+    EnableElevatedInput,
     Unpin(String),
     SpotifyLogin,
     SpotifyDisconnect,
@@ -528,8 +529,19 @@ pub enum Pill {
     Idle,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ElevatedInputStatus {
+    #[default]
+    Idle,
+    Asking,
+    Ready,
+    Declined,
+    Stopping,
+}
+
 pub struct State {
     pub cfg: Config,
+    pub elevated_input_status: ElevatedInputStatus,
     pub layout_code:String,
     pub look: os::util::SystemLook,
     pub pal: Palette,
@@ -668,6 +680,7 @@ impl State {
             layout_code:os::util::layout_code(),
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
+            elevated_input_status: ElevatedInputStatus::Idle,
             look,
             accent,
             advanced_look:false,

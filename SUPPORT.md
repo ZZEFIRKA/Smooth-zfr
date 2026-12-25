@@ -19,6 +19,8 @@ Open **Settings → Weather and accounts**.
 
 Tray icons can be grouped and moved. Smooth follows the ordered Windows Start snapshot, separately from the taskbar. Known local folders are preserved; Windows may export a flat list with no folder details. Refresh under **Settings → Bar → Start and Windows taskbar pins**. Taskbar following is opt-in; installing an app never pins it. Smooth does not modify native Windows pins; its Pin to Smooth Start action is an immediate local edit. Some apps need playback restarted after a preferred output changes. Headset charge is available when Windows or a supported Wireless Battery tray icon reports it. Fullscreen apps, dynamic wallpapers, tray menus and external editors vary by Windows build and application.
 
+**Administrator apps:** Smooth normally runs without elevation. Its default administrator-shortcut support asks for standard Windows UAC permission once per session, only when it encounters an elevated foreground app. If accepted, a limited input helper handles physical Win gestures and exits with Smooth. The UI, ordinary app launches and updater remain unelevated. If declined, Windows keeps elevated-app shortcuts; retry or turn the option off under **Settings > Shortcuts**. A standard account supplying a different administrator's credentials cannot enable the same-user helper. The unsigned executable may show an unknown-publisher UAC prompt. There is no persistent elevated startup task or UAC bypass.
+
 ## Build from source
 
 Use Windows x64, stable Rust (MSVC), Visual Studio C++ Build Tools and a Windows SDK.

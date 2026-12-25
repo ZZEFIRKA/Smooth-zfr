@@ -71,10 +71,12 @@ impl App {
             // It must not take the keyboard from whatever the screenshot is for.
             Act::Open(What::Shot) => self.open_soft(What::Shot, at.monitor, at.from),
             Act::Open(w) => {
+                if w == What::Start { self.accept_click_activation(); }
                 let from = matches!(w, What::Windows(_)).then_some(at.from);
                 self.open_with_keyboard(w, Some(at.monitor), from, at.keyboard)
             }
             Act::Toggle(w) => {
+                if w == What::Start { self.accept_click_activation(); }
                 if self.is_open(&w, at.monitor) && !self.soft {
                     self.close(true)
                 } else {
@@ -90,6 +92,7 @@ impl App {
             Act::Launch(id) | Act::NewWindow(id) => self.launch_requested(id, false, at.monitor),
             Act::Admin(id) => self.launch_requested(id, true, at.monitor),
             Act::RefreshPinSnapshot => self.refresh_pin_snapshot(),
+            Act::EnableElevatedInput => self.request_elevated_input(true),
             Act::Pin(id) => {
                 if self.st.cfg.bar.native_taskbar_pins { return; }
                 let mut v = self.st.pins().to_vec();
@@ -621,6 +624,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         };
         match front.filter(|_| !away) {
             Some(i) if w.len() == 1 => {
+                self.accept_click_activation();
                 self.close(false);
                 self.poke(id, Poke::Dip);
                 wins::minimize(w[i]);

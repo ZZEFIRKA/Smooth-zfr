@@ -146,6 +146,8 @@ pub struct General {
     pub scale_percent: Option<u16>,
     pub replace_taskbar: bool,
     pub win_key: bool,
+    /// Request a narrow, UAC-approved input helper only when elevated app support is needed.
+    pub elevated_input: bool,
     pub alt_tab: bool,
     pub media_keys: bool,
     /// Win+V opens our list of copied things.
@@ -342,6 +344,7 @@ impl Default for General {
             scale_percent: None,
             replace_taskbar: true,
             win_key: true,
+            elevated_input: true,
             alt_tab: true,
             media_keys: true,
             clips_key: true,
@@ -803,6 +806,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn elevated_input_is_available_on_existing_profiles_but_opt_out_is_persistent() {
+        assert!(Config::default().general.elevated_input);
+        assert!(Config::parse("[general]\nwin_key=true\n").general.elevated_input);
+        let c = Config::parse("[general]\nelevated_input=false\n");
+        assert!(!c.general.elevated_input);
+        assert!(!Config::parse(&toml::to_string_pretty(&c).unwrap()).general.elevated_input);
+    }
     #[test]
     fn headset_battery_selection_is_opt_in_and_persists() {
         assert_eq!(Config::parse("[bar]\n").bar.headset_battery, None);

@@ -554,6 +554,21 @@ fn page_rows(l: &mut List, p: Page) {
         Page::Keys => {
             l.section(tr("Taken over from Windows"));
             l.toggle(tr("Windows key"), tr("Start, Win+1–9, Win+A, Win+B, Win+S"), cfg.general.win_key, |c| c.general.win_key ^= true);
+            l.toggle(tr("Administrator app shortcuts"), tr("Ask for Windows permission only when needed; ordinary apps still launch normally"), cfg.general.elevated_input, |c| c.general.elevated_input ^= true);
+            if cfg.general.elevated_input {
+                let status = match st.elevated_input_status {
+                    ElevatedInputStatus::Idle => tr("Administrator helper not requested"),
+                    ElevatedInputStatus::Asking => tr("Waiting for Windows permission"),
+                    ElevatedInputStatus::Ready => tr("Administrator input helper is active"),
+                    ElevatedInputStatus::Declined => tr("Permission declined or helper unavailable"),
+                    ElevatedInputStatus::Stopping => tr("Stopping administrator input helper"),
+                };
+                if matches!(st.elevated_input_status, ElevatedInputStatus::Idle | ElevatedInputStatus::Declined) {
+                    l.button(tr("Administrator input helper"), status, tr("Enable now"), Act::EnableElevatedInput);
+                } else {
+                    l.note(status);
+                }
+            }
             l.toggle("Alt+Tab", tr("Live window switcher; type to filter, Del closes"), cfg.general.alt_tab, |c| c.general.alt_tab ^= true);
             l.toggle(tr("Volume keys"), tr("The pill shows the volume instead of the Windows bubble"), cfg.general.media_keys, |c| c.general.media_keys ^= true);
             l.toggle(
@@ -581,7 +596,7 @@ fn page_rows(l: &mut List, p: Page) {
                     l.ui.center(k, r, 12.5, 600, l.ui.c.dim);
                 }
             }
-            l.note(tr("While a window that runs as administrator is in front, Windows keeps these keys to itself."));
+            l.note(tr("The input helper needs your UAC approval for elevated apps. If declined, Windows handles their shortcuts."));
         }
         Page::Ai => {
             l.section(tr("Where the numbers come from"));

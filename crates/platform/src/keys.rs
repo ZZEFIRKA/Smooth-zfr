@@ -13,6 +13,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum Key {
     /// The Windows key on its own.
     Win,
+    /// We let the real release pass because Windows refused a bare-Win mask. The PID is the
+    /// foreground process at the time, so the medium UI can check that it actually is elevated.
+    WinBlocked(u32),
     /// Win+1…9, counted from 0; with Shift: a new window.
     App(usize, bool),
     Quick,
@@ -42,6 +45,9 @@ pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static STARTING: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(false);
+// A UAC-approved helper must never turn synthetic input from a lower-integrity process into
+// privileged input. Its callback observes physical gestures and ignores unrelated typing.
+static PHYSICAL_ONLY: AtomicBool = AtomicBool::new(false);
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
 static SNIP: AtomicU64 = AtomicU64::new(0);
 
@@ -101,6 +107,23 @@ struct Held {
 }
 
 impl Machine {
+    fn elevated_relevant(&self, vk: u16) -> bool {
+        self.win || self.eaten[vk as usize & 255] || matches!(VIRTUAL_KEY(vk),
+            VK_LWIN | VK_RWIN | VK_MENU | VK_LMENU | VK_RMENU | VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CONTROL | VK_LCONTROL | VK_RCONTROL)
+    }
+
+    fn new_physical_win(&mut self, vk: VIRTUAL_KEY, l_held: bool, r_held: bool) {
+        let held = if vk == VK_LWIN { l_held } else { r_held };
+        if !held {
+            // A previous hook may have replaced the real release with an injected one. At
+            // key-down Windows reports the state before this event; a truly new press must
+            // not be mistaken for an auto-repeat left over from the other hook.
+            self.down[vk.0 as usize] = false;
+            self.eaten[vk.0 as usize] = false;
+            if !l_held && !r_held { self.win = false; }
+        }
+    }
+
     /// Some releases never arrive: after Win+L they go to the lock screen, and a program
     /// running as administrator keeps its keys to itself. Without this the letters typed next
     /// would be taken for shortcuts.
@@ -281,7 +304,15 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 {
             let k = &*(l.0 as *const KBDLLHOOKSTRUCT);
-            if k.dwExtraInfo != OURS {
+            let privileged = PHYSICAL_ONLY.load(Relaxed);
+            let injected = k.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0;
+            let vk = VIRTUAL_KEY(k.vkCode as u16);
+            let is_win = matches!(vk, VK_LWIN | VK_RWIN);
+            if is_win && crate::shell_trace::enabled() {
+                crate::shell_trace::note("win.event", [vk.0 as i64, w.0 as i64, injected as i64, (k.dwExtraInfo == OURS) as i64, 0]);
+                crate::shell_trace::focused("win.origin");
+            }
+            if k.dwExtraInfo != OURS && !(privileged && injected) {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let on = On {
                     win: WIN.load(Relaxed),
@@ -292,8 +323,10 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     switching: SWITCHING.load(Relaxed),
                 };
                 let mut verdict = STATE.with_borrow_mut(|(m, post)| {
+                    if privileged && !m.elevated_relevant(k.vkCode as u16) { return Verdict::default(); }
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
                     let v = VIRTUAL_KEY(k.vkCode as u16);
+                    if down && is_win && !injected { m.new_physical_win(v, held(VK_LWIN), held(VK_RWIN)); }
                     if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
                         SNIP.store(GetTickCount64(), Relaxed);
                     }
@@ -314,8 +347,17 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         // has that ordering; sending just the marker while passing the original
                         // release does not guarantee it during rapid taps or focus changes.
                         let n = SendInput(&masked_win_up(vk), size_of::<INPUT>() as i32);
+                        let failed_bare = n != 3 && verdict.key == Some(Key::Win);
+                        if crate::shell_trace::enabled() {
+                            crate::shell_trace::note("win.mask", [n as i64, GetLastError().0 as i64, failed_bare as i64, 0, 0]);
+                        }
                         if n == 1 { SendInput(&[press(NOTHING, true)], size_of::<INPUT>() as i32); }
                         apply_win_mask(&mut verdict, n);
+                        if failed_bare && !privileged {
+                            let mut pid = 0;
+                            GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+                            if pid != 0 { verdict.key = Some(Key::WinBlocked(pid)); }
+                        }
                     } else {
                         mask_key();
                     }
@@ -329,6 +371,9 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         p(key);
                     }
                 });
+                if is_win && crate::shell_trace::enabled() {
+                    crate::shell_trace::note("win.verdict", [verdict.swallow as i64, verdict.mask as i64, matches!(verdict.key, Some(Key::Win)) as i64, matches!(verdict.key, Some(Key::WinBlocked(_))) as i64, on.win as i64]);
+                }
                 if verdict.swallow {
                     return LRESULT(1);
                 }
@@ -363,10 +408,12 @@ pub fn start(post: Post<Key>) {
         // PostThreadMessage(WM_QUIT) must work even if disable follows installation immediately.
         let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
         let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) else {
+            crate::shell_trace::note("keys.install", [0, GetLastError().0 as i64, 0, 0, 0]);
             let _ = tx.send(());
             return;
         };
         THREAD.store(GetCurrentThreadId(), SeqCst);
+        crate::shell_trace::note("keys.install", [1, GetCurrentThreadId() as i64, 0, 0, 0]);
         drop(starting);
         let _ = tx.send(());
         if WANTED.load(SeqCst) {
@@ -376,6 +423,18 @@ pub fn start(post: Post<Key>) {
         THREAD.store(0, SeqCst);
     });
     let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+}
+
+/// Called only by the authenticated, narrowly scoped elevated helper. The flags begin disabled
+/// until the verified medium parent takes ownership of configuration after the ready handshake.
+pub fn start_elevated(post: Post<Key>) -> bool {
+    PHYSICAL_ONLY.store(true, SeqCst);
+    WIN.store(false, Relaxed);
+    CLIPS.store(false, Relaxed);
+    ALT_TAB.store(false, Relaxed);
+    VOLUME.store(false, Relaxed);
+    start(post);
+    THREAD.load(SeqCst) != 0
 }
 
 /// Retrying a failed initial installation is safe; don't periodically tear down a live hook.
@@ -441,6 +500,39 @@ mod tests {
                 assert_eq!((v.swallow, v.key), (n == 3, (n == 3).then_some(Key::Win)));
             }
         }
+    }
+    #[test]
+    fn elevated_hook_tracks_only_modifiers_and_active_win_gestures() {
+        let mut m = Machine::default();
+        assert!(!m.elevated_relevant(VK_W.0));
+        assert!(!m.elevated_relevant(VK_RETURN.0));
+        assert!(m.elevated_relevant(VK_LCONTROL.0));
+        assert!(m.elevated_relevant(LWIN));
+        m.step(LWIN, true, &ALL);
+        assert!(m.elevated_relevant(VK_E.0), "must pass real native Win chords correctly");
+        let v = m.step(VK_2.0, true, &ALL);
+        assert!(v.swallow);
+        m.step(LWIN, false, &ALL);
+        assert!(m.elevated_relevant(VK_2.0), "consume the matching release of our swallowed chord");
+        m.step(VK_2.0, false, &ALL);
+        assert!(!m.elevated_relevant(VK_2.0));
+    }
+
+    #[test]
+    fn a_new_physical_win_clears_a_release_hidden_by_the_other_hook() {
+        let mut m = Machine::default();
+        let off = On { win: false, ..ALL };
+        m.step(LWIN, true, &off);
+        // The elevated owner swallowed the real release; tagged replacement input bypassed us.
+        m.new_physical_win(VK_LWIN, false, false);
+        assert_eq!(m.step(LWIN, true, &ALL), Verdict::default());
+        let v = m.step(LWIN, false, &ALL);
+        assert_eq!(v.key, Some(Key::Win));
+        assert!(v.mask);
+        m.step(LWIN, true, &ALL);
+        m.new_physical_win(VK_LWIN, true, false); // actual repeat, not a new tap
+        assert_eq!(m.step(LWIN, true, &ALL), Verdict::default());
+        assert_eq!(m.step(LWIN, false, &ALL).key, Some(Key::Win));
     }
     #[test]
     fn rapid_fullscreen_taps_and_mixed_shortcuts_keep_their_destination() {

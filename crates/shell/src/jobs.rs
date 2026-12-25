@@ -26,6 +26,7 @@ pub enum Msg {
     Spotify(crate::spotify::Snapshot),
     SpotifyVolume(u64, crate::spotify_volume::Source, u8, Result<u8, String>),
     Key(os::keys::Key),
+    ElevatedInput(u64, os::elevated_input::Event),
     Launched(u64, bool),
     Track(Option<os::media::Track>),
     Levels([f32; os::audio::BANDS]),

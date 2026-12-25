@@ -21,7 +21,7 @@ use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
-use smooth_platform::{audio, keys, media, net, notify, power, taskbar, tray, util, wins};
+use smooth_platform::{audio, elevated_input, keys, media, net, notify, power, taskbar, tray, util, wins};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -234,6 +234,7 @@ pub struct App {
     pub soft: bool,
     /// Whose keyboard it was before a panel took it.
     before: isize,
+    click_activation: Option<(isize, isize)>,
     explorer_bar: Option<(isize, u32)>,
     active: bool,
     pub last_ime:Option<(isize,i32,i32,i32)>,
@@ -241,6 +242,12 @@ pub struct App {
     passing: Option<Passing>,
     focus_request: Option<FocusRequest>,
     focus_serial: u64,
+    elevated_broker: Option<elevated_input::Broker>,
+    elevated_serial: u64,
+    elevated_attempted: bool,
+    elevated_checked_pid: u32,
+    elevated_owns_win: bool,
+    elevated_dispatch: bool,
     // The world outside.
     /// Screens covered by something that is full screen, and those where a window reaches the bar.
     pub covered: Vec<isize>,
@@ -473,9 +480,16 @@ impl App {
             focus: None,
             soft: false,
             before: 0,
+            click_activation: None,
             passing: None,
             focus_request: None,
             focus_serial: 0,
+            elevated_broker: None,
+            elevated_serial: 0,
+            elevated_attempted: false,
+            elevated_checked_pid: 0,
+            elevated_owns_win: false,
+            elevated_dispatch: false,
             explorer_bar: None,
             active: false,
             last_ime:None,
@@ -932,6 +946,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     fn event(&mut self, e: Ev) {
         match e {
+            Ev::ClickActivation(input, previous) => {
+                if !self.run.hands_off && previous != 0 && wins::exists(previous)
+                    && self.screens.iter().any(|s| s.input == input) && !self.screens.iter().any(|s| s.input == previous) {
+                    self.focus_request = None;
+                    self.cancel(Tick::FocusRequest);
+                    self.before = previous;
+                    self.click_activation = Some((input, previous));
+                    os::shell_trace::note("click.borrow", [input as i64, previous as i64, wins::foreground() as i64, 0, 0]);
+                }
+            }
             Ev::Active(h, on) => {
                 if !self.screens.iter().any(|s| s.input == h) {
                     return;
@@ -1091,6 +1115,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if self.run.hands_off { return; }
         let pid = wins::pid(util::hwnd(handle));
         if handle == 0 || pid == 0 { return; }
+        self.accept_click_activation();
+        os::shell_trace::note("choose.window", [handle as i64, pid as i64, monitor as i64, wins::foreground() as i64, 0]);
         let serial = self.begin_focus_request(FocusTarget::Window { handle, pid }, Duration::from_millis(900));
         self.close(false);
         self.try_focus_request(true);
@@ -1122,6 +1148,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     pub fn launch_requested(&mut self, id: String, admin: bool, monitor: isize) {
         if self.run.hands_off { return; }
+        self.accept_click_activation();
+        os::shell_trace::note("choose.launch", [monitor as i64, admin as i64, wins::foreground() as i64, 0, 0]);
         // Windows can grant the newly launched process focus when we hold it from this click.
         let _ = self.borrow_fullscreen_focus(monitor);
         let known = self.st.wins.iter().map(|w| w.hwnd).collect();
@@ -1166,9 +1194,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             if front != 0 {
                 request.attempts += 1;
                 match wins::activate_attempt(handle, initial) {
-                    Activation::Focused => return,
-                    Activation::Unavailable => { self.finish_focus_request(&request); return; }
-                    Activation::Pending => {}
+                    Activation::Focused => {
+                        os::shell_trace::note("choose.focus", [handle as i64, 1, wins::foreground() as i64, 0, 0]);
+                        return;
+                    }
+                    Activation::Unavailable => {
+                        os::shell_trace::note("choose.focus", [handle as i64, -1, wins::foreground() as i64, 0, 0]);
+                        self.finish_focus_request(&request); return;
+                    }
+                    Activation::Pending => os::shell_trace::note("choose.focus", [handle as i64, 0, wins::foreground() as i64, 0, 0]),
                 }
             }
         }
@@ -1252,6 +1286,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let st = &mut self.st;
         match m {
             Msg::Key(k) => self.key(k),
+            Msg::ElevatedInput(serial, event) => self.elevated_input_event(serial, event),
             Msg::Launched(serial, ok) => {
                 if self.focus_request.as_ref().is_some_and(|p| p.serial == serial) {
                     if ok {
@@ -1659,6 +1694,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let _ = self.to.light.send(power::Cmd::Refresh);
     }
     pub fn start_over(&mut self) {
+        self.finish_click_activation();
         self.focus_request = None;
         self.cancel(Tick::FocusRequest);
         self.return_keyboard();
@@ -1670,16 +1706,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
         if self.build().is_ok() {
-            if self.failed >= GIVE_BACK {
+            let recovered = self.failed >= GIVE_BACK;
+            self.failed = 0;
+            if recovered {
                 self.take_over();
             } else {self.reserve();}
-            self.failed = 0;
         } else {
             self.after(Tick::Display, 2000);
             self.failed += 1;
             if self.failed == GIVE_BACK && !self.run.trial {
                 // Nothing to show, so nobody should have to do without the real one.
                 keys::stop();
+                self.stop_elevated_input();
                 tray::stop();
                 taskbar::give_back(Duration::ZERO);
             }
@@ -1688,22 +1726,103 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.look_around();
     }
 
-    /// Preserve a configured Smooth Start hotkey even in a fullscreen game, where the other keys are passed through.
-    fn take_keys(&self) {
+    fn elevated_input_allowed(&self) -> bool {
         let g = &self.st.cfg.general;
-        let on = !self.run.trial;
+        static MEDIUM_UI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let medium = *MEDIUM_UI.get_or_init(|| wins::confirmed_elevated(std::process::id()) == Some(false));
+        medium && !self.run.trial && !self.run.hands_off && self.failed < GIVE_BACK && g.elevated_input
+            && (g.win_key || g.clips_key && self.st.cfg.feeds.clipboard)
+    }
+
+    /// Explicit settings retry or the first detected elevated fullscreen/blocked Win gesture.
+    /// No elevation at login just because Smooth started, and no UAC retry loop after a refusal.
+    pub fn request_elevated_input(&mut self, explicit: bool) {
+        if !self.visible || !self.elevated_input_allowed() || self.elevated_broker.is_some() || self.elevated_owns_win
+            || matches!(self.st.elevated_input_status, ElevatedInputStatus::Asking | ElevatedInputStatus::Stopping)
+            || !explicit && self.elevated_attempted { return; }
+        self.elevated_attempted = true;
+        self.elevated_serial = self.elevated_serial.wrapping_add(1);
+        let serial = self.elevated_serial;
+        let link = self.link.clone();
+        self.st.elevated_input_status = ElevatedInputStatus::Asking;
+        self.elevated_broker = elevated_input::Broker::request(std::sync::Arc::new(move |event| link.send(Msg::ElevatedInput(serial, event))));
+        if self.elevated_broker.is_none() { self.st.elevated_input_status = ElevatedInputStatus::Declined; }
+        self.dirty |= topic::VIEW;
+    }
+
+    pub fn elevated_win_blocked(&mut self, pid: u32) {
+        if wins::confirmed_elevated(pid) == Some(true) { self.request_elevated_input(false); }
+    }
+
+    fn stop_elevated_input(&mut self) {
+        if let Some(broker) = self.elevated_broker.take() {
+            self.st.elevated_input_status = ElevatedInputStatus::Stopping;
+            broker.policy(elevated_input::Policy { win: false, alone: false, clips: false });
+            drop(broker);
+            // Keep the medium Win handler disabled until the verified helper has unhooked.
+            self.dirty |= topic::VIEW;
+        }
+    }
+
+    fn elevated_input_event(&mut self, serial: u64, event: elevated_input::Event) {
+        if serial != self.elevated_serial { return; }
+        match event {
+            elevated_input::Event::Ready => {
+                os::shell_trace::note("broker.ready", [serial as i64, 0, 0, 0, 0]);
+                if !self.elevated_input_allowed() || self.elevated_broker.is_none() {
+                    self.stop_elevated_input();
+                    return;
+                }
+                self.elevated_owns_win = true;
+                self.st.elevated_input_status = ElevatedInputStatus::Ready;
+                self.take_keys();
+            }
+            elevated_input::Event::Denied | elevated_input::Event::Closed => {
+                os::shell_trace::note("broker.closed", [serial as i64, (event == elevated_input::Event::Denied) as i64, 0, 0, 0]);
+                self.elevated_owns_win = false;
+                self.elevated_broker = None;
+                self.st.elevated_input_status = ElevatedInputStatus::Declined;
+                self.take_keys();
+            }
+            elevated_input::Event::Closing => {
+                self.st.elevated_input_status = ElevatedInputStatus::Stopping;
+            }
+            elevated_input::Event::Key(k) => {
+                os::shell_trace::note("broker.key", [matches!(k, keys::Key::Win) as i64, self.elevated_owns_win as i64, 0, 0, 0]);
+                if self.elevated_owns_win && self.elevated_input_allowed() && self.st.elevated_input_status == ElevatedInputStatus::Ready {
+                    self.elevated_dispatch = true;
+                    self.key(k);
+                    self.elevated_dispatch = false;
+                }
+            }
+        }
+        self.dirty |= topic::VIEW;
+    }
+
+    /// The elevated helper owns configured Win gestures only after its authenticated handshake.
+    /// Other hooks stay with the medium UI; ordinary app launches stay in that process too.
+    fn take_keys(&mut self) {
+        if !self.elevated_input_allowed() { self.stop_elevated_input(); }
+        let g = &self.st.cfg.general;
+        let on = !self.run.trial && self.failed < GIVE_BACK;
         let normal = on && !self.game;
         let win = on && g.win_key && (!self.game || g.replace_taskbar);
         let clips = normal && g.clips_key && self.st.cfg.feeds.clipboard;
-        keys::WIN.store(win, Relaxed);
+        let local_win = win && !self.elevated_owns_win;
+        let local_clips = clips && !self.elevated_owns_win;
+        keys::WIN.store(local_win, Relaxed);
         keys::WIN_ALONE.store(self.game, Relaxed);
         keys::ALT_TAB.store(normal && g.alt_tab, Relaxed);
         keys::VOLUME.store(normal && g.media_keys, Relaxed);
-        keys::CLIPS.store(clips, Relaxed);
-        if self.game {
-            keys::SWITCHING.store(false, Relaxed);
+        keys::CLIPS.store(local_clips, Relaxed);
+        if self.elevated_owns_win {
+            if let Some(broker) = &self.elevated_broker {
+                broker.policy(elevated_input::Policy { win, alone: self.game, clips });
+            }
         }
-        if win || clips || normal && (g.alt_tab || g.media_keys) {
+        os::shell_trace::note("keys.policy", [local_win as i64, self.elevated_owns_win as i64, self.game as i64, local_clips as i64, on as i64]);
+        if self.game { keys::SWITCHING.store(false, Relaxed); }
+        if local_win || local_clips || normal && (g.alt_tab || g.media_keys) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -1858,6 +1977,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// Step aside on screens where something covers everything; let go of the keys during games.
     pub fn look_around(&mut self) {
         let front = wins::foreground();
+        // A medium hook can receive no events at all in a high-integrity app. Do not wait for
+        // a failed SendInput that never happens. Ask once, only while an actually elevated app
+        // is in front, never on ordinary login; consent still belongs to UAC.
+        if self.visible && front != 0 && self.elevated_input_allowed() && !self.elevated_attempted {
+            let pid = wins::pid(util::hwnd(front));
+            if pid != 0 && pid != self.elevated_checked_pid {
+                self.elevated_checked_pid = pid;
+                if wins::confirmed_elevated(pid) == Some(true) { self.request_elevated_input(false); }
+            }
+        }
         let mut covered: Vec<isize> = vec![];
         self.reached.clear();
         for s in &self.screens {
@@ -2114,8 +2243,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.screens[i].vanish(false);
         if wins::foreground() != h {
             win::focus(h);
+            if wins::foreground() != h && self.elevated_dispatch {
+                if let Some(broker) = &self.elevated_broker {
+                    os::shell_trace::note("broker.focus_own", [h as i64, wins::foreground() as i64, 0, 0, 0]);
+                    broker.focus_own(h);
+                }
+            }
         }
         self.active = self.has_keyboard();
+        os::shell_trace::note("panel.focus", [h as i64, wins::foreground() as i64, self.active as i64, self.elevated_dispatch as i64, monitor as i64]);
         self.watch_outside();
     }
     fn return_keyboard(&mut self) {
@@ -2124,6 +2260,23 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             // Do not restore a minimized external window merely because a popup became passive.
             wins::front(self.before);
             self.active = self.has_keyboard();
+        }
+    }
+    /// The explicit action has taken over the borrowed foreground and remembers `before` in its
+    /// own focus request (or an intentional Start panel). Don't restore it as a cancelled click.
+    pub fn accept_click_activation(&mut self) {
+        self.click_activation = None;
+    }
+    /// Click-to-drag, a mismatched release, menu dismissal or lost capture is not an app launch.
+    /// Return focus only if this exact borrowed input HWND still owns it; never steal a later
+    /// user's unrelated foreground choice.
+    pub fn finish_click_activation(&mut self) {
+        if let Some((input, previous)) = self.click_activation.take() {
+            if wins::foreground() == input && wins::exists(previous) {
+                wins::front(previous);
+                self.active = self.has_keyboard();
+            }
+            if self.before == previous { self.before = 0; }
         }
     }
     fn should_watch_outside(&self) -> bool {
@@ -2615,9 +2768,10 @@ self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|
         }
         let g = |c: &Config| {
             let g = &c.general;
-            (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.bar.reserve_space, c.bar.hide)
+            (g.replace_taskbar, g.win_key, g.elevated_input, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.bar.reserve_space, c.bar.hide)
         };
         if g(&was) != g(&now) {
+            if was.general.elevated_input != now.general.elevated_input { self.elevated_checked_pid = 0; }
             self.take_over();
             self.look_around();
         }
@@ -2699,6 +2853,7 @@ self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|
         self.screen_time();
         self.save();
         audio::stop_listening();
+        self.stop_elevated_input();
         keys::stop();
         tray::stop();
         self.screens.clear();

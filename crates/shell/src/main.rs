@@ -46,6 +46,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
+    if first == "--elevated-input-helper" {
+        // The elevated side has no GUI, installer, clipboard, feeds, profile or executable launch
+        // facilities. It authenticates the parent before installing a narrowly scoped hook.
+        smooth_platform::elevated_input::helper(&args[1..]);
+        return;
+    }
     if first == "--spotify-login" {
         if spotify_web::login().is_err() {
             std::process::exit(1);
@@ -96,6 +102,7 @@ fn main() {
 }
 
 fn run(trial: bool) {
+    smooth_platform::shell_trace::start();
     let since = Instant::now();
     while !guard::alone() {
         // The other copy may be about to end. Then this one takes its place.
