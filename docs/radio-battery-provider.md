@@ -10,7 +10,7 @@ A future UI must ask the user to select their trusted local standalone
 HeadsetControl executable explicitly and explain that Smooth will periodically
 launch it for battery reads. `ApprovedHeadsetControl::inspect(path)` checks that
 file without running it; persist its canonical `path()` and `sha256()` only after
-the user approves. Restore with `ApprovedHeadsetControl::restore(...)` and retain
+the user approves. Restore with `ApprovedHeadsetControl::restore(...)` once per selected configuration (keep and clone the resulting approved object across worker scans so the validated private image is reused), and retain
 an obvious disable/remove control. Pass this optional config only to the existing
 background battery worker, never to the elevated input helper. Invalid, missing,
 changed or unsupported files silently fail closed; surface an optional status to
@@ -58,13 +58,13 @@ rows. No broad probing occurs on unknown USB IDs or Bluetooth peripherals.
 The selected executable must be absolute, canonical, on a fixed local drive,
 with a reviewed official digest, checked under a retained read-only file handle
 that denies write/delete. Execution is forbidden outside the ordinary medium
-integrity token, uses an explicit binary path and system working directory with
+integrity token. The selected file is never launched in its original directory: both official portable images were inspected without execution (4.4.0 imports ADVAPI32/KERNEL32; 4.3.0 KERNEL32; neither has delay imports). Because runtime HIDAPI can still load system DLLs dynamically, Smooth stages the verified bytes once in an unpredictable, newly created private LocalAppData folder with an explicit user/SYSTEM-only DACL. It protects the exact executable against write/delete, seals the directory against ordinary child-file creation, confirms only that one verified file exists, and holds the image and directory locks. This removes the original download folder from DLL search. The retained approved object reuses the staged image; every query still rechecks the original approved file/digest. It uses an explicit binary path and system working directory with
 minimal environment, hides only the child console, captures at most 16 KiB, and
 has a bounded per-query/snapshot deadline. Errors or over-limit output stop the
 owned subprocess; no external running program is terminated. A stuck owned
 child quarantines future launches. This is not a sandbox for arbitrary binaries;
 only the known hashes are accepted, and the user must choose a trusted external
-file/location. No attempt is made to modify the user's hardware or install it.
+file/location. The same user can reset their own ACLs; this is defense in depth, not a sandbox or tamper-proof boundary. On disable/drop the adapter removes only the file it created and its own empty directory, never recursive cleanup. An abrupt process/OS exit may leave a sealed inert temporary copy; nothing autoruns and there is no broad directory sweep. No attempt is made to modify the user's hardware or install it.
 
 Tests use deterministic upstream-format fixtures and an isolated test executable
 for subprocess output/timeout behavior, not a real headset or third-party live
