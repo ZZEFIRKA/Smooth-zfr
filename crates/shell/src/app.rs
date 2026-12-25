@@ -439,7 +439,7 @@ fn local_calendar_command() {
 impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
-        let cfg = Config::load(&file("config.toml"));
+        let (cfg, migrate_dock) = Config::load_for_startup(&file("config.toml"));
         media::SPOTIFY_ONLY.store(cfg.bar.spotify_only, std::sync::atomic::Ordering::Relaxed);
         let look = util::system_look();
         win::register()?;
@@ -483,7 +483,7 @@ impl App {
             shown: Shown::default(),
             dirty: topic::ALL,
             timers: vec![],
-            unsaved: Unsaved::default(),
+            unsaved: Unsaved { config: migrate_dock && !run.trial && !run.hands_off, ..Default::default() },
             lister: wins::Lister::default(),
             walls: HashMap::new(),
             used_up: HashMap::new(),
@@ -552,6 +552,7 @@ impl App {
         a.refresh_apps();
         a.after(Tick::Pins, 0);
         a.after(Tick::RadioBattery, 0);
+        if a.unsaved.config { a.after(Tick::Save, 400); }
         a.wallpaper();
         a.power();
         let now = Instant::now();
@@ -1999,7 +2000,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             smooth_core::tasks::pins_first(&mut st.order, &pins);
             self.pins_were.clone_from(&pins);
         }
-        let tasks = smooth_core::tasks::arrange(&mut st.order, &pins, &pairs, &st.cfg.bar.hidden_apps);
+        let unpinned = st.active_dock_unpins();
+        let tasks = smooth_core::tasks::arrange(&mut st.order, &pins, &pairs, &unpinned);
         for id in owner.values() {
             if id.contains(":\\") && !st.apps.iter().any(|a| a.id == *id) && !st.names.contains_key(id) {
                 st.names.insert(id.clone(), util::file_stem(id));
@@ -2913,7 +2915,7 @@ self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|
             smooth_core::tasks::pins_first(&mut self.st.order, &pins);
         }
         if source_changed && (self.st.cfg.bar.native_start_pins || self.st.cfg.bar.native_taskbar_pins) { self.refresh_pin_snapshot(); }
-        if pins_changed || was.bar.hidden_apps != now.bar.hidden_apps { self.windows(); }
+        if pins_changed || was.bar.dock_unpinned != now.bar.dock_unpinned { self.windows(); }
         if pins_changed { self.dirty |= topic::VIEW | topic::SEARCH; }
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify {
             self.after(Tick::Restyle, 0);

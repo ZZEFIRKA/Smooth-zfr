@@ -11,8 +11,9 @@ pub struct Task {
 }
 
 /// `order` is the user's arrangement and survives between calls; new apps go to its end.
-/// `windows` are `(window, app id)`, front to back.
-pub fn arrange(order: &mut Vec<String>, pins: &[String], windows: &[(isize, String)], hidden: &[String]) -> Vec<Task> {
+/// `windows` are `(window, app id)`, front to back. Local unpins of imported
+/// pins exclude their idle icons, never their open windows.
+pub fn arrange(order: &mut Vec<String>, pins: &[String], windows: &[(isize, String)], unpinned: &[String]) -> Vec<Task> {
     let mut seen = std::collections::HashSet::new();
     order.retain(|id| (pins.contains(id) || windows.iter().any(|w| w.1 == *id)) && seen.insert(id.clone()));
     for p in pins {
@@ -29,7 +30,12 @@ pub fn arrange(order: &mut Vec<String>, pins: &[String], windows: &[(isize, Stri
             order.push(id.clone());
         }
     }
-    order.iter().filter(|id| !hidden.contains(id)).map(|id| Task { id: id.clone(), windows: windows.iter().filter(|w| w.1 == *id).map(|w| w.0).collect(), pinned: pins.contains(id) }).collect()
+    order.iter().filter_map(|id| {
+        let excluded = unpinned.iter().any(|h| h.eq_ignore_ascii_case(id));
+        let windows: Vec<_> = windows.iter().filter(|w| w.1 == *id).map(|w| w.0).collect();
+        if excluded && windows.is_empty() { return None; }
+        Some(Task { id: id.clone(), windows, pinned: pins.contains(id) && !excluded })
+    }).collect()
 }
 
 /// Pins first and in their order, then the rest as it was. For when the pins become known after the open windows.
@@ -117,8 +123,54 @@ mod tests {
         o = s(&["x", "a", "b", "y"]);
         let t = arrange(&mut o, &s(&["a", "c", "b"]), &w[..2], &[]);
         assert_eq!(ids(&t), "xacb");
-        assert_eq!(ids(&arrange(&mut o, &s(&["a"]), &w, &s(&["x"]))), "aby");
+        assert_eq!(ids(&arrange(&mut o, &s(&["a"]), &w, &s(&["x"]))), "xaby");
     }
+    #[test]
+    fn excluded_imports_are_unpinned_not_hidden_and_raw_order_is_preserved() {
+        let mut order = vec![];
+        let pins = s(&["keep", "closed", "run"]);
+        let excluded = s(&["CLOSED", "RUN", "unpinned"]);
+        let windows = [(1, "run".into()), (2, "unpinned".into()), (3, "run".into())];
+        let tasks = arrange(&mut order, &pins, &windows, &excluded);
+        assert_eq!(tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["keep", "run", "unpinned"]);
+        assert_eq!(tasks[1].windows, [1, 3]);
+        assert!(!tasks[1].pinned, "locally unpinned import is a normal running task");
+        assert!(!tasks[2].pinned);
+        // Keep raw source/order so reopening a previously excluded pin is reversible.
+        assert!(order.contains(&"closed".to_owned()));
+        let closed = arrange(&mut order, &pins, &[], &excluded);
+        assert_eq!(ids(&closed), "keep");
+        let reopened = arrange(&mut order, &pins, &windows, &excluded);
+        assert!(reopened.iter().any(|t| t.id == "run" && !t.pinned));
+        // Explicitly repinning removes the local exclusion and shows the idle pin.
+        let repin = arrange(&mut order, &pins, &[], &s(&["unpinned"]));
+        assert_eq!(repin.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["keep", "closed", "run"]);
+        assert!(repin.iter().all(|t| t.pinned));
+    }
+
+    #[test]
+    fn legacy_28_exclusions_do_not_remove_running_apps_on_either_monitor() {
+        // Synthetic reproduction of the aggregate live read: five pins, seven
+        // running app groups, three of those on the old exclusion list.
+        let pins = s(&["p1", "p2", "p3", "p4", "p5"]);
+        let hidden: Vec<_> = (0..28).map(|i| format!("legacy{i}")).collect();
+        let windows = [(1, "p1".into()), (2, "p2".into()), (3, "other1".into()), (4, "other2".into()),
+            (5, "legacy0".into()), (6, "legacy1".into()), (7, "legacy2".into())];
+        let mut order = vec![];
+        let tasks = arrange(&mut order, &pins, &windows, &hidden);
+        assert_eq!(tasks.len(), 10);
+        assert_eq!(tasks.iter().filter(|t| !t.windows.is_empty()).count(), 7);
+        assert_eq!(tasks.iter().filter(|t| t.pinned).count(), 5);
+        let after_close = arrange(&mut order, &pins, &windows[..4], &hidden);
+        assert_eq!(after_close.len(), 7);
+        assert_eq!(hidden.len(), 28, "migration does not clear the user's local pin exclusions");
+        // An ordinary custom unpin while running keeps the icon until its last window closes.
+        let unpin = arrange(&mut order, &pins[1..], &windows[..4], &hidden);
+        assert!(unpin.iter().any(|t| t.id == "p1" && !t.pinned && t.windows == [1]));
+        let closed = arrange(&mut order, &pins[1..], &windows[1..4], &hidden);
+        assert!(!closed.iter().any(|t| t.id == "p1"));
+    }
+
     #[test]
     fn a_helper_belongs_to_its_app() {
         let apps = [("Steam", r"C:\Steam\steam.exe"), ("Vpn", r"C:\P\Vpn\Vpn.Launcher.exe"), ("Go", r"C:\P\go.exe")];

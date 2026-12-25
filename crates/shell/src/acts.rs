@@ -50,6 +50,11 @@ pub(crate) fn remove_start_group_edit(st: &State, name: &str) -> impl FnOnce(&mu
 }
 
 impl App {
+    fn dock_pin_action(&mut self, id: &str, on: bool) {
+        let mut cfg = self.st.cfg.clone();
+        if self.st.change_dock_pin(&mut cfg, id, on) { self.set(|c| *c = cfg); }
+    }
+
     pub fn act(&mut self, a: Act, at: At) {
         // A menu is gone once something was chosen from it.
         if at.slot == Slot::Menu {
@@ -116,20 +121,8 @@ impl App {
             Act::Admin(id) => self.launch_requested(id, true, at.monitor),
             Act::RefreshPinSnapshot => self.refresh_pin_snapshot(),
             Act::EnableElevatedInput => self.request_elevated_input(true),
-            Act::Pin(id) => {
-                if self.st.cfg.bar.native_taskbar_pins { return; }
-                let mut v = self.st.pins().to_vec();
-                if !v.iter().any(|p| p.eq_ignore_ascii_case(&id)) {
-                    v.push(id);
-                }
-                self.set(|c| c.bar.pins = Some(v));
-            }
-            Act::Unpin(id) => {
-                if self.st.cfg.bar.native_taskbar_pins { return; }
-                let mut v = self.st.pins().to_vec();
-                v.retain(|p| !p.eq_ignore_ascii_case(&id));
-                self.set(|c| c.bar.pins = Some(v));
-            }
+            Act::Pin(id) => self.dock_pin_action(&id, true),
+            Act::Unpin(id) => self.dock_pin_action(&id, false),
             Act::Rank(rank) => {
                 self.st.rank = rank;
                 self.st.browsing = true;
@@ -179,7 +172,6 @@ impl App {
                     jobs::uninstall(&self.link, a);
                 }
             }
-            Act::HideApp(id) => self.set(|c| c.bar.hidden_apps.push(id)),
             Act::ChooseIcon(id) => {
                 self.close(false);
                 jobs::choose_icon(&self.link, id);

@@ -52,10 +52,12 @@ fn items(st: &State, m: &Menu) -> Vec<Option<Item>> {
             v.push(None);
             let (glyph, label, action) = search::bar_pin_action(st, id);
             v.push(i(glyph, label, action));
+            if let Some((glyph, label, action)) = search::bar_keep_action(st, id) {
+                v.push(i(glyph, label, action));
+            }
             let (glyph, label, action) = search::start_pin_action(st, id);
             v.push(i(glyph, label, action));
             v.push(if st.cfg.bar.icons.contains_key(id) { i(g::RESTART, tr("Original icon"), Act::ResetIcon(id.clone())) } else { i(g::PICTURE, tr("Change icon…"), Act::ChooseIcon(id.clone())) });
-            v.push(i(g::HIDE, tr("Hide from the bar"), Act::HideApp(id.clone())));
             if open {
                 v.push(None);
                 let many = t.is_some_and(|t| t.windows.len() > 1);

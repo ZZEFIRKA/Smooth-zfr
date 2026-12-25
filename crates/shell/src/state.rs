@@ -331,7 +331,6 @@ pub enum Act {
     Ungroup(String),
     RemoveGroup(String),
     Uninstall(String),
-    HideApp(String),
     ChooseIcon(String),
     ChooseAvatar,
     ResetAvatar,
@@ -862,6 +861,37 @@ impl State {
         let known: Vec<_> = self.apps.iter().map(|a| a.id.as_str()).collect();
         smooth_core::pins::project(self.pins(), self.cfg.bar.start_pins.as_deref(), &known,
             !self.cfg.bar.native_taskbar_pins && !self.cfg.bar.native_start_pins && self.cfg.bar.follow_start_pins)
+    }
+    /// Ordinary user dock pin/unpin. This is a config transaction, not an
+    /// Explorer or Start write. Native following only restores/excludes a
+    /// currently imported pin and preserves the independent custom fallback.
+    pub fn change_dock_pin(&self, cfg: &mut Config, id: &str, on: bool) -> bool {
+        if cfg.bar.native_taskbar_pins {
+            if !self.pins().iter().any(|p| p.eq_ignore_ascii_case(id)) { return false; }
+            if on { cfg.bar.allow_dock_pin(id); }
+            else { cfg.bar.exclude_dock_pin(id.into()); }
+        } else {
+            let mut pins = self.pins().to_vec();
+            if on {
+                if !pins.iter().any(|p| p.eq_ignore_ascii_case(id)) { pins.push(id.into()); }
+                cfg.bar.allow_dock_pin(id);
+            } else {
+                pins.retain(|p| !p.eq_ignore_ascii_case(id));
+                if self.following_start_pin(id) { cfg.bar.exclude_dock_pin(id.into()); }
+            }
+            cfg.bar.pins = Some(pins);
+        }
+        true
+    }
+
+    /// Only imported pins have local exclusions; independent custom pins are
+    /// preserved even if an old native/projection override has the same ID.
+    pub fn dock_pin_excluded(&self, id: &str) -> bool {
+        self.cfg.bar.dock_pin_excluded(id) && (self.cfg.bar.native_taskbar_pins
+            || self.following_start_pin(id) && !self.pins().iter().any(|p| p.eq_ignore_ascii_case(id)))
+    }
+    pub fn active_dock_unpins(&self) -> Vec<String> {
+        self.cfg.bar.dock_unpinned.iter().filter(|id| self.dock_pin_excluded(id)).cloned().collect()
     }
     pub fn following_start_pin(&self, id: &str) -> bool {
         !self.cfg.bar.native_taskbar_pins && !self.cfg.bar.native_start_pins && self.cfg.bar.follow_start_pins
