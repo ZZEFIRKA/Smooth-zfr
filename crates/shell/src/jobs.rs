@@ -1,6 +1,7 @@
 //! Work done away from the interface: files, network, pictures. Each job sends its result back.
 use smooth_core::agents::Agent;
 use smooth_core::color::Color;
+use smooth_core::calendar_sync::{self, CopyKind, Ticket};
 use smooth_core::date::{self, Date};
 use smooth_core::feeds::{self, Town, Weather};
 use smooth_core::i18n::tr;
@@ -58,7 +59,7 @@ pub enum Msg {
     Files(String, Vec<os::files::Hit>),
     Weather(Option<Weather>),
     Towns(Vec<Town>),
-    Events(Vec<Event>),
+    Events(u64, Option<Vec<(String, Option<Vec<Event>>)>>),
     Github(Vec<(Date, u8, u32)>),
     Limits(Vec<Plan>, Found),
     Release(crate::update::Answer),
@@ -343,29 +344,63 @@ pub fn towns(link: &Link, name: &str) {
     let link = link.clone();
     thread("towns", move || link.send(Msg::Towns(os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));
 }
-/// Calendars from last year to next year; a calendar that cannot be fetched keeps its last copy.
-pub fn calendars(link: &Link, urls: Vec<String>) {
+/// A complete calendar or its last complete copy. At most one worker per
+/// app; an invalidated request stops at the next network/parse boundary.
+pub fn calendars(link: &Link, ticket: Ticket, urls: Vec<String>) {
+    let failed = link.clone();
+    let id = ticket.id();
     let link = link.clone();
-    thread("calendars", move || {
-        let today = Date::of(os::util::local_now());
-        let dir = data_dir().join("calendars");
-        let _ = std::fs::create_dir_all(&dir);
-        let mut all = vec![];
-        for u in &urls {
-            let source = hash(u);
-            let copy = dir.join(format!("{source:016x}.ics"));
-            let text = match os::web::get(u) {
-                Ok(t) if t.contains("BEGIN:VCALENDAR") => {
-                    let _ = smooth_core::store::write_atomic(&copy, t.as_bytes());
-                    t
+    let started = std::thread::Builder::new().name("calendars".into()).stack_size(512 * 1024).spawn(move || {
+        let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            use std::io::Read;
+            let today = Date::of(os::util::local_now());
+            let dir = data_dir().join("calendars");
+            let _ = std::fs::create_dir_all(&dir);
+            let mut results = vec![];
+            for u in calendar_sync::unique_urls(&urls) {
+                if !ticket.current() { return None; }
+                // Keep existing hidden-event identities, but never use that
+                // legacy FNV hash as ownership evidence for private disk data.
+                let source = hash(u);
+                let copy = calendar_sync::cache_filename(u, os::util::sha256).map(|name| dir.join(name));
+                let fresh = os::web::get(u).ok();
+                if !ticket.current() { return None; }
+                // Validate and fully expand before a cache write. A closed
+                // but resource-exhausting feed is not an empty calendar.
+                let selected = calendar_sync::choose_parsed(fresh.as_deref(), || {
+                    if !ticket.current() { return None; }
+                    std::fs::File::open(copy.as_ref()?).ok().and_then(|file| {
+                        let mut text = String::new();
+                        file.take(calendar_sync::MAX_BYTES as u64 + 1).read_to_string(&mut text).ok()?;
+                        (text.len() <= calendar_sync::MAX_BYTES).then_some(text)
+                    })
+                }, |text| ics::subscription_checked(text, source, today.add(-60), today.add(370), &to_local));
+                if !ticket.current() { return None; }
+                let Some((events,kind)) = selected else {
+                    results.push((u.to_owned(), None));
+                    continue;
+                };
+                if kind == CopyKind::Fresh {
+                    if let (Some(file),Some(text)) = (&copy,&fresh) { let _ = smooth_core::store::write_atomic(file, text.as_bytes()); }
                 }
-                _ => std::fs::read_to_string(&copy).unwrap_or_default(),
-            };
-            all.extend(ics::subscription(&text, source, today.add(-60), today.add(370), &to_local));
-        }
-        all.sort_by_key(|e| e.start);
-        link.send(Msg::Events(all));
+                results.push((u.to_owned(), Some(events)));
+            }
+            ticket.current().then_some(results)
+        })).ok().flatten();
+        link.send(Msg::Events(id, work));
     });
+    if started.is_err() { failed.send(Msg::Events(id, None)); }
+}
+#[test]
+fn calendar_disk_key_uses_real_sha256_of_exact_synthetic_url() {
+    let a="https://example.invalid/synthetic-a.ics?x=1";
+    let b="https://example.invalid/synthetic-a.ics?x=2";
+    let ka=calendar_sync::cache_filename(a,os::util::sha256).unwrap();
+    let kb=calendar_sync::cache_filename(b,os::util::sha256).unwrap();
+    assert_eq!(ka,"v2-ed20a49b4d1ede1eb051a25baa04a4ae57752888efb2b33bd48e36f9680c064c.ics");
+    assert_eq!(kb,"v2-47a16253e2c0ef14995716efbf3af59ca23f7428ffd0d37d2da2b0e72ae9092b.ics");
+    assert_ne!(ka,kb);
+    assert_ne!(ka,format!("{:016x}.ics",hash(a)));
 }
 fn hash(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))

@@ -393,6 +393,8 @@ pub struct App {
     native_editor: Option<NativeEditorWatch>,
     start_read_at: Option<Instant>,
     start_stamp: Vec<(u64, Option<std::time::SystemTime>)>,
+    calendar_refresh: smooth_core::calendar_sync::Refresh,
+    calendar_snapshot: smooth_core::calendar_sync::Snapshot<smooth_core::ics::Event>,
     /// About updates, from one run to the next.
     memory: Memory,
     /// The pins the order of the apps was made for.
@@ -633,6 +635,8 @@ impl App {
             native_editor: None,
             start_read_at: None,
             start_stamp: vec![],
+            calendar_refresh: Default::default(),
+            calendar_snapshot: Default::default(),
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
             quit: false,
@@ -1038,8 +1042,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Tick::Calendars => {
                 let urls = self.st.cfg.feeds.calendars.clone();
-                if !urls.is_empty() {
-                    jobs::calendars(&self.link, urls);
+                if !self.run.hands_off && !urls.is_empty() {
+                    if let Some(ticket) = self.calendar_refresh.begin() { jobs::calendars(&self.link, ticket, urls); }
                     self.after(Tick::Calendars, 5 * 60_000);
                 }
             }
@@ -1741,10 +1745,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 st.towns = v;
                 self.dirty |= topic::VIEW;
             }
-            Msg::Events(v) => {
-                st.events = v;
-                self.dirty |= topic::AGENDA;
-            }
+            Msg::Events(id, v) => match self.calendar_refresh.finish(id) {
+                smooth_core::calendar_sync::Finished::Accept => {
+                    if let Some(results) = v {
+                        self.calendar_snapshot.reconcile(&st.cfg.feeds.calendars, results);
+                        st.events = self.calendar_snapshot.events().cloned().collect();
+                        st.events.sort_by(|a,b| (a.start,&a.title).cmp(&(b.start,&b.title)));
+                        self.dirty |= topic::AGENDA;
+                    }
+                }
+                smooth_core::calendar_sync::Finished::Retry => self.later(Tick::Calendars, 0),
+                smooth_core::calendar_sync::Finished::Ignore => {},
+            },
             Msg::Github(v) => {
                 st.github = v;
                 self.dirty |= topic::GITHUB;
@@ -3228,7 +3240,10 @@ self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|
             self.later(Tick::Weather, 0);
         }
         if was.feeds.calendars != now.feeds.calendars {
-            self.st.events.clear();
+            self.calendar_refresh.invalidate();
+            self.calendar_snapshot.retain(&now.feeds.calendars);
+            self.st.events = self.calendar_snapshot.events().cloned().collect();
+            self.st.events.sort_by(|a,b| (a.start,&a.title).cmp(&(b.start,&b.title)));
             self.later(Tick::Calendars, 0);
         }
         if was.alerts.agents != now.alerts.agents {
