@@ -19,6 +19,9 @@ use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::IO::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
+#[path = "radio_battery_headsetcontrol.rs"]
+mod headsetcontrol;
+pub use headsetcontrol::ApprovedHeadsetControl;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Kind { Mouse, Keyboard, Headset, #[default] Other }
@@ -139,6 +142,7 @@ fn usb_parent(mut node: u32, vid: u16, pid: u16) -> Option<u32> {
 struct Collection {
     path: Vec<u16>,
     vid: u16, pid: u16,
+    usb_node: u32,
     container: Option<String>,
     physical_id: String,
     model: String,
@@ -167,7 +171,7 @@ fn standard_feature(pp: &Preparsed, caps: &HIDP_CAPS) -> Option<StandardFeature>
     Some(StandardFeature { report: v.ReportID, link: v.LinkCollection, len: caps.FeatureReportByteLength,
         min: v.LogicalMin, max: v.LogicalMax })
 }
-fn collect() -> Vec<Collection> {
+fn collect(include_headsetcontrol: bool) -> Vec<Collection> {
     let guid = unsafe { HidD_GetHidGuid() };
     let Ok(set) = (unsafe { SetupDiGetClassDevsW(Some(&guid), PCWSTR::null(), None, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE) }) else { return vec![] };
     let set = InfoSet(set);
@@ -205,10 +209,10 @@ fn collect() -> Vec<Collection> {
             .or_else(|| node_text(parent, &DEVPKEY_Device_BusReportedDeviceDesc)).unwrap_or_default();
         let product = product(&h);
         let Some((pp,caps)) = preparsed(&h) else { continue };
-        if !radio_name(&model) && !radio_name(&product) { continue; }
+        if !radio_name(&model) && !radio_name(&product) && !(include_headsetcontrol && headsetcontrol::supports(a.VendorID,a.ProductID)) { continue; }
         let feature = standard_feature(&pp, &caps);
         let reported = node_battery(dev.DevInst).or_else(|| node_battery(parent));
-        out.push(Collection { path, vid:a.VendorID, pid:a.ProductID, container, physical_id,
+        out.push(Collection { path, vid:a.VendorID, pid:a.ProductID, usb_node:parent, container, physical_id,
             model, product, page:caps.UsagePage, usage:caps.Usage, input:caps.InputReportByteLength,
             output:caps.OutputReportByteLength, feature, reported });
     }
@@ -542,15 +546,17 @@ impl SnapshotRows {
         for (id,d) in &mut rows {
             if ambiguous.contains(id) {d.battery=None;d.charging=None;d.estimated=false;}
             if ambiguous_role.contains(id){d.kind=Kind::Other;}
-            else if let Some(kind)=seen_role.get(id){d.kind=*kind;}
+            else if let Some(kind)=seen_role.get(id){d.kind = *kind;}
         }
         rows
     }
 }
 /// Read-only snapshot, independent from Bluetooth radio state. No background cache
 /// for vanished/sleeping peripherals, no estimated charge from device presence.
-pub fn scan()->Vec<Device>{
-    let collections=collect();
+pub fn scan()->Vec<Device>{scan_with_headsetcontrol(None)}
+/// Optional explicit provider, disabled by default; suitable only for a background worker.
+pub fn scan_with_headsetcontrol(config:Option<&ApprovedHeadsetControl>)->Vec<Device>{
+    let collections=collect(config.is_some());
     #[cfg(test)]
     if TRACE_HOST_PROBE.load(Relaxed){println!("radio collection candidates={}, exact G703 long collections={}",collections.len(),collections.iter().filter(|c|g703(c)&&long_collection(c)).count());}
     let mut out=SnapshotRows::new();
@@ -569,6 +575,7 @@ pub fn scan()->Vec<Device>{
         else if let Some(d)=generic(c){out.merge(d);}
     }
     for d in vendor_status(){out.merge(d);}
+    if let Some(config)=config{for d in headsetcontrol::scan(config,&collections){out.merge(d);}}
     let mut rows:Vec<_>=out.finish().into_values().collect();
     rows.sort_by_key(|d|(d.name.to_ascii_lowercase(),d.id.clone()));
     rows
