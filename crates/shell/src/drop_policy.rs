@@ -50,10 +50,11 @@ pub(crate) enum Payload {
 }
 impl std::fmt::Debug for Payload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Files(_) => f.write_str("Files(<redacted>)"),
-            Self::Text(_) => f.write_str("Text(<redacted>)"),
-        }
+        // These are diagnostic labels, not user-facing translation keys.
+        f.write_str(match self {
+            Self::Files(_) => "Files(<redacted>)",
+            Self::Text(_) => "Text(<redacted>)",
+        })
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
