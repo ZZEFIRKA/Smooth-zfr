@@ -709,7 +709,9 @@ impl App {
                 self.dirty |= topic::SOUND;
             }
             Slide::SpotifyVolume(source) => {
-                self.st.spotify_volume.preview(source.clone(), v);
+                if self.st.spotify_control().is_some_and(|(current,_)|current==source){
+                    self.st.spotify_volume.preview(source.clone(), v);
+                }
                 self.dirty |= topic::MEDIA;
             }
             Slide::Brightness(target) => {
@@ -751,8 +753,8 @@ impl App {
             let _=self.to.light.send(smooth_platform::power::Cmd::Refresh);
         }
         // An absolute volume write is sent on commit, not on each pointer move.
-        if matches!(s, Slide::SpotifyVolume(_)) {
-            if let Some((source, percent)) = self.st.spotify_volume.take() {
+        if let Slide::SpotifyVolume(expected)=&s {
+            if let Some((source, percent)) = self.st.spotify_volume.take().filter(|(source,_)|source==expected) {
                 self.set_spotify_volume(source, percent);
             }
         }
@@ -770,13 +772,13 @@ let _=self.to.media.send(cmd);
 
     pub fn set_spotify_volume(&mut self, source: crate::spotify_volume::Source, percent: u8) {
         self.dirty |= topic::MEDIA;
-        let Some((current, actual)) = &self.st.spotify.volume else { return };
-        if *current != source {
+        let Some((current, actual)) = self.st.spotify_control().cloned() else { return };
+        if current != source {
             self.say(tr("Spotify volume"), tr("Playback moved to another device. Try again."));
             return;
         }
         let id = crate::spotify::request_volume(&self.link, source.clone(), percent);
-        self.st.spotify_volume.sent(id, source, percent, *actual);
+        self.st.spotify_volume.sent(id, source, percent, actual);
     }
 
     fn drag_app(&mut self, n: usize, x: f32) {
@@ -953,7 +955,7 @@ let _=self.to.media.send(cmd);
             let off = &mut self.st.music_offset[col];
             let next = off.saturating_add_signed(-2 * delta.signum() as isize).min(total.saturating_sub(cap));
             if next == *off && col < 2 && total >= cap && self.st.draft(Field::MusicFilter).is_empty() {
-                crate::spotify::request(&self.link, crate::spotify::Command::Page(col, delta < 0));
+                crate::spotify::request_bound(&self.link,crate::spotify::Command::Page(col,delta < 0),self.st.spotify.provider);
             }
             self.st.music_offset[col] = next;
             self.dirty |= topic::MEDIA;

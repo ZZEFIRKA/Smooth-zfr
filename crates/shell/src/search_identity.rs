@@ -316,6 +316,11 @@ impl NoteCommand {
         })
     }
 }
+#[derive(Clone,PartialEq)]
+struct SpotifyCommandKey(crate::spotify::Command,Option<crate::spotify_volume::ProviderKey>);
+impl std::fmt::Debug for SpotifyCommandKey{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_tuple("SpotifyCommand").field(&self.1).finish()}
+}
 #[derive(Clone, Debug, PartialEq)]
 enum Activation {
     Search(Invocation),
@@ -324,6 +329,8 @@ enum Activation {
     Notification(NoteCommand),
     Wifi(WifiCommand),
     Brightness(smooth_platform::power::Target),
+    SpotifyVolume(crate::spotify_volume::Source,Option<u8>),
+    SpotifyCommand(SpotifyCommandKey),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActivationKey(Activation);
@@ -340,6 +347,12 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::Notification(command)))
     } else if let Some(command)=WifiCommand::of(act) {
         Some(ActivationKey(Activation::Wifi(command)))
+    } else if let Act::Spotify(cmd,provider)=act {
+        Some(ActivationKey(Activation::SpotifyCommand(SpotifyCommandKey(cmd.clone(),*provider))))
+    } else if let Act::Slide(Slide::SpotifyVolume(source))=act {
+        Some(ActivationKey(Activation::SpotifyVolume(source.clone(),None)))
+    } else if let Act::SpotifyVolume(source,percent)=act {
+        Some(ActivationKey(Activation::SpotifyVolume(source.clone(),Some(*percent))))
     } else if let Act::Slide(Slide::Brightness(target))=act {
         Some(ActivationKey(Activation::Brightness(*target)))
     } else {
@@ -598,4 +611,20 @@ mod tests {
         assert_ne!(activation_key(&Act::NoteDismiss(7, Some(1)), None), activation_key(&Act::NoteDismiss(7, None), None));
     }
 
+}
+
+
+#[test]
+fn spotify_volume_activation_cannot_retarget_same_position_or_provider() {
+    use crate::spotify_volume::Source;
+    let a=Source::Windows{epoch:6,ticket:1};
+    let b=Source::Windows{epoch:6,ticket:2};
+    let c=Source::Windows{epoch:10,ticket:1};
+    let web=Source::Web("synthetic-device".into(),5);
+    let slider=|source:Source|Act::Slide(Slide::SpotifyVolume(source));
+    let key=activation_key(&slider(a.clone()),None).unwrap();
+    for other in [b,c,web] {assert_ne!(Some(key.clone()),activation_key(&slider(other),None));}
+    let pressed=press_key(&slider(a.clone()),&Act::None,None).unwrap();
+    assert_eq!(Some(pressed),press_key(&slider(a.clone()),&Act::None,None));
+    assert_ne!(Some(key),activation_key(&Act::SpotifyVolume(a,0),None));
 }

@@ -334,7 +334,7 @@ pub enum Act {
     Unpin(String),
     SpotifyLogin,
     SpotifyDisconnect,
-    Spotify(crate::spotify::Command),
+    Spotify(crate::spotify::Command,Option<crate::spotify_volume::ProviderKey>),
     SpotifyVolume(crate::spotify_volume::Source, u8),
     StartPin(String, bool),
     Folder(Option<String>),
@@ -656,6 +656,8 @@ pub struct State {
     pub music_offset: [usize; 3],
     pub spotify: crate::spotify::Snapshot,
     pub spotify_volume: crate::spotify_volume::Edit,
+    pub spotify_local_volume:Option<(crate::spotify_volume::Source,u8)>,
+    pub spotify_local_muted:bool,
     pub track: Option<os::media::Track>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
@@ -804,6 +806,7 @@ impl State {
             music_offset: [0; 3],
             spotify: Default::default(),
             spotify_volume: Default::default(),
+            spotify_local_volume:None,spotify_local_muted:false,
             track: None,
             cover: None,
             levels: Default::default(),
@@ -1198,6 +1201,10 @@ impl State {
             folders: None,
         };
         self.taskbar_pins = source.resolved(&apps).into_iter().map(|(id, _)| id).collect();
+    }
+    pub fn spotify_control(&self)->Option<&(crate::spotify_volume::Source,u8)>{
+        if self.external_media(){return None;}
+        self.spotify.volume.as_ref().or_else(||self.spotify.local_volume_allowed.then_some(self.spotify_local_volume.as_ref()).flatten()).filter(|(source,_)|crate::spotify::accepts(source))
     }
     pub fn external_media(&self) -> bool {
         !self.cfg.bar.spotify_only && self.track.as_ref().is_some_and(|t| !os::media::spotify_source(&t.app))

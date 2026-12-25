@@ -247,6 +247,7 @@ impl App {
             }
 
             Act::SpotifyLogin => {
+                self.reset_spotify_control();
                 let link = self.link.clone();
                 util::thread("Spotify login", move || {
                     link.send(jobs::Msg::SpotifyLogin(crate::spotify_web::login()));
@@ -254,13 +255,18 @@ impl App {
             }
             Act::SpotifyDisconnect => {
                 let _ = std::fs::remove_file(crate::app::file("spotify-session.dat"));
+                self.reset_spotify_control();
                 self.st.spotify = Default::default();
                 self.st.spotify_volume = Default::default();
+                if self.panel()==Some(&What::Music){crate::spotify::request(&self.link,crate::spotify::Command::Read);}
                 self.dirty |= topic::MEDIA | topic::VIEW;
             }
             Act::SpotifyVolume(source, percent) => self.set_spotify_volume(source, percent),
-            Act::Spotify(cmd) => {
+            Act::Spotify(cmd,provider) => {
                 use crate::spotify::Command as Sp;
+                if provider!=self.st.spotify.provider || (provider.is_none()&&!matches!(cmd,Sp::Read)){
+                    crate::spotify::request(&self.link,Sp::Read);return;
+                }
 if self.st.spotify.web{
 let q=&mut self.st.spotify;
 q.status=tr("Working…").into();
@@ -274,7 +280,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                 if matches!(cmd, crate::spotify::Command::Queue | crate::spotify::Command::History) {
                     self.st.music_offset[2] = 0;
                 }
-                crate::spotify::request(&self.link, cmd);
+                crate::spotify::request_bound(&self.link,cmd,provider);
             }
             Act::Media(c) => {
                 let playback = crate::spotify::playback(self.st.track.as_ref().map(|t| t.playing), self.st.spotify.web, self.st.spotify.playing);
@@ -282,7 +288,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     && matches!(playback, crate::spotify::Playback::Web(_))
                     && matches!(c, media::Cmd::Toggle | media::Cmd::Prev | media::Cmd::Next | media::Cmd::Seek(_))
                 {
-                    return self.act(Act::Spotify(crate::spotify::Command::Transport(c)), at);
+                    return self.act(Act::Spotify(crate::spotify::Command::Transport(c),self.st.spotify.provider), at);
                 }
                 if c == media::Cmd::Toggle {
                     // Do not wait for the player to answer.
