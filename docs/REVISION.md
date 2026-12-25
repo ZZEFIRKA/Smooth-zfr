@@ -111,11 +111,11 @@ These observations came from the Windows host after the 186-test checkpoint. The
 
 | Record | Value |
 | --- | --- |
-| Final versioned source commit | **TO FILL AFTER MEDIA CORRECTION AND VERSIONED INTEGRATION** |
-| Final workspace tests and all-target/Clippy results | **TO FILL: exact commands and results** |
-| Release-profile Windows build | **TO FILL: executable size, SHA-256 and PE version metadata, with local source paths remapped** |
-| Isolated trial and outstanding runtime caveats | **TO FILL: verified behavior and limitations** |
-| Stable release/tag and verified uploaded asset | **TO FILL ONLY AFTER PUBLICATION AND DOWNLOAD VERIFICATION** |
+| Final versioned source commit | `18b3b68ba4d6cb54bed5b44f5330b4e73ff53f20` (tested source; tag includes this documentation-only record) |
+| Final workspace tests and all-target/Clippy results | Fresh exact archive: `cargo check --workspace --all-targets --offline --locked --profile fast` passed; `cargo test --workspace --offline --locked --profile fast` 188 passed / 0 failed / 9 ignored; Clippy passed (style warnings only). |
+| Release-profile Windows build | Remapped native Windows x64 release build passed; `smooth.exe` 4,189,696 bytes, SHA-256 `DF3C8CEFACAFE77FC7226CB0010CF151E6C6073788DAF31C05070E9346367E9D`; CLI `Smooth 1.1.0`, PE FileDescription/ProductName `Smooth-zfr`, File/ProductVersion `1.1.0`, original filename `smooth.exe`. UTF-8/UTF-16 binary scan found no personal source/build paths. |
+| Isolated trial and outstanding runtime caveats | Exact 1.1.0 --try startup, duplicate synthetic event import, profile-scoped graceful quit and 10 synthetic render views passed; original installed executable, config, daily processes and recovery marks unchanged. Real Windows full-screen takeover, global Win/Show Desktop interaction and Steam layering need controlled interactive acceptance. Web volume writes were not live-tested: the existing Spotify session access token was too close to expiry. Native-only volume is read-only; supported connected Web writes are verified by actual same-device readback in code. |
+| Stable release/tag and verified uploaded asset | Release target `v1.1.0` with `smooth.exe` matching the size and SHA-256 above. Publishing and public download integrity are verified separately against GitHub release metadata. |
 
 Before publishing, verify all six inherited workspace packages are 1.1.0 with dependency resolution unchanged; check `smooth.exe --version` reports `Smooth 1.1.0`, the PE product version is 1.1.0 and the original filename remains smooth.exe. Build without including private profile data or credentials. Verify the exact GitHub asset size and digest against the local release executable. Publish the new stable tag only after final acceptance because enabled installations will start automatic updates when GitHub marks that release latest.
 
