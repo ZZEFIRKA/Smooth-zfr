@@ -131,7 +131,7 @@ pub struct DisplayPanels {
 }
 impl DisplayPanels {
     pub fn apps_and_time() -> Self {
-        Self { compact:true, local_apps:true, time_only:true, hide_start:true, hidden:vec![] }
+        Self {compact:true,time_only:true,..Self::default()}
     }
     pub fn shows(&self, i:Island)->bool {
         if self.compact {matches!(i,Island::Apps|Island::Status)} else {!self.hidden.contains(&i)}
@@ -1297,7 +1297,7 @@ mod tests {
         let other=&next.bar.displays[key];
         assert!(other.shows(Island::Apps)&&other.shows(Island::Status));
         assert!(!other.shows(Island::Pill)&&!other.shows(Island::TrayGroup(3)));
-        assert!(other.hide_start && other.time_only && other.local_apps);
+        assert!(!other.hide_start && other.time_only && !other.local_apps);
     }
     #[test]
     fn background_panels_round_trip_split_move_and_remove() {
