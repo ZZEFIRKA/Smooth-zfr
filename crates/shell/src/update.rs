@@ -522,7 +522,7 @@ fn repair_displaced_self(exe:&Path)->Result<(),String>{
     // transient verification error. Retry its identity/version proof before
     // cleaning the owned stage or replacing anything on a new attempt.
     if !absent{
-        return if vacant(&old(exe))&&verify_restored_previous(exe,&record){Ok(())}else{Err(recovery_error());};
+        return if vacant(&old(exe))&&verify_restored_previous(exe,&record){Ok(())}else{Err(recovery_error())};
     }
     let backup=old(exe);
     match displaced::repair(
