@@ -1,0 +1,51 @@
+name: Windows native review gate
+
+# One isolated review-branch creation; no PR, schedule, dispatch, or main trigger.
+on:
+  push:
+    branches:
+      - review/windows-native-ci
+    paths:
+      - .github/workflows/windows-native-review.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-native-review
+  cancel-in-progress: true
+
+jobs:
+  native-tests:
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Checkout exact review commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install pinned Rust MSVC toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc +1.90.0-x86_64-pc-windows-msvc --version
+
+      - name: Check all Windows-native targets
+        shell: pwsh
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --jobs 2
+
+      # Default tests only. The opt-in native desktop, account, hardware and
+      # live Spotify probes stay ignored. Fixtures use memory, loopback HTTP,
+      # uniquely named private kernel objects, and disposable child/files.
+      - name: Run default Windows-native tests
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
+          cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
