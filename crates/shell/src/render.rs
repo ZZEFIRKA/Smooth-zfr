@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 
-/// `what out.png [light] [pl|ru] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`; with an accent the
+/// `what out.png [light] [language-code] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`; with an accent the
 /// picture is used as it is, so that several views can be put back into one scene.
 pub fn run(args: &[String]) -> Result<()> {
     unsafe {
@@ -35,7 +35,8 @@ pub fn run(args: &[String]) -> Result<()> {
         let _queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
         let has = |f: &str| args.iter().any(|a| a == f);
         let val = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('='));
-        let language = if has("ru") { Lang::Ru } else if has("pl") { Lang::Pl } else { Lang::En };
+        let language = args.iter().skip(2).find_map(|s| Lang::from_code(s.strip_prefix("lang=").unwrap_or(s)))
+            .unwrap_or(Lang::En).resolve(Lang::En);
         smooth_core::i18n::set_language(language);
         let gfx = Gfx::new()?;
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
@@ -108,7 +109,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
-            let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && *a != "pl" && *a != "ru" && *a != "language-menu" && !a.contains('=')).collect();
+            let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && Lang::from_code(a).is_none() && *a != "language-menu" && !a.contains('=')).collect();
             // Sharp enough to be seen from up close.
             crate::icons::SIZE.store(256, std::sync::atomic::Ordering::Relaxed);
             let picture = |f: &str| val(f).and_then(|p| os::image::load(p, 512).ok()).map(|p| Bitmap::new(p.w, p.h, p.bgra));
@@ -719,11 +720,11 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
     st.top = [("explorer", 0.12, 900), ("notepad", 0.06, 420), ("regedit", 0.02, 300), ("write", 0.01, 210), ("hh", 0.01, 120), ("splwow64", 0.0, 80)]
         .iter()
-        .map(|p| os::stats::Process { exe: format!(r"C:\Windows\{}.exe", p.0), cpu: p.1, memory: p.2 << 20 })
+        .map(|p| os::stats::Process { exe: format!(r"C:\Windows\{}.exe", p.0), cpu: Some(p.1), memory: Some(p.2 << 20) })
         .collect();
     let utc = os::util::now();
     let note =
-        |id, app: &str, aumid: &str, title: &str, body: &str, ago| os::notify::Note { link:None, id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), at: utc - ago, face: None };
+        |id, app: &str, aumid: &str, title: &str, body: &str, ago| os::notify::Note { link:None, id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), at: utc - ago, arrival_ticks: (utc - ago + 11_644_473_600) * 10_000_000, face: None };
     st.notes_lease = Some(1);
     st.notes = vec![
         note(1, "Mail", "MSEdge", "Olek Kowal", "Are we still on for tomorrow? I can bring the prints.", 240),

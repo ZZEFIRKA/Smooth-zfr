@@ -131,7 +131,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                 (
                     format!("{}: {}. {}", t.note.app, t.note.title, t.note.body),
                     match &t.to {
-                        To::Sender => Act::NoteOpen(t.note.id, t.native_lease),
+                        To::Sender => Act::NoteOpen(t.note.key(), t.native_lease),
                         To::Thread(id) => Act::Agent(id.clone()),
                         To::Update => Act::Open(What::Update),
                     },
@@ -169,7 +169,7 @@ fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth
 }
 
 pub fn percent(v: f32) -> String {
-    format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as u32)
+    smooth_core::i18n::percent((v.clamp(0.0, 1.0) * 100.0).round() as u32)
 }
 fn activity_sample(value: Option<f32>) -> Option<f32> {
     value.filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
@@ -311,10 +311,13 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             let d = st.stats.disks.first().cloned().unwrap_or_default();
             match st.cfg.bar.disk {
                 DiskShows::Free => {
-                    let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
-                    gauge(f, v, g::DISK);
+                    if d.total > 0 {
+                        gauge(f, 1.0 - d.free as f32 / d.total as f32, g::DISK);
+                    } else {
+                        f.add(24.0, |ui, r| ui.p.icon(g::DISK, r, 13.0, c.dim));
+                    }
                     f.gap(8.0);
-                    f.text(&bytes(d.free), 13.0, 600, c.text);
+                    f.text(&if d.total > 0 { bytes(d.free) } else { "—".into() }, 13.0, 600, c.text);
                     f.gap(5.0);
                     f.text(tr("free"), 12.5, 400, c.dim);
                 }
@@ -861,7 +864,7 @@ fn pill(f: &mut Flow, st: &State) {
             });
             f.gap(8.0);
             f.add(30.0, |ui, r| {
-                ui.icon_button(r.center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id, *native_lease));
+                ui.icon_button(r.center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.key(), *native_lease));
             });
             f.gap(12.0);
         }

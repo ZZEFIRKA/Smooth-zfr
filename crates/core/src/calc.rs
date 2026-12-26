@@ -42,18 +42,56 @@ fn number(s: &str, style: DecimalStyle) -> Option<String> {
     (count == 1).then(||s.replace(sep,"."))
 }
 
-fn normalize(src: &str, style: DecimalStyle) -> Option<String> {
-    if !src.contains(['.', ',']) { return Some(src.into()); }
-    let mut out = String::new();
-    let mut run = String::new();
-    for c in src.chars() {
-        if c.is_ascii_digit() || matches!(c,'.'|',') { run.push(c); }
-        else {
-            if !run.is_empty() { out.push_str(&number(&run,style)?); run.clear(); }
-            out.push(c);
+/// A space-separated number represents a conventional thousands group, never
+/// two adjacent arbitrary numbers or a decimal split by a space. The final
+/// group may carry a decimal fraction; punctuation cannot mix grouping styles.
+fn spaced_number(parts: &[String], style: DecimalStyle) -> Option<String> {
+    if parts.len() == 1 { return number(&parts[0], style); }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let first = &parts[0];
+    if first.len() > 3 || first.starts_with('0') || !digits(first) { return None; }
+    let mut out = first.clone();
+    for (i, part) in parts.iter().enumerate().skip(1) {
+        let (whole, fraction) = match part.find(['.', ',']) {
+            Some(n) if i + 1 == parts.len() => (&part[..n], Some((part.as_bytes()[n], &part[n+1..]))),
+            Some(_) => return None,
+            None => (part.as_str(), None),
+        };
+        if whole.len() != 3 || !digits(whole) { return None; }
+        out.push_str(whole);
+        if let Some((separator, fraction)) = fraction {
+            if !digits(fraction) { return None; }
+            // With a known regional preference an alternate three-place
+            // separator could be an attempted mixed grouping. Do not guess.
+            if fraction.len() == 3 && matches!((style, separator),
+                (DecimalStyle::Dot, b',') | (DecimalStyle::Comma, b'.')) { return None; }
+            out.push('.'); out.push_str(fraction);
         }
     }
-    if !run.is_empty() { out.push_str(&number(&run,style)?); }
+    Some(out)
+}
+
+fn normalize(src: &str, style: DecimalStyle) -> Option<String> {
+    let numeric = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',');
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !numeric(chars[i]) { out.push(chars[i]); i += 1; continue; }
+        let mut parts = Vec::new();
+        loop {
+            let start = i;
+            while i < chars.len() && numeric(chars[i]) { i += 1; }
+            parts.push(chars[start..i].iter().collect());
+            let gap = i;
+            while i < chars.len() && chars[i].is_whitespace() { i += 1; }
+            if gap == i || i == chars.len() || !numeric(chars[i]) { i = gap; break; }
+            // Only spaces used as digit group separators, including common
+            // non-breaking spaces. Newlines/tabs never glue digits together.
+            if !chars[gap..i].iter().all(|c| matches!(c, ' ' | '\u{00a0}' | '\u{202f}' | '\u{2009}')) { return None; }
+        }
+        out.push_str(&spaced_number(&parts, style)?);
+    }
     Some(out)
 }
 
@@ -64,10 +102,9 @@ pub fn eval_locale(src: &str, style: DecimalStyle) -> Option<f64> {
         return None;
     }
     // A bare number is not a calculation.
-    if s.parse::<f64>().is_ok() {
-        return None;
-    }
-    let mut p = P { c: s.chars().filter(|c| !c.is_whitespace()).collect(), i: 0, depth: 0 };
+    let whole: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if whole.parse::<f64>().is_ok() { return None; }
+    let mut p = P { c: whole.chars().collect(), i: 0, depth: 0 };
     let v = p.sum()?;
     (p.i == p.c.len() && v.is_finite()).then_some(v)
 }
@@ -204,6 +241,21 @@ mod tests {
         check("1,500*2",DecimalStyle::Unknown,None);
         check("1.500*2",DecimalStyle::Unknown,None);
         check("1,5*2",DecimalStyle::Unknown,Some("3"));
+    }
+    #[test]
+    fn spaces_only_join_complete_thousands_groups() {
+        for (text, style, value) in [
+            ("10 000 * 2", DecimalStyle::Dot, "20000"),
+            ("1 000 000.5+1", DecimalStyle::Dot, "1000001.5"),
+            ("1\u{00a0}234,50*2", DecimalStyle::Comma, "2469"),
+            ("1\u{202f}234,50*2", DecimalStyle::Unknown, "2469"),
+            (" 2 * ( 3 + 4 ) ", DecimalStyle::Unknown, "14"),
+        ] { assert_eq!(eval_locale(text, style).map(show).as_deref(), Some(value), "{text}"); }
+        for text in ["7 11", "2026 12", "10 000", " 42 ", "2 3*4", "4*2 3", "1.5 000+1",
+            "1000 000+1", "1 00+1", "0 123+1", "1 234.5 000+1", "1,234 000+1", "1 234,567+1",
+            "1\t000+1", "1\n000+1"] {
+            assert_eq!(eval_locale(text, DecimalStyle::Dot), None, "{text}");
+        }
     }
     #[test]
     fn works() {

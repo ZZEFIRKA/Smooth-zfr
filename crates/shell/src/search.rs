@@ -230,10 +230,8 @@ fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) ->
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
     }
     let words: Vec<&str> = q.split_whitespace().collect();
-    if words.len() > 1 && ["timer", "minutnik", "таймер"].contains(&words[0].to_lowercase().as_str()) {
-        if let Some(s) = quickadd::duration(&words[1..].join(" ")) {
-            v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::date::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
-        }
+    if let Some(s) = quickadd::timer(q) {
+        v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::date::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
     }
     if let Some((name, url)) = search::shortcut_enabled(q, &st.cfg.search.disabled_shortcuts) {
         v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));

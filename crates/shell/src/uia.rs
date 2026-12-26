@@ -732,9 +732,13 @@ mod tests {
         let make = |act: &Act| Node { id, parent: 1, name: "Notification action".into(), role: Some(Role::Button),
             search: search_identity::activation_key(act, None), r: Rect::default(), value: 0.,
             text: None, secret: false, hidden: false };
-        for (a, b) in [(Act::NoteOpen(7, Some(1)), Act::NoteOpen(7, Some(2))),
-                       (Act::NoteDismiss(7, Some(1)), Act::NoteDismiss(7, Some(2))),
-                       (Act::NotesClear(1), Act::NotesClear(2))] {
+        let key = smooth_platform::notify::NoteKey::new(7, 100, "Fixture".into());
+        let reused = smooth_platform::notify::NoteKey::new(7, 101, "Fixture".into());
+        for (a, b) in [(Act::NoteOpen(key.clone(), Some(1)), Act::NoteOpen(key.clone(), Some(2))),
+                       (Act::NoteDismiss(key.clone(), Some(1)), Act::NoteDismiss(key.clone(), Some(2))),
+                       (Act::NotesClear(1, vec![key.clone()]), Act::NotesClear(2, vec![key.clone()])),
+                       (Act::NoteDismiss(key.clone(), Some(1)), Act::NoteDismiss(reused.clone(), Some(1))),
+                       (Act::NotesClear(1, vec![key]), Act::NotesClear(1, vec![reused]))] {
             let old = make(&a);
             assert!(old.search.is_some());
             let provider = Item::new(win, &old);

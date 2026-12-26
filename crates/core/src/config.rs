@@ -56,8 +56,21 @@ choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
 choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
-choice!(Lang { Auto, En, Pl, Ru });
+choice!(Lang { Auto, En, Pl, Ru, Cs, De, Es, Fr, It, Hu, Pt, Vi, Tr, Ja, ZhCn, ZhTw, Ko });
 impl Lang {
+    /// Stable stored language code, independent of the order of the menu.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto", Self::En => "en", Self::Pl => "pl", Self::Ru => "ru",
+            Self::Cs => "cs", Self::De => "de", Self::Es => "es", Self::Fr => "fr",
+            Self::It => "it", Self::Hu => "hu", Self::Pt => "pt", Self::Vi => "vi",
+            Self::Tr => "tr", Self::Ja => "ja", Self::ZhCn => "zh-cn",
+            Self::ZhTw => "zh-tw", Self::Ko => "ko",
+        }
+    }
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|lang| lang.code().eq_ignore_ascii_case(code))
+    }
     /// Explicit Smooth preferences take precedence over Windows' chosen language.
     pub fn resolve(self, system: Self) -> Self {
         match (self, system) {
@@ -1245,6 +1258,27 @@ mod tests {
         assert_eq!(Lang::Auto.resolve(Lang::Auto), Lang::En);
         assert_eq!(Lang::En.resolve(Lang::Ru), Lang::En);
         assert_eq!(Lang::Ru.resolve(Lang::Pl), Lang::Ru);
+    }
+
+    #[test]
+    fn every_locale_serializes_and_preserves_old_config_codes() {
+        use std::collections::BTreeSet;
+        let mut seen = BTreeSet::new();
+        assert_eq!(Lang::ALL.len(), 17); // Auto, plus sixteen languages.
+        for &lang in Lang::ALL {
+            assert!(seen.insert(lang.code()));
+            assert_eq!(Lang::from_code(lang.code()), Some(lang));
+            let original = format!("[general]\nlanguage = \"{}\"", lang.code());
+            let mut cfg = Config::parse(&original);
+            assert_eq!(cfg.general.language, lang, "legacy or new exact code");
+            let saved = toml::to_string_pretty(&cfg).unwrap();
+            assert!(saved.contains(&format!("language = \"{}\"", lang.code())));
+            assert_eq!(Config::parse(&saved).general.language, lang);
+            cfg.general.language = Lang::Auto;
+            assert_eq!(cfg.general.language.resolve(lang), if lang == Lang::Auto { Lang::En } else { lang });
+        }
+        assert_eq!(Lang::from_code("ZH-TW"), Some(Lang::ZhTw));
+        assert_eq!(Lang::from_code("unsupported"), None);
     }
     #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {

@@ -59,6 +59,7 @@ pub enum Tick {DragRestore,
     /// Is anything covering a screen?
     Look,
     Cover,
+    StripCheck,
     Tip,
     /// The pointer left a preview.
     Unhover,
@@ -400,7 +401,10 @@ pub struct Services {
     pub media: Sender<media::Cmd>,
     pub net: Sender<net::Cmd>,
     pub radio_devices: crate::headsetcontrol::Worker,
-    pub notes: Sender<notify::Cmd>,
+    pub notes: Option<notify::Worker>,
+    pub note_dismissals: notify::Dismissals,
+    notes_generation: smooth_core::notification_access::DemandEpoch,
+    notes_prompted: bool,
     pub light: power::Controller,
     pub stats: Sender<jobs::StatsRequest>,
     pub clips: jobs::ClipboardWorker,
@@ -500,8 +504,7 @@ pub struct App {
     pub revealed: Option<isize>,
     pub game: bool,
     visible: bool,
-    disk_activity: Option<u64>,
-    disk_activity_serial: u64,
+    stats_scope: crate::stats_scope::Visibility,
     level_feed: crate::level_feed::LevelFeed,
     used: (String, i64),
     /// The last notification shown, and when.
@@ -797,7 +800,10 @@ impl App {
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
             net: net::start(link.post(Msg::Net)),
             radio_devices: crate::headsetcontrol::Worker::start(&link),
-            notes: if run.hands_off { notify::disabled(link.post(Msg::Notes)) } else { notify::start_with_prompt(link.post(Msg::Notes), !run.trial) },
+            notes: None,
+            note_dismissals: Default::default(),
+            notes_generation: Default::default(),
+            notes_prompted: false,
             light: power::brightness(link.post(Msg::Screens)),
             stats: jobs::stats(&link),
             clips: jobs::clips(&link, st.cfg.feeds.clipboard && !run.hands_off),
@@ -854,8 +860,7 @@ impl App {
             revealed: None,
             game: false,
             visible: true,
-            disk_activity: None,
-            disk_activity_serial: 0,
+            stats_scope: crate::stats_scope::Visibility::default(),
             level_feed: Default::default(),
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
@@ -1005,8 +1010,10 @@ impl App {
 
     /// Repaint what changed and find out when something happens next.
     fn settle(&mut self) -> Option<Instant> {
+        self.sync_notification_demand();
         if self.dirty != 0 {
             self.aside();
+            self.sync_stats_scope(false);
             let dirty = std::mem::take(&mut self.dirty);
             let started = Instant::now();
             self.refresh(dirty);
@@ -1044,6 +1051,7 @@ impl App {
                 if target==Some(s.m.id){settings_composed=ok;}
             }
             if restored { self.st.diagnostics.graphics_restored += 1; }
+            failed = !restored;
         }
         if self.settings_restoring {
             self.restore_settings_scroll(settings_composed);
@@ -1096,7 +1104,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             win::capture(None);
         }
         self.check_focus();
-        self.demand();
+        self.demand(!failed);
         crate::uia::publish(self);
     }
 
@@ -1161,29 +1169,47 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
     }
 
-    fn sync_disk_activity(&mut self) {
+    fn sync_stats_scope(&mut self, grant: bool) {
         use smooth_core::config::DiskShows;
-        let wanted = self.visible && !self.run.trial && !self.run.hands_off
-            && self.screens.iter().any(|s| {
-                (self.st.cfg.bar.disk == DiskShows::Activity && s.side.shows(Island::Disk)
-                    && s.surface(Slot::Bar(Island::Disk)).is_some_and(|p| p.what == What::Island(Island::Disk)))
-                    || s.surface(Slot::Pop).is_some_and(|p| p.what == What::Widget(Island::Disk))
-            });
-        if wanted == self.disk_activity.is_some() { return; }
-        if wanted {
-            self.disk_activity_serial = self.disk_activity_serial.wrapping_add(1);
-            self.disk_activity = Some(self.disk_activity_serial);
-            self.later(Tick::Stats, 0);
-        } else {
-            self.disk_activity = None;
-            for d in &mut self.st.stats.disks { d.busy = None; }
-            let _ = self.to.stats.send(jobs::StatsRequest::ClearActivity);
+        let visible = self.visible && !self.run.hands_off;
+        let disk_bar = visible && self.st.cfg.bar.order.contains(&Island::Disk) && self.screens.iter().any(|s|
+            s.side.shows(Island::Disk) && s.surface(Slot::Bar(Island::Disk)).is_some_and(|p| p.what == What::Island(Island::Disk)));
+        // Both actual arranged surface and current panel intent must agree.
+        // A disappearing/old surface is not a consumer of a new result.
+        let widget = self.shown.panel.as_ref().filter(|p| visible && self.screens.iter().any(|s|
+            s.m.id == p.monitor && s.surface(Slot::Pop).is_some_and(|surface| surface.what == p.what)));
+        let disk_widget = widget.is_some_and(|p| p.what == What::Widget(Island::Disk));
+        let activity = !self.run.trial && (disk_bar && self.st.cfg.bar.disk == DiskShows::Activity || disk_widget);
+        let top = widget.and_then(|p| match &p.what {
+            What::Widget(Island::Memory) => Some((p.monitor, true)),
+            What::Widget(Island::Cpu) => Some((p.monitor, false)),
+            _ => None,
+        });
+        let old = self.stats_scope.current();
+        let Some(scope) = self.stats_scope.revise(disk_bar || disk_widget, activity, top, grant) else { return; };
+        self.apply_stats_scope(old, scope, grant);
+    }
+
+    fn apply_stats_scope(&mut self, old: crate::stats_scope::Scope, scope: crate::stats_scope::Scope, grant: bool) {
+        if old.capacity != scope.capacity { self.st.stats.disks.clear(); }
+        if old.activity != scope.activity { for d in &mut self.st.stats.disks { d.busy = None; } }
+        if old.top != scope.top { self.st.top.clear(); }
+        self.dirty |= topic::STATS;
+        let _ = self.to.stats.send(jobs::StatsRequest::Visibility(scope));
+        if grant && (scope.capacity.is_some() || scope.top.is_some()) { self.later(Tick::Stats, 0); }
+    }
+
+    fn clear_stats_scope(&mut self) {
+        let old = self.stats_scope.current();
+        if let Some(scope) = self.stats_scope.revise(false, false, None, false) {
+            self.apply_stats_scope(old, scope, false);
         }
     }
 
     /// Start and stop whatever costs something, depending on what is on show.
-    fn demand(&mut self) {
-        self.sync_disk_activity();
+    fn demand(&mut self, composed: bool) {
+        self.sync_notification_demand();
+        if composed { self.sync_stats_scope(true); } else { self.clear_stats_scope(); }
         match idle_poll::layout_timer(self.keyboard_layout_visible(), self.waiting(Tick::KeyboardLayout)) {
             TimerDemand::Cancel => self.cancel(Tick::KeyboardLayout),
             TimerDemand::Keep => {},
@@ -1204,9 +1230,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Some(What::Widget(i)) => Some(*i),
             _ => None,
         };
-        let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Disk | Island::Network);
-        let stats = self.disk_activity.is_some()
-            || widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured);
+        let measured = |i: &Island| matches!(i, Island::Memory | Island::Cpu | Island::Network);
+        let scope = self.stats_scope.current();
+        let stats = self.visible && !self.run.hands_off && (scope.capacity.is_some() || scope.top.is_some()
+            || widget.is_some_and(|i| measured(&i)) || bar && self.st.cfg.bar.order.iter().any(measured));
         if stats && !self.waiting(Tick::Stats) {
             // Real numbers as soon as possible: the processor's load needs two looks.
             self.after(
@@ -1332,13 +1359,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Home | What::Music)) { topic::MEDIA } else { 0 };
             }
             Tick::Stats => {
-                let top = match self.shown.panel.as_ref().map(|p| &p.what) {
-                    Some(What::Widget(Island::Memory)) => Some(true),
-                    Some(What::Widget(Island::Cpu)) => Some(false),
-                    _ => None,
-                };
-                self.sync_disk_activity();
-                let _ = self.to.stats.send(jobs::StatsRequest::Sample { top, activity: self.disk_activity });
+                self.sync_stats_scope(false);
+                if self.visible && !self.run.hands_off {
+                    let _ = self.to.stats.send(jobs::StatsRequest::Sample(self.stats_scope.current()));
+                }
             }
             Tick::Pill => {
                 let now = Instant::now();
@@ -1401,6 +1425,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.after(Tick::Cover, 500);
                 }
             }
+            Tick::StripCheck => self.recheck_strips(),
             Tick::Tip => self.show_tip(),
             Tick::Unhover => {
                 if self.soft {
@@ -1609,9 +1634,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Ev::Visible(on) => {
                 self.screen_time();
                 self.visible = on;
+                self.sync_stats_scope(false);
+                self.sync_notification_demand();
                 self.update_drop_access();
-                if on { self.after(Tick::Cover, 0); }
-                else {
+                if on {
+                    self.after(Tick::Cover, 0);
+                    if self.strip_check_allowed() { self.after(Tick::StripCheck, 600); }
+                } else {
+                    self.cancel(Tick::StripCheck);
                     self.cancel_file_search();
                     self.focus_request = None;
                     self.cancel(Tick::FocusRequest);
@@ -1635,6 +1665,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     s.forget_strip();
                 }
                 self.reserve();
+            }
+            Ev::Strip(show) => {
+                if self.strip_check_allowed() && self.screens.iter().any(|s| s.show == show && s.has_strip()) {
+                    self.after(Tick::StripCheck, 400);
+                }
             }
             Ev::Ending => {
                 self.screen_time();
@@ -1971,6 +2006,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             self.cancel(Tick::LostTrack);
         }
+        if matches!(&m, Msg::Stats(..)) { self.sync_stats_scope(false); }
         let search_open = self.panel() == Some(&What::Start);
         let music_open = self.panel() == Some(&What::Music);
         let st = &mut self.st;
@@ -2198,7 +2234,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 st.in_use = v;
                 self.dirty |= topic::PRIVACY;
             }
-            Msg::Notes(e) => self.notes(e),
+            Msg::Notes(generation, e) => {
+                self.sync_notification_demand();
+                if self.to.notes.is_some() && self.to.notes_generation.accepts(generation) { self.notes(e); }
+            },
             Msg::Tray(e) => self.tray(e),
             Msg::Windows(wins::Change::List) => {
                 self.after(Tick::Windows, 40);
@@ -2206,8 +2245,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             // Keep the existing foreground List event because it drives Win+D and per-monitor coverage.
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
-            Msg::Stats(mut s, top, activity) => {
-                if activity.is_none() || activity != self.disk_activity {
+            Msg::Stats(mut s, top, scope) => {
+                let current = self.stats_scope.current();
+                if !current.capacity_accepts(scope) {
+                    // A queued capacity result must not replace the currently
+                    // accepted mount list, nor make hidden data reappear.
+                    s.disks = if current.capacity.is_some() { std::mem::take(&mut st.stats.disks) } else { vec![] };
+                } else if !current.activity_accepts(scope) {
                     for d in &mut s.disks { d.busy = None; }
                 }
                 st.cpu.push_back(s.cpu);
@@ -2221,8 +2265,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     st.traffic.pop_front();
                 }
                 st.stats = s;
-                if let Some(t) = top {
-                    st.top = t;
+                if current.top_accepts(scope) {
+                    if let Some(t) = top { st.top = t; }
                 }
                 self.dirty |= topic::STATS;
             }
@@ -2470,6 +2514,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let language = cfg.general.language.resolve(sys.language);
         let language_changed = smooth_core::i18n::language() != language;
         smooth_core::i18n::set_language(language);
+        if !self.run.hands_off { smooth_core::i18n::set_typed(&util::typed_languages()); }
         let dark = match cfg.look.theme {
             Theme::Dark => true,
             Theme::Light => false,
@@ -2577,6 +2622,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             if self.settings_restoring{self.dirty|=topic::VIEW;}
             self.restore_pending_settings();
+            if self.strip_check_allowed() { self.after(Tick::StripCheck, 400); }
             return;
         }
         self.start_over();
@@ -2722,6 +2768,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     pub fn start_over(&mut self) {
+        self.cancel(Tick::StripCheck);
         self.cancel_file_search();
         self.remember_settings_for_rebuild();
         self.clear_tray_menu();
@@ -2738,6 +2785,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.soft = false;
         self.cancel(Tick::Outside);
         (self.shown, self.hover, self.pointer, self.focus) = (Shown::default(), None, None, None);
+        self.clear_stats_scope();
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
         if self.build().is_ok() {
@@ -2895,6 +2943,26 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
         for s in &mut self.screens {
             s.reserve(&self.st, on);
+        }
+        if on && !self.run.hands_off {
+            // Let the initial isolated AppBar requests settle first.
+            self.after(Tick::StripCheck, 2000);
+        } else {
+            self.cancel(Tick::StripCheck);
+        }
+    }
+
+    fn strip_check_allowed(&self) -> bool {
+        let c=&self.st.cfg;
+        self.visible && !self.run.trial && !self.run.hands_off && self.failed < GIVE_BACK
+            && c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar
+            && taskbar::covering() && self.explorer_bar.is_some()
+    }
+    fn recheck_strips(&mut self) {
+        if !self.strip_check_allowed() { return; }
+        let Some(explorer) = self.explorer_bar else { return; };
+        if let Some(after) = self.screens.iter_mut().filter_map(|s| s.recheck_strip(explorer)).min() {
+            self.after(Tick::StripCheck, after);
         }
     }
 
@@ -3159,6 +3227,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.after(Tick::Cover, 0);
         }
         self.covered = covered;
+        self.sync_notification_demand();
         self.aside();
     }
     /// Show as much of the bar on each screen as is wanted there.
@@ -3325,6 +3394,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
         self.open_with_keyboard(what, monitor, from, true);
     }
+    /// Hand a keyboard panel to the pointer's other monitor. Closing the
+    /// old scene must not return focus to, or forget, the external window
+    /// that lent it. Opening reuses the normal explicit focus/broker path.
+    pub(crate) fn move_shortcut_panel(&mut self, what: What, monitor: isize) {
+        let before = self.before;
+        self.close(false);
+        self.before = before;
+        self.open(what, Some(monitor), None);
+    }
     /// A pointer-only popup stays a non-activating window. A typed field can claim the
     /// keyboard later; this avoids wallpaper engines seeing our monitor-sized input HWND as
     /// a foreground fullscreen application just because a volume slider or a menu opened.
@@ -3333,6 +3411,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // display handover; never resurrect Settings over their new panel.
         self.abandon_settings_resume();
         if what != What::Switcher { self.cancel_switch_for_action(); }
+        if !self.run.hands_off && matches!(what, What::Start | What::Home) {
+            smooth_core::i18n::set_typed(&util::typed_languages());
+        }
         self.clear_menu();
         self.cancel(Tick::Unhover);
         // A screen that has just lost its bar cannot show anything.
@@ -3369,6 +3450,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         let was = std::mem::take(&mut self.soft);
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
+        self.sync_stats_scope(false);
+        self.sync_notification_demand();
         self.passing = None;
         self.focus_request = None;
         self.cancel(Tick::FocusRequest);
@@ -3398,6 +3481,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if self.panel()==Some(&What::Music)||what==What::Music{self.reset_spotify_control();}
         if self.panel() == Some(&What::Start) { self.cancel_file_search(); }
         self.shown.panel = Some(Panel { what, monitor, from });
+        self.sync_stats_scope(false);
+        self.sync_notification_demand();
         self.shown.tip = None;
         self.soft = true;
         self.dirty |= topic::VIEW;
@@ -3652,6 +3737,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.watch_outside();
             return;
         };
+        self.sync_stats_scope(false);
+        self.sync_notification_demand();
         if p.what == What::Start { self.cancel_file_search(); }
         if p.what==What::Music{self.reset_spotify_control();self.cancel(Tick::SpotifyLocalVolume);}
         // Dismissal of Alt+Tab is final; the later physical Alt-up cannot choose a
@@ -3733,32 +3820,72 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     // Things that happen to the user.
 
+    /// A fixed pill can come out over an auto-hidden bar for new notifications
+    /// on a noncovered monitor. The Home unread tab/list counts only when the
+    /// exact current Home surface is rendered, never a retiring panel.
+    pub(crate) fn notification_demand(&self) -> bool {
+        let home = self.shown.panel.as_ref().filter(|p| p.what == What::Home)
+            .is_some_and(|p| self.screen(p.monitor).is_some_and(|s|
+                clock_panel_visible(p, s.m.id, |slot| s.surface(slot).map(|p| &p.what))));
+        let pill = self.screens.iter().any(|s| !self.covered.contains(&s.m.id)
+            && self.st.cfg.bar.order.contains(&Island::Pill));
+        smooth_core::notification_access::needs_notifications(self.visible && !self.run.hands_off && !self.quit,
+            self.st.cfg.home.notifications, home, self.st.cfg.alerts.in_pill && !self.quiet(), self.st.cfg.alerts.codes, pill)
+    }
+    fn revoke_notification_contents(&mut self) {
+        self.to.loader.set_notification_lease(None);
+        self.st.revoke_native_notes();
+        self.clear_native_code_offers();
+        self.said.0.clear();
+        self.dirty |= topic::NOTES;
+    }
+    fn sync_notification_demand(&mut self) {
+        let wanted = self.notification_demand();
+        if wanted == self.to.notes.is_some() { return; }
+        if wanted {
+            let Some(generation) = self.to.notes_generation.start() else { return };
+            self.st.notes_denied = false;
+            let may_prompt = !self.run.trial && !self.to.notes_prompted;
+            self.to.notes_prompted = true;
+            let link = std::sync::Mutex::new(self.link.clone());
+            // Every result carries this exact local worker generation,
+            // independent of the OS grant lease.
+            self.to.notes = Some(notify::start_with_prompt(std::sync::Arc::new(move |e| link.lock().unwrap().send(Msg::Notes(generation, e))),
+                may_prompt, self.to.note_dismissals.clone()));
+            self.dirty |= topic::NOTES;
+        } else {
+            // Dropping the worker cancels its atomic lease before clearing
+            // UI state; OFF→ON cannot resurrect an in-flight old result.
+            self.to.notes_generation.stop();
+            self.to.notes = None;
+            self.revoke_notification_contents();
+            self.st.notes_denied = false; // no active consumer is not OS denial
+        }
+    }
     fn notes(&mut self, e: notify::Event) {
         match e {
             notify::Event::Denied => {
-                self.to.loader.set_notification_lease(None);
-                self.st.revoke_native_notes();
-                self.clear_native_code_offers();
-                self.said.0.clear();
-            }
-            notify::Event::All(v, new, lease) => {
+                self.to.note_dismissals.lock().unwrap().clear();
+                self.revoke_notification_contents();
+            },
+            notify::Event::All(mut v, new, lease) => {
                 if self.st.notes_lease.is_some() && self.st.notes_lease != Some(lease) {
                     // The worker normally posts Denied first. Even if a later
                     // snapshot arrives with a different grant, old faces/offers
                     // cannot be reused just because the same path is visible.
-                    self.to.loader.set_notification_lease(None);
-                    self.st.revoke_native_notes();
-                    self.clear_native_code_offers();
-                    self.said.0.clear();
+                    self.revoke_notification_contents();
                 }
                 self.to.loader.set_notification_lease(Some(lease));
                 self.st.notes_lease = Some(lease);
                 self.st.notes_denied = false;
+                // A snapshot posted before the user dismissed a note may
+                // arrive after the click. Do not resurrect its exact identity.
+                v.retain(|n| !self.to.note_dismissals.lock().unwrap().contains(&n.key()));
                 self.st.notes = v;
                 // Pictures of people go when their messages do.
                 let notes = &self.st.notes;
                 self.st.icons.borrow_mut().retain(|k, _| k.strip_prefix(FACE).is_none_or(|p| notes.iter().any(|n| n.face.as_ref().is_some_and(|f| f.path == p))));
-                let fresh: Vec<_> = self.st.notes.iter().filter(|n| new.contains(&n.id) && !self.st.cfg.alerts.muted.contains(&n.aumid)).cloned().collect();
+                let fresh: Vec<_> = self.st.notes.iter().filter(|n| new.contains(&n.key()) && !self.st.cfg.alerts.muted.contains(&n.aumid)).cloned().collect();
                 for n in fresh.into_iter().rev() {
                     self.toast(n);
                 }
@@ -3802,7 +3929,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// A message of our own.
     pub fn say(&mut self, title: &str, body: &str) {
-        let n = notify::Note { link:None, id: 0, app: smooth_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), face: None };
+        let n = notify::Note { link:None, id: 0, app: smooth_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), arrival_ticks: 0, face: None };
         self.st.toast = Some(Toast { note: n, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Sender, native_lease: None });
         crate::uia::announce(self, &format!("{title} {body}"));
         self.dirty |= topic::NOTES;
@@ -3911,7 +4038,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let id = self.st.apps.iter().find(|a| a.target.eq_ignore_ascii_case(&exe)).map_or(exe, |a| a.id.clone());
                 if !self.st.cfg.alerts.muted.contains(&id) {
                     let app = self.st.app_name(&id);
-                    self.toast_with_origin(notify::Note { link:None, id: 0, app, aumid: id, title, body, at: util::now(), face: None }, false);
+                    self.toast_with_origin(notify::Note { link:None, id: 0, app, aumid: id, title, body, at: util::now(), arrival_ticks: 0, face: None }, false);
                 }
             }
         }
@@ -4200,6 +4327,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        self.sync_stats_scope(false);
+        self.sync_notification_demand();
         // Revoke worker consent before any settings-driven window or UI work.
         self.to.clips.set_enabled(self.st.cfg.feeds.clipboard && !self.run.hands_off);
         self.update_drop_access();
@@ -4216,6 +4345,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if was.bar.tray_groups!=now.bar.tray_groups || was.bar.hidden_controls!=now.bar.hidden_controls ||
             was.bar.order!=now.bar.order {self.st.invalidate_tray_access();}
         if was.alerts.codes && !now.alerts.codes { self.clear_code_offers(); }
+        if was.alerts.in_pill && !now.alerts.in_pill && self.st.toast.as_ref().is_some_and(|t| t.native_lease.is_some()) {
+            self.st.toast = None;
+            self.dirty |= topic::NOTES;
+        }
         if was.general.clock_seconds != now.general.clock_seconds {
             self.st.set_now(util::now());
             self.cancel(Tick::ClockSecond);
@@ -4421,6 +4554,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.to.notes_generation.stop();
+        self.to.notes = None;
+        self.revoke_notification_contents();
         self.to.clips.set_enabled(false);
         self.screen_time();
         // During Fetching the worker may already have committed the binary

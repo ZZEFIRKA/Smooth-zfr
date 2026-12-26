@@ -1,11 +1,12 @@
 //! Processor, memory, disks, network traffic. Read only while something shows them.
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp,NET_LUID_LH};
 #[path="stats_traffic.rs"] mod traffic_model;
 #[path="stats_disk_activity.rs"] mod disk_model;
+#[path="stats_process.rs"] mod process_model;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::ProcessStatus::*;
@@ -36,8 +37,9 @@ pub struct Stats {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Process {
     pub exe: String,
-    pub cpu: f32,
-    pub memory: u64,
+    /// A complete measured group total; missing is not 0% or 0 bytes.
+    pub cpu: Option<f32>,
+    pub memory: Option<u64>,
 }
 
 #[derive(Default)]
@@ -45,21 +47,21 @@ pub struct Sampler {
     cpu: (u64, u64),
     net: traffic_model::Counter,
     disk_activity: Option<DiskQuery>,
-    per_process: std::collections::HashMap<u32, u64>,
-    process_total: u64,
+    processes: process_model::History,
 }
 
 fn ft(t: FILETIME) -> u64 {
     (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
 }
-fn cpu_times() -> (u64, u64) {
+fn measured_cpu_times() -> Option<(u64, u64)> {
     let (mut i, mut k, mut u) = Default::default();
-    unsafe {
-        let _ = GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u));
-    }
+    unsafe { GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u)).ok()?; }
     // Kernel time includes idle time.
-    (ft(i), ft(k) + ft(u))
+    let idle = ft(i);
+    let total = ft(k).checked_add(ft(u))?;
+    (total > 0 && idle <= total).then_some((idle, total))
 }
+fn cpu_times() -> (u64, u64) { measured_cpu_times().unwrap_or_default() }
 
 impl Sampler {
     pub fn sample(&mut self) -> Stats {
@@ -68,6 +70,13 @@ impl Sampler {
 
     /// Ask for logical-volume activity only while the UI exposes it.
     pub fn sample_with_disk_activity(&mut self, activity: bool) -> Stats {
+        self.sample_for(true, activity)
+    }
+
+    /// Capacity and activity are separate visibility demands. Activity cannot
+    /// open a provider query when the disk data itself is not requested.
+    pub fn sample_for(&mut self, capacity: bool, activity: bool) -> Stats {
+        let activity = capacity && activity;
         let (idle, total) = cpu_times();
         let (di, dt) = (idle.saturating_sub(self.cpu.0), total.saturating_sub(self.cpu.1));
         let first = self.cpu.1 == 0;
@@ -78,7 +87,7 @@ impl Sampler {
         }
         let rate=self.net.observe(traffic(),Instant::now());
         let (down,up)=rate.map_or((None,None),|(rx,tx)|(Some(rx),Some(tx)));
-        let (mut disks, mounts) = read_disks(activity);
+        let (mut disks, mounts) = if capacity { read_disks(activity) } else { (vec![], vec![]) };
         if activity { self.measure_disks(&mut disks, mounts); }
         else { self.clear_disk_activity(); }
         Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks, down, up }
@@ -113,49 +122,59 @@ impl Sampler {
         }
     }
 
-    /// The hungriest programs, processes of one program added together.
+    pub fn clear_top(&mut self) { self.processes.clear(); }
+
+    /// The hungriest programs, processes of one program added together. A
+    /// process handle supplies timing and path for the same process, and its
+    /// creation time guards against reused PIDs between samples.
     pub fn top(&mut self, n: usize, by_memory: bool) -> Vec<Process> {
-        let mut out: Vec<Process> = vec![];
-        let mut seen = std::collections::HashMap::new();
-        let (_, total) = cpu_times();
-        let dt = total.saturating_sub(self.process_total).max(1);
+        let at = Instant::now();
+        let total = measured_cpu_times().map(|(_, total)| total);
+        let elapsed = self.processes.elapsed(at, total);
+        let mut by_exe = HashMap::<String, process_model::Totals>::new();
+        let mut seen = HashMap::new();
+        let mut buf = [0u16; 1024];
         unsafe {
-            let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { self.clear_top(); return vec![]; };
             let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut more = Process32FirstW(s, &mut e).is_ok();
-            while more {
+            let mut more = Process32FirstW(snapshot, &mut e);
+            while more.is_ok() {
                 let pid = e.th32ProcessID;
                 if let Some(p) = (pid > 4).then(|| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()).flatten() {
-                    let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
-                    let _ = GetProcessMemoryInfo(p, &mut c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
-                    let (mut a, mut b, mut k, mut u) = Default::default();
-                    let _ = GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u);
-                    let (mut buf, mut len) = ([0u16; 1024], 1024u32);
-                    let exe = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).map(|_| String::from_utf16_lossy(&buf[..len as usize])).unwrap_or_default();
+                    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+                    let memory = GetProcessMemoryInfo(p, &mut c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32).ok().map(|_| c.PrivateUsage as u64);
+                    let (mut created, mut exit, mut kernel, mut user) = Default::default();
+                    let times = GetProcessTimes(p, &mut created, &mut exit, &mut kernel, &mut user).ok()
+                        .and_then(|_| process_model::Times::new(ft(created), ft(kernel), ft(user)));
+                    let mut len = buf.len() as u32;
+                    let exe = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()
+                        .and_then(|_| buf.get(..len as usize)).map(String::from_utf16_lossy).unwrap_or_default();
                     let _ = CloseHandle(p);
-                    let used = ft(k) + ft(u);
-                    let cpu = self.per_process.get(&pid).map_or(0.0, |old| used.saturating_sub(*old) as f32 / dt as f32);
-                    seen.insert(pid, used);
+                    let cpu = times.and_then(|times| {
+                        seen.insert(pid, times);
+                        self.processes.fraction(pid, times, elapsed)
+                    });
                     if !exe.is_empty() {
-                        match out.iter_mut().find(|o| o.exe == exe) {
-                            Some(o) => {
-                                o.cpu += cpu;
-                                o.memory += c.PrivateUsage as u64;
-                            }
-                            None => out.push(Process { exe, cpu, memory: c.PrivateUsage as u64 }),
-                        }
+                        // Every identified contributor counts: a failed member
+                        // measurement cannot silently lower a reported total.
+                        by_exe.entry(exe).or_default().add(cpu, memory);
                     }
                 }
-                more = Process32NextW(s, &mut e).is_ok();
+                more = Process32NextW(snapshot, &mut e);
             }
-            let _ = CloseHandle(s);
+            let _ = CloseHandle(snapshot);
+            if !more.as_ref().err().is_some_and(|e| e.code() == ERROR_NO_MORE_FILES.to_hresult()) {
+                self.clear_top();
+                return vec![];
+            }
         }
-        self.per_process = seen;
-        self.process_total = total;
+        self.processes.finish(at, total, seen);
+        let mut out: Vec<_> = by_exe.into_iter().map(|(exe, totals)| Process { exe, cpu: totals.cpu, memory: totals.memory }).collect();
+        // Deterministic order even for identical samples, across hash seeds.
         if by_memory {
-            out.sort_by_key(|p| std::cmp::Reverse(p.memory));
+            out.sort_by(|a, b| b.memory.cmp(&a.memory).then(a.exe.cmp(&b.exe)));
         } else {
-            out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
+            out.sort_by(|a, b| process_model::compare_cpu(b.cpu, a.cpu).then(b.memory.cmp(&a.memory)).then(a.exe.cmp(&b.exe)));
         }
         out.truncate(n);
         out
@@ -288,4 +307,15 @@ impl DiskCounter {
         if busy.is_none() { self.previous = None; }
         busy
     }
+}
+
+#[cfg(test)]
+#[test]
+fn no_capacity_demand_cannot_open_an_activity_query() {
+    // CPU/memory/route metadata in the hosted test runner is read-only. The
+    // test does not enumerate its volumes or open a disk provider query.
+    let mut sampler = Sampler::default();
+    let now = sampler.sample_for(false, true);
+    assert!(now.disks.is_empty());
+    assert!(sampler.disk_activity.is_none());
 }

@@ -142,6 +142,11 @@ pub fn draw(ui: &mut Ui, w: &What) {
         Island::Disk => {
             title(ui, &mut a, tr("Disks"), "");
             a.cut_top(4.0);
+            if st.stats.disks.is_empty() {
+                let r = a.cut_top(72.0).inset(0.0, 4.0);
+                ui.card(r);
+                ui.center(tr("Awaiting refresh"), r, 12.0, 400, c.dim);
+            }
             for d in &st.stats.disks {
                 let r = a.cut_top(72.0).inset(0.0, 4.0);
                 ui.card(r);
@@ -222,7 +227,8 @@ fn top(ui: &mut Ui, mut a: Rect, memory: bool) {
         let mut r = a.cut_top(38.0);
         ui.picture(&IconRef::App(p.exe.clone()), r.cut_left(26.0).center(24.0, 24.0));
         r.cut_left(10.0);
-        ui.right(&if memory { bytes(p.memory) } else { share(p.cpu) }, r.cut_right(74.0), 12.5, 600, c.text);
+        let reading = if memory { p.memory.map(bytes) } else { p.cpu.map(share) };
+        ui.right(&reading.unwrap_or_else(|| "—".into()), r.cut_right(74.0), 12.5, 600, c.text);
         ui.text(&st.app_name(&p.exe), r, 13.0, 400, c.text);
     }
 }

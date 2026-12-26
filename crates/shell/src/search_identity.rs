@@ -319,13 +319,13 @@ impl WifiCommand {
 /// The same note ID, label or position may be reused after a new Windows
 /// grant. A queued pointer/keyboard/UIA action carries the exact old lease.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum NoteCommand { Open(u32, Option<u64>), Dismiss(u32, Option<u64>), Clear(u64) }
+enum NoteCommand { Open(smooth_platform::notify::NoteKey, Option<u64>), Dismiss(smooth_platform::notify::NoteKey, Option<u64>), Clear(u64, Vec<smooth_platform::notify::NoteKey>) }
 impl NoteCommand {
     fn of(act: &Act) -> Option<Self> {
         Some(match act {
-            Act::NoteOpen(id, lease) => Self::Open(*id, *lease),
-            Act::NoteDismiss(id, lease) => Self::Dismiss(*id, *lease),
-            Act::NotesClear(lease) => Self::Clear(*lease),
+            Act::NoteOpen(key, lease) => Self::Open(key.clone(), *lease),
+            Act::NoteDismiss(key, lease) => Self::Dismiss(key.clone(), *lease),
+            Act::NotesClear(lease, keys) => Self::Clear(*lease, keys.clone()),
             _ => return None,
         })
     }
@@ -764,16 +764,23 @@ mod tests {
     }
     #[test]
     fn rendered_notification_open_dismiss_clear_match_exact_grant_and_operation() {
-        let old = [Act::NoteOpen(7, Some(1)), Act::NoteDismiss(7, Some(1)), Act::NotesClear(1)];
-        let new = [Act::NoteOpen(7, Some(2)), Act::NoteDismiss(7, Some(2)), Act::NotesClear(2)];
+        let key = |id, ticks| smooth_platform::notify::NoteKey::new(id, ticks, "Fixture".into());
+        let a = key(7, 100);
+        let b = key(7, 101);
+        let old = [Act::NoteOpen(a.clone(), Some(1)), Act::NoteDismiss(a.clone(), Some(1)), Act::NotesClear(1, vec![a.clone()])];
+        let new = [Act::NoteOpen(a.clone(), Some(2)), Act::NoteDismiss(a.clone(), Some(2)), Act::NotesClear(2, vec![a.clone()])];
+        let reused = [Act::NoteOpen(b.clone(), Some(1)), Act::NoteDismiss(b.clone(), Some(1)), Act::NotesClear(1, vec![b.clone()])];
+        for (old, reused) in old.iter().zip(reused.iter()) {
+            assert_ne!(activation_key(old, None), activation_key(reused, None));
+        }
         for (a, b) in old.iter().zip(new.iter()) {
             assert!(activation_key(a, None).is_some());
             assert_ne!(activation_key(a, None), activation_key(b, None));
             assert_ne!(press_key(a, &Act::None, None), press_key(b, &Act::None, None));
         }
         assert_ne!(activation_key(&old[0], None), activation_key(&old[1], None));
-        assert_ne!(activation_key(&Act::NoteOpen(7, Some(1)), None), activation_key(&Act::NoteOpen(8, Some(1)), None));
-        assert_ne!(activation_key(&Act::NoteDismiss(7, Some(1)), None), activation_key(&Act::NoteDismiss(7, None), None));
+        assert_ne!(activation_key(&Act::NoteOpen(a.clone(), Some(1)), None), activation_key(&Act::NoteOpen(key(8, 100), Some(1)), None));
+        assert_ne!(activation_key(&Act::NoteDismiss(a.clone(), Some(1)), None), activation_key(&Act::NoteDismiss(a, None), None));
     }
 
 }

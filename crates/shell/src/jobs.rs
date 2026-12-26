@@ -41,10 +41,10 @@ pub enum Msg {
     HeadsetControlPicked(crate::headsetcontrol::Picked),
     Screens(os::power::Snapshot),
     InUse(os::privacy::InUse),
-    Notes(os::notify::Event),
+    Notes(u64, os::notify::Event),
     Tray(os::tray::Event),
     Windows(os::wins::Change),
-    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>, Option<u64>),
+    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>, crate::stats_scope::Scope),
     Copied(Capture),
     PictureEdit(Result<(), &'static str>),
     /// The pointer moves with something dragged out of the stash.
@@ -278,30 +278,37 @@ impl PreparedPicture {
 }
 
 pub enum StatsRequest {
-    Sample { top: Option<bool>, activity: Option<u64> },
-    ClearActivity,
+    Sample(crate::stats_scope::Scope),
+    Visibility(crate::stats_scope::Scope),
 }
 
-/// Measure only when asked. Activity carries the current visibility lease.
+/// Measure only when asked. Visibility commands release old provider queries
+/// and process timing epochs even when the last visible stats timer stops.
 pub fn stats(link: &Link) -> Sender<StatsRequest> {
     let (tx, rx) = channel();
     let link = link.clone();
     thread("stats", move || {
         let mut s = os::stats::Sampler::default();
+        let mut current = crate::stats_scope::Scope::default();
         while let Ok(first) = rx.recv() {
-            let mut selected = None;
+            let mut selected = false;
             for request in std::iter::once(first).chain(rx.try_iter()) {
                 match request {
-                    StatsRequest::Sample { top, activity } => selected = Some((top, activity)),
-                    StatsRequest::ClearActivity => {
-                        s.clear_disk_activity();
-                        if let Some((_, activity)) = &mut selected { *activity = None; }
+                    StatsRequest::Sample(scope) if scope == current => selected = true,
+                    StatsRequest::Sample(_) => {},
+                    StatsRequest::Visibility(scope) if scope != current => {
+                        if current.activity != scope.activity || current.capacity != scope.capacity { s.clear_disk_activity(); }
+                        if current.top != scope.top { s.clear_top(); }
+                        current = scope;
+                        // The timer for the new surface has its own request.
+                        selected = false;
                     }
+                    StatsRequest::Visibility(_) => {},
                 }
             }
-            let Some((top, activity)) = selected else { continue };
-            let now = s.sample_with_disk_activity(activity.is_some());
-            link.send(Msg::Stats(now, top.map(|m| s.top(6, m)), activity));
+            if !selected { continue; }
+            let now = s.sample_for(current.capacity.is_some(), current.activity.is_some());
+            link.send(Msg::Stats(now, current.top.map(|(_, memory)| s.top(6, memory)), current));
         }
     });
     tx

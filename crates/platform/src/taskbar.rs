@@ -3,19 +3,26 @@
 //! Before anything is hidden the original state is written to a file. As long as that file
 //! exists the taskbar is ours to restore: on exit, by the guard process, or on the next start.
 use crate::util::data_dir;
+use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-use windows::Win32::System::Threading::{GetCurrentProcessId, CREATE_NO_WINDOW};
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, CREATE_NO_WINDOW};
+use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+#[path = "taskbar_strip_model.rs"]
+mod strip_model;
 
 fn note() -> PathBuf {
     data_dir().join("taskbar.txt")
@@ -228,6 +235,7 @@ pub fn cover_again() {
 /// Put everything back, without waiting for Explorer longer than that. The guard does what is not done by then.
 pub fn give_back(time: Duration) {
     ownership().release();
+    revoke_strip_authority();
     ask(restore_saved);
     if !time.is_zero() {
         finish(time);
@@ -236,6 +244,7 @@ pub fn give_back(time: Duration) {
 /// Put everything back. Safe to call at any time, from any process, but it waits for Explorer.
 pub fn restore() {
     ownership().release();
+    revoke_strip_authority();
     restore_saved();
 }
 
@@ -292,31 +301,318 @@ pub fn settle_bounded(time: Duration) -> bool {
     finish(time)
 }
 
+fn ready_epoch() -> Option<u64> {
+    let owner = ownership();
+    (owner.phase == Phase::Ready).then_some(owner.epoch)
+}
+const STRIP_WINDOW: PCWSTR = w!("SmoothZfrStripWindow");
+const STRIP_REVISION: PCWSTR = w!("SmoothZfrStripRevision");
+const STRIP_EPOCH: PCWSTR = w!("SmoothZfrStripEpoch");
+const STRIP_REQUEST: PCWSTR = w!("SmoothZfrStripRequest");
+static NEXT_STRIP: AtomicU64 = AtomicU64::new(0);
+static STRIP_AUTHORITY: OnceLock<Mutex<HashMap<isize,u64>>> = OnceLock::new();
+fn strip_authority() -> std::sync::MutexGuard<'static,HashMap<isize,u64>> {
+    STRIP_AUTHORITY.get_or_init(||Mutex::new(HashMap::new())).lock().unwrap_or_else(|e|e.into_inner())
+}
+fn strip_window_owner(h:isize) -> Option<u32> {
+    if h == 0 { return None; }
+    unsafe {
+        let h=crate::util::hwnd(h);
+        let mut pid=0;
+        (IsWindow(Some(h)).as_bool() && GetWindowThreadProcessId(h,Some(&mut pid))!=0
+            && pid!=0 && crate::wins::class(h)=="SmoothShell").then_some(pid)
+    }
+}
+fn owned_strip_window(h:isize)->bool { strip_window_owner(h)==Some(unsafe{GetCurrentProcessId()}) }
+fn property_value(h:isize,name:PCWSTR)->Option<u64> {
+    let v=unsafe{GetPropW(crate::util::hwnd(h),name)}.0 as usize as u64;
+    (v!=0).then_some(v)
+}
+fn set_value(h:isize,name:PCWSTR,value:u64)->bool {
+    value!=0 && value<=isize::MAX as u64 && unsafe{
+        SetPropW(crate::util::hwnd(h),name,Some(HANDLE(value as usize as _))).is_ok()
+    }
+}
+fn next_cookie()->Option<u64>{
+    Some(NEXT_STRIP.fetch_update(SeqCst,SeqCst,|n|n.checked_add(1).filter(|v|*v<=isize::MAX as u64)).ok()?+1)
+}
+fn claim_window_identity(h:isize)->Option<u64>{
+    if !owned_strip_window(h){return None;}
+    if let Some(cookie)=property_value(h,STRIP_WINDOW){return Some(cookie);}
+    let cookie=next_cookie()?;
+    set_value(h,STRIP_WINDOW,cookie).then_some(cookie)
+}
+thread_local! {
+    // All reads/writes happen on the single serialized AppBar worker.
+    static REGISTERED_STRIPS:RefCell<HashMap<isize,strip_model::Registration>>=RefCell::new(HashMap::new());
+    // An unconfirmed child may already be inside native SETPOS. Successful
+    // ABM_REMOVE must not erase the denial for this same stable window.
+    static BLOCKED_STRIPS:RefCell<HashSet<strip_model::BlockedRegistration>>=RefCell::new(HashSet::new());
+}
+fn registration_blocked(h:isize,window:u64,explorer:(isize,u32))->bool {
+    BLOCKED_STRIPS.with_borrow(|b|b.contains(&strip_model::BlockedRegistration{hwnd:h,window,explorer}))
+}
+fn prune_registration_blocks(explorer:(isize,u32)){
+    BLOCKED_STRIPS.with_borrow_mut(|b|b.retain(|key|
+        key.explorer==explorer && owned_strip_window(key.hwnd)
+            && property_value(key.hwnd,STRIP_WINDOW)==Some(key.window)));
+}
+fn registration(h:isize)->Option<strip_model::Registration>{
+    REGISTERED_STRIPS.with_borrow(|r|r.get(&h).copied())
+}
+fn remember_registration(h:isize,window:u64,explorer:(isize,u32)){
+    REGISTERED_STRIPS.with_borrow_mut(|r|{
+        r.retain(|h,old|owned_strip_window(*h)&&property_value(*h,STRIP_WINDOW)==Some(old.window));
+        r.insert(h,strip_model::Registration{window,explorer,blocked:false});
+    });
+}
+fn block_registration(h:isize,window:u64,explorer:(isize,u32)){
+    BLOCKED_STRIPS.with_borrow_mut(|b|{b.insert(strip_model::BlockedRegistration{hwnd:h,window,explorer});});
+    REGISTERED_STRIPS.with_borrow_mut(|r|{
+        if let Some(old)=r.get_mut(&h).filter(|old|old.same(window,explorer)){old.blocked=true;}
+    });
+}
+fn forget_registration(h:isize,window:u64){
+    REGISTERED_STRIPS.with_borrow_mut(|r|{
+        if r.get(&h).is_some_and(|old|old.window==window){r.remove(&h);}
+    });
+}
+fn claim_strip_revision(h:isize)->Option<u64> {
+    if !owned_strip_window(h) {return None;}
+    let revision=next_cookie()?;
+    let mut lease=strip_authority();
+    // Revoking the old permission comes before assigning the new cookie.
+    let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_REQUEST)};
+    let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_EPOCH)};
+    if !set_value(h,STRIP_REVISION,revision) {
+        lease.remove(&h);return None;
+    }
+    lease.insert(h,revision);
+    Some(revision)
+}
+fn mark_strip_epoch(h:isize,ticket:strip_model::Ticket)->bool {
+    let lease=strip_authority();
+    lease.get(&h)==Some(&ticket.revision) && owned_strip_window(h)
+        && property_value(h,STRIP_REVISION)==Some(ticket.revision)
+        && ready_epoch()==Some(ticket.epoch) && hidden()
+        && set_value(h,STRIP_EPOCH,ticket.epoch)
+}
+fn revoke_one_strip(h:isize,revision:u64) {
+    let mut lease=strip_authority();
+    if lease.get(&h)==Some(&revision) {lease.remove(&h);}
+    if owned_strip_window(h) && property_value(h,STRIP_REVISION)==Some(revision) {
+        // Keep only the non-authorizing identity for an exact live REMOVE.
+        let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_REQUEST)};
+        let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_EPOCH)};
+    }
+}
+fn revoke_strip_authority() {
+    let mut lease=strip_authority();
+    for (h,revision) in lease.drain() {
+        if owned_strip_window(h) && property_value(h,STRIP_REVISION)==Some(revision) {
+            let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_REQUEST)};
+            let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_EPOCH)};
+        }
+    }
+}
+fn begin_request(h:isize,window:u64,ticket:strip_model::Ticket)->Option<u64>{
+    let lease=strip_authority();
+    if lease.get(&h)!=Some(&ticket.revision) || !owned_strip_window(h)
+        || property_value(h,STRIP_WINDOW)!=Some(window)
+        || property_value(h,STRIP_REVISION)!=Some(ticket.revision) || property_value(h,STRIP_EPOCH)!=Some(ticket.epoch)
+        || ready_epoch()!=Some(ticket.epoch)||!hidden(){return None;}
+    let nonce=next_cookie()?;
+    set_value(h,STRIP_REQUEST,nonce).then_some(nonce)
+}
+fn revoke_request(h:isize,window:u64,nonce:u64){
+    if owned_strip_window(h)&&property_value(h,STRIP_WINDOW)==Some(window)&&property_value(h,STRIP_REQUEST)==Some(nonce){
+        let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_REQUEST)};
+    }
+}
+fn process_birth(pid:u32)->Option<u64> {
+    if pid==0{return None;}
+    unsafe {
+        let p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid).ok()?;
+        let (mut created,mut exit,mut kernel,mut user)=(FILETIME::default(),FILETIME::default(),FILETIME::default(),FILETIME::default());
+        let r=GetProcessTimes(p,&mut created,&mut exit,&mut kernel,&mut user);
+        let _=CloseHandle(p);
+        r.ok()?;
+        let value=(u64::from(created.dwHighDateTime)<<32)|u64::from(created.dwLowDateTime);
+        (value!=0).then_some(value)
+    }
+}
+fn actual_parent()->Option<u32> {
+    unsafe {
+        let snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0).ok()?;
+        let mut entry=PROCESSENTRY32W{dwSize:size_of::<PROCESSENTRY32W>() as u32,..Default::default()};
+        let mut next=Process32FirstW(snapshot,&mut entry).is_ok();
+        let mut parent=None;
+        while next {
+            if entry.th32ProcessID==GetCurrentProcessId() {parent=Some(entry.th32ParentProcessID);break;}
+            next=Process32NextW(snapshot,&mut entry).is_ok();
+        }
+        let _=CloseHandle(snapshot);
+        parent
+    }
+}
+fn actual_monitor_matches(h:isize,target:&strip_model::Target)->bool {
+    unsafe {
+        let monitor=MonitorFromWindow(crate::util::hwnd(h),MONITOR_DEFAULTTONULL);
+        if monitor.0 as isize!=target.monitor{return false;}
+        let mut info=MONITORINFOEXW::default();
+        info.monitorInfo.cbSize=size_of::<MONITORINFOEXW>() as u32;
+        if !GetMonitorInfoW(monitor,&mut info as *mut _ as _).as_bool(){return false;}
+        let r=info.monitorInfo.rcMonitor;
+        target.same_monitor(&crate::util::text(&info.szDevice),[r.left,r.top,r.right,r.bottom])
+    }
+}
+fn observe_strip(target: &strip_model::Target) -> strip_model::Observation {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(HMONITOR(target.monitor as _), &mut info as *mut _ as _) }.as_bool() {
+        return strip_model::Observation::Unknown;
+    }
+    let coords = |r: RECT| [r.left,r.top,r.right,r.bottom];
+    target.observe(&crate::util::text(&info.szDevice), coords(info.monitorInfo.rcMonitor), coords(info.monitorInfo.rcWork))
+}
+fn retry_current(ticket: strip_model::Ticket, h:isize, active:&AtomicBool, revision:&AtomicU64) -> bool {
+    let a=active.load(SeqCst);
+    let r=revision.load(SeqCst);
+    if !a || r!=ticket.revision { return false; }
+    let epoch=ready_epoch();
+    if epoch!=Some(ticket.epoch) || !hidden() { return false; }
+    let explorer=primary_identity();
+    ticket.current(a,r,epoch,explorer,hidden(),owned_strip_window(h)
+        && property_value(h,STRIP_REVISION)==Some(ticket.revision))
+}
+
 /// Reserves a strip along the screen edge, so maximised windows do not go under the bar.
+/// At most one coalesced recheck may be in the serialized worker queue at a time.
 pub struct Strip {
     hwnd: isize,
+    window: u64,
+    active: Arc<AtomicBool>,
+    revision: Arc<AtomicU64>,
+    registered: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+    desired: Option<strip_model::Target>,
+    budget: strip_model::Budget,
+    submitted: Instant,
 }
 impl Strip {
     pub fn new(hwnd: isize, message: u32) -> Strip {
+        let window=claim_window_identity(hwnd).unwrap_or(0);
+        let active = Arc::new(AtomicBool::new(true));
+        let current = active.clone();
+        let registered=Arc::new(AtomicBool::new(false));
+        let flag=registered.clone();
         ask(move || {
-            let mut d = data(crate::util::hwnd(hwnd));
-            d.uCallbackMessage = message;
-            unsafe { SHAppBarMessage(ABM_NEW, &mut d) };
+            if window==0 || !current.load(SeqCst) || !owned_strip_window(hwnd)
+                || property_value(hwnd,STRIP_WINDOW)!=Some(window){return;}
+            let Some(explorer)=primary_identity() else{return;};
+            prune_registration_blocks(explorer);
+            if registration_blocked(hwnd,window,explorer){return;}
+            // A rapid off/on can retain an earlier *proven* registration on
+            // this same live HWND; do not mistake a duplicate ABM_NEW failure
+            // for loss of that registration. A new Explorer is different.
+            if registration(hwnd).is_some_and(|r|r.same(window,explorer)) {
+                flag.store(true,SeqCst);return;
+            }
+            let mut d=data(crate::util::hwnd(hwnd));
+            d.uCallbackMessage=message;
+            if unsafe{SHAppBarMessage(ABM_NEW,&mut d)}!=0 {
+                remember_registration(hwnd,window,explorer);
+                flag.store(true,SeqCst);
+            }
         });
-        Strip { hwnd }
+        Strip { hwnd, window, active, revision: Arc::new(AtomicU64::new(0)), registered,
+            pending: Arc::new(AtomicBool::new(false)), desired: None,
+            budget: Default::default(), submitted: Instant::now() }
     }
-    pub fn set(&self, m: &crate::util::Monitor, top: bool, height: i32) {
-        let (from, to) = if top { (m.y, m.y + height) } else { (m.y + m.h - height, m.y + m.h) };
-        let edge = if top { ABE_TOP } else { ABE_BOTTOM };
-        let strip = [self.hwnd as i64, edge as i64, m.x as i64, from as i64, (m.x + m.w) as i64, to as i64];
-        ask(move || send_out(strip));
+    pub fn set(&mut self, m: &crate::util::Monitor, top: bool, height: i32) {
+        if self.window==0{return;}
+        let Some(target) = strip_model::Target::new(m.id,m.name.clone(),m.x,m.y,m.w,m.h,top,height) else { return; };
+        if self.desired.as_ref() == Some(&target) { return; }
+        let Some(rev)=claim_strip_revision(self.hwnd) else {
+            // Do not allow an earlier request to apply a now-unproved strip.
+            self.revision.store(0,SeqCst);
+            self.desired=None;
+            return;
+        };
+        self.desired = Some(target.clone());
+        self.budget = Default::default();
+        self.submitted = Instant::now();
+        self.revision.store(rev,SeqCst);
+        let (active, revision, registered, h, window) = (self.active.clone(),self.revision.clone(),self.registered.clone(),self.hwnd,self.window);
+        ask(move || {
+            let (Some(epoch),Some(explorer))=(ready_epoch(),primary_identity()) else{return;};
+            let ticket=strip_model::Ticket{epoch,explorer,revision:rev};
+            if registered.load(SeqCst) && retry_current(ticket,h,&active,&revision) && actual_monitor_matches(h,&target)
+                && mark_strip_epoch(h,ticket) && retry_current(ticket,h,&active,&revision) {
+                send_out(h,window,&target,ticket);
+            }
+        });
+    }
+
+    /// Probe only a real active strip and the current verified Explorer. An
+    /// unknown work area or changed monitor cannot schedule a retry.
+    /// Returned milliseconds request a single coalesced follow-up.
+    pub fn recheck(&mut self, explorer: (isize,u32)) -> Option<u64> {
+        use strip_model::{Decision, Ticket, Observation};
+        if !self.registered.load(SeqCst) { return None; }
+        let target = self.desired.as_ref()?;
+        let epoch = ready_epoch()?;
+        let ticket = Ticket { epoch, explorer, revision:self.revision.load(SeqCst) };
+        if !retry_current(ticket,self.hwnd,&self.active,&self.revision) { return None; }
+        match self.budget.observe(observe_strip(target),self.pending.load(SeqCst),self.submitted.elapsed()) {
+            Decision::Idle => None,
+            Decision::Wait(ms) => Some(ms),
+            Decision::Retry => {
+                if self.pending.swap(true,SeqCst) { return None; }
+                self.submitted = Instant::now();
+                let (h,window,target,active,revision,pending) = (self.hwnd,self.window,target.clone(),self.active.clone(),self.revision.clone(),self.pending.clone());
+                ask(move || {
+                    // A queued job is not consent to resize a later strip,
+                    // a restarted Explorer, or a released takeover.
+                    let live = || retry_current(ticket,h,&active,&revision);
+                    if live() && observe_strip(&target) == Observation::Exposed && live() {
+                        // Keep the existing timeout-isolated child. Do not
+                        // call a potentially hung ABM_SETPOS on this worker.
+                        if actual_monitor_matches(h,&target) && mark_strip_epoch(h,ticket) && live() {
+                            send_out(h,window,&target,ticket);
+                        }
+                    }
+                    pending.store(false,SeqCst);
+                });
+                Some(strip_model::CHECK_AFTER_REQUEST_MS)
+            }
+        }
     }
 }
 impl Drop for Strip {
     fn drop(&mut self) {
-        let h = self.hwnd;
+        self.active.store(false,SeqCst);
+        let (h,window,revision,registered)=(self.hwnd,self.window,self.revision.load(SeqCst),self.registered.clone());
+        revoke_one_strip(h,revision);
         ask(move || {
-            unsafe { SHAppBarMessage(ABM_REMOVE, &mut data(crate::util::hwnd(h))) };
+            if !owned_strip_window(h) || property_value(h,STRIP_WINDOW)!=Some(window) {
+                forget_registration(h,window);return;
+            }
+            // Never remove a recycled foreign/live replacement window.
+            // If a new revision already claimed this same window, the
+            // previously confirmed registration is available for that one.
+            if registered.load(SeqCst) && revision!=0
+                && property_value(h,STRIP_REVISION)==Some(revision) && property_value(h,STRIP_EPOCH).is_none() {
+                let Some(explorer)=primary_identity() else{forget_registration(h,window);return;};
+                if registration(h).is_some_and(|r|r.same(window,explorer)) {
+                    if unsafe{SHAppBarMessage(ABM_REMOVE,&mut data(crate::util::hwnd(h)))}!=0{
+                        forget_registration(h,window);
+                    }else{block_registration(h,window,explorer);}
+                }
+                if owned_strip_window(h) && property_value(h,STRIP_WINDOW)==Some(window) && property_value(h,STRIP_REVISION)==Some(revision) {
+                    let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_REVISION)};
+                }
+            }
         });
     }
 }
@@ -327,27 +623,84 @@ pub const PLACE: &str = "--strip";
 /// Windows gives the rectangle of a strip to the process that owns `Shell_TrayWnd`, in shared memory. But where our tray
 /// host is in front that is ourselves, and to its own process it gives a mere address, which means nothing to Explorer when
 /// the host passes it on. So another process has to ask.
-fn send_out(strip: [i64; 6]) {
+fn send_out(h:isize,window:u64,target:&strip_model::Target,ticket:strip_model::Ticket) {
+    if registration_blocked(h,window,ticket.explorer)
+        || !registration(h).is_some_and(|r|r.same(window,ticket.explorer)&&!r.blocked){return;}
+    let owner=unsafe{GetCurrentProcessId()};
+    let Some(birth)=process_birth(owner) else{return;};
     let Ok(exe) = std::env::current_exe() else { return };
-    let Ok(mut child) = Command::new(exe).arg(PLACE).args(strip.map(|n| n.to_string())).creation_flags(CREATE_NO_WINDOW.0).spawn() else { return };
-    // If Explorer hangs, so does whoever asks it, and the next request must not wait for that.
-    let since = Instant::now();
-    while matches!(child.try_wait(), Ok(None)) {
-        if since.elapsed() > Duration::from_secs(3) {
-            let _ = child.kill();
+    let Some(nonce)=begin_request(h,window,ticket) else{return;};
+    let (x,y,w,height,reserved)=target.geometry();
+    let args=[h as i64,owner as i64,birth as i64,ticket.epoch as i64,ticket.revision as i64,window as i64,nonce as i64,
+        ticket.explorer.0 as i64,ticket.explorer.1 as i64,target.monitor as i64,
+        x as i64,y as i64,w as i64,height as i64,if target.top(){1}else{0},reserved as i64];
+    let child=Command::new(exe).arg(PLACE).args(args.map(|n|n.to_string())).arg(&target.name)
+        .creation_flags(CREATE_NO_WINDOW.0).spawn();
+    let Ok(mut child)=child else{revoke_request(h,window,nonce);return;};
+    let since=Instant::now();
+    loop {
+        let running=match child.try_wait(){
+            Ok(Some(_))=>{revoke_request(h,window,nonce);return;},
+            Ok(None)=>true,
+            Err(_)=>false,
+        };
+        let authorized=ready_epoch()==Some(ticket.epoch) && hidden() && owned_strip_window(h)
+            && property_value(h,STRIP_WINDOW)==Some(window)
+            && property_value(h,STRIP_REVISION)==Some(ticket.revision)
+            && property_value(h,STRIP_EPOCH)==Some(ticket.epoch)
+            && property_value(h,STRIP_REQUEST)==Some(nonce);
+        if !running||!authorized||since.elapsed()>Duration::from_secs(3){
+            // Revoke this nonce before terminating; a later request cannot
+            // authenticate a delayed/timed-out child with the same revision.
+            revoke_request(h,window,nonce);
+            let _=child.kill();
+            let grace=Instant::now();
+            let mut exited=false;
+            while grace.elapsed()<Duration::from_millis(250){
+                if matches!(child.try_wait(),Ok(Some(_))){exited=true;break;}
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !exited{block_registration(h,window,ticket.explorer);}
+            return;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
-/// The other process: window, edge, left, top, right, bottom. The window must have its `Strip` already.
-pub fn place(args: &[String]) {
-    let n: Vec<i64> = args.iter().filter_map(|a| a.parse().ok()).collect();
-    let [h, edge, left, top, right, bottom] = n[..] else { return };
-    let mut d = data(crate::util::hwnd(h as isize));
-    d.uEdge = edge as u32;
-    d.rc = RECT { left: left as i32, top: top as i32, right: right as i32, bottom: bottom as i32 };
-    // No ABM_QUERYPOS: the bar's place is fixed, only the reservation matters.
-    unsafe { SHAppBarMessage(ABM_SETPOS, &mut d) };
+/// Internal timed child. The previous raw six-number form is no longer
+/// authority: prove actual origin and the exact still-authorized strip.
+pub fn place(args:&[String]) {
+    let [h,p,birth,epoch,revision,window,request,ex,ep,m,x,y,w,height,top,reserved,name]=args else{return;};
+    let parse = || -> Option<(isize,strip_model::ChildProof,strip_model::Target)> {
+        let h=h.parse::<isize>().ok()?;
+        let owner=p.parse::<u32>().ok()?;
+        let birth=birth.parse::<u64>().ok()?;
+        let ticket=strip_model::Ticket{epoch:epoch.parse().ok()?,revision:revision.parse().ok()?,
+            explorer:(ex.parse().ok()?,ep.parse().ok()?)};
+        let top=match top.as_str(){"1"=>true,"0"=>false,_=>return None};
+        let target=strip_model::Target::new(m.parse().ok()?,name.clone(),x.parse().ok()?,y.parse().ok()?,
+            w.parse().ok()?,height.parse().ok()?,top,reserved.parse().ok()?)?;
+        Some((h,strip_model::ChildProof{owner,birth,ticket,window:window.parse().ok()?,request:request.parse().ok()?},target))
+    };
+    let Some((h,proof,target))=parse() else{return;};
+    let live=||{
+        if !hidden() || property_value(h,STRIP_WINDOW)!=Some(proof.window)
+            || property_value(h,STRIP_REVISION)!=Some(proof.ticket.revision)
+            || property_value(h,STRIP_EPOCH)!=Some(proof.ticket.epoch) || property_value(h,STRIP_REQUEST)!=Some(proof.request) {return false;}
+        let parent=actual_parent();
+        if parent!=Some(proof.owner) || strip_window_owner(h)!=parent {return false;}
+        let same_image=crate::util::process_path(proof.owner).zip(crate::util::process_path(unsafe{GetCurrentProcessId()}))
+            .is_some_and(|(a,b)|a.eq_ignore_ascii_case(&b));
+        proof.accepts(parent,strip_window_owner(h),process_birth(proof.owner),same_image,
+            property_value(h,STRIP_WINDOW),property_value(h,STRIP_REVISION),property_value(h,STRIP_EPOCH),property_value(h,STRIP_REQUEST),
+            primary_identity(),hidden(),actual_monitor_matches(h,&target))
+    };
+    if !live(){return;}
+    let [left,top,right,bottom]=target.rectangle();
+    let mut d=data(crate::util::hwnd(h));
+    d.uEdge=if target.top(){ABE_TOP}else{ABE_BOTTOM};
+    d.rc=RECT{left,top,right,bottom};
+    // No ABM_QUERYPOS: fixed reservation only, on this checked child.
+    if live(){unsafe{SHAppBarMessage(ABM_SETPOS,&mut d)};}
 }
 
 #[cfg(test)]

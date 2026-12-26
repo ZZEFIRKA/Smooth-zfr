@@ -385,11 +385,11 @@ pub enum Act {
     Edit(String),
     TodoDone(usize),
     TodoDelete(usize),
-    NoteOpen(u32, Option<u64>),
+    NoteOpen(os::notify::NoteKey, Option<u64>),
     /// Show a thread of T3 Code.
     Agent(String),
-    NoteDismiss(u32, Option<u64>),
-    NotesClear(u64),
+    NoteDismiss(os::notify::NoteKey, Option<u64>),
+    NotesClear(u64, Vec<os::notify::NoteKey>),
     CopyCode(u64),
     Day(Date),
     Month,
@@ -1582,7 +1582,7 @@ mod tests {
             dark: true, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::En,
         });
         let native = os::notify::Note { link:None, id: 7, app: "Fixture".into(), aumid: "fixture.native".into(),
-            title: "Synthetic title".into(), body: "Synthetic body".into(), at: 1,
+            title: "Synthetic title".into(), body: "Synthetic body".into(), at: 1, arrival_ticks: 116444736010000000,
             face: Some(smooth_core::toast::Face { path: "synthetic-face".into(), round: false }) };
         st.notes_lease = Some(42);
         st.notes = vec![native.clone()];
@@ -1609,7 +1609,7 @@ mod tests {
         assert!(st.icon_result_authorized(&face_key, Some(43)));
         assert!(st.icon_result_authorized("synthetic-generic", None));
         let local = os::notify::Note { link:None, id: 0, app: "Smooth".into(), aumid: String::new(),
-            title: "Local result".into(), body: String::new(), at: 1, face: None };
+            title: "Local result".into(), body: String::new(), at: 1, arrival_ticks: 0, face: None };
         st.toast = Some(Toast { note: local, native_lease: None, until: Instant::now(), to: To::Sender });
         st.revoke_native_notes();
         assert!(st.toast.is_some_and(|t| t.native_lease.is_none()));

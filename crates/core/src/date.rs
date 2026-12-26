@@ -125,7 +125,7 @@ pub fn countdown(secs: i64) -> String {
 
 /// `4h 13m`, `8m`, `20s`.
 pub fn span(secs: i64) -> String {
-    let (day, hour, minute, second) = if crate::i18n::language() == crate::config::Lang::Ru { (" д", " ч", " мин", " с") } else { ("d", "h", "m", "s") };
+    let (day, hour, minute, second) = crate::i18n::duration_units();
     if (1..60).contains(&secs) {
         return format!("{secs}{second}");
     }
@@ -143,7 +143,7 @@ pub fn span(secs: i64) -> String {
 pub fn exact(secs: i64) -> String {
     match secs {
         61..3600 if secs % 60 != 0 => {
-            let (m, s) = if crate::i18n::language() == crate::config::Lang::Ru { (" мин", " с") } else { ("m", "s") };
+            let (_, _, m, s) = crate::i18n::duration_units();
             format!("{}{m} {}{s}", secs / 60, secs % 60)
         }
         _ => span(secs),

@@ -1395,11 +1395,13 @@ let _=self.to.media.send(cmd);
 
     pub fn key(&mut self, k: keys::Key) {
         use keys::Key;
-        let toggle = |a: &mut App, w: What| {
-            if a.panel() == Some(&w) && !a.soft {
-                a.close(true)
-            } else {
-                a.open(w, Some(a.here()), None)
+        let toggle = |a: &mut App, w: What, any: bool| {
+            let here = a.here();
+            let open = a.shown.panel.as_ref().filter(|_| !a.soft).map(|p| (&p.what, p.monitor));
+            match shortcut_answer(open, &w, here, any) {
+                ShortcutAnswer::Close => a.close(true),
+                ShortcutAnswer::Open => a.open(w, Some(here), None),
+                ShortcutAnswer::Move => a.move_shortcut_panel(w, here),
             }
         };
         match k {
@@ -1409,16 +1411,12 @@ let _=self.to.media.send(cmd);
                     smooth_platform::taskbar::cover();
                     self.after(Tick::Cover, 0);
                 }
-                if self.shown.panel.is_some() && !self.soft && self.panel() != Some(&What::Start) {
-                    self.close(true)
-                } else {
-                    toggle(self, What::Start)
-                }
+                toggle(self, What::Start, true)
             }
             Key::WinBlocked(pid) => self.elevated_win_blocked(pid),
-            Key::Search => toggle(self, What::Start),
-            Key::Clips => toggle(self, What::Clips),
-            Key::Quick => toggle(self, What::Quick(Quick::Main)),
+            Key::Search => toggle(self, What::Start, false),
+            Key::Clips => toggle(self, What::Clips, false),
+            Key::Quick => toggle(self, What::Quick(Quick::Main), false),
             Key::Tray => {
                 self.open(What::Quick(Quick::Tray), Some(self.here()), None);
                 // The icons only have places once Quick settings has been painted.
@@ -1740,6 +1738,20 @@ let _=self.to.media.send(cmd);
     }
 }
 
+/// A global panel shortcut is local to the pointer monitor. Bare Win may
+/// dismiss any hard panel on that monitor; a dedicated shortcut toggles
+/// only its own panel. Over another screen, show the requested panel there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutAnswer { Open, Close, Move }
+fn shortcut_answer(open: Option<(&What, isize)>, wanted: &What, here: isize, any: bool) -> ShortcutAnswer {
+    match open {
+        Some((w, _)) if !any && w != wanted => ShortcutAnswer::Open,
+        Some((_, monitor)) if monitor == here => ShortcutAnswer::Close,
+        Some(_) => ShortcutAnswer::Move,
+        None => ShortcutAnswer::Open,
+    }
+}
+
 fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<Place> {
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
@@ -1748,6 +1760,23 @@ fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_shortcuts_move_the_panel_to_the_pointer_monitor_on_first_press() {
+        use ShortcutAnswer::*;
+        let (start, clips, quick) = (What::Start, What::Clips, What::Quick(Quick::Main));
+        assert_eq!(shortcut_answer(None, &start, 2, true), Open);
+        assert_eq!(shortcut_answer(Some((&start, 1)), &start, 1, true), Close);
+        assert_eq!(shortcut_answer(Some((&start, 1)), &start, 2, true), Move);
+        assert_eq!(shortcut_answer(Some((&clips, 1)), &start, 1, true), Close);
+        assert_eq!(shortcut_answer(Some((&clips, 1)), &start, 2, true), Move);
+        assert_eq!(shortcut_answer(Some((&clips, 1)), &clips, 2, false), Move);
+        assert_eq!(shortcut_answer(Some((&quick, 2)), &quick, 2, false), Close);
+        assert_eq!(shortcut_answer(Some((&clips, 1)), &quick, 1, false), Open);
+        assert_eq!(shortcut_answer(Some((&clips, 1)), &quick, 2, false), Open);
+        // A passive hover panel is excluded by the caller and treated as Open.
+        assert_eq!(shortcut_answer(None, &clips, 1, false), Open);
+    }
 
     #[test]
     fn win_b_skips_controls_and_hidden_icons() {

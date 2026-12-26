@@ -2,7 +2,10 @@
 use crate::sqlite::Db;
 use crate::Post;
 use smooth_core::toast::{face, lines, link, Face};
-use smooth_core::notification_access::{Access, Edge, Publish, Seen};
+use smooth_core::notification_access::{Access, Arrival, Dismissed, Edge, Publish, Seen};
+pub use smooth_core::notification_access::NoteKey;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::cell::Cell;
 use std::ffi::CStr;
 use std::path::Path;
@@ -21,73 +24,132 @@ pub struct Note {
     pub body: String,
     /// Seconds since 1970, UTC.
     pub at: i64,
+    /// Original Windows creation ticks; local synthetic notes use zero.
+    pub arrival_ticks: i64,
     pub face: Option<Face>,
     /// Where a click leads, when the notification says so itself.
     pub link: Option<String>,
+}
+impl Note {
+    pub fn key(&self) -> NoteKey { NoteKey::new(self.id, self.arrival_ticks, self.aumid.clone()) }
+    fn arrival(&self) -> Arrival { Arrival { id: self.id, ticks: self.arrival_ticks } }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Windows does not let us read them.
     Denied,
     /// Everything there is, and which of it is new.
-    All(Vec<Note>, Vec<u32>, u64),
+    All(Vec<Note>, Vec<NoteKey>, u64),
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Cmd {
     Look,
-    Remove(u32, u64),
-    Clear(u64),
+    Remove(NoteKey, u64),
+    /// Exactly the identities displayed before the click. Never the broad
+    /// ClearNotifications call, which can include a message that just arrived.
+    Clear(Vec<NoteKey>, u64),
+}
+/// Kept only in memory across demand-driven worker restarts. On actual OS
+/// access revocation no part of a previous private snapshot is retained.
+pub type Dismissals = Arc<Mutex<Dismissed>>;
+
+pub struct Worker { tx: Sender<Cmd>, live: Arc<AtomicBool> }
+impl Worker {
+    pub fn send(&self, command: Cmd) -> std::result::Result<(), std::sync::mpsc::SendError<Cmd>> {
+        self.tx.send(command)
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) { self.live.store(false, Ordering::SeqCst); }
 }
 
 /// Read them from the list that Windows itself keeps. The official way to the words of a notification brings
 /// some builds of Windows 11 down, along with whoever asked, as soon as there are three of them. It also leaves
 /// out the pictures. `None` when the list cannot be read or looks different than expected. `known` are those
 /// from the last time.
-fn read(ids: &[u32], known: &[Note], allowed: impl Fn() -> bool) -> Option<Vec<Note>> {
+fn read(ids: &[Arrival], known: &[Note], allowed: impl Fn() -> bool) -> Option<Vec<Note>> {
     const ONE: &CStr = c"SELECT n.Payload, h.PrimaryId, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id = ?1 ORDER BY n.ArrivalTime DESC LIMIT 1";
     if !allowed() { return None; }
     let dir = std::env::var_os("LOCALAPPDATA")?;
     let db = Db::open(&Path::new(&dir).join(r"Microsoft\Windows\Notifications\wpndatabase.db"))?;
     let mut out = vec![];
-    for id in ids {
+    for arrival in ids {
         if !allowed() { return None; }
-        let Some([xml, sender, at]) = db.rows(ONE, *id as i64)?.pop().and_then(|r| <[String; 3]>::try_from(r).ok()) else { continue };
+        let rows = db.rows(ONE, arrival.id as i64)?;
+        if !allowed() { return None; }
+        let Some([xml, sender, at]) = rows.into_iter().last().and_then(|r| <[String; 3]>::try_from(r).ok()) else { continue };
+        // A later SELECT can already name a new notification reusing this ID.
+        // Never attach that payload to the old raw notification.
+        let ticks = at.parse::<i64>().ok()?;
+        if ticks != arrival.ticks { continue; }
         let mut lines = lines(&xml);
         let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
         out.push(Note {
-            id: *id,
+            id: arrival.id,
             app: known.iter().find(|n| n.aumid == sender).map_or_else(|| crate::apps::sender_name(&sender), |n| n.app.clone()),
             aumid: sender,
             title,
             body: lines.join("\n"),
-            at: at.parse::<i64>().unwrap_or(0) / 10_000_000 - 11_644_473_600,
+            at: ticks / 10_000_000 - 11_644_473_600,
+            arrival_ticks: ticks,
             face: face(&xml),
             link: link(&xml),
         });
     }
     Some(out)
 }
+/// Only the exact sender proof needed for a user-command revalidation. Avoid
+/// reading the notification body again just to identify a desktop sender.
+fn sender_at(arrival: Arrival, allowed: impl Fn() -> bool) -> Option<String> {
+    const ONE: &CStr = c"SELECT h.PrimaryId, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE n.Id = ?1 ORDER BY n.ArrivalTime DESC LIMIT 1";
+    if !allowed() { return None; }
+    let dir = std::env::var_os("LOCALAPPDATA")?;
+    let db = Db::open(&Path::new(&dir).join(r"Microsoft\Windows\Notifications\wpndatabase.db"))?;
+    if !allowed() { return None; }
+    let rows = db.rows(ONE, arrival.id as i64)?;
+    if !allowed() { return None; }
+    let [sender, at] = <[String; 2]>::try_from(rows.into_iter().last()?).ok()?;
+    (allowed() && at.parse::<i64>().ok() == Some(arrival.ticks)).then_some(sender)
+}
 /// The official way, in case the other one stops working.
-fn ask(n: &UserNotification) -> Result<Note> {
+fn ask(n: &UserNotification, allowed: impl Fn() -> bool) -> Result<Note> {
+    let require = || if allowed() { Ok(()) } else { Err(Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED)) };
+    require()?;
     // Windows does not say who sent it when the program was not installed as a package.
-    let info = n.AppInfo().ok();
+    let info = n.AppInfo();
+    if info.as_ref().err().is_some_and(access_denied) { return Err(info.err().unwrap()); }
+    let info = info.ok();
+    require()?;
     let mut lines = vec![];
-    for b in n.Notification()?.Visual()?.Bindings()? {
+    let visual = n.Notification()?.Visual()?;
+    require()?;
+    for b in visual.Bindings()? {
+        require()?;
         for t in b.GetTextElements()? {
-            let t = t.Text()?.to_string();
+            require()?;
+            let t = t.Text()?;
+            require()?;
+            let t = t.to_string();
             if !t.trim().is_empty() {
                 lines.push(t.trim().to_string());
             }
         }
     }
+    require()?;
     let title = if lines.is_empty() { String::new() } else { lines.remove(0) };
+    let ticks = n.CreationTime()?.UniversalTime;
+    let id = n.Id()?;
+    require()?;
+    let app = info.as_ref().and_then(|i| i.DisplayInfo().ok()?.DisplayName().ok()).map(|s| s.to_string()).unwrap_or_default();
+    require()?;
+    let aumid = info.and_then(|i| i.AppUserModelId().ok()).map(|s| s.to_string()).unwrap_or_default();
+    require()?;
     Ok(Note {
-        id: n.Id()?,
-        app: info.as_ref().and_then(|i| i.DisplayInfo().ok()?.DisplayName().ok()).map(|s| s.to_string()).unwrap_or_default(),
-        aumid: info.and_then(|i| i.AppUserModelId().ok()).map(|s| s.to_string()).unwrap_or_default(),
+        id, app, aumid,
         title,
         body: lines.join("\n"),
-        at: n.CreationTime()?.UniversalTime / 10_000_000 - 11_644_473_600,
+        at: ticks / 10_000_000 - 11_644_473_600,
+        arrival_ticks: ticks,
         face: None,
         link: None,
     })
@@ -96,10 +158,13 @@ fn ask(n: &UserNotification) -> Result<Note> {
 #[derive(Default)]
 struct Cache {
     last: Vec<Note>,
-    looked: Vec<u32>,
+    looked: Vec<Arrival>,
     late: u32,
-    seen: Seen,
+    seen: Seen<Arrival>,
     force: bool,
+    // Commands accepted under the current grant only.
+    pending: Vec<NoteKey>,
+    polls: u32,
 }
 fn access_denied(error: &Error) -> bool {
     error.code() == windows::Win32::Foundation::E_ACCESSDENIED
@@ -112,118 +177,132 @@ fn observe(access: &mut Access, cache: &mut Cache, post: &Post<Event>, permitted
         Edge::None => {}
         Edge::Granted => *cache = Cache::default(),
         Edge::Denied => {
-            // No previous bodies, images, IDs or seen set survive revocation.
+            // No previous bodies, images, IDs, seen set or command survive an OS revocation.
             *cache = Cache::default();
+            // The UI accepts this edge only from its *current* worker and
+            // clears its session tombstones then. A late cancelled worker
+            // cannot mutate the next worker's shared dismissal state here.
             post(Event::Denied);
         }
     }
     access.can_read()
 }
-fn refresh(l: &UserNotificationListener, access: &mut Access, cache: &mut Cache, post: &Post<Event>) -> bool {
+fn refresh(l: &UserNotificationListener, access: &mut Access, cache: &mut Cache,
+    post: &Post<Event>, live: &AtomicBool) -> bool {
+    // A local stop is not an OS denial. Its cancellation token stays false
+    // forever, including after another worker is started. No private read.
+    if !live.load(Ordering::SeqCst) { return false; }
     observe(access, cache, post, allowed(l.GetAccessStatus()))
 }
 /// Hands-off diagnostics never construct the listener or read private OS data.
-pub fn disabled(post: Post<Event>) -> Sender<Cmd> {
-    let (tx, _rx) = channel();
-    post(Event::Denied);
-    tx
-}
-pub fn start(post: Post<Event>) -> Sender<Cmd> { start_with_prompt(post, true) }
-pub fn start_with_prompt(post: Post<Event>, may_prompt: bool) -> Sender<Cmd> {
+pub fn start(post: Post<Event>) -> Worker { start_with_prompt(post, true, Arc::default()) }
+pub fn start_with_prompt(post: Post<Event>, may_prompt: bool, dismissed: Dismissals) -> Worker {
     let (tx, rx) = channel();
+    let live = Arc::new(AtomicBool::new(true));
+    let worker_live = live.clone();
+    // All publications are guarded after returning from any native async/read
+    // operation; the UI also verifies the worker generation on receipt.
+    let guard = live.clone();
+    let post: Post<Event> = Arc::new(move |event| {
+        if guard.load(Ordering::SeqCst) { post(event); }
+    });
     crate::util::thread("notifications", move || {
+        let live = worker_live.as_ref();
+        if !live.load(Ordering::SeqCst) { return; }
         let Ok(l) = UserNotificationListener::Current() else { return post(Event::Denied) };
         let mut access = Access::default();
         let mut cache = Cache::default();
-        // Request the initial grant only when genuinely unspecified. A denied
-        // grant is changed in Windows settings, not by repeated background prompts.
         let initial = match l.GetAccessStatus() {
             Ok(UserNotificationListenerAccessStatus::Allowed) => true,
-            Ok(UserNotificationListenerAccessStatus::Unspecified) if may_prompt => {
+            Ok(UserNotificationListenerAccessStatus::Unspecified) if may_prompt && live.load(Ordering::SeqCst) => {
                 allowed(l.RequestAccessAsync().and_then(|a| a.join()))
             }
             _ => false,
         };
+        if !live.load(Ordering::SeqCst) { return; }
         observe(&mut access, &mut cache, &post, initial);
-        loop {
-            // The change event only works for packaged apps, so look every now and then.
+        while live.load(Ordering::SeqCst) {
+            // Every turn checks permission, including after a dropped command.
             let command = match rx.recv_timeout(Duration::from_millis(1500)) {
                 Ok(cmd) => Some(cmd),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(_) => break,
             };
-            // Check permission BEFORE any side effect or direct database access,
-            // including commands queued before a grant was revoked.
-            if !refresh(&l, &mut access, &mut cache, &post) { continue; }
-            cache.force |= matches!(command, Some(Cmd::Look));
-            match command {
-                Some(Cmd::Remove(id, lease)) if access.command_matches(lease) && cache.last.iter().any(|n| n.id == id) => {
-                    if !refresh(&l, &mut access, &mut cache, &post) || !access.command_matches(lease) { continue; }
-                    if l.RemoveNotification(id).as_ref().err().is_some_and(access_denied) {
-                        observe(&mut access, &mut cache, &post, false);
-                        continue;
-                    }
-                    cache.force = true;
+            if !refresh(&l, &mut access, &mut cache, &post, live) { continue; }
+            let requests = match command {
+                Some(Cmd::Look) => { cache.force = true; None }
+                Some(Cmd::Remove(key, lease)) if access.command_matches(lease) => Some(vec![key]),
+                Some(Cmd::Clear(keys, lease)) if access.command_matches(lease) => Some(keys),
+                _ => None,
+            };
+            if let Some(keys) = requests {
+                // Only the UI can mutate the dismissal set: it marks the
+                // exact clicked/rendered snapshot before sending this command.
+                // The worker merely verifies that marker. A canceled worker
+                // cannot re-add a private key after a current denial clears it.
+                let gone = dismissed.lock().unwrap();
+                if !live.load(Ordering::SeqCst) { continue; }
+                for key in keys.into_iter().filter(|k| k.native() && gone.contains(k)).take(4096) {
+                    if !cache.pending.contains(&key) && cache.pending.len() < 4096 { cache.pending.push(key); }
                 }
-                Some(Cmd::Clear(lease)) if access.command_matches(lease) => {
-                    if !refresh(&l, &mut access, &mut cache, &post) || !access.command_matches(lease) { continue; }
-                    if l.ClearNotifications().as_ref().err().is_some_and(access_denied) {
-                        observe(&mut access, &mut cache, &post, false);
-                        continue;
-                    }
-                    cache.force = true;
-                }
-                _ => {}
+                cache.force = true;
             }
-            if !refresh(&l, &mut access, &mut cache, &post) { continue; }
+            if !refresh(&l, &mut access, &mut cache, &post, live) { continue; }
             let list = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join());
             if list.as_ref().err().is_some_and(access_denied) {
-                observe(&mut access, &mut cache, &post, false);
+                if live.load(Ordering::SeqCst) { observe(&mut access, &mut cache, &post, false); }
                 continue;
             }
-            // The permission can change while the async request waits.
-            if !refresh(&l, &mut access, &mut cache, &post) { continue; }
+            if !refresh(&l, &mut access, &mut cache, &post, live) { continue; }
             let Ok(list) = list else { continue };
             let mut ids = vec![];
             let mut denied = false;
+            let mut complete = true;
             for n in &list {
-                match n.Id() {
-                    Ok(id) => ids.push(id),
+                if !live.load(Ordering::SeqCst) { complete = false; break; }
+                match n.Id().and_then(|id| Ok(Arrival { id, ticks: n.CreationTime()?.UniversalTime })) {
+                    Ok(a) if a.ticks > 0 && !ids.iter().any(|old: &Arrival| old.id == a.id) => ids.push(a),
                     Err(e) if access_denied(&e) => { denied = true; break; }
-                    Err(_) => {}
+                    _ => { complete = false; break; }
                 }
             }
             if denied {
-                observe(&mut access, &mut cache, &post, false);
+                if live.load(Ordering::SeqCst) { observe(&mut access, &mut cache, &post, false); }
                 continue;
             }
-            if !access.initial() && !cache.force
+            // A partial/ambiguous observation is not a new identity or permission proof.
+            if !complete { continue; }
+            cache.polls = cache.polls.saturating_add(1);
+            if !access.initial() && !cache.force && cache.polls < 40
                 && ids.len() == cache.looked.len() && ids.iter().all(|i| cache.looked.contains(i)) {
                 continue;
             }
-            // Avoid querying a database for an empty list; an empty first
-            // snapshot MUST acknowledge permission restored in Settings.
+            cache.polls = 0;
             let lost = Cell::new(false);
             let still_allowed = || {
-                let yes = allowed(l.GetAccessStatus());
+                let yes = live.load(Ordering::SeqCst) && allowed(l.GetAccessStatus());
                 if !yes { lost.set(true); }
                 yes
             };
             let direct = if ids.is_empty() { Some(vec![]) } else { read(&ids, &cache.last, still_allowed) };
             if lost.get() {
-                observe(&mut access, &mut cache, &post, false);
+                if live.load(Ordering::SeqCst) { observe(&mut access, &mut cache, &post, false); }
                 continue;
             }
-            if !refresh(&l, &mut access, &mut cache, &post) { continue; }
+            if !refresh(&l, &mut access, &mut cache, &post, live) { continue; }
             let mut now = match direct {
+                // Keep the existing direct-reader policy for a partial DB
+                // snapshot: retry it, do not call the crash-prone WinRT text
+                // getters merely because an arrival timestamp differs.
                 Some(v) => v,
                 None if cache.late < 5 => { cache.late += 1; continue; }
-                None => {
+                _ => {
                     let mut out = vec![];
                     for n in list {
                         if !still_allowed() { break; }
-                        match ask(&n) {
-                            Ok(note) => out.push(note),
+                        match ask(&n, still_allowed) {
+                            Ok(note) if ids.contains(&note.arrival()) => out.push(note),
+                            Ok(_) => {},
                             Err(e) if access_denied(&e) => { lost.set(true); break; }
                             Err(_) => {}
                         }
@@ -232,30 +311,87 @@ pub fn start_with_prompt(post: Post<Event>, may_prompt: bool) -> Sender<Cmd> {
                 }
             };
             if lost.get() {
-                observe(&mut access, &mut cache, &post, false);
+                if live.load(Ordering::SeqCst) { observe(&mut access, &mut cache, &post, false); }
                 continue;
             }
-            if !refresh(&l, &mut access, &mut cache, &post) { continue; }
-            // Give newly granted access a complete initial baseline before
-            // generating new toasts. Partial data still receives bounded retries.
+            if !refresh(&l, &mut access, &mut cache, &post, live) { continue; }
             cache.late = if now.len() < ids.len() && cache.late < 5 { cache.late + 1 } else { 0 };
             cache.looked = if cache.late == 0 { ids.clone() } else { vec![] };
             if access.initial() && cache.late != 0 { continue; }
+            // The user selected only these exact notes. Recheck current OS
+            // existence/time and exact DB/official sender; never clear globally.
+            // A missing/unproven target is not a reason to guess by numeric ID.
+            let command_lease = access.lease();
+            let pending = std::mem::take(&mut cache.pending);
+            let mut removed = false;
+            for key in pending {
+                if !refresh(&l, &mut access, &mut cache, &post, live) || !access.can_command() { break; }
+                if !now.iter().any(|n| n.key() == key) {
+                    if cache.late != 0 && ids.contains(&key.arrival) { cache.pending.push(key); }
+                    continue;
+                }
+                // GetNotification is a fresh lookup of that ID, not an earlier
+                // list object. Preserve the full native creation time as well.
+                let current = l.GetNotification(key.arrival.id);
+                if current.as_ref().err().is_some_and(access_denied) {
+                    observe(&mut access, &mut cache, &post, false); break;
+                }
+                let Ok(current) = current else { continue };
+                let arrival = current.Id().and_then(|id| Ok(Arrival { id, ticks: current.CreationTime()?.UniversalTime }));
+                if arrival.as_ref().err().is_some_and(access_denied) { lost.set(true); break; }
+                if arrival.ok() != Some(key.arrival) || !still_allowed() { continue; }
+                // Direct rows establish unpackaged senders. A fresh exact
+                // arrival row is required when the WinRT app identity is absent.
+                let sender = current.AppInfo().and_then(|i| i.AppUserModelId());
+                if sender.as_ref().err().is_some_and(access_denied) { lost.set(true); break; }
+                let sender = sender.ok().map(|s| s.to_string()).filter(|s| !s.is_empty());
+                let mut db_proof = false;
+                let exact = match sender {
+                    Some(sender) => sender == key.aumid,
+                    None => {
+                        db_proof = sender_at(key.arrival, still_allowed).as_deref() == Some(key.aumid.as_str());
+                        db_proof
+                    }
+                };
+                if !exact || !still_allowed() { continue; }
+                // A DB sender query may have waited. Look up the actual ID
+                // and sender again immediately before the only ID-based API.
+                let recheck = l.GetNotification(key.arrival.id);
+                if recheck.as_ref().err().is_some_and(access_denied) { lost.set(true); break; }
+                let Ok(recheck) = recheck else { continue };
+                let arrival = recheck.Id().and_then(|id| Ok(Arrival { id, ticks: recheck.CreationTime()?.UniversalTime }));
+                if arrival.as_ref().err().is_some_and(access_denied) { lost.set(true); break; }
+                if arrival.ok() != Some(key.arrival) || !still_allowed() { continue; }
+                let sender = recheck.AppInfo().and_then(|i| i.AppUserModelId());
+                if sender.as_ref().err().is_some_and(access_denied) { lost.set(true); break; }
+                let sender = sender.ok().map(|s| s.to_string()).filter(|s| !s.is_empty());
+                if !sender.as_deref().map_or(db_proof, |s| s == key.aumid) || !still_allowed() { continue; }
+                if l.RemoveNotification(key.arrival.id).as_ref().err().is_some_and(access_denied) {
+                    observe(&mut access, &mut cache, &post, false); break;
+                }
+                removed = true;
+            }
+            if lost.get() {
+                if live.load(Ordering::SeqCst) { observe(&mut access, &mut cache, &post, false); }
+                continue;
+            }
+            if !refresh(&l, &mut access, &mut cache, &post, live) || access.lease() != command_lease { continue; }
             now.retain(|n| !n.title.is_empty() || !n.body.is_empty());
+            now.retain(|n| !dismissed.lock().unwrap().contains(&n.key()));
             now.sort_by_key(|n| std::cmp::Reverse(n.at));
-            let visible: Vec<u32> = now.iter().map(|n| n.id).collect();
-            if !refresh(&l, &mut access, &mut cache, &post) { continue; }
+            let visible: Vec<_> = now.iter().map(Note::arrival).collect();
+            if !refresh(&l, &mut access, &mut cache, &post, live) || access.lease() != command_lease { continue; }
             let publication = access.snapshot(now != cache.last, cache.force);
-            // Old raw backlog (even missing/empty bodies) is never new.
             let new = cache.seen.observe(publication == Publish::Initial, &ids, &visible);
-            cache.force = false;
+            let new = now.iter().filter(|n| new.contains(&n.arrival())).map(Note::key).collect();
+            cache.force = removed || !cache.pending.is_empty();
             if publication != Publish::None {
                 cache.last = now.clone();
                 if let Some(lease) = access.lease() { post(Event::All(now, new, lease)); }
             }
         }
     });
-    tx
+    Worker { tx, live }
 }
 
 #[test]

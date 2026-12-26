@@ -404,27 +404,31 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     self.focus_app(id, at.monitor);
                 }
             }
-            Act::NoteOpen(id, lease) => {
+            Act::NoteOpen(key, lease) => {
                 if self.run.hands_off || self.run.trial { return; }
-                if lease.is_some() && self.st.notes_lease != lease { return; }
+                if lease.is_some() && (self.st.notes_lease != lease || !self.notification_demand()) { return; }
                 let note = if lease.is_some() {
-                    self.st.notes.iter().find(|n| n.id == id)
+                    self.st.notes.iter().find(|n| n.key() == key)
                 } else { None }.or_else(|| self.st.toast.as_ref()
-                    .filter(|t| t.native_lease == lease && t.note.id == id).map(|t| &t.note)).cloned();
+                    .filter(|t| t.native_lease == lease && t.note.key() == key).map(|t| &t.note)).cloned();
                 let Some(n) = note else { return };
-                self.dismiss(id, lease);
+                self.dismiss(key, lease);
                 if let Some(link) = n.link.as_deref().filter(|s| lease.is_some() && smooth_core::toast::safe_link(s)) {
                     self.act(Act::Url(link.to_owned()), at);
                 } else if !n.aumid.is_empty() {
                     self.focus_app(self.st.sender(&n), at.monitor);
                 }
             }
-            Act::NoteDismiss(id, lease) => self.dismiss(id, lease),
-            Act::NotesClear(lease) => {
-                if self.st.notes_lease != Some(lease) { return; }
-                let _ = self.to.notes.send(notify::Cmd::Clear(lease));
-                self.st.notes.clear();
-                if self.st.toast.as_ref().is_some_and(|t| t.native_lease == Some(lease)) { self.st.toast = None; }
+            Act::NoteDismiss(key, lease) => self.dismiss(key, lease),
+            Act::NotesClear(lease, keys) => {
+                if self.run.hands_off || self.run.trial || self.st.notes_lease != Some(lease) || !self.notification_demand() { return; }
+                let Some(worker) = &self.to.notes else { return };
+                let visible: Vec<_> = self.st.notes.iter().map(notify::Note::key).collect();
+                let marked = self.to.note_dismissals.lock().unwrap().add_visible(&keys, &visible);
+                if marked.is_empty() { return; }
+                let _ = worker.send(notify::Cmd::Clear(marked.clone(), lease));
+                self.st.notes.retain(|n| !marked.contains(&n.key()));
+                if self.st.toast.as_ref().is_some_and(|t| t.native_lease == Some(lease) && marked.contains(&t.note.key())) { self.st.toast = None; }
                 self.dirty |= topic::NOTES;
             }
             Act::CopyCode(id) => {
@@ -842,17 +846,18 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             self.close(true);
         }
     }
-    fn dismiss(&mut self, id: u32, lease: Option<u64>) {
+    fn dismiss(&mut self, key: notify::NoteKey, lease: Option<u64>) {
         if let Some(lease) = lease {
-            if self.st.notes_lease != Some(lease) { return; }
-            if self.st.notes.iter().any(|n| n.id == id) {
-                let _ = self.to.notes.send(notify::Cmd::Remove(id, lease));
-                self.st.notes.retain(|n| n.id != id);
+            if self.run.hands_off || self.run.trial || self.st.notes_lease != Some(lease) || !self.notification_demand() { return; }
+            let Some(worker) = &self.to.notes else { return };
+            let visible: Vec<_> = self.st.notes.iter().map(notify::Note::key).collect();
+            let marked = self.to.note_dismissals.lock().unwrap().add_visible(std::slice::from_ref(&key), &visible);
+            if !marked.is_empty() {
+                let _ = worker.send(notify::Cmd::Remove(key.clone(), lease));
+                self.st.notes.retain(|n| n.key() != key);
             }
         }
-        if self.st.toast.as_ref().is_some_and(|t| t.note.id == id && t.native_lease == lease) {
-            self.st.toast = None;
-        }
+        if self.st.toast.as_ref().is_some_and(|t| t.native_lease == lease && t.note.key() == key) { self.st.toast = None; }
         self.dirty |= topic::NOTES;
     }
     fn tray_icon(&mut self, i: usize, at: At, c: tray::Click, expected: Option<&crate::app::tray_popup::ClickKey>) -> bool {

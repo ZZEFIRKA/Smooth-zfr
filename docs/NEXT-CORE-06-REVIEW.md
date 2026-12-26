@@ -1,0 +1,5 @@
+# Core 0.6 compatibility (review only)
+
+- Preserve the fork's explicit regional decimal interpretation. Recognize correctly grouped space/NBSP thousands; malformed adjacency and bare numbers are not calculations.
+- Existing quarterly monthly BYMONTH, biweekly/WKST and ordinary RDATE union remain. Daily/weekly BYMONTH filters precede COUNT. Explicit RDATE PERIOD honors its own positive end or RFC duration, overrides duplicate RRULE occurrence duration, keeps original keys/exclusions and overlapping instances. Invalid RDATE/periods or conflicting explicit lengths fail closed so the cache keeps its last complete copy. Existing IANA/custom VTIMEZONE and resource bounds remain; no new recurrence subset is approximated. Escapes decode once.
+- Phone/date fragments are excluded from OTP selection; Unicode hint positions are measured in original characters. Extended distinctive verification labels do not enable broad Russian product/postal code matches. Existing explicit year-code preference and consent remains. All fixtures synthetic; no clipboard, user calendar or notification captured.

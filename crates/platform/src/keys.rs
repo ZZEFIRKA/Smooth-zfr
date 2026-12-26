@@ -73,6 +73,12 @@ pub fn since_snip() -> Option<u64> {
 #[derive(Debug)]
 struct Machine {
     win: bool,
+    /// A real Win press may be withheld from Windows by a downstream hook.
+    /// Track it only until we observe the async state or a bounded grace
+    /// expires. Its injected replay must not become a second gesture.
+    win_by_hand: bool,
+    win_async: bool,
+    win_at: u32,
     /// A replacement was enabled when this physical Windows-key gesture began.
     win_armed: bool,
     /// A second Windows key or Shift was held; this is not a bare tap.
@@ -91,7 +97,8 @@ struct Machine {
 }
 impl Default for Machine {
     fn default() -> Self {
-        Self { win: false, win_armed: false, win_modified: false, used: false, kept: false, alt: false, shift: false, ctrl: false, alt_kept: false, down: [false; 256], eaten: [false; 256] }
+        Self { win: false, win_by_hand: false, win_async: false, win_at: 0,
+            win_armed: false, win_modified: false, used: false, kept: false, alt: false, shift: false, ctrl: false, alt_kept: false, down: [false; 256], eaten: [false; 256] }
     }
 }
 #[derive(Debug, PartialEq, Default)]
@@ -120,28 +127,58 @@ struct Held {
     ctrl: bool,
 }
 
+const DEFERRED_WIN_MS: u32 = 2000;
+
 impl Machine {
+    fn physical_win_pending(&self, now: u32) -> bool {
+        self.win_by_hand && !self.win_async && now.wrapping_sub(self.win_at) < DEFERRED_WIN_MS
+    }
+
+    /// The medium hook also receives independent synthetic Win presses
+    /// (e.g. remote desktop). A previously observed physical modifier whose
+    /// release went elsewhere must not make all of those look like replay.
+    /// A still-held key, imminent replay or injected up never ends it here.
+    fn reconcile_injected_win_down(&mut self, now: u32, held: bool) {
+        if self.win_by_hand && self.win_async && !held && now.wrapping_sub(self.win_at) >= DEFERRED_WIN_MS {
+            self.win = false;
+            self.win_by_hand = false;
+            self.win_async = false;
+            self.down[VK_LWIN.0 as usize] = false;
+            self.down[VK_RWIN.0 as usize] = false;
+        }
+    }
+
     fn elevated_relevant(&self, vk: u16) -> bool {
         self.win || self.eaten[vk as usize & 255] || matches!(VIRTUAL_KEY(vk),
             VK_LWIN | VK_RWIN | VK_MENU | VK_LMENU | VK_RMENU | VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CONTROL | VK_LCONTROL | VK_RCONTROL)
     }
 
-    fn new_physical_win(&mut self, vk: VIRTUAL_KEY, l_held: bool, r_held: bool) {
-        let held = if vk == VK_LWIN { l_held } else { r_held };
+    fn new_physical_win(&mut self, vk: VIRTUAL_KEY, l_held: bool, r_held: bool, now: u32, on: &On) {
+        let (held, other) = if vk == VK_LWIN { (l_held, VK_RWIN) } else { (r_held, VK_LWIN) };
         if !held {
-            // A previous hook may have replaced the real release with an injected one. At
-            // key-down Windows reports the state before this event; a truly new press must
-            // not be mistaken for an auto-repeat left over from the other hook.
+            let deferred = self.win && self.physical_win_pending(now);
+            // A repeat of the same deferred physical press is not a new
+            // gesture. Preserve a second physical Win as a modifier even
+            // when neither side has reached the Windows async key state.
+            if deferred && self.down[vk.0 as usize] && self.win_armed == on.win { return; }
+            // A previous hook may have replaced the real release with an
+            // injected one. Truly new presses must not inherit that gesture.
             self.down[vk.0 as usize] = false;
             self.eaten[vk.0 as usize] = false;
-            if !l_held && !r_held { self.win = false; }
+            if !l_held && !r_held && !(deferred && self.down[other.0 as usize]) {
+                self.win = false;
+                self.win_by_hand = false;
+                self.win_async = false;
+            }
         }
     }
 
     /// Some releases never arrive: after Win+L they go to the lock screen, and a program
     /// running as administrator keeps its keys to itself. Without this the letters typed next
     /// would be taken for shortcuts.
-    fn agree(&mut self, vk: u16, h: Held) {
+    #[cfg(test)]
+    fn agree(&mut self, vk: u16, h: Held) { self.agree_at(vk, h, 0); }
+    fn agree_at(&mut self, vk: u16, h: Held, now: u32) {
         // The hook observes the previous asynchronous state for the key of this very event.
         // The other modifiers, including those held before the hook started, can be sampled.
         let v = VIRTUAL_KEY(vk);
@@ -158,15 +195,49 @@ impl Machine {
                 for k in [VK_CONTROL, VK_LCONTROL, VK_RCONTROL] { self.down[k.0 as usize] = false; }
             }
         }
-        if !matches!(v, VK_LWIN | VK_RWIN) && !h.win {
-            self.win = false;
-            self.down[VK_LWIN.0 as usize] = false;
-            self.down[VK_RWIN.0 as usize] = false;
+        if !matches!(v, VK_LWIN | VK_RWIN) {
+            if h.win {
+                self.win_async |= self.win;
+            } else if !(self.win && !self.used && self.physical_win_pending(now)) {
+                // A native chord already used Win (e.g. Win+L), an observed
+                // async press is gone, or the real press's grace expired.
+                // Stop treating new letters as Win shortcuts immediately.
+                // During a bounded unused-async physical observation retain
+                // only the replay guard if that native chord was used.
+                if !self.physical_win_pending(now) { self.win_by_hand = false; }
+                self.win = false;
+                self.win_async = false;
+                self.down[VK_LWIN.0 as usize] = false;
+                self.down[VK_RWIN.0 as usize] = false;
+            }
         }
     }
     /// A release has to go where the press went. If Windows saw one and not the other, the key
     /// would stay down for every program.
-    fn step(&mut self, vk: u16, down: bool, on: &On) -> Verdict {
+    #[cfg(test)]
+    fn step(&mut self, vk: u16, down: bool, on: &On) -> Verdict { self.step_at(vk, down, on, 0, false) }
+    fn step_at(&mut self, vk: u16, down: bool, on: &On, now: u32, injected: bool) -> Verdict {
+        let is_win = matches!(VIRTUAL_KEY(vk), VK_LWIN | VK_RWIN);
+        if is_win && injected && self.win_by_hand {
+            if self.win && self.win_async || self.physical_win_pending(now) {
+                // A downstream app can replay the physical Win down/up.
+                // Let Windows see it; neither replace nor end our gesture.
+                return Verdict::default();
+            }
+            // An unobserved, expired physical press is not an unlimited
+            // synthetic/remote Win lease. The helper filters injection above
+            // this machine, and only the medium hook can see this case.
+            self.win = false;
+            self.win_by_hand = false;
+            self.win_async = false;
+            self.down[VK_LWIN.0 as usize] = false;
+            self.down[VK_RWIN.0 as usize] = false;
+        }
+        if is_win && down && !self.win {
+            self.win_by_hand = !injected;
+            self.win_async = false;
+            self.win_at = now;
+        }
         let i = vk as usize & 255;
         let was = std::mem::replace(&mut self.down[i], down);
         let mut out = self.decide(vk, down, was, on);
@@ -176,6 +247,10 @@ impl Machine {
             self.eaten[i] = false;
         } else if !was {
             self.eaten[i] = true;
+        }
+        if is_win && !down && !self.win {
+            self.win_by_hand = false;
+            self.win_async = false;
         }
         out
     }
@@ -265,7 +340,10 @@ impl Machine {
                 };
                 if let Some(k) = k {
                     self.kept = true;
-                    return Verdict { swallow: true, mask: false, key: (down && !was).then_some(k) };
+                    // Mask at the initial captured chord as well as the
+                    // ordered Win-up. Under load or a focus handover the
+                    // latter may reach Windows without this hook.
+                    return Verdict { swallow: true, mask: down && !was, key: (down && !was).then_some(k) };
                 }
             }
             if down {
@@ -285,7 +363,10 @@ const NOTHING: VIRTUAL_KEY = VIRTUAL_KEY(0xe8);
 
 fn mask_key() {
     unsafe {
-        SendInput(&[press(NOTHING, false), press(NOTHING, true)], size_of::<INPUT>() as i32);
+        let sent = SendInput(&[press(NOTHING, false), press(NOTHING, true)], size_of::<INPUT>() as i32);
+        // Only release our own partially accepted marker, never replay a
+        // chord, a physical modifier or another application's input.
+        if sent == 1 { let _ = SendInput(&[press(NOTHING, true)], size_of::<INPUT>() as i32); }
     }
 }
 
@@ -441,13 +522,17 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     if privileged && !m.elevated_relevant(vk.0) { return Verdict::default(); }
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
                     let v = vk;
-                    if down && is_win && !injected { m.new_physical_win(v, held(VK_LWIN), held(VK_RWIN)); }
-                    if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
+                    let (l_win, r_win) = (held(VK_LWIN), held(VK_RWIN));
+                    if down && is_win {
+                        if injected { m.reconcile_injected_win_down(k.time, l_win || r_win); }
+                        else { m.new_physical_win(v, l_win, r_win, k.time, &on); }
+                    }
+                    if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (l_win || r_win) {
                         SNIP.store(GetTickCount64(), Relaxed);
                     }
                     let (l_alt, r_alt) = (held(VK_LMENU), held(VK_RMENU));
                     let alt = held(VK_MENU) || l_alt || r_alt;
-                    m.agree(v.0, Held { win: held(VK_LWIN) || held(VK_RWIN), alt, l_alt, r_alt, shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) });
+                    m.agree_at(v.0, Held { win: l_win || r_win, alt, l_alt, r_alt, shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) }, k.time);
                     if !alt && (down || !matches!(v, VK_LMENU | VK_RMENU | VK_MENU)) {
                         // We missed an Alt-up (e.g. on the secure desktop).
                         // Complete the exact old gesture, before a new Alt-down
@@ -460,7 +545,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         }
                         on.switching = 0;
                     }
-                    m.step(v.0, down, &on)
+                    m.step_at(v.0, down, &on, k.time, injected)
                 });
                 if verdict.mask {
                     let vk = VIRTUAL_KEY(k.vkCode as u16);
@@ -651,13 +736,13 @@ mod tests {
         let off = On { win: false, ..ALL };
         m.step(LWIN, true, &off);
         // The elevated owner swallowed the real release; tagged replacement input bypassed us.
-        m.new_physical_win(VK_LWIN, false, false);
+        m.new_physical_win(VK_LWIN, false, false, 1, &ALL);
         assert_eq!(m.step(LWIN, true, &ALL), Verdict::default());
         let v = m.step(LWIN, false, &ALL);
         assert_eq!(v.key, Some(Key::Win));
         assert!(v.mask);
         m.step(LWIN, true, &ALL);
-        m.new_physical_win(VK_LWIN, true, false); // actual repeat, not a new tap
+        m.new_physical_win(VK_LWIN, true, false, 2, &ALL); // actual repeat, not a new tap
         assert_eq!(m.step(LWIN, true, &ALL), Verdict::default());
         assert_eq!(m.step(LWIN, false, &ALL).key, Some(Key::Win));
     }
@@ -769,7 +854,7 @@ mod tests {
     #[test]
     fn numbered_apps() {
         let v = run(&mut Machine::default(), &ALL, &[(LWIN, true), (0x33, true), (0x33, true), (0x33, false), (LWIN, false)]);
-        assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::App(2, false)) });
+        assert_eq!(v[1], Verdict { swallow: true, mask: true, key: Some(Key::App(2, false)) });
         assert_eq!(v[2], Verdict { swallow: true, ..Default::default() }, "holding the key does not repeat");
         assert_eq!(v[4], Verdict { swallow: false, mask: true, key: None }, "start must not open afterwards");
     }
@@ -780,7 +865,7 @@ mod tests {
         // With and without the Windows key itself; neither opens the Start menu of Windows afterwards.
         for on in [ALL, On { win: false, ..ALL }] {
             let v = run(&mut Machine::default(), &on, &press);
-            assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::Clips) });
+            assert_eq!(v[1], Verdict { swallow: true, mask: true, key: Some(Key::Clips) });
             assert_eq!((v[2].key, v[2].swallow, v[3].swallow), (None, true, true));
             assert_eq!(v[4], Verdict { swallow: false, mask: true, key: None });
         }
@@ -861,6 +946,98 @@ mod tests {
         m.agree(0x41, Held { win: false, alt: false, l_alt: false, r_alt: false, shift: false, ctrl: false });
         assert_eq!(m.step(0x41, true, &ALL), Verdict::default(), "just the letter a");
     }
+    fn no_modifiers() -> Held { Held { win: false, alt: false, l_alt: false, r_alt: false, shift: false, ctrl: false } }
+
+    #[test]
+    fn deferred_real_win_uses_early_marker_and_ignores_injected_replay() {
+        let mut m = Machine::default();
+        let v = VK_V.0;
+        assert_eq!(m.step_at(LWIN, true, &ALL, 100, false), Verdict::default());
+        m.agree_at(v, no_modifiers(), 200);
+        assert_eq!(m.step_at(v, true, &ALL, 200, false), Verdict { swallow: true, mask: true, key: Some(Key::Clips) });
+        assert_eq!(m.step_at(v, true, &ALL, 210, false), Verdict { swallow: true, ..Default::default() });
+        assert_eq!(m.step_at(LWIN, true, &ALL, 220, true), Verdict::default());
+        assert_eq!(m.step_at(LWIN, false, &ALL, 230, true), Verdict::default());
+        m.agree_at(v, no_modifiers(), 240);
+        assert!(m.step_at(v, false, &ALL, 240, false).swallow);
+        assert_eq!(m.step_at(LWIN, false, &ALL, 250, false), Verdict { mask: true, ..Default::default() });
+        assert_eq!(m.step_at(v, true, &ALL, 260, false), Verdict::default());
+        // A genuine independent injected Win in the medium hook still
+        // follows the old policy after the physical press has finished.
+        m.step_at(LWIN, true, &ALL, 300, true);
+        assert_eq!(m.step_at(LWIN, false, &ALL, 310, true).key, Some(Key::Win));
+    }
+
+    #[test]
+    fn native_chord_and_expired_or_observed_lost_win_leave_typing_native() {
+        let mut m = Machine::default();
+        m.step_at(LWIN, true, &ALL, 100, false);
+        m.agree_at(VK_E.0, no_modifiers(), 200);
+        assert_eq!(m.step_at(VK_E.0, true, &ALL, 200, false), Verdict::default());
+        // Even if Windows has not seen the replay before the native letter
+        // is released, it cannot turn that replay into a new Smooth Start.
+        m.agree_at(VK_E.0, no_modifiers(), 250);
+        assert_eq!(m.step_at(VK_E.0, false, &ALL, 250, false), Verdict::default());
+        assert_eq!(m.step_at(LWIN, true, &ALL, 260, true), Verdict::default());
+        assert_eq!(m.step_at(LWIN, false, &ALL, 270, true), Verdict::default());
+        assert_eq!(m.step_at(LWIN, false, &ALL, 280, false), Verdict::default());
+        // An unobserved physical modifier has a strict wrapping clock bound.
+        m.step_at(LWIN, true, &ALL, u32::MAX - 100, false);
+        m.agree_at(VK_V.0, no_modifiers(), 2000);
+        assert_eq!(m.step_at(VK_V.0, true, &ALL, 2000, false), Verdict::default());
+        assert_eq!(m.step_at(LWIN, false, &ALL, 2010, false), Verdict::default());
+        m.step_at(LWIN, true, &ALL, 3000, false);
+        m.agree_at(VK_E.0, Held { win: true, ..no_modifiers() }, 3001);
+        m.agree_at(VK_V.0, no_modifiers(), 3002);
+        assert_eq!(m.step_at(VK_V.0, true, &ALL, 3002, false), Verdict::default());
+    }
+
+    #[test]
+    fn independent_injected_win_after_observed_lost_release_is_not_replay_forever() {
+        let observed = || {
+            let mut m = Machine::default();
+            m.step_at(LWIN, true, &ALL, 100, false);
+            m.agree_at(VK_W.0, Held { win: true, ..no_modifiers() }, 110);
+            m.step_at(VK_W.0, false, &ALL, 110, false);
+            assert!(m.win && m.win_async && m.win_by_hand);
+            m
+        };
+        // If a real modifier is still held, even an old injected down/up is
+        // only replay; the actual physical up retains the original action.
+        let mut held = observed();
+        held.reconcile_injected_win_down(2500, true);
+        assert_eq!(held.step_at(LWIN, true, &ALL, 2500, true), Verdict::default());
+        assert_eq!(held.step_at(LWIN, false, &ALL, 2510, true), Verdict::default());
+        assert_eq!(held.step_at(LWIN, false, &ALL, 2520, false).key, Some(Key::Win));
+        // An early injected replay with the async state temporarily clear
+        // cannot cancel the current physical tap either.
+        let mut soon = observed();
+        soon.reconcile_injected_win_down(200, false);
+        assert_eq!(soon.step_at(LWIN, true, &ALL, 200, true), Verdict::default());
+        assert_eq!(soon.step_at(LWIN, false, &ALL, 210, true), Verdict::default());
+        assert_eq!(soon.step_at(LWIN, false, &ALL, 220, false).key, Some(Key::Win));
+        // No non-Win arrived to reconcile the old observed lost release.
+        // A later independent synthetic press can now follow the medium
+        // hook's ordinary policy; it must not inherit the stale gesture.
+        let mut lost = observed();
+        lost.reconcile_injected_win_down(2500, false);
+        assert_eq!(lost.step_at(LWIN, true, &ALL, 2500, true), Verdict::default());
+        assert_eq!(lost.step_at(LWIN, false, &ALL, 2510, true), Verdict { mask: true, key: Some(Key::Win), swallow: false });
+    }
+
+    #[test]
+    fn deferred_repeat_and_other_physical_win_are_not_new_bare_gestures() {
+        let mut m = Machine::default();
+        m.new_physical_win(VK_LWIN, false, false, 100, &ALL);
+        m.step_at(LWIN, true, &ALL, 100, false);
+        m.new_physical_win(VK_LWIN, false, false, 120, &ALL);
+        assert_eq!(m.step_at(LWIN, true, &ALL, 120, false), Verdict::default());
+        m.new_physical_win(VK_RWIN, false, false, 150, &ALL);
+        m.step_at(VK_RWIN.0, true, &ALL, 150, false);
+        assert_eq!(m.step_at(LWIN, false, &ALL, 180, false), Verdict::default());
+        assert_eq!(m.step_at(VK_RWIN.0, false, &ALL, 200, false), Verdict { mask: true, ..Default::default() });
+    }
+
     #[test]
     fn everything_off_changes_nothing() {
         let off = On { win: false, win_alone: false, alt_tab: false, volume: false, clips: false, switching: 0 };

@@ -405,6 +405,10 @@ impl Overlay {
         let height = (layout::strip(st) * self.scale).round() as i32;
         self.strip.get_or_insert_with(|| Strip::new(self.show, win::STRIP)).set(&self.m, st.cfg.bar.edge == Edge::Top, height);
     }
+    pub fn has_strip(&self) -> bool { self.strip.is_some() }
+    pub fn recheck_strip(&mut self, explorer: (isize,u32)) -> Option<u64> {
+        self.strip.as_mut()?.recheck(explorer)
+    }
     /// The part of the monitor the bar needs, down to the edge: `left, top, right, bottom`.
     pub fn area(&self, st: &State) -> (i32, i32, i32, i32) {
         let (m, h) = (&self.m, ((layout::strip(st) + 4.0 - layout::MARGIN) * self.scale).round() as i32);
@@ -1167,7 +1171,13 @@ impl Overlay {
 impl Drop for Overlay {
     fn drop(&mut self) {
         self.thumbs.clear();
+        let had_strip=self.strip.is_some();
         self.strip = None;
+        if had_strip {
+            // Give the queued exact live-window REMOVE its opportunity
+            // before destroying the HWND. Never wait indefinitely for Explorer.
+            let _=smooth_platform::taskbar::finish(Duration::from_millis(80));
+        }
         crate::uia::forget(self.input);
         crate::drop::refuse(self.input);
         win::destroy(self.input);

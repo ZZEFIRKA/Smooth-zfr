@@ -184,6 +184,11 @@ fn event_duration(text: &str, all_day: bool) -> Option<Span> {
         .then_some(Span::Nominal {days,seconds})
 }
 
+#[derive(Clone, Copy)]
+enum RdateEnd<'z> { Explicit(Stamp<'z>), Duration(Span) }
+#[derive(Clone, Copy)]
+struct Rdate<'z> { start: Stamp<'z>, end: Option<RdateEnd<'z>> }
+
 #[derive(Default, Clone)]
 struct Raw<'z> {
     title: String,
@@ -195,7 +200,7 @@ struct Raw<'z> {
     duration_duplicate: bool,
     rule: String,
     skip: Vec<Stamp<'z>>,
-    dates: Vec<Stamp<'z>>,
+    dates: Vec<Rdate<'z>>,
     recurrence_id: Option<Stamp<'z>>,
     recurrence_present: bool,
     unsupported_exclusion: bool,
@@ -205,7 +210,19 @@ struct Raw<'z> {
 }
 
 fn unescape(s: &str) -> String {
-    s.replace("\\n", " ").replace("\\N", " ").replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\").trim().to_string()
+    // Decode one escape at a time: `\\\\n` is a literal backslash and n,
+    // not a newline introduced by a second string replacement.
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match if c == '\\' { chars.next() } else { None } {
+            Some('n' | 'N') => out.push(' '),
+            Some(sign @ (',' | ';' | '\\')) => out.push(sign),
+            Some(other) => out.extend([c, other]),
+            None => out.push(c),
+        }
+    }
+    out.trim().to_owned()
 }
 
 /// Find the value separator without treating a colon inside a quoted parameter as one.
@@ -241,6 +258,10 @@ fn time_params(head: &str) -> Option<(Option<&str>, Option<&str>)> {
 /// calendar-local VTIMEZONE. Unknown zones are never treated as device local.
 fn stamp<'z>(head: &str, v: &str, zones: Option<&'z vtimezone::Zones>) -> Option<Stamp<'z>> {
     let (tzid, value_type) = time_params(head)?;
+    stamp_with_params(tzid, value_type, v, zones)
+}
+
+fn stamp_with_params<'z>(tzid: Option<&str>, value_type: Option<&str>, v: &str, zones: Option<&'z vtimezone::Zones>) -> Option<Stamp<'z>> {
     if !v.is_ascii() || !matches!(v.len(), 8 | 15 | 16) { return None; }
     let n = |a: usize, b: usize| {
         let s = v.get(a..b)?;
@@ -264,6 +285,22 @@ fn stamp<'z>(head: &str, v: &str, zones: Option<&'z vtimezone::Zones>) -> Option
         else { Clock::Custom(vtimezone::lookup(zones?, tzid)?) }
     } else { Clock::Floating };
     Some(Stamp { raw: d.days()*DAY + h*3600 + m*60 + s.min(59), clock })
+}
+
+/// RDATE with VALUE=PERIOD supplies a per-instance length, not just another
+/// start time. Parse both ends under the same exact DATE-TIME parameters.
+fn rdate<'z>(head: &str, value: &str, zones: &'z vtimezone::Zones) -> Option<Rdate<'z>> {
+    let (tzid, kind)=time_params(head)?;
+    if !kind.is_some_and(|k| k.eq_ignore_ascii_case("PERIOD")) {
+        return Some(Rdate { start: stamp_with_params(tzid, kind, value, Some(zones))?, end: None });
+    }
+    let (first,last)=value.split_once('/')?;
+    let time=|v|stamp_with_params(tzid, Some("DATE-TIME"), v, Some(zones));
+    let start=time(first)?;
+    let end=if last.starts_with('P') || last.starts_with("+P") {
+        RdateEnd::Duration(event_duration(last,false)?)
+    } else { RdateEnd::Explicit(time(last)?) };
+    Some(Rdate { start, end: Some(end) })
 }
 
 const MAX_DATES_PER_EVENT: usize = 8192;
@@ -315,14 +352,20 @@ pub fn subscription_checked(text: &str, source: u64, from: Date, to: Date, to_lo
             "DTEND" => { r.end_present = true; r.end = stamp(head, val, Some(&zones)); }
             "DURATION" => if r.duration.replace(val.to_owned()).is_some() {r.duration_duplicate=true;},
             "RRULE" => if r.rule.is_empty() { r.rule = val.to_ascii_uppercase(); } else { r.rule = "UNSUPPORTED".into(); },
-            "EXDATE" | "RDATE" => {
-                let v = if name == "EXDATE" { &mut r.skip } else { &mut r.dates };
+            "EXDATE" => {
                 for value in val.split(',') {
-                    if v.len() >= MAX_DATES_PER_EVENT { return None; }
-                    if let Some(t) = stamp(head, value, Some(&zones)) { v.push(t); }
-                    else if name == "EXDATE" || time_params(head).is_some_and(|(zone, _)| {
-                        zone.is_some_and(|id| id.parse::<Tz>().is_err() && vtimezone::lookup(&zones, id).is_none())
-                    }) { r.unsupported_exclusion = true; }
+                    if r.skip.len() >= MAX_DATES_PER_EVENT { return None; }
+                    if let Some(t)=stamp(head,value,Some(&zones)) { r.skip.push(t); }
+                    else { r.unsupported_exclusion=true; }
+                }
+            }
+            "RDATE" => {
+                for value in val.split(',') {
+                    if r.dates.len() >= MAX_DATES_PER_EVENT { return None; }
+                    if let Some(t)=rdate(head,value,&zones) { r.dates.push(t); }
+                    // Losing an explicit occurrence is not an honest complete
+                    // refresh, including a malformed or unknown PERIOD zone.
+                    else { r.unsupported_exclusion=true; }
                 }
             }
             "RECURRENCE-ID" => {
@@ -394,6 +437,33 @@ pub fn subscription_checked(text: &str, source: u64, from: Date, to: Date, to_lo
             t.in_clock(start.clock)?;
             skip.insert(t.identity(false)?);
         }
+        // A PERIOD at the same recurrence identity overrides the master's
+        // length (even if also emitted by RRULE/DTSTART). Resolve explicit
+        // periods before expansion so the result does not depend on order.
+        let mut dates = Vec::new();
+        let mut period_ends = HashMap::<Identity, i64>::new();
+        if !r.recurrence_present {
+            for date in &r.dates {
+                let instance=date.start.reference(start.clock);
+                instance.in_clock(start.clock)?; // mismatched values are not a complete feed
+                let identity=instance.identity(false)?;
+                if let Some(period)=date.end {
+                    if instance.clock==Clock::Date { return None; }
+                    let actual=instance.concrete(false)?;
+                    let end=match period {
+                        RdateEnd::Explicit(last)=>{
+                            let last=last.reference(instance.clock);
+                            last.in_clock(instance.clock)?;
+                            last.concrete(false)?
+                        }
+                        RdateEnd::Duration(duration)=>duration.end(instance,actual)?,
+                    };
+                    if end<=actual { return None; }
+                    if period_ends.insert(identity,end).is_some_and(|previous|previous!=end) { return None; }
+                }
+                dates.push(instance);
+            }
+        }
         let mut seen = HashSet::new();
         let mut push = |s: Stamp<'_>, generated: bool| -> bool {
             // An RDATE must be in a compatible clock/value type; never mix
@@ -403,9 +473,13 @@ pub fn subscription_checked(text: &str, source: u64, from: Date, to: Date, to_lo
             if skip.contains(&identity) || !r.recurrence_present && (moved.contains(&(r.uid.as_str(), identity))
                 || ranges.get(r.uid.as_str()).is_some_and(|cut| identity_at_or_after(identity,*cut))) { return true; }
             let Some(actual) = s.concrete(generated) else { return true };
-            // A UTC RDATE still inherits the master's nominal civil duration.
-            let Some(raw) = s.in_clock(start.clock) else { return false };
-            let Some(end) = span.end(Stamp { raw, clock: start.clock }, actual) else { return false };
+            // Ordinary UTC RDATE inherits the master's nominal civil
+            // duration; an explicit PERIOD has its own computed endpoint.
+            let end=if let Some(&end)=period_ends.get(&identity) { end } else {
+                let Some(raw) = s.in_clock(start.clock) else { return false };
+                let Some(end) = span.end(Stamp { raw, clock: start.clock }, actual) else { return false };
+                end
+            };
             if end < actual { return false; }
             let (display, display_end) = if s.clock.absolute() { (to_local(actual), to_local(end)) } else { (actual,end) };
             if display >= hi || display_end <= lo && display < lo || !seen.insert(identity) { return true; }
@@ -434,10 +508,10 @@ pub fn subscription_checked(text: &str, source: u64, from: Date, to: Date, to_lo
             // guess a simpler schedule. Preserve its explicit seed only.
             if !push(start, false) { return None; }
         }
-        if !r.recurrence_present {
-            for &date in &r.dates {
-                if !push(date.reference(start.clock), false) { return None; }
-            }
+        // PERIODs are considered even if their distinct duration makes them
+        // overlap the query from before the master's ordinary lookback.
+        for date in dates {
+            if !push(date, false) { return None; }
         }
     }
     out.sort_by(|a,b| (a.start,&a.title).cmp(&(b.start,&b.title)));
@@ -518,7 +592,6 @@ impl Rule {
         let month=nums("BYMONTH",1,12,false)?;
         let by_pos=nums("BYSETPOS",-366,366,false)?;
         if !month_day.is_empty() && matches!(freq,Freq::Daily|Freq::Weekly) { return None; }
-        if !month.is_empty() && matches!(freq,Freq::Daily|Freq::Weekly) { return None; }
         if !by_pos.is_empty() && (!(freq == Freq::Monthly || freq == Freq::Yearly && !month.is_empty())
             || by_day.is_empty() && month_day.is_empty() && month.is_empty()) { return None; }
         let week_start=match parts.get("WKST") { Some(v) if freq==Freq::Weekly=>weekday(v)?, Some(_)=>return None, None=>0 };
@@ -613,6 +686,9 @@ fn repeat<'z>(rule: &Rule, start: Stamp<'z>, lo: i64, hi: i64, budget: &mut usiz
             let raw=d.days()*DAY+tod;
             if raw<start.raw { continue; }
             if raw>=hi || left<=0 { return Some(()); }
+            // BYMONTH limits daily and weekly rules too, before COUNT is
+            // consumed. Monthly/yearly choices were already filtered above.
+            if !rule.month.is_empty() && !rule.month.contains(&i64::from(d.m)) { continue; }
             let s=Stamp{raw,clock:start.clock};
             let generated=raw!=start.raw;
             if s.concrete(generated).is_none() { continue; }
@@ -826,6 +902,61 @@ END:VCALENDAR");
         assert_eq!(got.iter().map(|e|e.start).collect::<Vec<_>>(),[day.add(1).at(600),day.add(2).at(600)]);
     }
     #[test]
+    fn bymonth_limits_every_frequency_before_count() {
+        let parse=|rule: &str,start: &str,from: Date,to:Date| {
+            let text=format!("BEGIN:VEVENT\nUID:month\nDTSTART:{start}\nRRULE:{rule}\nEND:VEVENT");
+            subscription_checked(&text,7,from,to,&|u|u).unwrap().iter().map(|e| Date::of(e.start).key()).collect::<Vec<_>>()
+        };
+        let year=Date::new(2026,1,1);
+        assert_eq!(parse("FREQ=MONTHLY;BYMONTH=1,4,7,10;BYMONTHDAY=1", "20260101T090000",year,year.add(365)),
+            ["2026-01-01","2026-04-01","2026-07-01","2026-10-01"]);
+        assert_eq!(parse("FREQ=WEEKLY;BYDAY=MO;BYMONTH=11", "20261116T090000",year,year.add(365)),
+            ["2026-11-16","2026-11-23","2026-11-30"]);
+        assert_eq!(parse("FREQ=DAILY;INTERVAL=10;BYMONTH=2,3;COUNT=4", "20260210T090000",year,year.add(365)),
+            ["2026-02-10","2026-02-20","2026-03-02","2026-03-12"]);
+        assert_eq!(parse("FREQ=DAILY;BYMONTH=1;COUNT=32", "20260101T090000",year.add(365),year.add(396)),["2027-01-01"]);
+        let aug=Date::new(1997,8,1);
+        assert_eq!(parse("FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=MO", "19970805T090000",aug,aug.add(31)),
+            ["1997-08-05","1997-08-10","1997-08-19","1997-08-24"]);
+        assert_eq!(parse("FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU;WKST=SU", "19970805T090000",aug,aug.add(31)),
+            ["1997-08-05","1997-08-17","1997-08-19","1997-08-31"]);
+    }
+    #[test]
+    fn rdate_period_duration_is_per_instance_and_deduplicates_by_series_identity() {
+        let day=Date::new(2026,12,24);
+        let text="BEGIN:VEVENT\nUID:period\nDTSTART:20261224T100000Z\nDURATION:PT1H\nRRULE:FREQ=DAILY;COUNT=3\nRDATE:20261225T100000Z\nRDATE;VALUE=PERIOD:20261225T100000Z/PT3H,20261227T100000Z/20261227T123000Z,20261228T100000Z/PT2H\nEXDATE:20261226T100000Z,20261228T100000Z\nEND:VEVENT";
+        let got=subscription_checked(text,19,day,day.add(6),&|u|u).unwrap();
+        assert_eq!(got.iter().map(|e|(Date::of(e.start).key(),e.end-e.start)).collect::<Vec<_>>(),
+            [("2026-12-24".to_owned(),3600),("2026-12-25".to_owned(),10800),("2026-12-27".to_owned(),9000)]);
+        for e in &got { let key=e.key.as_ref().unwrap(); assert_eq!(key.source,19); assert_eq!(key.occurrence,Some(e.start)); }
+        let seed="BEGIN:VEVENT\nUID:seed\nDTSTART:20261224T100000Z\nRDATE;VALUE=PERIOD:20261224T100000Z/PT2H\nEND:VEVENT";
+        let e=subscription_checked(seed,19,day,day.add(1),&|u|u).unwrap();
+        assert_eq!(e.len(),1); assert_eq!(e[0].end-e[0].start,7200); assert_eq!(e[0].key.as_ref().unwrap().occurrence,None);
+        let overlap="BEGIN:VEVENT\nDTSTART:20261201T090000Z\nDURATION:PT1H\nRRULE:FREQ=DAILY;COUNT=2\nRDATE;VALUE=PERIOD:20261202T090000Z/P30D\nEND:VEVENT";
+        assert_eq!(subscription_checked(overlap,19,day,day.add(1),&|u|u).unwrap().len(),1);
+    }
+    #[test]
+    fn period_dst_and_malformed_feed_are_exact() {
+        let day=Date::new(2026,3,6);
+        let text="BEGIN:VEVENT\nUID:period\nDTSTART;TZID=America/New_York:20260306T120000\nDURATION:PT1H\nRDATE;TZID=America/New_York;VALUE=PERIOD:20260307T120000/P1D\nRDATE;VALUE=PERIOD:20260307T180000Z/P1D\nEND:VEVENT";
+        let got=subscription_checked(text,8,day,day.add(5),&|u|u).unwrap();
+        assert_eq!(got.iter().map(|e|e.end-e.start).collect::<Vec<_>>(),[3600,23*3600,24*3600]);
+        let from=Date::new(2026,12,24);
+        for fields in ["RDATE;VALUE=PERIOD:20261225T100000Z/PT0S", "RDATE;VALUE=PERIOD:20261225T100000Z/20261225T090000Z",
+            "RDATE;VALUE=PERIOD:20261225T100000Z/PT1H,20261225T100000Z/PT2H", "RDATE;VALUE=PERIOD:20261225T100000Z/20261226",
+            "RDATE;TZID=Unknown/zone;VALUE=PERIOD:20261225T100000/PT1H", "RDATE:garbage", "RDATE;VALUE=DATE:20261225"] {
+            let text=format!("BEGIN:VEVENT\nDTSTART:20261224T100000Z\n{fields}\nEND:VEVENT");
+            assert!(subscription_checked(&text,1,from,from.add(7),&|u|u).is_none(),"{fields}");
+        }
+    }
+    #[test]
+    fn escapes_are_decoded_once() {
+        for (written,meant) in [(r"\\\\srv\\new\\notes",r"\\srv\new\notes"),(r"Room 1\, left\; up\nBring tea\NThanks","Room 1, left; up Bring tea Thanks"),
+            (r"a\\, b",r"a\, b"),(r"C:\temp",r"C:\temp"),("end\\","end\\")] {
+            assert_eq!(unescape(written),meant,"{written}");
+        }
+    }
+    #[test]
     fn invalid_timestamps_and_unsupported_constraints_do_not_invent_occurrences() {
         let day = Date::new(2026, 12, 24);
         for stamp in ["20261224T10", "20261224T999999Z", "20261224X100000Z", "20261224T106000Z", "20261224T100000BAD"] {
@@ -904,7 +1035,8 @@ END:VCALENDAR");
         for n in 0..=MAX_DATES_PER_EVENT { if n>0 { huge.push(','); } huge.push_str("20261225T100000Z"); }
         huge.push_str("\nEND:VEVENT\nEND:VCALENDAR");
         let parse=|s:&str|subscription_checked(s,1,day,day.add(4),&|u|u);
-        for bad in [malformed,custom,huge.as_str()] {
+        let malformed_period="BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:period\nDTSTART:20261224T100000Z\nRDATE;VALUE=PERIOD:20261225T100000Z/PT0S\nEND:VEVENT\nEND:VCALENDAR";
+        for bad in [malformed,custom,malformed_period,huge.as_str()] {
             assert!(complete(bad)); assert!(parse(bad).is_none());
             let (events,kind)=choose_parsed(Some(bad),||Some(cache.into()),parse).unwrap();
             assert_eq!(kind,CopyKind::Cached); assert_eq!(events.len(),1);

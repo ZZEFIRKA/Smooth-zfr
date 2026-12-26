@@ -1,40 +1,332 @@
 //! English is the source language; the key is the English text itself.
+//!
+//! A language is one file in `lang/` plus one line in `LOCALES`. The file holds `@meta = value` lines (how the language
+//! names its days and months, which plural rule it follows) and `English = translation` lines. Forms of a number
+//! are a line with `one|many` as the key and one form per `|` as the value. The number goes in front, or where a form has `{}`.
+//!
+//! The `@add_` lines are what somebody writes in that language when they add an appointment or a timer: words or phrases with
+//! commas between them. They are understood next to the English ones.
 use crate::config::Lang;
 use std::collections::HashMap;
+#[cfg(not(test))]
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
-#[cfg(not(test))]
-use std::sync::atomic::{AtomicU8, Ordering};
 
-// The shell and its background workers share the chosen UI language. Unit tests
-// get thread-local state so a localization test cannot change another test's output.
-#[cfg(not(test))]
-static LANGUAGE: AtomicU8 = AtomicU8::new(0);
-#[cfg(test)]
-thread_local! { static LANGUAGE: std::cell::Cell<Lang> = const { std::cell::Cell::new(Lang::En) }; }
+/// What the user's setting says to follow the system.
+pub const AUTO: &str = "auto";
 
-pub fn set_language(lang: Lang) {
-    let lang = lang.resolve(Lang::En);
-    #[cfg(not(test))]
-    LANGUAGE.store(match lang { Lang::Pl => 1, Lang::Ru => 2, _ => 0 }, Ordering::Relaxed);
-    #[cfg(test)]
-    LANGUAGE.set(lang);
+/// The one that is always there, and the one every text falls back to.
+const SOURCE: usize = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rule {
+    /// Always the same.
+    One,
+    /// `1` against the rest.
+    OneOther,
+    /// 0 and 1 against the rest.
+    French,
+    /// 1, 2-4, the rest.
+    Czech,
+    /// 1, 2-4, the rest, with the teens as the rest.
+    Polish,
+    /// 1 and 21, 2-4 and 22-24, the rest, with the teens as the rest.
+    EastSlavic,
 }
-pub fn language() -> Lang {
+impl Rule {
+    fn form(self, n: u64) -> usize {
+        match (self, n % 10, n % 100) {
+            (Rule::One, ..) => 0,
+            (Rule::OneOther, ..) => (n != 1) as usize,
+            (Rule::French, ..) => (n > 1) as usize,
+            (Rule::Czech, ..) => match n {
+                1 => 0,
+                2..=4 => 1,
+                _ => 2,
+            },
+            (Rule::Polish, ..) if n == 1 => 0,
+            (Rule::EastSlavic, 1, t) if t != 11 => 0,
+            (Rule::Polish | Rule::EastSlavic, 2..=4, t) if !(12..=14).contains(&t) => 1,
+            (Rule::Polish | Rule::EastSlavic, ..) => 2,
+        }
+    }
+    #[cfg(test)]
+    fn forms(self) -> usize {
+        match self {
+            Rule::One => 1,
+            Rule::OneOther | Rule::French => 2,
+            Rule::Czech | Rule::Polish | Rule::EastSlavic => 3,
+        }
+    }
+}
+
+type Phrases = Vec<&'static str>;
+/// What somebody writes to add something, see `quickadd`.
+#[derive(Default)]
+pub struct Words {
+    pub today: Phrases,
+    pub tomorrow: Phrases,
+    pub after_tomorrow: Phrases,
+    /// From Monday on.
+    pub days: Vec<Phrases>,
+    /// Those of the days that are also ordinary words.
+    pub short: Phrases,
+    /// Stand before a day or a time and go with it, such as "on".
+    pub joiners: Phrases,
+    /// Those of them that only stand before a time.
+    pub at: Phrases,
+    pub am: Phrases,
+    pub pm: Phrases,
+    /// Between the hour and the minutes, or after the hour, such as `h` in `15h30`.
+    pub clock: Phrases,
+    /// Written together with a day or a time in front of them, such as the `に` of `明日に`.
+    pub particles: Phrases,
+    /// Words are not kept apart.
+    pub no_spaces: bool,
+    pub hours: Phrases,
+    pub minutes: Phrases,
+    pub seconds: Phrases,
+    pub timer: Phrases,
+}
+impl Words {
+    fn set(&mut self, name: &str, value: &'static str) {
+        let list = |v: &'static str| v.split(',').map(str::trim).filter(|w| !w.is_empty()).collect::<Phrases>();
+        let to = match name {
+            "today" => &mut self.today,
+            "tomorrow" => &mut self.tomorrow,
+            "after_tomorrow" => &mut self.after_tomorrow,
+            "days" => return self.days = value.split('|').map(list).collect(),
+            "short" => &mut self.short,
+            "joiners" => &mut self.joiners,
+            "at" => &mut self.at,
+            "am" => &mut self.am,
+            "pm" => &mut self.pm,
+            "clock" => &mut self.clock,
+            "particles" => &mut self.particles,
+            "spaces" => return self.no_spaces = value == "no",
+            "hours" => &mut self.hours,
+            "minutes" => &mut self.minutes,
+            "seconds" => &mut self.seconds,
+            "timer" => &mut self.timer,
+            _ => return,
+        };
+        *to = list(value);
+    }
+}
+
+/// What the `@` lines at the top of a file say.
+struct Head {
+    name: &'static str,
+    /// What Windows calls it, such as `pl`, or `zh-TW` and `zh-HK`. The code, when the file does not say.
+    tags: Vec<&'static str>,
+    rule: Rule,
+    decimal_comma: bool,
+    /// `{}%`, unless the sign stands elsewhere.
+    percent: &'static str,
+    /// How a date is written, with `{weekday}`, `{day}` and `{month}`.
+    long_date: &'static str,
+    /// The same with `{month}` and `{year}`.
+    month_year: &'static str,
+    months: Vec<&'static str>,
+    months_nominative: Vec<&'static str>,
+    days: Vec<&'static str>,
+    days_short: Vec<&'static str>,
+    /// What stands for days, hours, minutes and seconds.
+    units: Vec<&'static str>,
+    words: Words,
+}
+struct Texts {
+    one: HashMap<&'static str, &'static str>,
+    forms: HashMap<&'static str, Vec<&'static str>>,
+}
+
+fn list(v: &'static str) -> Vec<&'static str> {
+    v.split('|').map(str::trim).collect()
+}
+
+/// The `key = value` lines that begin with `@`, or the others.
+fn lines(source: &'static str, head: bool) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let lines = source.lines().skip_while(move |l| !head && l.starts_with('@')).take_while(move |l| !head || l.starts_with('@'));
+    lines.filter_map(|l| l.trim_start_matches('@').split_once(" = ")).map(|(k, v)| (k, v.trim()))
+}
+
+impl Head {
+    fn parse(source: &'static str) -> Head {
+        let mut c = Head {
+            name: "",
+            tags: vec![],
+            rule: Rule::OneOther,
+            decimal_comma: false,
+            percent: "{}%",
+            long_date: "{weekday}, {month} {day}",
+            month_year: "{month} {year}",
+            months: vec![],
+            months_nominative: vec![],
+            days: vec![],
+            days_short: vec![],
+            units: vec![],
+            words: Words::default(),
+        };
+        for (key, value) in lines(source, true) {
+            match key {
+                "name" => c.name = value,
+                "tags" => c.tags = list(value),
+                "plural" => {
+                    c.rule = match value {
+                        "one" => Rule::One,
+                        "french" => Rule::French,
+                        "czech" => Rule::Czech,
+                        "polish" => Rule::Polish,
+                        "east-slavic" => Rule::EastSlavic,
+                        _ => Rule::OneOther,
+                    }
+                }
+                "decimal" => c.decimal_comma = value == ",",
+                "percent" => c.percent = value,
+                "long_date" => c.long_date = value,
+                "month_year" => c.month_year = value,
+                "months" => c.months = list(value),
+                "months_nominative" => c.months_nominative = list(value),
+                "days" => c.days = list(value),
+                "days_short" => c.days_short = list(value),
+                "units" => c.units = list(value),
+                k => {
+                    if let Some(k) = k.strip_prefix("add_") {
+                        c.words.set(k, value);
+                    }
+                }
+            }
+        }
+        c
+    }
+}
+impl Texts {
+    fn parse(source: &'static str) -> Texts {
+        let (forms, one): (Vec<_>, Vec<_>) = lines(source, false).partition(|(k, _)| k.contains('|'));
+        Texts { one: one.into_iter().collect(), forms: forms.into_iter().map(|(k, v)| (k, list(v))).collect() }
+    }
+}
+
+pub struct Locale {
+    /// The fork's typed persisted locale. The code matches its serialized form.
+    pub lang: Lang,
+    pub code: &'static str,
+    source: &'static str,
+    /// Read when they are needed: of most languages that is only the head, to find the one Windows is in.
+    head: OnceLock<Head>,
+    texts: OnceLock<Texts>,
+}
+impl Locale {
+    const fn new(lang: Lang, source: &'static str) -> Locale {
+        Locale { lang, code: lang.code(), source, head: OnceLock::new(), texts: OnceLock::new() }
+    }
+    fn head(&self) -> &Head {
+        self.head.get_or_init(|| Head::parse(self.source))
+    }
+    fn texts(&self) -> &Texts {
+        self.texts.get_or_init(|| Texts::parse(self.source))
+    }
+    pub fn words(&self) -> &Words {
+        &self.head().words
+    }
+    /// In its own language, as the list of languages shows it.
+    pub fn name(&self) -> &'static str {
+        self.head().name
+    }
+}
+
+macro_rules! languages {
+    ($($lang:ident => $code:literal),+ $(,)?) => {
+        static LOCALES: [Locale; [$($code),*].len()] = [$(Locale::new(Lang::$lang, include_str!(concat!("lang/", $code, ".txt")))),*];
+    };
+}
+// Exact upstream 0.6.0 catalogs; existing pl.txt and ru.txt remain overlays.
+languages!(En => "en", Cs => "cs", De => "de", Es => "es", Fr => "fr", It => "it",
+    Hu => "hu", Pl => "pl", Pt => "pt", Vi => "vi", Tr => "tr", Ru => "ru",
+    Ja => "ja", ZhCn => "zh-cn", ZhTw => "zh-tw", Ko => "ko");
+
+pub fn locales() -> &'static [Locale] {
+    &LOCALES
+}
+pub fn find(code: &str) -> Option<&'static Locale> {
+    LOCALES.iter().find(|l| l.code == code)
+}
+
+// The UI and workers share one resolved language in production. Core tests
+// have independent thread-local selections, including typed-language state.
+#[cfg(not(test))]
+static LANGUAGE: AtomicUsize = AtomicUsize::new(SOURCE);
+#[cfg(not(test))]
+static TYPED: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+thread_local! {
+    static LANGUAGE: std::cell::Cell<usize> = const { std::cell::Cell::new(SOURCE) };
+    static TYPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+fn active_index() -> usize {
     #[cfg(not(test))]
-    { match LANGUAGE.load(Ordering::Relaxed) { 1 => Lang::Pl, 2 => Lang::Ru, _ => Lang::En } }
+    { LANGUAGE.load(Ordering::Relaxed) }
     #[cfg(test)]
     { LANGUAGE.get() }
 }
+fn typed_mask() -> u64 {
+    #[cfg(not(test))]
+    { TYPED.load(Ordering::Relaxed) }
+    #[cfg(test)]
+    { TYPED.get() }
+}
+fn current() -> &'static Locale { &LOCALES[active_index()] }
 
-/// Locale code used by localized data providers and decimal display.
+pub fn set_language(lang: Lang) {
+    let lang = lang.resolve(Lang::En);
+    let at = LOCALES.iter().position(|l| l.lang == lang).unwrap_or(SOURCE);
+    #[cfg(not(test))]
+    LANGUAGE.store(at, Ordering::Relaxed);
+    #[cfg(test)]
+    LANGUAGE.set(at);
+}
+pub fn language() -> Lang { current().lang }
 pub fn language_code() -> &'static str {
-    match language() { Lang::Pl => "pl", Lang::Ru => "ru", _ => "en" }
+    current().code
+}
+/// The tag of the language in use, for what draws the letters: the same sign looks different in Chinese and Japanese.
+pub fn tag() -> &'static str {
+    let c = current();
+    c.head().tags.first().copied().unwrap_or(c.code)
+}
+/// Which of the languages Windows means by a name such as `pl-PL`.
+fn place(name: &str) -> Option<usize> {
+    let name = name.to_ascii_lowercase().replace('_', "-");
+    let fits = |tag: &str| name.strip_prefix(tag.to_ascii_lowercase().as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('-')).then_some(tag.len());
+    // The most precise one: `zh-TW` rather than `zh`.
+    let best = |l: &Locale| if l.head().tags.is_empty() { fits(l.code) } else { l.head().tags.iter().filter_map(|t| fits(t)).max() };
+    LOCALES.iter().enumerate().filter_map(|(i, l)| Some((best(l)?, i))).max_by_key(|x| x.0).map(|x| x.1)
+}
+/// The language Windows shows itself in, by its name there. English if it is none of ours.
+pub fn detect(name: &str) -> Lang {
+    LOCALES[place(name).unwrap_or(SOURCE)].lang
+}
+
+/// Sets the languages the user writes in, by Windows keyboard names. These do
+/// not change the selected display language or regional decimal convention.
+pub fn set_typed(names: &[String]) {
+    let mask = names.iter().filter_map(|n| place(n)).fold(0u64, |all, i| all | 1u64 << i);
+    #[cfg(not(test))]
+    TYPED.store(mask, Ordering::Relaxed);
+    #[cfg(test)]
+    TYPED.set(mask);
+}
+/// What the user chose, or the language of the system for `auto` and for what is no longer known.
+pub fn resolve(setting: &str, system: &str) -> &'static str {
+    find(setting).or_else(|| find(system)).unwrap_or(&LOCALES[SOURCE]).code
 }
 pub fn decimal_comma() -> bool {
-    matches!(language(), Lang::Pl | Lang::Ru)
+    current().head().decimal_comma
 }
 
-fn table(lang: Lang) -> Option<&'static HashMap<&'static str, &'static str>> {
+// Do not edit or replace the fork's original catalogs. Their exact values
+// override upstream values (including overlapping keys) for existing users.
+fn legacy_table(lang: Lang) -> Option<&'static HashMap<&'static str, &'static str>> {
     static PL: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     static RU: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     let (slot, data) = match lang {
@@ -46,73 +338,100 @@ fn table(lang: Lang) -> Option<&'static HashMap<&'static str, &'static str>> {
 }
 
 pub fn tr(en: &'static str) -> &'static str {
-    table(language()).and_then(|t| t.get(en).copied()).unwrap_or(en)
+    let c = current();
+    legacy_table(c.lang).and_then(|t| t.get(en).copied())
+        .or_else(|| c.texts().one.get(en).copied().filter(|v| !v.is_empty()))
+        .unwrap_or(en)
 }
+/// Does this language have a translated key? New catalogs deliberately fall
+/// back to the English key for fork-only strings; never use another language.
 pub fn known(lang: Lang, en: &str) -> bool {
-    table(lang).is_some_and(|t| t.contains_key(en))
+    legacy_table(lang).is_some_and(|t| t.contains_key(en))
+        || LOCALES.iter().find(|l| l.lang == lang).is_some_and(|l| l.texts().one.contains_key(en))
 }
 
-/// `n` of something, with three forms in Polish and Russian.
+/// The fork has always accepted English, Polish and Russian input, regardless
+/// of the chosen display language. Keep those, plus the active locale and
+/// installed keyboard languages. The strict quick-add parser decides context.
+pub fn words() -> Vec<&'static Words> {
+    let (now, typed) = (active_index(), typed_mask());
+    LOCALES.iter().enumerate().filter(|(i, l)|
+        matches!(l.lang, Lang::En | Lang::Pl | Lang::Ru) || *i == now || typed >> i & 1 == 1)
+        .map(|(_, l)| l.words()).collect()
+}
+
+/// Preserve call-site Polish/Russian forms exactly. The new languages use
+/// their upstream one|many entries; absent forms use English.
 pub fn plural(n: u64, one: &str, many: &str, pl: [&str; 3], ru: [&str; 3]) -> String {
-    let word = match language() {
-        Lang::Pl => match (n, n % 10, n % 100) {
-            (1, ..) => pl[0],
-            (_, 2..=4, t) if !(12..=14).contains(&t) => pl[1],
-            _ => pl[2],
-        },
-        Lang::Ru => match (n % 10, n % 100) {
-            (1, t) if t != 11 => ru[0],
-            (2..=4, t) if !(12..=14).contains(&t) => ru[1],
-            _ => ru[2],
-        },
-        _ if n == 1 => one,
-        _ => many,
-    };
-    format!("{n} {word}")
+    let c = current();
+    match c.lang {
+        Lang::Pl => return format!("{n} {}", pl[Rule::Polish.form(n)]),
+        Lang::Ru => return format!("{n} {}", ru[Rule::EastSlavic.form(n)]),
+        _ => {}
+    }
+    let form = c.texts().forms.get(format!("{one}|{many}").as_str()).and_then(|f| f.get(c.head().rule.form(n)).copied());
+    match form.unwrap_or(if n == 1 { one } else { many }) {
+        f if f.contains("{}") => f.replace("{}", &n.to_string()),
+        f => format!("{n} {f}"),
+    }
 }
 
-const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-const MONTHS_PL: [&str; 12] = ["stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca", "lipca", "sierpnia", "września", "października", "listopada", "grudnia"];
-const MONTHS_PL_NOM: [&str; 12] = ["Styczeń", "Luty", "Marzec", "Kwiecień", "Maj", "Czerwiec", "Lipiec", "Sierpień", "Wrzesień", "Październik", "Listopad", "Grudzień"];
-const MONTHS_RU: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
-const MONTHS_RU_NOM: [&str; 12] = ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь", "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"];
-const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
-const DAYS_PL: [&str; 7] = ["poniedziałek", "wtorek", "środa", "czwartek", "piątek", "sobota", "niedziela"];
-const SHORT_PL: [&str; 7] = ["pon.", "wt.", "śr.", "czw.", "pt.", "sob.", "niedz."];
-const DAYS_RU: [&str; 7] = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"];
-const SHORT_RU: [&str; 7] = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
+/// `50%`, or `%50` in Turkish.
+pub fn percent(n: impl std::fmt::Display) -> String {
+    current().head().percent.replace("{}", &n.to_string())
+}
 
+/// A name from the list of the language, or from English where it has none.
+fn name(c: &Locale, of: fn(&Head) -> &Vec<&'static str>, i: usize) -> &'static str {
+    of(c.head()).get(i).or_else(|| of(LOCALES[SOURCE].head()).get(i)).copied().unwrap_or_default()
+}
 pub fn weekday(w: usize) -> &'static str {
-    match language() { Lang::Pl => DAYS_PL[w % 7], Lang::Ru => DAYS_RU[w % 7], _ => DAYS[w % 7] }
+    name(current(), |c| &c.days, w % 7)
 }
 pub fn weekday_short(w: usize) -> &'static str {
-    match language() { Lang::Pl => SHORT_PL[w % 7], Lang::Ru => SHORT_RU[w % 7], _ => &DAYS[w % 7][..3] }
+    name(current(), |c| &c.days_short, w % 7)
 }
 pub fn month(m: u8) -> &'static str {
-    let i = (m.max(1) as usize - 1) % 12;
-    match language() { Lang::Pl => MONTHS_PL_NOM[i], Lang::Ru => MONTHS_RU_NOM[i], _ => MONTHS[i] }
+    name(current(), |c| &c.months_nominative, (m.max(1) as usize - 1) % 12)
 }
-/// Polish and Russian weekday names are normally lowercase, except at the beginning of a line.
+/// `December 2026`. Use a single resolved locale throughout the formatted value.
+pub fn month_year(d: crate::date::Date) -> String {
+    let c = current();
+    let month = name(c, |h| &h.months_nominative, (d.m.max(1) as usize - 1) % 12);
+    c.head().month_year.replace("{month}", month).replace("{year}", &d.y.to_string())
+}
+/// Polish names of days are written small, but not at the beginning of a line.
 pub fn capital(s: &str) -> String {
     let mut c = s.chars();
     c.next().map_or(String::new(), |f| f.to_uppercase().collect::<String>() + c.as_str())
 }
-/// `Thursday, December 24` / `czwartek, 24 grudnia` / `четверг, 24 декабря`.
+/// `Thursday, December 24` / `czwartek, 24 grudnia`.
 pub fn long_date(d: crate::date::Date) -> String {
-    let i = (d.m.max(1) as usize - 1) % 12;
-    match language() {
-        Lang::Pl => format!("{}, {} {}", weekday(d.weekday()), d.d, MONTHS_PL[i]),
-        Lang::Ru => format!("{}, {} {}", weekday(d.weekday()), d.d, MONTHS_RU[i]),
-        _ => format!("{}, {} {}", weekday(d.weekday()), MONTHS[i], d.d),
-    }
+    let c = current();
+    let month = name(c, |h| &h.months, (d.m.max(1) as usize - 1) % 12);
+    let day = name(c, |h| &h.days, d.weekday() % 7);
+    c.head().long_date.replace("{weekday}", day).replace("{day}", &d.d.to_string()).replace("{month}", month)
 }
+
+/// Existing Russian UI intentionally uses a spaced, unambiguous `мин`
+/// rather than an upstream one-letter unit. Retain all legacy outputs.
+pub(crate) fn duration_units() -> (&'static str, &'static str, &'static str, &'static str) {
+    let c = current();
+    if c.lang == Lang::Ru { return (" д", " ч", " мин", " с"); }
+    let units = &c.head().units;
+    (units.first().copied().unwrap_or("d"), units.get(1).copied().unwrap_or("h"),
+        units.get(2).copied().unwrap_or("m"), units.get(3).copied().unwrap_or("s"))
+}
+pub fn span(secs: i64) -> String { crate::date::span(secs) }
+pub fn exact(secs: i64) -> String { crate::date::exact(secs) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     #[test]
     fn russian_covers_the_existing_polish_dictionary() {
-        let old = table(Lang::Pl).unwrap();
+        let old = legacy_table(Lang::Pl).unwrap();
         assert!(old.len() >= 500);
         let missing: Vec<_> = old.keys().filter(|key| !known(Lang::Ru,key)).collect();
         assert!(missing.is_empty(), "Russian missing previously translated keys: {missing:?}");
@@ -140,9 +459,9 @@ mod tests {
             ["0 файлов", "1 файл", "2 файла", "4 файла", "5 файлов", "11 файлов", "12 файлов", "14 файлов", "21 файл", "22 файла", "25 файлов", "101 файл", "111 файлов"].map(String::from));
         assert_eq!(long_date(day), "четверг, 24 декабря");
         assert_eq!(capital(weekday(0)), "Понедельник");
-        assert_eq!((0..7).map(weekday_short).collect::<Vec<_>>(), SHORT_RU);
-        assert_eq!((1..=12).map(month).collect::<Vec<_>>(), MONTHS_RU_NOM);
-        for (m, gen) in MONTHS_RU.iter().enumerate() {
+        assert_eq!((0..7).map(weekday_short).collect::<Vec<_>>(), ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]);
+        assert_eq!((1..=12).map(month).collect::<Vec<_>>(), ["Январь","Февраль","Март","Апрель","Май","Июнь","Июль","Август","Сентябрь","Октябрь","Ноябрь","Декабрь"]);
+        for (m, gen) in ["января","февраля","марта","апреля","мая","июня","июля","августа","сентября","октября","ноября","декабря"].iter().enumerate() {
             assert!(long_date(crate::date::Date::new(2026,m as u8+1,1)).ends_with(gen));
         }
         // Missing translations always return the English key, never a panic or another language.
@@ -156,5 +475,157 @@ mod tests {
         assert_eq!(long_date(day), "Thursday, December 24");
         set_language(Lang::Auto);
         assert_eq!(language(),Lang::En);
+    }
+
+
+    #[test]
+    fn all_locale_codes_display_and_detect() {
+        assert_eq!(locales().len(), 16);
+        let mut seen = std::collections::HashSet::new();
+        for locale in locales() {
+            assert_ne!(locale.lang, Lang::Auto);
+            assert!(seen.insert(locale.code));
+            assert_eq!(Lang::from_code(locale.code), Some(locale.lang));
+            assert_eq!(find(locale.code).map(|l| l.lang), Some(locale.lang));
+            set_language(locale.lang);
+            assert_eq!(language_code(), locale.code);
+            assert_eq!(language(), locale.lang);
+            assert!(!locale.name().is_empty());
+            assert_eq!(detect(tag()), locale.lang);
+            if locale.lang != Lang::En {
+                assert_ne!(tr("Settings"), "Settings", "base translation {}", locale.code);
+            }
+            assert_eq!(tr("__unknown_fork_key__"), "__unknown_fork_key__");
+        }
+        for (name, lang) in [("zh-CN", Lang::ZhCn), ("zh-Hans-SG", Lang::ZhCn),
+            ("zh-TW", Lang::ZhTw), ("zh-HK", Lang::ZhTw), ("zh-Hant-MO", Lang::ZhTw),
+            ("pt-BR", Lang::Pt), ("de-AT", Lang::De), ("PL_pl", Lang::Pl),
+            ("ru-RU", Lang::Ru), ("sv-SE", Lang::En), ("deceptive", Lang::En), ("", Lang::En)] {
+            assert_eq!(detect(name), lang, "display language {name}");
+        }
+        set_language(Lang::Auto);
+        assert_eq!(language(), Lang::En);
+    }
+
+    #[test]
+    fn all_legacy_polish_and_russian_values_win() {
+        // Every key of the legacy catalogs, including the 158 differing RU
+        // values, remains byte-for-byte unchanged in the effective table.
+        for (lang, size) in [(Lang::Pl, 757), (Lang::Ru, 1017)] {
+            let legacy = legacy_table(lang).unwrap();
+            assert_eq!(legacy.len(), size);
+            set_language(lang);
+            for (&key, &value) in legacy {
+                assert_eq!(tr(key), value, "{lang:?}: {key}");
+                assert!(known(lang, key));
+            }
+            let locale = current();
+            for (&key, &value) in &locale.texts().one {
+                if !legacy.contains_key(key) { assert_eq!(tr(key), value, "new upstream key {key}"); }
+            }
+        }
+        let fork_only = "1. Redirect URI";
+        assert!(legacy_table(Lang::Ru).unwrap().contains_key(fork_only));
+        assert!(!find("ru").unwrap().texts().one.contains_key(fork_only));
+        for locale in locales().iter().filter(|l| !matches!(l.lang, Lang::Ru | Lang::Pl)) {
+            set_language(locale.lang);
+            assert_eq!(tr(fork_only), fork_only, "English fallback {}", locale.code);
+        }
+    }
+
+    #[test]
+    fn typed_languages_are_separate_from_display_and_isolated_between_tests() {
+        set_language(Lang::Ja);
+        set_typed(&["de-DE".into(), "zh-HK".into(), "unknown".into()]);
+        let contains = |active: &[&Words], code| active.iter().any(|w| std::ptr::eq(*w, find(code).unwrap().words()));
+        let active = words();
+        for code in ["en", "pl", "ru", "ja", "de", "zh-tw"] { assert!(contains(&active, code)); }
+        for code in ["zh-cn", "ko", "vi"] { assert!(!contains(&active, code)); }
+        assert_eq!(language(), Lang::Ja);
+        std::thread::spawn(|| {
+            assert_eq!(language(), Lang::En);
+            assert_eq!(words().len(), 3);
+            set_language(Lang::Tr);
+            assert_eq!(language(), Lang::Tr);
+        }).join().unwrap();
+        assert_eq!(language(), Lang::Ja);
+        assert!(contains(&words(), "de"));
+        set_typed(&[]);
+        assert!(!contains(&words(), "de"));
+    }
+
+    #[test]
+    fn new_locale_number_and_date_forms() {
+        let d = crate::date::Date::new(2026, 12, 24);
+        for (lang, days, month_year_text, windows) in [
+            (Lang::Cs, "čtvrtek 24. prosince", "Prosinec 2026", "5 oken"),
+            (Lang::De, "Donnerstag, 24. Dezember", "Dezember 2026", "5 Fenster"),
+            (Lang::Es, "jueves, 24 de diciembre", "Diciembre de 2026", "5 ventanas"),
+            (Lang::Hu, "december 24., csütörtök", "2026. december", "5 ablak"),
+            (Lang::Vi, "Thứ Năm, 24 tháng 12", "Tháng 12, 2026", "5 cửa sổ"),
+            (Lang::Ja, "12月24日 木曜日", "2026年12月", "5 個のウィンドウ"),
+            (Lang::Ko, "12월 24일 목요일", "2026년 12월", "창 5개"),
+            (Lang::ZhCn, "12月24日 星期四", "2026年12月", "5 个窗口"),
+        ] {
+            set_language(lang);
+            assert_eq!(long_date(d), days);
+            assert_eq!(month_year(d), month_year_text);
+            assert_eq!(plural(5, "window", "windows", ["forbidden"; 3], ["forbidden"; 3]), windows);
+            assert_eq!(plural(2, "unknown", "unknowns", ["forbidden"; 3], ["forbidden"; 3]), "2 unknowns");
+        }
+        set_language(Lang::Tr);
+        assert_eq!(percent(50), "%50");
+        assert_eq!(exact(90), "1dk 30sn");
+        set_language(Lang::Fr);
+        assert_eq!([0,1,2].map(|n| plural(n,"day","days",["";3],["";3])), ["0 jour","1 jour","2 jours"].map(String::from));
+        set_language(Lang::Ru);
+        assert_eq!(exact(90), "1 мин 30 с");
+        set_language(Lang::Pl);
+        assert_eq!(exact(90), "1m 30s");
+    }
+
+    #[test]
+    fn catalogs_are_whole() {
+        assert_eq!(LOCALES[SOURCE].code, "en");
+        assert!(LOCALES[SOURCE].texts().one.is_empty());
+        let codes: HashSet<_> = LOCALES.iter().map(|l| l.code).collect();
+        assert_eq!(codes.len(), LOCALES.len(), "a code is used twice");
+        let mut tags = HashSet::new();
+        for l in &LOCALES {
+            let c = l.head();
+            assert!(!c.name.is_empty(), "{}: no name", l.code);
+            assert!(c.tags.iter().all(|t| tags.insert(t)), "{}: a tag is used twice", l.code);
+            for (what, n, v) in [("months", 12, &c.months), ("months_nominative", 12, &c.months_nominative), ("days", 7, &c.days), ("days_short", 7, &c.days_short), ("units", 4, &c.units)] {
+                assert_eq!(v.len(), n, "{}: {what}", l.code);
+                assert!(v.iter().all(|x| !x.is_empty()), "{}: {what} has an empty one", l.code);
+            }
+            assert_eq!(c.percent.matches("{}").count(), 1, "{}: percent", l.code);
+            assert!(["{weekday}", "{day}", "{month}"].iter().all(|p| c.long_date.contains(p)), "{}: long_date", l.code);
+            assert!(["{month}", "{year}"].iter().all(|p| c.month_year.contains(p)), "{}: month_year", l.code);
+            let w = &c.words;
+            assert!(w.days.len() == 7 && w.days.iter().chain([&w.today, &w.tomorrow, &w.hours, &w.minutes, &w.seconds, &w.timer]).all(|p| !p.is_empty()), "{}: @add_", l.code);
+            assert!(w.short.iter().all(|s| w.days.iter().any(|d| d.contains(s))) && w.at.iter().all(|a| w.joiners.contains(a)), "{}: @add_short or @add_at", l.code);
+        }
+        let first = find("pl").unwrap().texts();
+        assert_eq!((first.one.len(),first.forms.len()), (525,8));
+        for l in LOCALES.iter().skip(1) {
+            let c = l.texts();
+            let mut lines = HashSet::new();
+            for line in l.source.lines().filter(|l| !l.starts_with('@')) {
+                let (key, value) = line.split_once(" = ").expect("invalid translation entry");
+                assert!(lines.insert(key), "{}: duplicate key: {key}", l.code);
+                assert!(!value.trim().is_empty(), "{}: empty translation: {key}", l.code);
+                if key.contains('|') {
+                    assert_eq!(c.forms[key].len(), l.head().rule.forms(), "{}: forms of {key}", l.code);
+                    assert!(c.forms[key].iter().all(|f| !f.is_empty()), "{}: empty form of {key}", l.code);
+                } else {
+                    assert_eq!(key.matches("{}").count(), value.matches("{}").count(), "{}: placeholders: {key}", l.code);
+                }
+            }
+            let (a, b): (HashSet<_>, HashSet<_>) = (c.one.keys().collect(), first.one.keys().collect());
+            assert_eq!(a, b, "{}: not the same texts as {}", l.code, "pl");
+            let (a, b): (HashSet<_>, HashSet<_>) = (c.forms.keys().collect(), first.forms.keys().collect());
+            assert_eq!(a, b, "{}: not the same forms as {}", l.code, "pl");
+        }
     }
 }

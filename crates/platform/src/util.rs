@@ -163,19 +163,33 @@ pub struct SystemLook {
     pub h24: bool,
     pub language: smooth_core::config::Lang,
 }
-/// Prefer a supported Windows display language; fall back to the regional format
-/// language for compatibility with the existing Polish automatic mode.
-fn windows_language(ui: u16, locale: &str) -> smooth_core::config::Lang {
+/// The Windows display language, never the independent regional format.
+fn windows_language(ui: u16, ui_locale: &str) -> smooth_core::config::Lang {
     use smooth_core::config::Lang;
     match ui & 0x3ff {
-        0x19 => Lang::Ru,
-        0x15 => Lang::Pl,
-        _ => match locale.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase().as_str() {
-            "ru" => Lang::Ru,
-            "pl" => Lang::Pl,
-            _ => Lang::En,
-        }
+        0x04 => if matches!(ui, 0x0404 | 0x0c04 | 0x1404 | 0x7c04) { Lang::ZhTw } else { Lang::ZhCn },
+        0x05 => Lang::Cs, 0x07 => Lang::De, 0x09 => Lang::En, 0x0a => Lang::Es,
+        0x0c => Lang::Fr, 0x0e => Lang::Hu, 0x10 => Lang::It,
+        0x11 => Lang::Ja, 0x12 => Lang::Ko, 0x15 => Lang::Pl,
+        0x16 => Lang::Pt, 0x19 => Lang::Ru, 0x1f => Lang::Tr, 0x2a => Lang::Vi,
+        _ => smooth_core::i18n::detect(ui_locale),
     }
+}
+fn language_name(lang: u16) -> String {
+    let mut name = [0u16; 85];
+    let len = unsafe { windows::Win32::Globalization::LCIDToLocaleName(u32::from(lang), Some(&mut name), 0) };
+    if len <= 1 { String::new() } else { text(&name) }
+}
+/// Bounded, read-only snapshot of configured keyboard languages; never changes layouts.
+pub fn typed_languages() -> Vec<String> {
+    let mut all = [HKL::default(); 32];
+    let n = unsafe { GetKeyboardLayoutList(Some(&mut all)) };
+    let mut out = Vec::new();
+    for key in all.iter().take(n.max(0) as usize) {
+        let name = language_name(key.0 as usize as u16);
+        if !name.is_empty() && !out.contains(&name) { out.push(name); }
+    }
+    out
 }
 /// Use the input language of the foreground thread, independent of the shell locale.
 pub fn keyboard_language() -> u16 {
@@ -223,15 +237,14 @@ pub fn system_look() -> SystemLook {
     unsafe {
         let mut anim = BOOL(1);
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut anim as *mut _ as _), Default::default());
-        let mut lang = [0u16; 85];
-        windows::Win32::Globalization::GetUserDefaultLocaleName(&mut lang);
+        let ui = windows::Win32::Globalization::GetUserDefaultUILanguage();
         let h24 = reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sShortTime").is_none_or(|f| f.contains('H'));
         SystemLook {
             dark: reg_u32(HKEY_CURRENT_USER, P, "SystemUsesLightTheme") != Some(1),
             transparency: reg_u32(HKEY_CURRENT_USER, P, "EnableTransparency") != Some(0),
             animations: anim.as_bool(),
             h24,
-            language: windows_language(windows::Win32::Globalization::GetUserDefaultUILanguage(), &text(&lang)),
+            language: windows_language(ui, &language_name(ui)),
         }
     }
 }
@@ -440,17 +453,25 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-fn windows_ui_and_format_locale_choose_language() {
+fn windows_display_language_is_independent_of_region() {
     use smooth_core::config::Lang;
     assert_eq!(windows_language(0x0419, "en-US"), Lang::Ru);
-    assert_eq!(windows_language(0x0409, "ru-RU"), Lang::Ru);
-    assert_eq!(windows_language(0x0409, "RU_ru"), Lang::Ru);
+    assert_eq!(windows_language(0x0409, "ru-RU"), Lang::En);
+    assert_eq!(windows_language(0x0409, "RU_ru"), Lang::En);
     assert_eq!(windows_language(0x0415, "en-US"), Lang::Pl);
-    assert_eq!(windows_language(0x0409, "pl-PL"), Lang::Pl);
+    assert_eq!(windows_language(0x0409, "pl-PL"), Lang::En);
     assert_eq!(windows_language(0x0419, "pl-PL"), Lang::Ru);
     assert_eq!(windows_language(0x0415, "ru-RU"), Lang::Pl);
     assert_eq!(windows_language(0x0409, "en-US"), Lang::En);
-    assert_eq!(windows_language(0x0407, "de-DE"), Lang::En);
+    assert_eq!(windows_language(0x0409, "de-DE"), Lang::En);
+    assert_eq!(windows_language(0x041d, "sv-SE"), Lang::En);
+    assert_eq!(windows_language(0, ""), Lang::En);
+    assert_eq!(windows_language(0x0407, "de-DE"), Lang::De);
+    assert_eq!(windows_language(0x0407, "ru-RU"), Lang::De);
+    assert_eq!(windows_language(0x0404, "zh-CN"), Lang::ZhTw);
+    assert_eq!(windows_language(0x0804, "zh-TW"), Lang::ZhCn);
+    assert_eq!(windows_language(0x0411, "en-US"), Lang::Ja);
+    assert_eq!(windows_language(0x0412, "en-US"), Lang::Ko);
     assert_eq!(windows_language(0x0409, ""), Lang::En);
 }
 

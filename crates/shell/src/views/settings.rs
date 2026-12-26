@@ -1105,11 +1105,16 @@ fn themes(l:&mut List) {
     l.button(tr("Reset appearance"),tr("Keep your saved themes and layout"),tr("Reset"),Act::Set(Rc::new(|c|Appearance::default().apply(c))));
 }
 
+fn language_choices() -> Vec<(Lang, &'static str)> {
+    std::iter::once((Lang::Auto, tr("Automatic")))
+        .chain(smooth_core::i18n::locales().iter().map(|locale| (locale.lang, locale.name())))
+        .collect()
+}
 fn language(l: &mut List) {
     let selected = l.ui.st.cfg.general.language;
     let choice = SettingsChoice::Language;
     let open = l.ui.st.settings_choice == Some(choice);
-    let options = [(Lang::Auto, tr("Automatic")), (Lang::En, "English"), (Lang::Pl, "Polski"), (Lang::Ru, "Русский")];
+    let options = language_choices();
     let title = tr("Language");
     let label = options.iter().find(|(k, _)| *k == selected).map(|(_, label)| *label).unwrap_or(tr("Automatic"));
     let width = l.control_width(155.0_f32.min(if l.a.w < 400.0 { l.a.w } else { l.a.w * 0.5 }));
@@ -1415,7 +1420,8 @@ mod tests {
             let mut ui = Ui::new(p, &st, ctx);
             body(&mut ui, Page::General);
             let options: Vec<_> = ui.out.spots.iter().filter(|s| matches!(s.act, Act::SettingsLanguage(_))).collect();
-            assert_eq!(options.len(), 4);
+            assert_eq!(options.len(), Lang::ALL.len());
+            assert_eq!(options.iter().filter(|s| s.role == Role::Radio(true)).count(), 1);
             assert!(options.iter().any(|s|matches!(s.act,Act::SettingsLanguage(Lang::Ru)) && s.label=="Русский" && s.role==Role::Radio(true)));
             let (w,h)=p.shared().measure("Настройки • Русский", 14.0, 600, None);
             assert!(w > 90.0 && h > 10.0);
@@ -1423,5 +1429,23 @@ mod tests {
         assert!(pixels.chunks_exact(4).any(|p|p[3]>32));
         smooth_core::i18n::set_language(Lang::En);
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn language_dropdown_has_all_supported_choices_and_no_duplicates() {
+    let choices = language_choices();
+    assert_eq!(choices.len(), Lang::ALL.len());
+    assert_eq!(choices.first().map(|(lang,_)| *lang), Some(Lang::Auto));
+    for &lang in Lang::ALL {
+        let matching: Vec<_> = choices.iter().filter(|(l,_)| *l == lang).collect();
+        assert_eq!(matching.len(), 1);
+        assert!(!matching[0].1.is_empty());
+    }
+    for (lang, native) in [(Lang::Ru,"Русский"),(Lang::Pl,"Polski"),(Lang::Ja,"日本語"),
+        (Lang::ZhCn,"简体中文"),(Lang::ZhTw,"繁體中文"),(Lang::Ko,"한국어")] {
+        assert!(choices.contains(&(lang,native)));
     }
 }
