@@ -15,6 +15,8 @@ use std::rc::Rc;
 pub const W: f32 = 880.0;
 pub const H: f32 = 620.0;
 const NAV: f32 = 216.0;
+const ROW_PAD: f32 = 16.0;
+const ROW_RADIUS: f32 = 14.0;
 
 pub(crate) fn page(p: Page) -> (char, &'static str) {
     match p {
@@ -273,8 +275,8 @@ impl List<'_, '_, '_> {
         self.switch(title, sub, on, Act::Set(Rc::new(f)));
     }
     fn switch(&mut self, title: &str, sub: &str, on: bool, act: Act) {
-        if let Some(q) = self.row(title, sub, 44.0) {
-            self.ui.toggle(q, on, title, act);
+        if let Some(r) = self.row(title, sub, 44.0) {
+            self.ui.toggle(r.inset(-16.,0.), ROW_PAD, ROW_RADIUS, on, title, act);
         }
     }
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
@@ -532,6 +534,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.section(tr("Colours"));
             colour(l,tr("Panel colour"),tr("Clock, player and app buttons"),ColourSetting::Panel);
             colour(l,tr("Taskbar background colour"),tr("Full width behind the panels"),ColourSetting::Bar);
+            l.toggle(tr("As in Windows"), tr("Accent"), cfg.look.accent=="windows", |c| c.look.accent=if c.look.accent=="windows"{String::new()}else{"windows".into()});
             colour(l, tr("Accent"), tr("Automatic follows the wallpaper"), ColourSetting::Accent);
             colour(l, tr("Glass colour"), tr("Menus and popups"), ColourSetting::Glass);
             l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
@@ -573,6 +576,14 @@ fn page_rows(l: &mut List, p: Page) {
             l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
             l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
             l.slider(tr("Distance from screen edge"), tr("Moves the whole row vertically"), SettingSlider::EdgeOffset);
+            if cfg.bar.all_screens {
+                l.pick(
+                    tr("Open apps"),
+                    tr("On the bar of each screen"),
+                    picks!(cfg.bar.apps_on, bar.apps_on; tr("All") => AppsOn::Everywhere, tr("All on main") => AppsOn::MainAndOwn, tr("Only its own") => AppsOn::Own),
+                );
+            }
+            l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
             l.pick(
                 tr("Hide by itself"),
                 tr("Touch the edge of the screen to bring it back"),
@@ -659,10 +670,16 @@ fn page_rows(l: &mut List, p: Page) {
             headsetcontrol(l);
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));
+            l.button(tr("Tray icons"), "", tr("Choose"), Act::Open(What::Quick(Quick::Tray)));
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed()) {
                 let on = cfg.bar.order.contains(&i);
                 l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
             }
+            if cfg.bar.order.contains(&Island::Disk) {
+                l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
+            }
+            l.section(tr("Apps"));
+            l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
             l.section(tr("Background app panels"));
             l.note(tr("Drag an icon from Tray onto the bar, or onto another background app panel to group it."));
             l.toggle(tr("High resolution icons"),tr("Use app artwork for small tray icons"),cfg.bar.sharp_tray,|c|c.bar.sharp_tray^=true);

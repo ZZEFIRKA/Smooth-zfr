@@ -34,6 +34,7 @@ pub enum Msg {
     Launched(u64, bool),
     Track(Option<os::media::Track>),
     Levels(u64, Instant, [f32; os::audio::BANDS]),
+    Players(Vec<os::media::Player>),
     Sound(os::audio::Sound),
     Net(os::net::Net),
     RadioDevices(crate::headsetcontrol::Snapshot),
@@ -55,8 +56,9 @@ pub enum Msg {
     Uninstalled(String, String, Result<(), String>),
     Apps(Vec<os::apps::App>),
     /// What is pinned to the taskbar: the id and the program.
-    Pins(Vec<(String, String)>, smooth_core::pins::ReadStatus),
+    Pins(Vec<smooth_core::tasks::Shortcut>, smooth_core::pins::ReadStatus),
     NativeStart(Option<smooth_core::pins::NativeStart>, smooth_core::pins::ReadStatus),
+    AppsChanged,
     Name(String, String),
     Recent(Vec<(String, String)>),
     Files(String, Vec<os::files::Hit>),
@@ -308,9 +310,13 @@ pub fn refresh_start_snapshot(link: &Link) {
     });
 }
 
+static APPS: AtomicU64 = AtomicU64::new(0);
 pub fn apps(link: &Link) {
     let link = link.clone();
+    let turn = APPS.fetch_add(1, SeqCst) + 1;
     thread("apps", move || {
+        // Quick to read, so the bar does not wait for the list of apps to have its pins.
+
         let mut v = os::apps::installed();
         for g in os::apps::steam() {
             // Steam puts shortcuts of its own into the Start menu.
@@ -319,10 +325,10 @@ pub fn apps(link: &Link) {
             }
         }
         v.sort_by_key(|a| a.name.chars().flat_map(|c| smooth_core::search::fold(c).to_lowercase()).collect::<String>());
-        for app in &mut v {
-            app.installed_at = os::apps::install_time(app);
+        // A newer scan has started in the meantime.
+        if APPS.load(SeqCst) == turn {
+            link.send(Msg::Apps(v));
         }
-        link.send(Msg::Apps(v));
     });
 }
 /// Remove an app, and tell when it is gone. An uninstaller asks questions and starts others to do the
@@ -374,10 +380,19 @@ pub fn files(link: &Link, query: String) {
     let link = link.clone();
     let turn = QUERY.fetch_add(1, SeqCst) + 1;
     thread("files", move || {
-        let hits = os::files::search(&query, 8).unwrap_or_default();
-        // Something else was typed in the meantime.
-        if QUERY.load(SeqCst) == turn {
-            link.send(Msg::Files(query, hits));
+        const MAX: usize = 8;
+        // Something else may be typed in the meantime.
+        let current = || QUERY.load(SeqCst) == turn;
+        let mut hits = os::files::search(&query, MAX).unwrap_or_default();
+        if current() {
+            link.send(Msg::Files(query.clone(), hits.clone()));
+        }
+        if hits.len() < MAX && current() {
+            let more = os::files::elsewhere(&query, MAX - hits.len());
+            if !more.is_empty() && current() {
+                hits.extend(more);
+                link.send(Msg::Files(query, hits));
+            }
         }
     });
 }

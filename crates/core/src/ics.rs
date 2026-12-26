@@ -112,6 +112,7 @@ struct Raw {
     place: String,
     start: Option<Stamp>,
     end: Option<Stamp>,
+    length: Option<i64>,
     end_present: bool,
     rule: String,
     skip: Vec<Stamp>,
@@ -220,6 +221,7 @@ pub fn subscription_checked(text: &str, source: u64, from: Date, to: Date, to_lo
             "SUMMARY" => r.title = unescape(val),
             "LOCATION" => r.place = unescape(val),
             "DTSTART" => r.start = stamp(head, val),
+            "DURATION" => r.length = length(val).filter(|n| *n <= 36600 * DAY),
             "DTEND" => { r.end_present = true; r.end = stamp(head, val); }
             "RRULE" => if r.rule.is_empty() { r.rule = val.to_ascii_uppercase(); } else { r.rule = "UNSUPPORTED".into(); },
             "EXDATE" | "RDATE" => {
@@ -283,7 +285,7 @@ pub fn subscription_checked(text: &str, source: u64, from: Date, to: Date, to_lo
         let end = match r.end {
             Some(e) if e.clock == start.clock || e.clock.absolute() && start.clock.absolute() => e.concrete(false)?,
             Some(_) => return None,
-            None => initial + if all_day { DAY } else { 0 },
+            None => initial.checked_add(r.length.unwrap_or(if all_day { DAY } else { 0 }))?,
         };
         if end < initial || all_day && end == initial { return None; }
         let len = end-initial;
@@ -502,8 +504,42 @@ fn repeat(rule: &Rule, start: Stamp, lo: i64, hi: i64, budget: &mut usize, push:
     None // bounded expansion, never publish a partial cache
 }
 
+fn length(v: &str) -> Option<i64> {
+    let v = v.trim();
+    let v = v.strip_prefix('+').unwrap_or(v).strip_prefix('P')?;
+    let (mut total, mut num, mut time, mut any) = (0i64, String::new(), false, false);
+    for c in v.chars() {
+        let k = match c {
+            '0'..='9' => {
+                num.push(c);
+                continue;
+            }
+            'T' if num.is_empty() && !time => {
+                time = true;
+                continue;
+            }
+            'W' | 'D' if !time => DAY * if c == 'W' { 7 } else { 1 },
+            'H' if time => 3600,
+            'M' if time => 60,
+            'S' if time => 1,
+            _ => return None,
+        };
+        total = total.checked_add(num.parse::<i64>().ok()?.checked_mul(k)?)?;
+        num.clear();
+        any = true;
+    }
+    (any && num.is_empty()).then_some(total)
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn weekday_duration() {
+        let v=events("BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:x\nDTSTART:20261204T090000\nDURATION:PT1H30M\nRRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR;COUNT=2\nEND:VEVENT\nEND:VCALENDAR",Date::new(2026,12,4),Date::new(2026,12,9),&|u|u);
+        assert_eq!(v.len(),2);
+        assert_eq!(v[1].start-v[0].start,3*DAY);
+        assert_eq!(v[1].end-v[1].start,5400);
+    }
+
     use super::*;
     fn list(body: &str, from: Date, days: i64) -> Vec<(String, String)> {
         let t = format!("BEGIN:VCALENDAR\r\n{}\r\nEND:VCALENDAR", body.replace('\n', "\r\n"));

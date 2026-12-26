@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::fmt;
 
 /// Where releases come from.
-pub const UPSTREAM: &str = "0.4.1";
+pub const UPSTREAM: &str = "0.5.0";
 pub const REPO: &str = "ZZEFIRKA/Smooth-zfr";
 /// The file of a release that is the program.
 const FILE: &str = "smooth.exe";

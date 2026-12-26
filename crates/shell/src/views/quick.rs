@@ -156,7 +156,7 @@ fn head_to(ui: &mut Ui, a: &mut Rect, title: &str, back: Quick, switch: Option<(
     ui.icon_button(h.cut_left(34.0).center(32.0, 32.0), g::BACK, tr("Back"), Act::Open(What::Quick(back)));
     h.cut_left(8.0);
     if let Some((label, on, act)) = switch {
-        ui.toggle(h.cut_right(46.0), on, label, act);
+        ui.toggle(h.cut_right(46.0),0.,14., on, label, act);
     }
     ui.text(title, h, 15.0, 600, ui.c.text);
 }
@@ -363,7 +363,7 @@ fn wireless_device_rows(ui: &mut Ui, mut a: Rect) {
     for (i, (heading, rows, empty)) in [(tr("Wireless USB devices"), receiver, receiver_status), ("Bluetooth", bluetooth, bluetooth_status)].into_iter().enumerate() {
         let mut h = a.cut_top(DEVICE_HEADING).inset(4.0, 0.0);
         if let Some(on) = ui.st.net.bluetooth.filter(|_| i == 1) {
-            ui.toggle(h.cut_right(46.0), on, "Bluetooth", Act::Bluetooth(!on));
+            ui.toggle(h.cut_right(46.0),0.,14., on, "Bluetooth", Act::Bluetooth(!on));
         }
         ui.text(heading, h, 12.5, 600, c.dim);
         if rows.is_empty() {

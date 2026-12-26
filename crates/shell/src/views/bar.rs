@@ -6,7 +6,7 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, Island};
+use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
 use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, tr, weekday_short};
@@ -71,7 +71,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
     let width = if i == Island::Pill && !matches!(st.pill(), Pill::Toast) { st.cfg.bar.player_width.clamp(224, 320) as f32 } else { f.x.ceil() };
     (width, h)
 }
-fn pill_height(st: &State) -> f32 {
+pub fn pill_height(st: &State) -> f32 {
     match st.pill() {
         Pill::Toast => 62.0,
         _ => pill_rest(st),
@@ -102,7 +102,10 @@ fn detail(st: &State, i: Island) -> String {
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
-        Island::Disk => s.disks.first().map_or(String::new(), |d| format!("{}: {} {}", d.letter, bytes(d.free), tr("free"))),
+        Island::Disk => s.disks.first().map_or(String::new(), |d| match st.cfg.bar.disk {
+            DiskShows::Free => format!("{}: {} {}", d.letter, bytes(d.free), tr("free")),
+            DiskShows::Activity => format!("{}: {} {}", d.letter, percent(d.busy), tr("active")),
+        }),
         Island::Network => if let (Some(down),Some(up))=(s.down,s.up) {
             format!("{} {}, {} {}",tr("Download"),speed(down),tr("Upload"),speed(up))
         }else{tr("Awaiting refresh").into()},
@@ -300,12 +303,21 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         }
         Island::Disk => {
             let d = st.stats.disks.first().cloned().unwrap_or_default();
-            let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
-            gauge(f, v, g::DISK);
-            f.gap(8.0);
-            f.text(&bytes(d.free), 13.0, 600, c.text);
-            f.gap(5.0);
-            f.text(tr("free"), 12.5, 400, c.dim);
+            match st.cfg.bar.disk {
+                DiskShows::Free => {
+                    let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
+                    gauge(f, v, g::DISK);
+                    f.gap(8.0);
+                    f.text(&bytes(d.free), 13.0, 600, c.text);
+                    f.gap(5.0);
+                    f.text(tr("free"), 12.5, 400, c.dim);
+                }
+                DiskShows::Activity => {
+                    gauge(f, d.busy, g::DISK);
+                    f.gap(8.0);
+                    f.sized(&percent(d.busy), "88%", 13.0, 600, c.text);
+                }
+            }
         }
         Island::Network => {
             for (glyph, v) in [('↓', st.stats.down), ('↑', st.stats.up)] {
@@ -569,8 +581,9 @@ fn background_apps(f: &mut Flow, st: &State, id: u16) {
 }
 
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
-    let size = st.cfg.bar.icon_size.clamp(20, 30) as f32;
+    let size = st.cfg.bar.icon_size.clamp(16, 32) as f32;
     let c = f.c;
+
     f.gap(5.0);
     f.add(SLOT, |ui, r| {
         let a = r.center(36.0, 32.0);
@@ -579,8 +592,9 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         s.alt = Act::Open(What::Menu(Menu::Power));
         s.pic = Some(START.into());
     });
-    let n = st.tasks.len().min(ctx.apps);
-    for t in &st.tasks[..n] {
+    let tasks = st.tasks_on(ctx.monitor);
+    let n = tasks.len().min(ctx.apps);
+    for t in &tasks[..n] {
         f.add(SLOT, |ui, r| {
             let name = st.app_name(&t.id);
             let on = t.windows.contains(&st.active);
@@ -617,9 +631,9 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             }
         });
     }
-    if n < st.tasks.len() {
+    if n < tasks.len() {
         f.add(SLOT, |ui, r| {
-            let alert = st.tasks[n..].iter().any(|t| st.alert(t));
+            let alert = tasks[n..].iter().any(|t| st.alert(t));
             ui.p.icon(g::MORE, r, 16.0, if alert { c.warn } else { c.dim });
             ui.spot(r.center(36.0, 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
         });

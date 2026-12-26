@@ -589,7 +589,7 @@ fn ui_polish_search_compact_keeps_launch_preview_and_complete_context_actions() 
         // native hitboxes include every selected result action, not a partial list.
         for (i, menu) in [Menu::StartApp(app_id.into()), Menu::File(file.into())].into_iter().enumerate() {
             let actions = crate::search::actions(&st, &st.results[i]);
-            let (w, h) = super::menu::size(&st, &gfx.shared, &menu);
+            let (w, h) = super::menu::size(&st, &gfx.shared, Ctx { apps:0, monitor:2,w:440.,h:460. }, &menu);
             gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
                 let mut ui = Ui::new(p, &st, Ctx { apps: 0, monitor: 2, w: 440.0, h: 460.0 });
                 super::menu::draw(&mut ui, &menu);
@@ -722,7 +722,7 @@ fn actual_start_tiles_keep_three_groups_and_both_independent_pin_sources() {
     st.apps = ordered.iter().chain(["catalogOnly".to_string()].iter()).map(|id| smooth_platform::apps::App { id: id.clone(), ..Default::default() }).collect();
     let native = |ids: &[String]| NativeStart { pins: ids.iter().map(|id| NativePin { id: id.clone(), ..Default::default() }).collect(), folders: None };
     st.accept_native_start(Some(native(&ordered)), ReadStatus::Read);
-    st.accept_native_taskbar(vec![("NativeDock1".into(), "".into()), ("NativeDock2".into(), "".into())], ReadStatus::Read);
+    st.accept_native_taskbar(vec![smooth_core::tasks::Shortcut{id:"NativeDock1".into(),file:String::new(),program:String::new()}, smooth_core::tasks::Shortcut{id:"NativeDock2".into(),file:String::new(),program:String::new()}], ReadStatus::Read);
     assert_eq!(pinned(&st), ordered);
     let tile = tiles(&st);
     assert_eq!(tile[..5], [("newFirst".into(), false), ("newSecond".into(), false), ("Art".into(), true), ("Tools".into(), true), ("Games".into(), true)]);
@@ -743,7 +743,7 @@ fn actual_start_tiles_keep_three_groups_and_both_independent_pin_sources() {
     st.accept_native_start(Some(native(&changed)), ReadStatus::Read);
     assert_eq!(pinned(&st), changed);
     st.folder = Some("Art".into()); assert_eq!(tiles(&st).len(), 6); st.folder = None;
-    st.accept_native_taskbar(vec![("NativeDock2".into(), "".into()), ("NativeDock3".into(), "".into())], ReadStatus::Read);
+    st.accept_native_taskbar(vec![smooth_core::tasks::Shortcut{id:"NativeDock2".into(),file:String::new(),program:String::new()}, smooth_core::tasks::Shortcut{id:"NativeDock3".into(),file:String::new(),program:String::new()}], ReadStatus::Read);
     assert_eq!(st.effective_pins(), ["NativeDock2", "NativeDock3"]);
     assert_eq!(st.cfg.bar.start_pins, cfg.bar.start_pins);
     assert_eq!(st.cfg.bar.folders, cfg.bar.folders);

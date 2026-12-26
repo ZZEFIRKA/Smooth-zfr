@@ -141,7 +141,11 @@ pub fn duration(text: &str) -> Option<i64> {
             "s" | "sec" | "secs" | "sek" | "с" | "сек" | "секунда" | "секунды" | "секунд" => 1,
             _ => return None,
         };
-        total = total.checked_add(num.parse::<i64>().ok()?.checked_mul(k)?)?;
+        let secs = (num.replace(',', ".").parse::<f64>().ok()? * k as f64).round();
+        if !(0.0..=DAY_MAX as f64).contains(&secs) {
+            return None;
+        }
+        total = total.checked_add(secs as i64)?;
         num.clear();
         unit.clear();
         Some(())
@@ -151,6 +155,9 @@ pub fn duration(text: &str) -> Option<i64> {
             if !unit.is_empty() {
                 flush(&mut num, &mut unit)?;
             }
+            num.push(c);
+        } else if matches!(c, '.' | ',') && !num.is_empty() && unit.is_empty() {
+            // "1.5h", or "2,5 min" the way it is written in Polish.
             num.push(c);
         } else if c.is_alphabetic() {
             unit.push(c);
@@ -221,6 +228,7 @@ mod tests {
     }
     #[test]
     fn durations() {
+        assert_eq!(duration("1.5h"),Some(5400));
         for (s, v) in [("25", 1500), ("10m", 600), ("1h 30m", 5400), ("1h30", 0), ("90s", 90), ("1ч 30 мин", 5400), ("90 секунд", 90), ("1:30", 90), ("5 min", 300), ("0", 0), ("abc", 0), ("99999999999999999999h", 0)] {
             assert_eq!(duration(s).unwrap_or(0), v, "{s}");
         }

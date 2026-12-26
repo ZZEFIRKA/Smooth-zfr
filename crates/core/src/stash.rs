@@ -8,6 +8,25 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The clipboard can report the same capture more than once. Use the stash's
+/// content identity, never a global cooldown that would swallow different shots.
+#[derive(Default)]
+pub struct ShotOffers(Option<(u64, Instant)>);
+
+impl ShotOffers {
+    pub fn accept(&mut self, id: u64, now: Instant) -> bool {
+        if self.0.is_some_and(|(last, at)| last == id && now.saturating_duration_since(at) < Duration::from_millis(1250)) {
+            return false;
+        }
+        self.0 = Some((id, now));
+        true
+    }
+
+    pub fn recent(&self, now: Instant) -> bool {
+        self.0.is_some_and(|(_, at)| now.saturating_duration_since(at) < Duration::from_secs(5))
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum StashKind {
     Text(String),
@@ -680,6 +699,21 @@ mod tests {
         assert!(saved.contains("ordinary synthetic note"));
         assert!(!saved.contains("123456"));
         assert!(!saved.contains("synthetic auth fixture"));
+    }
+    #[test]
+    fn one_flight_per_capture_not_one_per_clipboard_message() {
+        let mut offers = ShotOffers::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        assert!(!offers.recent(now));
+        assert!(offers.accept(1, now));
+        assert!(!offers.accept(1, at(140)));
+        assert!(!offers.accept(1, at(600)));
+        assert!(offers.accept(2, at(610)));
+        assert!(!offers.accept(2, at(700)));
+        assert!(offers.accept(2, at(1910)));
+        assert!(offers.recent(at(1920)));
+        assert!(!offers.recent(at(6910)));
     }
 
     fn text(t: &str) -> StashKind {

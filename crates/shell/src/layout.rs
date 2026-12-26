@@ -26,7 +26,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         .filter(|i| !matches!(i.kind, Island::TrayGroup(_) | Island::Status) || i.w > 0.0)
         .collect();
     // The apps take what the others leave.
-    let n = st.tasks.len();
+    let n = st.tasks_on(ctx.monitor).len();
     loop {
         let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + spacing).sum();
         let (least, room) = (10.0 + bar::SLOT, ctx.w - MARGIN * 2.0 - others);
@@ -69,6 +69,16 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     placed.into_iter().map(place).collect()
 }
 
+/// Keep the whole row clear, even when a notification makes the pill taller.
+pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
+    let gap = if st.cfg.bar.magnify { 16.0 } else { 10.0 };
+    let inset = MARGIN + bar::pill_height(st) + gap;
+    let w = size.0.min((ctx.w - 2.0 * MARGIN).max(1.0));
+    let h = size.1.min((ctx.h - inset - MARGIN).max(1.0));
+    let x = (from.cx() - w / 2.0).clamp(MARGIN, (ctx.w - w - MARGIN).max(MARGIN));
+    let y = if st.cfg.bar.edge == Edge::Bottom { ctx.h - inset - h } else { inset };
+    rect(x, y, w, h)
+}
 /// The strip under and between the islands; not an input target when the bar hides.
 pub fn edge_strip(st: &State, ctx: Ctx) -> Rect {
     let h = strip(st).min(ctx.h);
@@ -200,7 +210,7 @@ mod tests {
                 st.cfg.bar.edge = edge;
                 let original = islands(&st, &sh, &mut ctx, None);
                 for what in [What::Music, What::Calendar, What::Start, What::Clips, What::Quick(crate::state::Quick::Main)] {
-                    assert_eq!(grows_from(&what), None);
+                    assert_eq!(grows_from(&st,&what), None);
                     let mut available = ctx;
                     available.h -= strip(&st);
                     let size = views::size(&st, &sh, available, &what);
