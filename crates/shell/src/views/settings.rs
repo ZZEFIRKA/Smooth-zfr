@@ -420,7 +420,7 @@ fn spotify(l: &mut List, cfg: &Config) {
     l.note(tr("In Create app, name it Smooth-zfr, add a description and paste the address into Redirect URIs. Choose Web API if asked and save. Open Settings for that app and copy Client ID."));
     l.field(tr("3. Client ID"), tr("Paste, press Enter, then approve in your browser."), Field::SpotifyClient, tr("Client ID"));
     l.note(tr("Use the exact 127.0.0.1 address above, not localhost. Never paste your client secret here. Basic playback works without this setup; the Spotify Web API may require Premium."));
-    if crate::app::file("spotify-session.dat").is_file() {
+    if crate::spotify_web::saved_or_pending() {
         l.button("Spotify Web API", tr("Remove this device’s saved session"), tr("Disconnect"), Act::SpotifyDisconnect);
     }
     if crate::app::file("spotify-client.txt").is_file() {
@@ -1153,7 +1153,7 @@ mod tests {
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
         let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
         let gfx=Gfx::new()?;
-        let mut st=State::new(Config::load(&crate::app::file("config.toml")),smooth_platform::util::system_look());
+        let mut st=State::new(Config::load(&crate::app::file("config.toml")).unwrap(),smooth_platform::util::system_look());
         st.apps=smooth_platform::apps::installed();
         let ctx=Ctx { apps:0,monitor:0,w:3440.,h:1440. };
         st.field=Some(Field::SettingsSearch);

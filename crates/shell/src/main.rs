@@ -10,6 +10,7 @@ mod input;
 mod input_policy;
 mod install;
 mod jobs;
+mod kept_timer;
 mod headsetcontrol;
 mod layout;
 mod level_feed;
@@ -59,10 +60,10 @@ fn main() {
         smooth_platform::elevated_input::helper(&args[1..]);
         return;
     }
-    if first == "--spotify-login" {
-        if spotify_web::login().is_err() {
-            std::process::exit(1);
-        }
+    if first=="--spotify-login"{
+        let _=unsafe{AttachConsole(ATTACH_PARENT_PROCESS)};
+        smooth_core::i18n::set_language(util::system_look().language);
+        if let Err(error)=spotify_web::standalone_login(){eprintln!("{error}");std::process::exit(1);}
         return;
     }
     if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version") {

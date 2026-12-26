@@ -15,6 +15,7 @@ use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Agents, Config, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
+use smooth_core::owned_data::{Kind as DataKind, OwnedData};
 use smooth_core::idle_poll::{self, pin_refresh_request, LayoutLabel, PinDemand, TimerDemand};
 use smooth_core::release::{Memory, News, Version};
 use smooth_core::store::{self, KeptTimer};
@@ -400,6 +401,8 @@ pub struct App {
     pub dirty: u32,
     timers: Vec<(Tick, Instant)>,
     pub unsaved: Unsaved,
+    config_first_write: Option<smooth_core::config::ConfigWriteLease>,
+    config_save_blocked: bool,
     lister: wins::Lister,
     walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
@@ -486,6 +489,8 @@ pub struct App {
     start_stamp: Vec<(u64, Option<std::time::SystemTime>)>,
     calendar_refresh: smooth_core::calendar_sync::Refresh,
     calendar_snapshot: smooth_core::calendar_sync::Snapshot<smooth_core::ics::Event>,
+    /// A saved timer that could not be consumed is never overwritten later.
+    timer_store_blocked: bool,
     /// About updates, from one run to the next.
     memory: Memory,
     /// The pins the order of the apps was made for.
@@ -623,10 +628,65 @@ fn local_calendar_command() {
     assert_eq!(own.len(),3);assert_eq!(own[0].start,smooth_core::date::Date::new(2027,6,5).at(870));assert_eq!(own[1].start,own[2].start);assert!(!root.join("do-not-use").exists());
     std::fs::remove_file(path).unwrap();std::fs::remove_dir(dir.join("calendar-inbox")).unwrap();std::fs::remove_dir(dir).unwrap();std::fs::remove_dir(root).unwrap();
 }
+fn owned_data_notice(kind: DataKind) -> String {
+    tr("Smooth could not safely open {}. Your existing data was not changed. Check file access or repair the file, then try again.")
+        .replace("{}",tr(kind.label()))
+}
+
+fn owned_data_error(kind: DataKind) -> windows::core::Error {
+    smooth_core::i18n::set_language(util::system_look().language);
+    windows::core::Error::new(windows::Win32::Foundation::E_FAIL, owned_data_notice(kind))
+}
+
+/// One startup gate for mutable state and the one-shot timer. No writes,
+/// workers, window creation or takeover may precede successful preflight.
+fn owned_data_preflight(root: &std::path::Path, run: Run) -> std::result::Result<(OwnedData,Option<crate::kept_timer::Snapshot>),DataKind> {
+    let data=OwnedData::load(root)?;
+    let kept=crate::kept_timer::Snapshot::load(&root.join(DataKind::Timer.file()),run.updates_allowed())
+        .map_err(|_|DataKind::Timer)?;
+    Ok((data,kept))
+}
+
+#[cfg(test)]
+#[test]
+fn busy_startup_calendar_cannot_acknowledge_or_replace_existing_events() {
+    use std::{fs,os::windows::fs::OpenOptionsExt};
+    use smooth_core::store::OwnEvent;
+    let root=std::env::temp_dir().join(format!("smooth-calendar-startup-gate-{}",std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path=root.join(DataKind::Events.file());
+    let inbox=root.join("calendar-inbox");fs::create_dir(&inbox).unwrap();
+    let keep=OwnEvent{title:"Existing".into(),start:1800000000,all_day:Some(false)};
+    let queued=OwnEvent{title:"New".into(),start:1800003600,all_day:Some(false)};
+    store::save(&path,&vec![keep.clone()]).unwrap();
+    let request=inbox.join("request.json");store::save(&request,&queued).unwrap();
+    let before=fs::read(&path).unwrap();let request_before=fs::read(&request).unwrap();
+    let lock=fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    assert_eq!(owned_data_preflight(&root,Run::default()).err(),Some(DataKind::Events));
+    drop(lock);
+    assert_eq!(fs::read(&path).unwrap(),before);
+    assert_eq!(fs::read(&request).unwrap(),request_before);
+    assert!(!path.with_extension("bad").exists());
+    let (mut data,kept)=owned_data_preflight(&root,Run::default()).unwrap();
+    assert!(kept.is_none());assert_eq!(data.own,vec![keep.clone()]);
+    assert!(import_calendar(&inbox,&path,&mut data.own));
+    assert_eq!(data.own,vec![keep,queued]);
+    assert!(!request.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
 impl App {
     pub fn new(run: Run) -> Result<App> {
+        // A failed/invalid read must not start a writer seeded with an
+        // apparent empty list, even if the file becomes readable later.
+        let (data,kept)=owned_data_preflight(&util::data_dir(),run).map_err(owned_data_error)?;
         let _ = std::fs::create_dir_all(util::data_dir());
-        let (cfg, migrate_dock) = Config::load_for_startup(&file("config.toml"));
+        let smooth_core::config::ConfigStartup {config:cfg,migrate_dock,first_write} = Config::load_for_startup(&file("config.toml")).map_err(|_| {
+            // Do not start the shell, native pin import or a default settings
+            // writer when the existing profile could not be read/preserved.
+            smooth_core::i18n::set_language(util::system_look().language);
+            windows::core::Error::new(windows::Win32::Foundation::E_FAIL,tr("Smooth could not safely read or preserve settings. Your existing settings were not changed. Check file access and free space, then try again."))
+        })?;
         media::SPOTIFY_ONLY.store(cfg.bar.spotify_only, std::sync::atomic::Ordering::Relaxed);
         let look = util::system_look();
         win::register()?;
@@ -637,17 +697,17 @@ impl App {
         let mut st = State::new(cfg, look);
         st.user = util::user_name();
         st.current_user_picture = !run.hands_off;
-        st.todos = store::load(&file("todos.json"));
-        st.own = store::load(&file("events.json"));
-        st.hidden_events = store::load(&file("hidden-calendar-events.json"));
-        st.stash = store::load(&file("stash.json"));
+        st.todos = data.todos;
+        st.own = data.own;
+        st.hidden_events = data.hidden_events;
+        st.stash = data.stash;
+        st.screen = data.screen;
+        st.opens = data.opens;
         // Never resurrect old notification login codes (including previously
         // pinned ones). Rewrite only the well-formed stash with those entries
         // removed; the rest of the clipboard history is preserved.
         let migrate_codes = st.stash.discard_codes() && !run.trial && !run.hands_off;
         let migrate_codes = migrate_codes && store::save(&file("stash.json"), &st.stash).is_err();
-        st.screen = store::load(&file("screen.json"));
-        st.opens = store::load(&file("opens.json"));
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
@@ -676,6 +736,7 @@ impl App {
             dirty: topic::ALL,
             timers: vec![],
             unsaved: Unsaved { config: migrate_dock && !run.trial && !run.hands_off, stash: migrate_codes, ..Default::default() },
+            config_first_write:first_write,config_save_blocked:false,
             lister: wins::Lister::default(),
             walls: HashMap::new(),
             used_up: HashMap::new(),
@@ -740,6 +801,7 @@ impl App {
             start_stamp: vec![],
             calendar_refresh: Default::default(),
             calendar_snapshot: Default::default(),
+            timer_store_blocked: false,
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
             quit: false,
@@ -764,7 +826,7 @@ impl App {
         for t in [Tick::Inbox, Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
         }
-        a.arrived();
+        a.arrived(kept);
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
         }
@@ -1705,15 +1767,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     }
                 }
             }
-            Msg::SpotifyLogin(result) => {
-                self.dirty |= topic::VIEW;
-                match result {
-                    Ok(()) => {
-                        self.reset_spotify_control();
-                        if music_open{crate::spotify::request(&self.link,crate::spotify::Command::Read);}
-                        self.say(tr("Spotify connected"), tr("Open the player to browse your library."));
-                    },
-                    Err(e) => self.say(tr("Spotify login"), &e),
+            Msg::SpotifyLogin(ticket,result) => {
+                if !crate::spotify_web::login_current(ticket){return;}
+                self.reset_spotify_control();
+                self.st.spotify=Default::default();
+                self.dirty|=topic::VIEW|topic::MEDIA;
+                if music_open{crate::spotify::request(&self.link,crate::spotify::Command::Read);}
+                match result{
+                    Ok(())=>self.say(tr("Spotify connected"),tr("Open the player to browse your library.")),
+                    Err(e)=>self.say(tr("Spotify login"),&e),
                 }
             }
             Msg::SpotifyVolume(id, source, requested, result) => {
@@ -1747,7 +1809,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Msg::Spotify(epoch,mut snapshot)=>{
-                if music_open && !st.external_media() && epoch==crate::spotify::view_epoch(){
+                if music_open && !st.external_media() && epoch==crate::spotify::view_epoch() && snapshot.auth==crate::spotify_web::connection(){
                     // A refresh of the same Web device preserves the gesture key.
                     // Switching devices/providers, even back to a previously seen ID,
                     // generates a new key and invalidates queued UI actions.
@@ -3497,14 +3559,26 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     // New versions.
 
     /// The first moments of this copy. If it is an update, or one that had to be taken back, that is worth a word.
-    fn arrived(&mut self) {
-        let kept = file("timer.json");
-        if kept.exists() {
-            let t: KeptTimer = store::load(&kept);
-            let _ = std::fs::remove_file(kept);
-            if let Some(ms) = t.now(util::now()) {
-                let left = Duration::from_millis(ms as u64);
-                self.st.timer = Some(Timer { total: t.total, ends: Instant::now() + left, paused: t.paused.then_some(left), focus: t.focus });
+    fn arrived(&mut self, kept: Option<crate::kept_timer::Snapshot>) {
+        if let Some(kept) = kept {
+            let t = &kept.timer;
+            let restored = match t.now(util::now()) {
+                None => Ok(None),
+                Some(ms) => {
+                    let left = Duration::from_millis(ms as u64);
+                    Instant::now().checked_add(left).map(|ends|Some(Timer {
+                        total:t.total,ends,paused:t.paused.then_some(left),focus:t.focus,
+                    })).ok_or_else(||std::io::Error::other("Saved timer out of range"))
+                }
+            };
+            match restored.and_then(|timer| kept.finish().map(|_|timer)) {
+                Ok(timer) => self.st.timer=timer,
+                Err(_) => {
+                    // Leave the previous timer untouched; an eventual update
+                    // must not replace it with one from this running copy.
+                    self.timer_store_blocked=true;
+                    self.say(tr("That did not work"), &owned_data_notice(DataKind::Timer));
+                }
             }
         }
         if !self.run.updates_allowed() { return; }
@@ -3627,6 +3701,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// A timer goes on in the next copy.
     fn keep_timer(&self) {
+        if self.timer_store_blocked { return; }
         if let Some(t) = &self.st.timer {
             let t = KeptTimer { total: t.total, left: t.left().as_millis() as i64, at: util::now(), paused: t.paused.is_some(), focus: t.focus };
             let _ = store::save(&file("timer.json"), &t);
@@ -3849,11 +3924,23 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     pub fn save(&mut self) {
-        let u = std::mem::take(&mut self.unsaved);
+        let mut u = std::mem::take(&mut self.unsaved);
         let st = &self.st;
         let mut ok = true;
         if u.config {
-            ok &= st.cfg.save(&file("config.toml")).is_ok();
+            if self.config_save_blocked {u.config=false;}
+            else if let Some(lease)=self.config_first_write.as_ref() {
+                match st.cfg.save_first(&file("config.toml"),lease) {
+                    Ok(true)=>self.config_first_write=None,
+                    _=>{
+                        // The fresh/recovered profile cannot safely replace
+                        // what is now on disk. Never retry stale defaults on
+                        // shutdown or after another transient file change.
+                        self.config_save_blocked=true;self.config_first_write=None;u.config=false;
+                        self.quit=true;
+                    }
+                }
+            }else{ok&=st.cfg.save(&file("config.toml")).is_ok();}
         }
         if u.todos {
             ok &= store::save(&file("todos.json"), &st.todos).is_ok();
@@ -3891,6 +3978,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.screens.clear();
         if !self.run.trial {
             taskbar::give_back(Duration::from_secs(2));
+        }
+        if self.config_save_blocked {
+            crate::install::failed(&windows::core::Error::new(windows::Win32::Foundation::E_FAIL,
+                tr("Smooth closed to protect your settings because the first save was not safe. Check file access and free space, then reopen Smooth.")));
         }
     }
 

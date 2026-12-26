@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Everything that arrives from other threads.
 pub enum Msg {
-    SpotifyLogin(std::result::Result<(), String>),
+    SpotifyLogin(crate::spotify_web::Ticket,std::result::Result<(),String>),
     Spotify(u64,crate::spotify::Snapshot),
     SpotifyLocalVolume(u64,Option<os::audio::SpotifySessionReading>),
     SpotifyVolume(u64, crate::spotify_volume::Source, u8, Result<u8, String>),

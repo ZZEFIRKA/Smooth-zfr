@@ -55,6 +55,19 @@ impl App {
         if self.st.change_dock_pin(&mut cfg, id, on) { self.set(|c| *c = cfg); }
     }
 
+    fn begin_spotify_login(&mut self,client:Option<&str>)->bool{
+        match crate::spotify_web::begin_login(client){
+            Ok(ticket)=>{
+                self.reset_spotify_control();
+                self.st.spotify=Default::default();
+                self.dirty|=topic::MEDIA|topic::VIEW;
+                let link=self.link.clone();
+                util::thread("Spotify login",move||link.send(jobs::Msg::SpotifyLogin(ticket,crate::spotify_web::login(ticket))));
+                true
+            }
+            Err(e)=>{self.say(tr("Spotify login"),&e);false}
+        }
+    }
     pub fn act(&mut self, a: Act, at: At) {
         // Closing a search-origin menu must not lose its exact target guard
         // before dispatch or before entering its uninstall confirmation.
@@ -247,18 +260,13 @@ impl App {
                 }
             }
 
-            Act::SpotifyLogin => {
-                self.reset_spotify_control();
-                let link = self.link.clone();
-                util::thread("Spotify login", move || {
-                    link.send(jobs::Msg::SpotifyLogin(crate::spotify_web::login()));
-                });
-            }
+            Act::SpotifyLogin => {self.begin_spotify_login(None);}
             Act::SpotifyDisconnect => {
-                let _ = std::fs::remove_file(crate::app::file("spotify-session.dat"));
+                let result=crate::spotify_web::disconnect();
                 self.reset_spotify_control();
                 self.st.spotify = Default::default();
                 self.st.spotify_volume = Default::default();
+                if let Err(e)=result{self.say(tr("Spotify login"),&e);}
                 if self.panel()==Some(&What::Music){crate::spotify::request(&self.link,crate::spotify::Command::Read);}
                 self.dirty |= topic::MEDIA | topic::VIEW;
             }
@@ -937,16 +945,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 }
             }
             Field::SpotifyClient => {
-                if text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit()) && std::fs::write(crate::app::file("spotify-client.txt"), text.as_bytes()).is_ok() {
-                    clear(self);
-                    self.set_field(None);
-                    let link = self.link.clone();
-                    util::thread("Spotify login", move || {
-                        link.send(jobs::Msg::SpotifyLogin(crate::spotify_web::login()));
-                    });
-                } else {
-                    self.say(tr("Enter a 32-character Spotify client ID"), "");
-                }
+                if self.begin_spotify_login(Some(&text)){clear(self);self.set_field(None);}
             }
             Field::Calendar => {
                 let url = text.replacen("webcal://", "https://", 1);
