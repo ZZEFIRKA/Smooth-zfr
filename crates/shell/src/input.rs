@@ -27,6 +27,8 @@ pub enum Grab {
         place: Place,
         label: String,
         search: Option<crate::search_identity::PressKey>,
+        tray:Option<win::NativeTrayDown>,
+        local_headset_menu:bool,
         button: Button,
         x: f32,
         y: f32,
@@ -68,6 +70,9 @@ impl App {
     }
 
     pub fn input(&mut self, e: Ev) {
+        // Native display notification synchronously froze the hit maps. An
+        // earlier queued pointer/key release must not operate the old scene.
+        if !win::display_inputs_current() || self.st.display_profiles.pending(){return;}
         // Ignore an old destroyed HWND/capture's queued events. Real new
         // input must win over a delayed Settings viewport restoration.
         let fresh_input=match &e {
@@ -75,7 +80,12 @@ impl App {
             Ev::Key(_)|Ev::Char(_)=>self.index(wins::foreground()).is_some(),
             _=>false,
         };
-        if fresh_input{self.abandon_settings_resume_on_input();}
+        if fresh_input{
+            self.abandon_settings_resume_on_input();
+            // A new physical click on the same live tray can be its second
+            // click; press() proves it. Every other new input retires the loan.
+            if !matches!(&e,Ev::Press(..)){self.cancel_tray_loan();}
+        }
         match e {
             Ev::Move(h, x, y) => self.moved(h, x, y),
             Ev::Leave(h) => {
@@ -86,8 +96,8 @@ impl App {
                     }
                 }
             }
-            Ev::Press(h, b, x, y) => self.press(h, b, x, y),
-            Ev::Release(h, b, x, y) => self.release(h, b, x, y),
+            Ev::Press(h,b,x,y,native)=>self.press(h,b,x,y,native),
+            Ev::Release(h,b,x,y,native)=>self.release(h,b,x,y,native),
             // Letting go ourselves also reports this, perhaps after the next press.
             Ev::Lost if !win::captured() => self.let_go(),
             Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
@@ -103,7 +113,9 @@ impl App {
     fn at_the_edge(&mut self, n: usize) {
         // What is full screen has the edge to itself: a video has buttons there, and in a game the
         // pointer goes anywhere without being seen.
-        if self.screens[n].side == Side::Here || self.waiting(Tick::Reveal) || self.covered.contains(&self.screens[n].m.id) {
+        if self.screens[n].side==Side::Here{return;}
+        if self.observe_native_move_size(){self.aside();}
+        if self.native_move_size()||self.screens[n].side==Side::Here || self.waiting(Tick::Reveal) || self.covered.contains(&self.screens[n].m.id) {
             return;
         }
         let x = self.screens[n].point(self.last.0 - self.screens[n].m.x, 0).0;
@@ -112,12 +124,7 @@ impl App {
     }
     fn moved(&mut self, h: isize, x: i32, y: i32) {
         let Some(n) = self.index(h) else { return };
-        let pos = (self.screens[n].m.x + x, self.screens[n].m.y + y);
-        self.last = pos;
-        if self.switch_cursor.is_some() && pointer_moved(&mut self.switch_cursor, pos) && matches!(self.hover, Some((_, Slot::Sheet, _))) {
-            // Re-evaluate hover if a synthetic move already cached the spot under the still cursor.
-            self.hover = None;
-        }
+        self.last = (self.screens[n].m.x + x, self.screens[n].m.y + y);
         if matches!(self.grab, Grab::Window) {
             return self.haul();
         }
@@ -328,15 +335,7 @@ impl App {
         }
         let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
         win::text_cursor(spot.as_ref().is_some_and(|s| s.role == Role::Field));
-        // Pointing chooses in the switcher only after the cursor has moved.
-        if let (Some(What::Switcher), Some(Act::Window(w))) = (self.panel(), spot.as_ref().map(|s| &s.act)) {
-            if self.switch_cursor.is_none() {
-                if let Some(i) = self.st.switch.iter().position(|x| x == w).filter(|i| *i != self.st.selected) {
-                    self.st.selected = i;
-                    self.dirty |= topic::VIEW;
-                }
-            }
-        }
+        // Hover is visual feedback only; Alt+Tab/arrow/digit selection is independent of it.
         self.previews(hit, spot.map(|s| (s.act, s.tip)));
     }
 
@@ -346,8 +345,9 @@ impl App {
         // Whoever has just called the bar is still looking for something, not pointing at it.
         let calling = self.revealed.is_some() && self.screens.iter().any(|s| self.depth(s).is_some_and(|d| d <= 3));
         let rest = if calling { 450 } else { 285 };
-        let windows = match &spot {
-            Some((Act::App(id), _)) if matches!(hit, Some((_, Slot::Bar(_), _))) => self.st.tasks.iter().find(|t| t.id == *id).filter(|t| !t.windows.is_empty()).map(|t| t.id.clone()),
+        let windows = match (&spot, hit) {
+            (Some((Act::App(id), _)), Some((w, Slot::Bar(_), _))) => self.index(w)
+                .filter(|&n| !self.st.windows_on(id, self.screens[n].m.id).is_empty()).map(|_| id.clone()),
             _ => None,
         };
         if self.soft {
@@ -390,7 +390,7 @@ impl App {
         let Some((s, r)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
         let mon = self.screens[n].m.id;
         if let (Act::App(id), Slot::Bar(_)) = (&s.act, slot) {
-            if self.st.tasks.iter().any(|t| t.id == *id && !t.windows.is_empty()) {
+            if !self.st.windows_on(id, mon).is_empty() {
                 if self.soft || self.shown.panel.is_none() {
                     self.open_soft(What::Windows(id.clone()), mon, r);
                 }
@@ -409,9 +409,11 @@ impl App {
         }
     }
 
-    fn press(&mut self, h: isize, button: Button, x: i32, y: i32) {
+    fn press(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayDown>) {
+        let Some(n)=self.index(h)else{return;};
+        self.before_tray_pointer(h,button,x,y,native);
         if matches!(self.grab,Grab::Scrollbar{..}) {return;}
-        let Some(n) = self.index(h) else { return };
+        self.clear_bar_popup();
         if matches!(self.grab, Grab::Window) {
             // Any other button means "never mind".
             win::capture(None);
@@ -482,6 +484,8 @@ impl App {
             return;
         };
         let place = place.unwrap();
+        let local_headset_menu=local_headset_right(slot,&spot,button);
+        let tray=native.filter(|p|p.input==h&&p.button==button&&spot.native_tray==Some(p.rendered)&&spot.native_tray_current(&self.st));
         // A tray right-click hands focus over on release, after the click is confirmed.
         if button != Button::Right || !matches!(spot.alt, Act::TrayMenu(_)) {
             self.resume_tray_input(h);
@@ -514,7 +518,7 @@ impl App {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), search: crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot)), button, x, y, drag: spot.drag.clone(), take: spot.take }
+                Grab::Press { win: h, slot, place, label: spot.label.clone(), search: crate::search_identity::pointer_key(&self.st,self.screens[n].m.id,slot,&spot,self.search_menu_for(slot)), button,x,y,drag:if spot.native_tray_current(&self.st){spot.drag.clone()}else{None},take:spot.take,tray,local_headset_menu }
             }
         };
         self.watch_outside();
@@ -557,13 +561,14 @@ impl App {
         }
     }
 
-    fn release(&mut self, h: isize, button: Button, x: i32, y: i32) {
-        if button!=Button::Left && matches!(self.grab,Grab::Scrollbar{..}) {return;}
-        self.release_inner(h, button, x, y);
+    fn release(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayUp>) {
+        if button!=Button::Left&&matches!(self.grab,Grab::Scrollbar{..}){return;}
+        self.release_inner(h,button,x,y,native);
+        self.clear_tray_release();
         self.finish_click_activation();
     }
 
-    fn release_inner(&mut self, h: isize, button: Button, x: i32, y: i32) {
+    fn release_inner(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayUp>) {
         let Some(n) = self.index(h) else { return };
         if matches!(self.grab, Grab::Window) {
             self.moved(h, x, y);
@@ -573,15 +578,23 @@ impl App {
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press { win, slot, place, label, search, button: b, .. } if win == h && b == button => {
+            Grab::Press {win,slot,place,label,search,button:b,tray,local_headset_menu,..} if win==h&&b==button=>{
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label
-                    || crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot)) != search {
-                    return;
+                if hit!=Some((slot,Some(place)))||spot.label!=label{return;}
+                let local=local_headset_menu&&local_headset_right(slot,&spot,button);
+                if !local {
+                    if !spot.native_tray_current(&self.st){
+                        if matches!(spot.act,Act::Tray(_))&&(button==Button::Left||button==Button::Right&&matches!(spot.alt,Act::TrayMenu(_))){
+                            self.say(tr("That did not work"),tr("Could not verify this tray icon. Open the app directly."));
+                        }
+                        return;
+                    }
+                    if crate::search_identity::pointer_key(&self.st,monitor,slot,&spot,self.search_menu_for(slot))!=search{return;}
+                    self.bind_tray_release(tray,native,spot.native_tray);
                 }
                 let at = At { monitor, slot, from, x, y, keyboard: false };
                 match button {
@@ -597,12 +610,10 @@ impl App {
                         }
                         let act = match (&spot.alt, slot) {
                             (Act::None, _) if self.is_island(n, slot) => Act::Open(What::Menu(Menu::Bar)),
-                            (Act::TrayMenu(i), _) if win::held(VK_SHIFT) => {
-                                let Some(icon) = self.st.tray.get(*i) else { return };
-                                let pid = smooth_platform::tray::owner_pid(icon);
-                                let end = (pid != 0 && !wins::is_shell(pid)).then_some(pid);
-                                Act::Open(What::Menu(Menu::Tray(end.unwrap_or(0))))
-                            }
+                            (Act::TrayMenu(i), _) if win::held(VK_SHIFT) => match self.st.tray.get(*i).map(smooth_platform::tray::owner_pid) {
+                                Some(p) if !smooth_platform::wins::is_shell(p) => Act::Open(What::Menu(Menu::Tray(p))),
+                                _ => spot.alt,
+                            },
                             _ => spot.alt,
                         };
                         self.act(act, at);
@@ -754,7 +765,8 @@ impl App {
                     self.dirty|=topic::SOUND;
                 }
             }
-            Slide::Seek => {
+            Slide::Seek(source) => {
+                if !smooth_platform::media::transport_source(*source,self.st.media_source,true){return;}
                 if let Some(t) = &mut self.st.track {
                     (t.position, t.at) = (t.duration * v as f64, Instant::now());
                     self.dirty |= topic::MEDIA;
@@ -795,9 +807,11 @@ impl App {
             }
         }
         // A song is moved once, when the finger lifts.
-        if let (Slide::Seek, Some(t)) = (s, &self.st.track) {
-            let cmd=smooth_platform::media::Cmd::Seek(t.position);
-let _=self.to.media.send(cmd);
+        if let (Slide::Seek(source), Some(t)) = (s, &self.st.track) {
+            if smooth_platform::media::transport_source(*source,self.st.media_source,true){
+                let cmd=smooth_platform::media::Cmd::Seek(t.position).bind(*source);
+                let _=self.to.media.send(cmd);
+            }
         }
     }
 
@@ -815,6 +829,7 @@ let _=self.to.media.send(cmd);
     fn drag_app(&mut self, n: usize, x: f32) {
         let Grab::App(id, _) = &self.grab else { return };
         let id = id.clone();
+        if unresolved_window(&id) { return; }
         let scale = self.screens[n].scale;
         let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| {
             s.page.held = Some(id.clone());
@@ -837,9 +852,10 @@ let _=self.to.media.send(cmd);
         let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| s.page.held = None);
         self.dirty |= topic::APPS;
         if self.st.cfg.bar.native_taskbar_pins { return; }
-        let pins: Vec<String> = self.st.order.iter().filter(|o| self.st.pins().contains(o)).cloned().collect();
+        let pins: Vec<String> = self.st.order.iter().filter(|o| !unresolved_window(o) && self.st.pins().contains(o)).cloned().collect();
         if pins != self.st.pins() {
             self.set(|c| c.bar.pins = Some(pins));
+            self.persist_pin_settings();
         }
     }
     fn start_island_drag(&mut self, n: usize, i: Island, down_x: f32, x: f32) {
@@ -972,17 +988,12 @@ let _=self.to.media.send(cmd);
         let (x, y) = self.screens[n].point(x, y);
         let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
         if let Some(s) = self.screens[n].surface(slot).filter(|s| s.what == What::Music) {
-            let r = s.rect;
-            let rel = (x - r.x - 12.0) / (r.w - 24.0);
-            let col = if rel < 0.27 {
-                0
-            } else if rel < 0.68 {
-                1
-            } else {
-                2
-            };
-            let total = crate::views::home::music_rows(&self.st, col).len();
-            let cap = crate::views::home::capacity(r.h, col);
+            if self.st.external_media(){return;}
+            let r=s.rect;
+            let layout=smooth_core::player_layout::Player::new(smooth_core::rect(0.0,0.0,r.w,r.h));
+            let Some(col)=layout.column_at(x-r.x,y-r.y) else {return;};
+            let total=crate::views::home::music_rows(&self.st,col).len();
+            let cap=layout.columns[col].capacity();
             let off = &mut self.st.music_offset[col];
             let next = off.saturating_add_signed(-2 * delta.signum() as isize).min(total.saturating_sub(cap));
             if next == *off && col < 2 && total >= cap && self.st.draft(Field::MusicFilter).is_empty() {
@@ -1120,6 +1131,8 @@ let _=self.to.media.send(cmd);
                 self.st.browsing = true;
                 self.reveal = true;
                 (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
+                crate::jobs::invalidate_files();
+                self.files_turn = None;
                 self.later(Tick::Files, 120);
                 self.dirty |= topic::SEARCH;
             }
@@ -1244,9 +1257,10 @@ let _=self.to.media.send(cmd);
     /// The surface that has the keyboard.
     pub fn front(&self) -> Option<(usize, Slot)> {
         let p = self.shown.menu.as_ref().or(self.shown.panel.as_ref())?;
-        let n = self.screens.iter().position(|s| s.m.id == p.monitor)?;
-        let slot = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().find(|s| self.screens[n].surface(*s).is_some());
-        Some((n, slot.or_else(|| crate::overlay::grows_from(&self.st, &p.what).map(Slot::Bar))?))
+        let n = self.screens.iter().position(|s| s.m.id == p.monitor && s.profile_inputs_ready())?;
+        let actual=|slot|self.screens[n].surface(slot).is_some_and(|s|s.what==p.what);
+        let slot = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().find(|s|actual(*s));
+        Some((n, slot.or_else(||crate::overlay::grows_from(&self.st,&p.what).filter(|i|self.st.bar_shows(p.monitor,*i)).map(Slot::Bar).filter(|s|actual(*s)))?))
     }
     /// Move the focus along the reading order.
     fn step(&mut self, by: isize) {
@@ -1331,7 +1345,6 @@ let _=self.to.media.send(cmd);
         if let Some((w, slot, p)) = f {
             if let Some(n) = self.index(w) {
                 let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.focus(cx, &s.what.clone(), Some(p)));
-                self.focus_name = self.screens[n].spot(slot, p).map(|s| s.0.label.clone()).unwrap_or_default();
             }
         }
         crate::uia::focused(self);
@@ -1340,7 +1353,7 @@ let _=self.to.media.send(cmd);
         let Some((w, slot, p)) = self.focus else { return };
         let Some(n) = self.index(w) else { return };
         let Some((s, r)) = self.screens[n].spot(slot, p).map(|(s, r)| (s.clone(), r)) else { return };
-        if crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,&s,self.search_menu_for(slot)) != self.focus_search {
+        if !s.native_tray_current(&self.st) || crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,&s,self.search_menu_for(slot)) != self.focus_search {
             self.show_focus(None);
             return;
         }
@@ -1363,18 +1376,6 @@ let _=self.to.media.send(cmd);
     }
     /// After repainting: places have new numbers or are gone, and pages may be new.
     pub fn check_focus(&mut self) {
-        // A list changed under its chrome: a place kept by number would be another control.
-        let swapped: Vec<(isize, Slot)> = self.screens.iter_mut().flat_map(|s| s.swapped().into_iter().map(move |slot| (s.input, slot))).collect();
-        if let Some((w, slot, p)) = self.focus.filter(|f| swapped.contains(&(f.0, f.1))) {
-            // The tab that was pressed is still there, and the keyboard goes on from it.
-            let name = self.index(w).and_then(|n| self.screens[n].spot(slot, p)).map(|s| s.0.label.as_str());
-            if name != Some(self.focus_name.as_str()) {
-                self.show_focus(None);
-            }
-        }
-        if self.hover.is_some_and(|h| swapped.contains(&(h.0, h.1))) {
-            self.hover = None;
-        }
         if std::mem::take(&mut self.focus_tray) && self.panel() == Some(&What::Quick(Quick::Tray)) && self.shown.menu.is_none() {
             if let Some((n, slot)) = self.front() {
                 let p = self.screens[n].surface(slot).and_then(|s| first_tray(s.page.order().into_iter().filter_map(|p| Some((p, &s.page.spot(p)?.act)))));
@@ -1421,37 +1422,53 @@ let _=self.to.media.send(cmd);
     // Keys pressed anywhere, from the hook.
 
     pub fn key(&mut self, k: keys::Key) {
+        self.cancel_tray_loan();
         use keys::Key;
-        let toggle = |a: &mut App, w: What| {
-            if a.panel() == Some(&w) && !a.soft {
-                a.close(true)
-            } else {
-                a.open(w, Some(a.here()), None)
+        let toggle = |a: &mut App, w: What, any: bool| {
+            let here = a.here();
+            let open = a.shown.panel.as_ref().filter(|_| !a.soft).map(|p| (&p.what, p.monitor));
+            match shortcut_answer(open, &w, here, any) {
+                ShortcutAnswer::Close => a.close(true),
+                ShortcutAnswer::Open => a.open(w, Some(here), None),
+                ShortcutAnswer::Move => a.move_shortcut_panel(w, here),
             }
         };
         match k {
-            Key::Win => {
+            Key::Win | Key::CtrlEsc(..) => {
+                if let Key::CtrlEsc(h,pid)=k {
+                    if !keys::ctrl_escape_current(h,pid) {return;}
+                }
                 smooth_platform::shell_trace::focused("app.win");
                 if self.st.cfg.general.replace_taskbar && !self.run.trial {
                     smooth_platform::taskbar::cover();
                     self.after(Tick::Cover, 0);
                 }
-                if self.shown.panel.is_some() && !self.soft && self.panel() != Some(&What::Start) {
-                    self.close(true)
-                } else {
-                    toggle(self, What::Start)
-                }
+                toggle(self, What::Start, true)
             }
             Key::WinBlocked(pid) => self.elevated_win_blocked(pid),
-            Key::Search => toggle(self, What::Start),
-            Key::Clips => toggle(self, What::Clips),
-            Key::Quick => toggle(self, What::Quick(Quick::Main)),
+            Key::Search => toggle(self, What::Start, false),
+            Key::Clips => toggle(self, What::Clips, false),
+            Key::Quick => toggle(self, What::Quick(Quick::Main), false),
+            Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
+            Key::Notifications => {
+                if !self.st.cfg.home.notifications { return; }
+                let here=self.here();
+                let current=self.shown.panel.as_ref().filter(|p| !self.soft && p.what==What::Home);
+                let action=notification_shortcut(current.map(|p|p.monitor),self.st.tab==Tab::Notes,here);
+                match action {
+                    ShortcutAnswer::Close => self.close(true),
+                    ShortcutAnswer::Open => { self.set_field(None); self.st.tab=Tab::Notes; self.open(What::Home,Some(here),None); },
+                    ShortcutAnswer::Move => { self.set_field(None); self.st.tab=Tab::Notes; self.move_shortcut_panel(What::Home,here); },
+                }
+            }
             Key::Tray => {
                 self.open(What::Quick(Quick::Tray), Some(self.here()), None);
                 // The icons only have places once Quick settings has been painted.
                 self.focus_tray = true;
             }
             Key::App(n, new) => {
+                if self.st.display_profiles.pending() || !win::display_inputs_current() ||
+                    !self.screen(self.st.main).is_some_and(|s|s.profile_inputs_ready()){return;}
                 // Counted along the bar of the main screen, whatever the others show.
                 let at = At { monitor: self.st.main, ..self.keyboard() };
                 if let Some(id) = self.st.tasks_on(at.monitor).get(n).map(|t| t.id.clone()) {
@@ -1470,26 +1487,31 @@ let _=self.to.media.send(cmd);
                 if !keys::switch_allowed(id) { return; }
                 match self.switch_session.classify(id) {
                     Gesture::Stale => return,
-                    Gesture::Repeat => self.choose(if back { -1 } else { 1 }),
+                    Gesture::Repeat => {
+                        if self.switch_gesture_current(id){self.choose(if back { -1 } else { 1 });}
+                        else{self.finish_switch(id);}
+                    },
                     Gesture::New => {
                         // A newer physical gesture is a different session, not
                         // a cycle of an old filtered/queued view.
                         if self.switch_session.active() || self.panel() == Some(&What::Switcher) { self.clear_switch_ui(); }
                         self.cancel_focus_for_new_switch();
-                        let foreground = wins::foreground();
-                        let owner = wins::root_owner(foreground);
+                        let Some((foreground,front,origin))=self.switch_snapshot() else{keys::finish_switch(id);return;};
+                        let owner=front.hwnd;
                         let fallback = self.screens.iter().any(|s| s.input == foreground || s.input == owner)
                             .then_some(self.st.active);
                         self.windows();
                         // Window enumeration can change fullscreen/hook policy.
-                        if !keys::switch_allowed(id) { return; }
+                        if !keys::switch_allowed(id)||!self.display_focus_current()||!self.switch_snapshot().is_some_and(|(_,_,current)|current==origin) {
+                            keys::finish_switch(id);return;
+                        }
                         let targets: Vec<_> = self.st.wins.iter().filter_map(|w| {
                             let pid = wins::pid(util::hwnd(w.hwnd));
                             (pid != 0).then_some(crate::switch_session::Target { hwnd: w.hwnd, pid })
                         }).collect();
                         let (order, selected) = crate::views::switcher::seed_switch(
                             targets.iter().map(|w| w.hwnd).collect(), foreground, owner, fallback, back);
-                        self.switch_session.begin(id, order.iter().filter_map(|h| targets.iter().find(|t| t.hwnd == *h).copied()).collect());
+                        self.switch_session.begin(id, origin, order.iter().filter_map(|h| targets.iter().find(|t| t.hwnd == *h).copied()).collect());
                         self.st.switch = order;
                         self.st.switch_selected = selected;
                         self.st.drafts.remove(&Field::Filter);
@@ -1500,18 +1522,20 @@ let _=self.to.media.send(cmd);
                 }
             }
             Key::SwitchKey(id,k) => {
-                if self.switch_session.owns(id) && keys::switch_allowed(id) { self.switch_key(id,VIRTUAL_KEY(k)); }
+                if self.switch_gesture_current(id) { self.switch_key(id,VIRTUAL_KEY(k)); }
+                else{self.finish_switch(id);}
             }
             Key::SwitchDone(id) => {
-                if !self.switch_session.owns(id) || !keys::switch_allowed(id) { return; }
+                if !self.switch_gesture_current(id){self.finish_switch(id);return;}
                 // Capture the actual chosen identity before refreshing, so a
                 // disappearing selection cannot become a different target.
                 let to = self.st.switch.get(self.st.switch_selected).copied().and_then(|h| self.live_switch_target(h));
                 let monitor = self.shown.panel.as_ref().filter(|p| p.what == What::Switcher)
                     .map(|p| p.monitor).unwrap_or_else(|| self.here());
+                let front=self.switch_current_front(id);
                 self.finish_switch(id);
-                if let Some(target) = to {
-                    self.select_completed_switch_window(target.hwnd, monitor, target.pid);
+                if let (Some(target),Some((front,origin))) = (to,front) {
+                    self.select_completed_switch_window(target.hwnd, monitor, target.pid,id,front,origin);
                 }
             }
         }
@@ -1521,8 +1545,18 @@ let _=self.to.media.send(cmd);
         if next != self.st.switch_selected { self.st.switch_selected = next; self.dirty |= topic::VIEW; }
     }
     pub fn open_switcher(&mut self) {
-        if self.switch_session.current().is_some_and(|id| keys::active_switch()==id && keys::switch_allowed(id)) && self.switch_session.has_targets() {
-            self.open(What::Switcher, Some(self.here()), None);
+        if let Some(id)=self.switch_session.current().filter(|id|keys::active_switch()==*id) {
+            if let Some((front,origin))=self.switch_current_front(id){
+                if self.switch_session.has_targets(){
+                    // A rapid second gesture can start with the actual input
+                    // HWND still foreground after its previous sheet closed.
+                    // Without a proven external owner, keep that own-only
+                    // gesture on its monitor rather than moving its input.
+                    let own=self.screens.iter().find(|s|s.input==front.hwnd).map(|s|s.m.id);
+                    let monitor=crate::switch_session::open_monitor(front,origin,own,self.here());
+                    self.open(What::Switcher,Some(monitor),None);
+                }
+            }else{self.finish_switch(id);}
         }
     }
     /// A completion/escape from this exact old gesture never cancels a later
@@ -1556,8 +1590,11 @@ let _=self.to.media.send(cmd);
         self.dirty |= topic::VIEW;
     }
     pub(crate) fn live_switch_target(&mut self, h: isize) -> Option<crate::switch_session::Target> {
+        let id=self.switch_session.current()?;
+        if !self.switch_gesture_current(id){self.finish_switch(id);return None;}
         let target = self.switch_session.target(h).filter(|_| self.st.switch.contains(&h))?;
         self.refresh_switch_targets_only();
+        if !self.switch_gesture_current(id){self.finish_switch(id);return None;}
         (self.switch_session.target(h) == Some(target) && self.st.switch.contains(&h)
             && wins::pid(util::hwnd(h)) == target.pid).then_some(target)
     }
@@ -1641,12 +1678,27 @@ let _=self.to.media.send(cmd);
     fn drag_window(&self,n:usize,x:f32,y:f32)->Option<crate::drop_policy::Target> {
         let s=&self.screens[n];let (slot,place)=s.hit(&self.st,x,y)?;
         let hwnd=match &s.spot(slot,place?)?.0.act {
-            Act::App(id)=>self.st.tasks.iter().find(|t|t.id==*id)?.windows.first().copied()?,
-            Act::Window(h)=>*h,
+            Act::App(id) => {
+                // The delayed OLE hover target stores only HWND and PID, not
+                // the profile AUMID/proof. Do not let a same-process profile
+                // replacement authorize a later restore. Ordinary apps keep
+                // their existing hover behavior.
+                if self.st.known_browser_profile(id) || id.starts_with("smooth:unresolved-window:") { return None; }
+                self.st.windows_on(id, s.m.id).first()?.hwnd
+            },
+            Act::Window(h) => {
+                if let Some(What::Windows(id)) = s.surface(slot).map(|p| &p.what) {
+                    if self.st.known_browser_profile(id) || id.starts_with("smooth:unresolved-window:") { return None; }
+                    if !self.st.windows_on(id, s.m.id).iter().any(|w| w.hwnd == *h) { return None; }
+                }
+                *h
+            },
             _=>return None,
         };
         let listed=self.st.wins.iter().find(|w|w.hwnd==hwnd)?;
-        if !wins::matches_listed_pid(hwnd,listed.pid){return None;}
+        if self.st.browser_drag_blocked(listed)
+            || !wins::matches_listed_pid(hwnd, listed.pid)
+            || (self.st.own_only(s.m.id) && !wins::on_monitor(hwnd, s.m.id)) { return None; }
         let pid=wins::pid(util::hwnd(hwnd));
         (pid!=0).then_some(crate::drop_policy::Target{hwnd,pid})
     }
@@ -1706,18 +1758,23 @@ let _=self.to.media.send(cmd);
     }
     /// Asked for by a screen reader.
     pub fn asked(&mut self, h: isize, id: usize, what: Ask) {
+        self.cancel_tray_loan();
         let Some((slot, place)) = crate::uia::decode(id) else { return };
         let Some(n) = self.index(h) else { return };
-        if matches!(slot,Slot::Bar(i) if !self.screens[n].side.shows(i)){return;}
+        if !self.screens[n].profile_inputs_ready() || matches!(slot,Slot::Bar(i) if !self.screens[n].side.shows(i)||!self.st.bar_shows(self.screens[n].m.id,i)){return;}
         let Some((s,r))=self.screens[n].spot(slot,place).map(|(s,r)|(s.clone(),r)) else{return;};
         let actual=crate::uia::spot_key(&self.st,self.screens[n].m.id,slot,&s,self.search_menu_for(slot));
+        if !s.native_tray_current(&self.st){return;}
         let role=s.navigation_role(&self.st);
-        if !what.matches(&actual,role)||matches!(slot,Slot::Bar(Island::TrayGroup(_)))&&actual.is_none(){return;}
+        let bound_tray = matches!(slot,Slot::Bar(Island::TrayGroup(_)))
+            || crate::search_identity::status_headset_spot(slot,&s);
+        if !what.matches(&actual,role)||bound_tray&&actual.is_none(){return;}
         self.abandon_settings_resume_on_input();
         match (what,&s.act) {
             (Ask::Focus(_,_),_) if role.focusable()=>self.focus_on(n,slot,place),
             (Ask::Press(_,_),_) if role.pressable()=>{
-                self.act(s.act,At{monitor:self.screens[n].m.id,slot,from:r,x:r.x,y:r.bottom(),keyboard:true});
+                let (x,y)=if matches!(s.act,Act::Tray(_)|Act::TrayMenu(_)){r.center_point()}else{(r.x,r.bottom())};
+                self.act(s.act,At{monitor:self.screens[n].m.id,slot,from:r,x,y,keyboard:true});
             }
             (Ask::Value(_,v),Act::Slide(x)) if v.is_finite()=>{
                 self.slide_to(x,v);self.slide_end(x);
@@ -1750,24 +1807,82 @@ let _=self.to.media.send(cmd);
     }
 }
 
+fn local_headset_right(slot:Slot,spot:&crate::ui::Spot,button:Button)->bool {
+    button==Button::Right&&matches!(slot,Slot::Bar(Island::Status|Island::TrayGroup(_)))&&
+        matches!(spot.act,Act::Tray(_))&&spot.drag.as_deref()==Some("control:headset")&&matches!(spot.alt,Act::Open(What::Menu(Menu::Bar)))
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_headset_local_menu_does_not_require_a_native_callback(){
+    let spot=crate::ui::Spot{native_tray:None,r:Rect::default(),act:Act::Tray(1),alt:Act::Open(What::Menu(Menu::Bar)),
+        label:"fixture".into(),detail:String::new(),role:Role::Button,glow:None,value:0.,tip:None,
+        drag:Some("control:headset".into()),take:None,pic:None};
+    assert!(local_headset_right(Slot::Bar(Island::Status),&spot,Button::Right));
+    assert!(local_headset_right(Slot::Bar(Island::TrayGroup(3)),&spot,Button::Right));
+    assert!(!local_headset_right(Slot::Pop,&spot,Button::Right));
+    assert!(!local_headset_right(Slot::Bar(Island::Status),&spot,Button::Left));
+    let mut other=spot.clone();other.alt=Act::TrayMenu(1);
+    assert!(!local_headset_right(Slot::Bar(Island::Status),&other,Button::Right));
+}
+
+/// A global panel shortcut is local to the pointer monitor. Bare Win may
+/// dismiss any hard panel on that monitor; a dedicated shortcut toggles
+/// only its own panel. Over another screen, show the requested panel there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutAnswer { Open, Close, Move }
+fn shortcut_answer(open: Option<(&What, isize)>, wanted: &What, here: isize, any: bool) -> ShortcutAnswer {
+    match open {
+        Some((w, _)) if !any && w != wanted => ShortcutAnswer::Open,
+        Some((_, monitor)) if monitor == here => ShortcutAnswer::Close,
+        Some(_) => ShortcutAnswer::Move,
+        None => ShortcutAnswer::Open,
+    }
+}
+
+fn notification_shortcut(home: Option<isize>, notes: bool, here: isize) -> ShortcutAnswer {
+    match home {
+        Some(m) if m!=here => ShortcutAnswer::Move,
+        Some(_) if notes => ShortcutAnswer::Close,
+        _ => ShortcutAnswer::Open,
+    }
+}
+
 fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<Place> {
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
 
-fn pointer_moved(origin: &mut Option<(i32, i32)>, at: (i32, i32)) -> bool {
-    match *origin {
-        Some(start) if (at.0 - start.0).abs().max((at.1 - start.1).abs()) <= 4 => false,
-        Some(_) => {
-            *origin = None;
-            true
-        }
-        None => true,
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_shortcuts_move_the_panel_to_the_pointer_monitor_on_first_press() {
+        use ShortcutAnswer::*;
+        let (start, clips, quick) = (What::Start, What::Clips, What::Quick(Quick::Main));
+        assert_eq!(shortcut_answer(None, &start, 2, true), Open);
+        assert_eq!(shortcut_answer(Some((&start, 1)), &start, 1, true), Close);
+        assert_eq!(shortcut_answer(Some((&start, 1)), &start, 2, true), Move);
+        assert_eq!(shortcut_answer(Some((&clips, 1)), &start, 1, true), Close);
+        assert_eq!(shortcut_answer(Some((&clips, 1)), &start, 2, true), Move);
+        assert_eq!(shortcut_answer(Some((&clips, 1)), &clips, 2, false), Move);
+        assert_eq!(shortcut_answer(Some((&quick, 2)), &quick, 2, false), Close);
+        assert_eq!(shortcut_answer(Some((&clips, 1)), &quick, 1, false), Open);
+        assert_eq!(shortcut_answer(Some((&clips, 1)), &quick, 2, false), Open);
+        // A passive hover panel is excluded by the caller and treated as Open.
+        assert_eq!(shortcut_answer(None, &clips, 1, false), Open);
+    }
+
+    #[test]
+    fn notification_toggle_only_closes_same_monitor_notes() {
+        use ShortcutAnswer::*;
+        assert_eq!(notification_shortcut(None,false,1),Open);
+        assert_eq!(notification_shortcut(Some(1),false,1),Open);
+        assert_eq!(notification_shortcut(Some(1),true,1),Close);
+        assert_eq!(notification_shortcut(Some(1),false,2),Move);
+        assert_eq!(notification_shortcut(Some(1),true,2),Move);
+    }
 
     #[test]
     fn win_b_skips_controls_and_hidden_icons() {
@@ -1777,14 +1892,5 @@ mod tests {
         assert_eq!(first_tray(controls.into_iter().chain(icons)), Some(Place::Chrome(1)));
     }
 
-    #[test]
-    fn switcher_ignores_still_cursor_until_it_moves() {
-        let mut origin = Some((500, 300));
-        assert!(!pointer_moved(&mut origin, (500, 300)));
-        assert!(!pointer_moved(&mut origin, (504, 297)));
-        assert_eq!(origin, Some((500, 300)));
-        assert!(pointer_moved(&mut origin, (505, 300)));
-        assert_eq!(origin, None);
-        assert!(pointer_moved(&mut origin, (500, 300)));
-    }
+
 }

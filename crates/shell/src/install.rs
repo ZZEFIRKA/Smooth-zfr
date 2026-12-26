@@ -13,7 +13,10 @@ use std::time::Duration;
 use windows::core::{w, Error, HSTRING};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::System::Registry::{HKEY,HKEY_CURRENT_USER,KEY_QUERY_VALUE,RRF_RT_ANY,RegOpenKeyExW,RegCloseKey,RegGetValueW};
+#[path="install_autostart.rs"]
+mod first_start;
+use first_start::{Evidence,Initial,Final};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -55,6 +58,53 @@ fn shortcut() -> PathBuf {
     folder("APPDATA", r"Microsoft\Windows\Start Menu\Programs\Smooth-zfr.lnk")
 }
 
+/// A size-only query of exactly our own named value. Never allocate from
+/// untrusted registry lengths, read its value, or turn a denied/unknown
+/// lookup into absence. Any existing approval (even malformed) blocks a
+/// new default; the ordinary explicit settings action still owns it.
+fn startup_value(path:&str,name:&str)->Evidence {
+    let mut size=0u32;
+    let status=unsafe{RegGetValueW(HKEY_CURRENT_USER,&HSTRING::from(path),&HSTRING::from(name),RRF_RT_ANY,None,None,Some(&mut size))};
+    first_start::registry_evidence(status.0)
+}
+/// A partial existing uninstall key is prior-install evidence even if it
+/// lacks InstallLocation. Opening it for read cannot create the key.
+fn uninstall_key()->Evidence {
+    let mut key=HKEY::default();
+    let status=unsafe{RegOpenKeyExW(HKEY_CURRENT_USER,&HSTRING::from(REMOVE),None,KEY_QUERY_VALUE,&mut key)};
+    if status.is_ok(){let _=unsafe{RegCloseKey(key)};}
+    first_start::registry_evidence(status.0)
+}
+fn file_evidence(path:&Path)->Evidence {first_start::file_evidence(std::fs::symlink_metadata(path))}
+
+/// The default is only for a demonstrably fresh, explicitly installed copy.
+/// A prior portable profile also makes a missing Run value ambiguous: the
+/// user could already have turned startup off (which deletes both values).
+fn first_install(from:&Path,to:&Path)->bool {
+    let link=shortcut();
+    let profile=util::data_dir();
+    let standard=std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        .filter(|p|p.is_absolute()).is_some_and(|p|
+            to==p.join(r"Programs\Smooth-zfr\smooth.exe").as_path()&&profile==p.join("Smooth-zfr"));
+    let explicit_standard=standard&&from!=to&&from.is_absolute()&&to.is_absolute()&&link.is_absolute()
+        &&std::env::var_os("SMOOTH_HOME").is_none()&&std::env::var_os("SMOOTH_TEST").is_none();
+    if !explicit_standard {return false;}
+    let exe=file_evidence(to);let old_link=file_evidence(&link);let prior_profile=file_evidence(&profile);
+    // There is no need to inspect registry evidence for known/ambiguous
+    // old installations. Do not read any profile contents.
+    if [exe,old_link,prior_profile].iter().any(|e|*e!=Evidence::Absent){return false;}
+    first_start::first(Initial{explicit_standard,exe,old_link,prior_profile,
+        uninstall:uninstall_key(),run:startup_value(RUN,APP),approval:startup_value(APPROVED,APP)})
+}
+
+/// Reprove only the exact new-startup default after copy, link and registry
+/// registration succeeded. A concurrent new Run/approval or profile makes
+/// the default ineligible; never overwrite it with this first-install path.
+fn first_install_startup_still_clear(fresh:bool,to:&Path)->bool {
+    first_start::enable(fresh,Final{installed_regular:std::fs::symlink_metadata(to).is_ok_and(|m|m.is_file()),
+        profile:file_evidence(&util::data_dir()),run:startup_value(RUN,APP),approval:startup_value(APPROVED,APP)})
+}
+
 /// Ask the running copy to leave, and wait until its file is free.
 fn stop(file: &Path) -> Done {
     call(Call::Quit);
@@ -72,7 +122,7 @@ pub fn install() -> Done {
     // Shortcuts are written by a COM object.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let (from, to) = (exe(), home().join("smooth.exe"));
-    let first_install = !to.exists() && util::reg_text(HKEY_CURRENT_USER, REMOVE, "InstallLocation").is_none();
+    let fresh=first_install(&from,&to);
     if from != to {
         stop(&to)?;
         std::fs::create_dir_all(home()).map_err(wrong)?;
@@ -96,7 +146,11 @@ pub fn install() -> Done {
     }
     if from != to {
         // From now on Windows starts the installed copy, not the downloaded one.
-        if first_install || util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
+        // Existing migration keeps its approval untouched. Fresh defaulting
+        // is separate, and cannot overwrite a changed value after preflight.
+        let start=if fresh {first_install_startup_still_clear(fresh,&to)}
+            else {util::reg_text(HKEY_CURRENT_USER,RUN,APP).is_some()};
+        if start {
             util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
         }
         Command::new(&to).spawn().map_err(wrong)?;

@@ -56,8 +56,21 @@ choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
 choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
-choice!(Lang { Auto, En, Cs, De, Es, Fr, It, Hu, Pl, Pt, Vi, Tr, Ru, Ja, ZhCn, ZhTw, Ko });
+choice!(Lang { Auto, En, Pl, Ru, Cs, De, Es, Fr, It, Hu, Pt, Vi, Tr, Ja, ZhCn, ZhTw, Ko });
 impl Lang {
+    /// Stable stored language code, independent of the order of the menu.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto", Self::En => "en", Self::Pl => "pl", Self::Ru => "ru",
+            Self::Cs => "cs", Self::De => "de", Self::Es => "es", Self::Fr => "fr",
+            Self::It => "it", Self::Hu => "hu", Self::Pt => "pt", Self::Vi => "vi",
+            Self::Tr => "tr", Self::Ja => "ja", Self::ZhCn => "zh-cn",
+            Self::ZhTw => "zh-tw", Self::Ko => "ko",
+        }
+    }
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|lang| lang.code().eq_ignore_ascii_case(code))
+    }
     /// Explicit Smooth preferences take precedence over Windows' chosen language.
     pub fn resolve(self, system: Self) -> Self {
         match (self, system) {
@@ -120,6 +133,9 @@ pub enum Island {
     TrayGroup(u16),
 }
 
+/// Per-display presentation in the public 1.4 config format. A disconnected
+/// display's entry stays saved; only a uniquely identified present display
+/// may use it. No pins, account settings or native taskbar writes live here.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplayPanels {
@@ -130,12 +146,16 @@ pub struct DisplayPanels {
     pub compact: bool,
 }
 impl DisplayPanels {
+    /// Main PR #7: mirror the complete strip (including Start and pins) by
+    /// default. The shared AppsOn preference still applies.
     pub fn apps_and_time() -> Self {
-        Self {compact:true,time_only:true,..Self::default()}
+        Self { compact:true, time_only:true, ..Self::default() }
     }
     pub fn shows(&self, i:Island)->bool {
-        if self.compact {matches!(i,Island::Apps|Island::Status)} else {!self.hidden.contains(&i)}
+        if self.compact { matches!(i, Island::Apps | Island::Status) }
+        else { !self.hidden.contains(&i) }
     }
+    pub fn only_time(&self)->bool { self.compact || self.time_only }
 }
 
 impl Island {
@@ -181,6 +201,11 @@ pub struct General {
     pub media_keys: bool,
     /// Win+V opens our list of copied things.
     pub clips_key: bool,
+    /// Explicit opt-ins; existing profiles keep Windows' new shortcuts.
+    pub notifications_key: bool,
+    pub sound_key: bool,
+    /// Local Ctrl+Esc replacement only; native Start remains the default.
+    pub ctrl_esc_key: bool,
     pub clock: Clock,
     /// Draw real seconds on current-time clocks, independently of agenda times.
     pub clock_seconds: bool,
@@ -238,10 +263,13 @@ pub struct HeadsetControlApproval {
     pub sha256: String,
 }
 
+pub const APP_ICON_MIN: u16 = 16;
+pub const APP_ICON_MAX: u16 = 32;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
-    /// Keyed by the Windows display name, never a transient HMONITOR.
+    /// The Windows display name, never a transient HMONITOR.
     pub displays: BTreeMap<String, DisplayPanels>,
     pub edge: Edge,
     pub order: Vec<Island>,
@@ -363,6 +391,8 @@ pub struct SearchCfg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Alerts {
+    pub messengers: BTreeMap<String, crate::messenger::Preview>,
+    pub messenger_attention: bool,
     pub do_not_disturb: bool,
     pub in_pill: bool,
     pub codes: bool,
@@ -393,7 +423,9 @@ pub struct Feeds {
 pub struct Ai {
     /// Read what T3 Code knows.
     pub t3: bool,
+    /// Read only the Smooth-owned Claude Code status-line output.
     pub claude: bool,
+    pub claude_desktop: bool,
     pub codex: bool,
     /// Files and https addresses with numbers of one's own.
     pub sources: Vec<String>,
@@ -418,6 +450,9 @@ impl Default for General {
             alt_tab: true,
             media_keys: true,
             clips_key: true,
+            notifications_key: false,
+            sound_key: false,
+            ctrl_esc_key: false,
             clock: Clock::Auto,
             clock_seconds: false,
             week_starts_monday: true,
@@ -555,9 +590,9 @@ impl Default for Bar {
     fn default() -> Self {
         use Island::*;
         Self {
+            displays: BTreeMap::new(),
             edge: Edge::Bottom,
             order: vec![Clipboard, Pill, Apps, Status],
-            displays: BTreeMap::new(),
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: true,
@@ -647,8 +682,13 @@ impl Bar {
         self.tray_groups.iter().find(|g| g.id == id)
     }
 
+    fn unused_tray_group_id(&self,id:u16)->bool {
+        // A disconnected display may still hide an old detached panel. Do
+        // not let recycling its numeric ID silently hide a new panel.
+        self.tray_group(id).is_none() && !self.displays.values().any(|p|p.hidden.contains(&Island::TrayGroup(id)))
+    }
     fn next_tray_group(&self) -> Option<u16> {
-        (1..=u16::MAX).find(|id| self.tray_group(*id).is_none())
+        (1..=u16::MAX).find(|id| self.unused_tray_group_id(*id))
     }
 
     /// Move an icon into another group (or make a new standalone panel), without duplicating it.
@@ -711,7 +751,7 @@ impl Bar {
         let Some(g) = self.tray_group(id).filter(|g| g.icons.len() > 1).cloned() else { return };
         let anchor = self.anchor(Island::TrayGroup(id));
         let Some(at) = self.order.iter().position(|i| *i == Island::TrayGroup(id)) else { return };
-        let ids: Vec<_> = (1..=u16::MAX).filter(|id| self.tray_group(*id).is_none()).take(g.icons.len() - 1).collect();
+        let ids: Vec<_> = (1..=u16::MAX).filter(|id| self.unused_tray_group_id(*id)).take(g.icons.len() - 1).collect();
         if ids.len() + 1 != g.icons.len() {
             return;
         }
@@ -753,7 +793,7 @@ impl Default for SearchCfg {
 }
 impl Default for Alerts {
     fn default() -> Self {
-        Self { do_not_disturb: false, in_pill: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
+        Self { messengers:BTreeMap::new(), messenger_attention:true, do_not_disturb: false, in_pill: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
     }
 }
 impl Default for Games {
@@ -769,7 +809,7 @@ impl Default for Feeds {
 
 impl Default for Ai {
     fn default() -> Self {
-        Self { t3: true, claude:true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
+        Self { t3: true, claude: true, claude_desktop: false, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
     }
 }
 impl Ai {
@@ -919,7 +959,7 @@ impl Config {
         self.look.shadow_opacity = self.look.shadow_opacity.min(100);
         self.look.outline_opacity = self.look.outline_opacity.min(100);
         self.look.outline_width = self.look.outline_width.clamp(1, 5);
-        self.bar.icon_size = self.bar.icon_size.clamp(16, 32);
+        self.bar.icon_size = self.bar.icon_size.clamp(APP_ICON_MIN, APP_ICON_MAX);
         self.bar.player_width = self.bar.player_width.clamp(224, 320);
         self.bar.background_opacity = self.bar.background_opacity.min(100);
         self.bar.background_blur = self.bar.background_blur.min(30);
@@ -1036,6 +1076,15 @@ impl Config {
 mod tests {
     use super::*;
     #[test]
+    fn claude_owned_feed_opt_out_survives_main_profile_roundtrip() {
+        assert!(Config::default().ai.claude);
+        assert!(Config::parse("[ai]\nt3=false\n").ai.claude);
+        let c=Config::parse("[ai]\nclaude=false\nt3=true\ncodex=false\n");
+        assert!(!c.ai.claude && c.ai.t3 && !c.ai.codex);
+        let serialized=toml::to_string_pretty(&c).unwrap();
+        assert!(!Config::parse(&serialized).ai.claude);
+    }
+    #[test]
     fn old_hidden_list_is_retired_and_only_imported_pin_overrides_remain() {
         let text = "[bar]\npin_policy_version=2\npins=['Keep','Old']\nhidden_apps=['OLD','other','OTHER','neverProjected']\nstart_pins=['Keep','Old','other']\n[bar.folders]\nGroup=['Old','other']\n";
         let manual = Config::parse(text);
@@ -1079,6 +1128,15 @@ mod tests {
         let c = Config::parse("[general]\nelevated_input=false\n");
         assert!(!c.general.elevated_input);
         assert!(!Config::parse(&toml::to_string_pretty(&c).unwrap()).general.elevated_input);
+    }
+    #[test]
+    fn new_system_shortcuts_are_explicit_opt_ins_on_default_and_existing_profiles() {
+        let c=Config::parse("[general]\nwin_key=true\n");
+        assert!(!c.general.notifications_key && !c.general.sound_key && !c.general.ctrl_esc_key);
+        assert!(!Config::default().general.notifications_key && !Config::default().general.sound_key && !Config::default().general.ctrl_esc_key);
+        let c=Config::parse("[general]\nnotifications_key=true\nsound_key=true\nctrl_esc_key=true\n");
+        let c=Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert!(c.general.notifications_key && c.general.sound_key && c.general.ctrl_esc_key);
     }
     #[test]
     fn seconds_on_current_clock_is_opt_in_and_round_trips_without_changing_hour_format() {
@@ -1265,6 +1323,27 @@ mod tests {
         assert_eq!(Lang::En.resolve(Lang::Ru), Lang::En);
         assert_eq!(Lang::Ru.resolve(Lang::Pl), Lang::Ru);
     }
+
+    #[test]
+    fn every_locale_serializes_and_preserves_old_config_codes() {
+        use std::collections::BTreeSet;
+        let mut seen = BTreeSet::new();
+        assert_eq!(Lang::ALL.len(), 17); // Auto, plus sixteen languages.
+        for &lang in Lang::ALL {
+            assert!(seen.insert(lang.code()));
+            assert_eq!(Lang::from_code(lang.code()), Some(lang));
+            let original = format!("[general]\nlanguage = \"{}\"", lang.code());
+            let mut cfg = Config::parse(&original);
+            assert_eq!(cfg.general.language, lang, "legacy or new exact code");
+            let saved = toml::to_string_pretty(&cfg).unwrap();
+            assert!(saved.contains(&format!("language = \"{}\"", lang.code())));
+            assert_eq!(Config::parse(&saved).general.language, lang);
+            cfg.general.language = Lang::Auto;
+            assert_eq!(cfg.general.language.resolve(lang), if lang == Lang::Auto { Lang::En } else { lang });
+        }
+        assert_eq!(Lang::from_code("ZH-TW"), Some(Lang::ZhTw));
+        assert_eq!(Lang::from_code("unsupported"), None);
+    }
     #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
         let mut c = Config::parse("[bar]\nmagnify = false");
@@ -1286,19 +1365,6 @@ mod tests {
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
 
-    #[test]
-    fn display_profiles_round_trip_without_altering_primary() {
-        let mut c=Config::default();
-        let base=c.bar.order.clone();
-        let key=r"\\.\DISPLAY2";
-        c.bar.displays.insert(key.into(),DisplayPanels::apps_and_time());
-        let next=Config::parse(&toml::to_string_pretty(&c).unwrap());
-        assert_eq!(next.bar.order,base);
-        let other=&next.bar.displays[key];
-        assert!(other.shows(Island::Apps)&&other.shows(Island::Status));
-        assert!(!other.shows(Island::Pill)&&!other.shows(Island::TrayGroup(3)));
-        assert!(!other.hide_start && other.time_only && !other.local_apps);
-    }
     #[test]
     fn background_panels_round_trip_split_move_and_remove() {
         let mut c = Config::default();

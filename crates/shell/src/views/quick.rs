@@ -93,7 +93,7 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
         Quick::Tray => PAD * 2.0 + 28.0 + tray(st).len().div_ceil(TRAY_COLS).max(1) as f32 * 42.0,
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Sound => (PAD*2.+136.+sound_rows(st)).min(620.),
-        Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + st.plans.len() as f32 * 42.0 + 44.0,
+        Quick::Power => PAD * 2.0 + 48.0 + if st.battery.is_some() { 76.0 } else { 0.0 } + if st.power_choices_ready && st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 } + 28.0 + if st.power_choices_ready { st.plans.len() as f32 * 42.0 } else {0.0} + 44.0,
     };
     (W, h.min(ctx.h - 24.0))
 }
@@ -156,7 +156,7 @@ fn head_to(ui: &mut Ui, a: &mut Rect, title: &str, back: Quick, switch: Option<(
     ui.icon_button(h.cut_left(34.0).center(32.0, 32.0), g::BACK, tr("Back"), Act::Open(What::Quick(back)));
     h.cut_left(8.0);
     if let Some((label, on, act)) = switch {
-        ui.toggle(h.cut_right(46.0),0.,14., on, label, act);
+        ui.toggle(h.cut_right(46.0), on, label, act);
     }
     ui.text(title, h, 15.0, 600, ui.c.text);
 }
@@ -229,7 +229,11 @@ wide(ui,row[1],if st.sound.devices.iter().any(|d|d.id==st.sound.device && d.head
         a.cut_top(10.0);
     }
     if !st.cfg.bar.split_controls {
-        ui.slider(a.cut_top(38.0), if st.sound.muted { 0.0 } else { st.sound.volume }, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
+        let mut line = a.cut_top(38.0);
+        let next = line.cut_right(36.0).center(32.0, 32.0);
+        line.cut_right(5.0);
+        ui.slider(line, if st.sound.muted { 0.0 } else { st.sound.volume }, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
+        ui.icon_button(next, g::RIGHT, tr("Volume mixer"), Act::Open(What::Quick(Quick::Sound)));
         a.cut_top(10.0);
     }
 
@@ -363,7 +367,7 @@ fn wireless_device_rows(ui: &mut Ui, mut a: Rect) {
     for (i, (heading, rows, empty)) in [(tr("Wireless USB devices"), receiver, receiver_status), ("Bluetooth", bluetooth, bluetooth_status)].into_iter().enumerate() {
         let mut h = a.cut_top(DEVICE_HEADING).inset(4.0, 0.0);
         if let Some(on) = ui.st.net.bluetooth.filter(|_| i == 1) {
-            ui.toggle(h.cut_right(46.0),0.,14., on, "Bluetooth", Act::Bluetooth(!on));
+            ui.toggle(h.cut_right(46.0), on, "Bluetooth", Act::Bluetooth(!on));
         }
         ui.text(heading, h, 12.5, 600, c.dim);
         if rows.is_empty() {
@@ -399,14 +403,14 @@ fn power(ui: &mut Ui, mut a: Rect) {
         };
         ui.text(&sub, rect(r.x, r.cy() + 2.0, r.w, 18.0), 12.5, 400, c.dim);
     }
-    if let Some(m) = st.mode {
+    if let Some(m) = st.mode.filter(|_| st.power_choices_ready) {
         ui.text(tr("Mode"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         let items: Vec<_> = [Mode::Efficiency, Mode::Balanced, Mode::Performance].into_iter().map(|x| (mode_name(x).to_string(), x == m, Act::Mode(x))).collect();
         ui.segments(a.cut_top(40.0), &items);
         a.cut_top(12.0);
     }
     ui.text(tr("Plan"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
-    for p in &st.plans {
+    for p in st.plans.iter().filter(|_|st.power_choices_ready) {
         let r = a.cut_top(42.0).inset(0.0, 2.0);
         choice(ui, r, &p.name, p.active, Act::Plan(p.id));
     }

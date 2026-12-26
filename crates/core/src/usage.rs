@@ -125,19 +125,21 @@ pub fn seats(cfg: &Ai, plans: &[Plan]) -> Vec<Seat> {
         .collect()
 }
 
-/// The same account can be read in more than one way: keep the newest numbers, in the order of first sight. When a limit starts over is
-/// as true as before if only an older reading says it.
+/// The same account can be read in more than one way: keep the newest numbers, in the order of first sight.
 pub fn merge(all: Vec<Plan>) -> Vec<Plan> {
     let mut out: Vec<Plan> = vec![];
     for p in all {
         match out.iter_mut().find(|o| o.id == p.id) {
-            Some(o) => {
+            Some(o) if p.id == "claude" => {
                 let old = if p.seen > o.seen { std::mem::replace(o, p) } else { p };
                 for w in o.windows.iter_mut().filter(|w| w.resets_at == 0) {
-                    let same = old.windows.iter().find(|x| x.label == w.label && x.length == w.length && x.resets_at > o.seen);
-                    w.resets_at = same.map_or(0, |x| x.resets_at);
+                    if let Some(x) = old.windows.iter().find(|x| x.label == w.label && x.length == w.length && x.resets_at > o.seen) {
+                        w.resets_at = x.resets_at;
+                    }
                 }
             }
+            Some(o) if p.seen > o.seen => *o = p,
+            Some(_) => {}
             None => out.push(p),
         }
     }

@@ -20,6 +20,12 @@ The first milestone shipped in 1.3.0. Later milestones describe planned work. Th
 - [x] Pin project folders from a Windows picker. Open them from Start in File Explorer, Windows Terminal or VS Code without invoking a command shell. Unpinning leaves the folder on disk.
 - [x] Show local redraw timing, graphics recovery counts and data age in About. Keep only the latest 120 measurements in memory.
 
+## 1.5 · Notifications and desktop fixes
+
+- [x] Add per-app message privacy and taskbar activity hints for twelve messengers.
+- [x] Improve tray focus, native track refresh, repeated Alt+Tab and edge snapping.
+- [ ] Verify custom popups and native banners with live messages across desktop and Store builds.
+
 ## Next · Per-monitor controls
 
 - Allow independent ordering and anchors by display. Preview a move before applying it and provide a keyboard path back to the primary display.

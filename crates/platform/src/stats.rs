@@ -1,17 +1,18 @@
 //! Processor, memory, disks, network traffic. Read only while something shows them.
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp,NET_LUID_LH};
 #[path="stats_traffic.rs"] mod traffic_model;
+#[path="stats_disk_activity.rs"] mod disk_model;
+#[path="stats_process.rs"] mod process_model;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
-use windows::Win32::System::Ioctl::*;
 use windows::Win32::System::ProcessStatus::*;
+use windows::Win32::System::Performance::*;
 use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::*;
-use windows::Win32::System::IO::DeviceIoControl;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Disk {
@@ -19,8 +20,8 @@ pub struct Disk {
     pub label: String,
     pub free: u64,
     pub total: u64,
-    /// How much of the time the drive it is on was at work, 0–1.
-    pub busy: f32,
+    /// Logical-volume activity, 0–1. None is unmeasured, not idle.
+    pub busy: Option<f32>,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Stats {
@@ -36,34 +37,46 @@ pub struct Stats {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Process {
     pub exe: String,
-    pub cpu: f32,
-    pub memory: u64,
+    /// A complete measured group total; missing is not 0% or 0 bytes.
+    pub cpu: Option<f32>,
+    pub memory: Option<u64>,
 }
 
 #[derive(Default)]
 pub struct Sampler {
     cpu: (u64, u64),
     net: traffic_model::Counter,
-    /// Idle time and clock of each drive, by its number.
-    drives: std::collections::HashMap<u32, (i64, i64)>,
-    per_process: std::collections::HashMap<u32, u64>,
-    process_total: u64,
+    disk_activity: Option<DiskQuery>,
+    processes: process_model::History,
 }
 
 fn ft(t: FILETIME) -> u64 {
     (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64
 }
-fn cpu_times() -> (u64, u64) {
+fn measured_cpu_times() -> Option<(u64, u64)> {
     let (mut i, mut k, mut u) = Default::default();
-    unsafe {
-        let _ = GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u));
-    }
+    unsafe { GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u)).ok()?; }
     // Kernel time includes idle time.
-    (ft(i), ft(k) + ft(u))
+    let idle = ft(i);
+    let total = ft(k).checked_add(ft(u))?;
+    (total > 0 && idle <= total).then_some((idle, total))
 }
+fn cpu_times() -> (u64, u64) { measured_cpu_times().unwrap_or_default() }
 
 impl Sampler {
     pub fn sample(&mut self) -> Stats {
+        self.sample_with_disk_activity(false)
+    }
+
+    /// Ask for logical-volume activity only while the UI exposes it.
+    pub fn sample_with_disk_activity(&mut self, activity: bool) -> Stats {
+        self.sample_for(true, activity)
+    }
+
+    /// Capacity and activity are separate visibility demands. Activity cannot
+    /// open a provider query when the disk data itself is not requested.
+    pub fn sample_for(&mut self, capacity: bool, activity: bool) -> Stats {
+        let activity = capacity && activity;
         let (idle, total) = cpu_times();
         let (di, dt) = (idle.saturating_sub(self.cpu.0), total.saturating_sub(self.cpu.1));
         let first = self.cpu.1 == 0;
@@ -74,66 +87,94 @@ impl Sampler {
         }
         let rate=self.net.observe(traffic(),Instant::now());
         let (down,up)=rate.map_or((None,None),|(rx,tx)|(Some(rx),Some(tx)));
-        let mut disks = disks();
-        self.activity(&mut disks);
+        let (mut disks, mounts) = if capacity { read_disks(activity) } else { (vec![], vec![]) };
+        if activity { self.measure_disks(&mut disks, mounts); }
+        else { self.clear_disk_activity(); }
         Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks, down, up }
     }
 
-    /// Partitions of one drive share its activity, as in Task Manager.
-    fn activity(&mut self, disks: &mut [Disk]) {
-        let mut seen = std::collections::HashMap::new();
-        for d in disks {
-            let Some(n) = drive(d.letter) else { continue };
-            let Some(now) = seen.get(&n).copied().or_else(|| drive_times(n)) else { continue };
-            seen.insert(n, now);
-            d.busy = self.drives.get(&n).map_or(0.0, |was| busy(*was, now));
+    /// Close PDH and drop every baseline when activity is no longer demanded,
+    /// including when the UI stops the stats timer altogether.
+    pub fn clear_disk_activity(&mut self) { self.disk_activity = None; }
+
+    fn measure_disks(&mut self, disks: &mut [Disk], mounts: Vec<disk_model::Mount>) {
+        let mounts = disk_model::unique_mounts(mounts);
+        let still_mounted = |m: &[disk_model::Mount]| m.iter().all(|&(letter, id)| volume(letter) == Some(id));
+        if !still_mounted(&mounts) {
+            self.clear_disk_activity();
+            return;
         }
-        self.drives = seen;
+        match disk_model::query_plan(self.disk_activity.as_ref().map(|q| q.mounts.as_slice()), &mounts) {
+            disk_model::QueryPlan::Close => { self.clear_disk_activity(); return; }
+            disk_model::QueryPlan::Open => { self.clear_disk_activity(); self.disk_activity = DiskQuery::open(mounts); }
+            disk_model::QueryPlan::Continue => {}
+        }
+        let Some(query) = self.disk_activity.as_mut() else { return; };
+        let Some(values) = query.sample() else { self.clear_disk_activity(); return; };
+        // A letter changed, disappeared, or is no longer a proven fixed local
+        // mount during this sample. Discard values and the entire old query.
+        if !still_mounted(&query.mounts) {
+            self.clear_disk_activity();
+            return;
+        }
+        for d in disks {
+            d.busy = values.iter().find(|(letter, _)| *letter == d.letter).map(|(_, value)| *value);
+        }
     }
 
-    /// The hungriest programs, processes of one program added together.
+    pub fn clear_top(&mut self) { self.processes.clear(); }
+
+    /// The hungriest programs, processes of one program added together. A
+    /// process handle supplies timing and path for the same process, and its
+    /// creation time guards against reused PIDs between samples.
     pub fn top(&mut self, n: usize, by_memory: bool) -> Vec<Process> {
-        let mut out: Vec<Process> = vec![];
-        let mut seen = std::collections::HashMap::new();
-        let (_, total) = cpu_times();
-        let dt = total.saturating_sub(self.process_total).max(1);
+        let at = Instant::now();
+        let total = measured_cpu_times().map(|(_, total)| total);
+        let elapsed = self.processes.elapsed(at, total);
+        let mut by_exe = HashMap::<String, process_model::Totals>::new();
+        let mut seen = HashMap::new();
+        let mut buf = [0u16; 1024];
         unsafe {
-            let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { self.clear_top(); return vec![]; };
             let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut more = Process32FirstW(s, &mut e).is_ok();
-            while more {
+            let mut more = Process32FirstW(snapshot, &mut e);
+            while more.is_ok() {
                 let pid = e.th32ProcessID;
                 if let Some(p) = (pid > 4).then(|| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()).flatten() {
-                    let mut c = PROCESS_MEMORY_COUNTERS_EX::default();
-                    let _ = GetProcessMemoryInfo(p, &mut c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32);
-                    let (mut a, mut b, mut k, mut u) = Default::default();
-                    let _ = GetProcessTimes(p, &mut a, &mut b, &mut k, &mut u);
-                    let (mut buf, mut len) = ([0u16; 1024], 1024u32);
-                    let exe = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).map(|_| String::from_utf16_lossy(&buf[..len as usize])).unwrap_or_default();
+                    let mut c = PROCESS_MEMORY_COUNTERS_EX { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+                    let memory = GetProcessMemoryInfo(p, &mut c as *mut _ as _, size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32).ok().map(|_| c.PrivateUsage as u64);
+                    let (mut created, mut exit, mut kernel, mut user) = Default::default();
+                    let times = GetProcessTimes(p, &mut created, &mut exit, &mut kernel, &mut user).ok()
+                        .and_then(|_| process_model::Times::new(ft(created), ft(kernel), ft(user)));
+                    let mut len = buf.len() as u32;
+                    let exe = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()
+                        .and_then(|_| buf.get(..len as usize)).map(String::from_utf16_lossy).unwrap_or_default();
                     let _ = CloseHandle(p);
-                    let used = ft(k) + ft(u);
-                    let cpu = self.per_process.get(&pid).map_or(0.0, |old| used.saturating_sub(*old) as f32 / dt as f32);
-                    seen.insert(pid, used);
+                    let cpu = times.and_then(|times| {
+                        seen.insert(pid, times);
+                        self.processes.fraction(pid, times, elapsed)
+                    });
                     if !exe.is_empty() {
-                        match out.iter_mut().find(|o| o.exe == exe) {
-                            Some(o) => {
-                                o.cpu += cpu;
-                                o.memory += c.PrivateUsage as u64;
-                            }
-                            None => out.push(Process { exe, cpu, memory: c.PrivateUsage as u64 }),
-                        }
+                        // Every identified contributor counts: a failed member
+                        // measurement cannot silently lower a reported total.
+                        by_exe.entry(exe).or_default().add(cpu, memory);
                     }
                 }
-                more = Process32NextW(s, &mut e).is_ok();
+                more = Process32NextW(snapshot, &mut e);
             }
-            let _ = CloseHandle(s);
+            let _ = CloseHandle(snapshot);
+            if !more.as_ref().err().is_some_and(|e| e.code() == ERROR_NO_MORE_FILES.to_hresult()) {
+                self.clear_top();
+                return vec![];
+            }
         }
-        self.per_process = seen;
-        self.process_total = total;
+        self.processes.finish(at, total, seen);
+        let mut out: Vec<_> = by_exe.into_iter().map(|(exe, totals)| Process { exe, cpu: totals.cpu, memory: totals.memory }).collect();
+        // Deterministic order even for identical samples, across hash seeds.
         if by_memory {
-            out.sort_by_key(|p| std::cmp::Reverse(p.memory));
+            out.sort_by(|a, b| b.memory.cmp(&a.memory).then(a.exe.cmp(&b.exe)));
         } else {
-            out.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.memory.cmp(&a.memory)));
+            out.sort_by(|a, b| process_model::compare_cpu(b.cpu, a.cpu).then(b.memory.cmp(&a.memory)).then(a.exe.cmp(&b.exe)));
         }
         out.truncate(n);
         out
@@ -164,64 +205,117 @@ fn traffic()->Option<traffic_model::Sample>{
     }
 }
 
-/// The part of the time between two readings of (idle time, clock) that was not idle.
-fn busy(was: (i64, i64), now: (i64, i64)) -> f32 {
-    let (idle, time) = (now.0 - was.0, now.1 - was.1);
-    if time <= 0 {
-        return 0.0;
-    }
-    (1.0 - idle as f64 / time as f64).clamp(0.0, 1.0) as f32
-}
-/// Ask a drive something that needs no rights and does not wake it up.
-fn ask<T: Default>(path: &str, code: u32) -> Option<T> {
+const DRIVE_FIXED: u32 = 3;
+
+fn volume(letter: char) -> Option<disk_model::VolumeId> {
+    let root = HSTRING::from(format!("{letter}:\\"));
+    let mut name = [0u16; 64];
     unsafe {
-        let h = CreateFileW(&HSTRING::from(path), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None).ok()?;
-        let (mut out, mut n) = (T::default(), 0u32);
-        let done = DeviceIoControl(h, code, None, 0, Some(&mut out as *mut T as _), size_of::<T>() as u32, Some(&mut n), None);
-        let _ = CloseHandle(h);
-        done.ok().map(|_| out)
+        if GetDriveTypeW(&root) != DRIVE_FIXED { return None; }
+        GetVolumeNameForVolumeMountPointW(&root, &mut name).ok()?;
     }
-}
-/// The number of the drive a letter is on. A volume over several drives has none.
-fn drive(letter: char) -> Option<u32> {
-    ask::<STORAGE_DEVICE_NUMBER>(&format!(r"\\.\{letter}:"), IOCTL_STORAGE_GET_DEVICE_NUMBER).map(|d| d.DeviceNumber)
-}
-fn drive_times(n: u32) -> Option<(i64, i64)> {
-    ask::<DISK_PERFORMANCE>(&format!(r"\\.\PhysicalDrive{n}"), IOCTL_DISK_PERFORMANCE).map(|p| (p.IdleTime, p.QueryTime))
+    disk_model::volume_id(&name)
 }
 
-/// The letters of the disks that are built in, or behave like it.
-pub(crate) fn fixed() -> Vec<char> {
-    const FIXED: u32 = 3;
-    let mask = unsafe { GetLogicalDrives() };
-    let letters = (0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i as u8) as char);
-    letters.filter(|l| unsafe { GetDriveTypeW(&HSTRING::from(format!("{l}:\\"))) == FIXED }).collect()
-}
 pub fn disks() -> Vec<Disk> {
-    fixed()
-        .into_iter()
-        .filter_map(|letter| unsafe {
-            let root = HSTRING::from(format!("{letter}:\\"));
-            let (mut free, mut total) = (0u64, 0u64);
-            GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut total), None).ok()?;
-            let mut b = [0u16; 64];
-            let _ = GetVolumeInformationW(&root, Some(&mut b), None, None, None, None);
-            (total > 0).then(|| Disk { letter, label: crate::util::text(&b), free, total, busy: 0.0 })
-        })
-        .collect()
+    read_disks(false).0
+}
+
+fn read_disks(bind_mounts: bool) -> (Vec<Disk>, Vec<disk_model::Mount>) {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut disks = Vec::new();
+    let mut mounts = Vec::new();
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 { continue; }
+        let letter = (b'A' + i as u8) as char;
+        let root = HSTRING::from(format!("{letter}:\\"));
+        if unsafe { GetDriveTypeW(&root) } != DRIVE_FIXED { continue; }
+        let mount = bind_mounts.then(|| volume(letter)).flatten();
+        let (mut free, mut total) = (0u64, 0u64);
+        if unsafe { GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut total), None) }.is_err() || total == 0 {
+            continue;
+        }
+        let mut b = [0u16; 64];
+        let _ = unsafe { GetVolumeInformationW(&root, Some(&mut b), None, None, None, None) };
+        disks.push(Disk { letter, label: crate::util::text(&b), free, total, busy: None });
+        if let Some(id) = mount { mounts.push((letter, id)); }
+    }
+    (disks, mounts)
+}
+
+// PDH reads logical-volume provider counters. This deliberately does not use
+// IOCTL_DISK_PERFORMANCE, which enables driver statistics on every request.
+// A query belongs to the existing stats worker; none is opened for capacity.
+struct DiskQuery {
+    handle: PDH_HQUERY,
+    mounts: Vec<disk_model::Mount>,
+    counters: Vec<DiskCounter>,
+}
+struct DiskCounter {
+    letter: char,
+    handle: PDH_HCOUNTER,
+    previous: Option<(disk_model::Reading, PDH_RAW_COUNTER)>,
+}
+impl DiskQuery {
+    fn open(mounts: Vec<disk_model::Mount>) -> Option<Self> {
+        let mut handle = PDH_HQUERY::default();
+        if unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut handle) } != 0 || handle.is_invalid() { return None; }
+        let mut query = Self { handle, mounts, counters: Vec::new() };
+        for &(letter, _) in &query.mounts {
+            // Fixed ASCII drive letter from the volume enumeration, not a
+            // user-supplied path, wildcard, or remote computer name.
+            let path = HSTRING::from(format!(r"\LogicalDisk({letter}:)\% Idle Time"));
+            let mut handle = PDH_HCOUNTER::default();
+            if unsafe { PdhAddEnglishCounterW(query.handle, &path, 0, &mut handle) } == 0 && !handle.is_invalid() {
+                query.counters.push(DiskCounter { letter, handle, previous: None });
+            }
+        }
+        (!query.counters.is_empty()).then_some(query)
+    }
+    fn sample(&mut self) -> Option<Vec<(char, f32)>> {
+        if unsafe { PdhCollectQueryData(self.handle) } != 0 { return None; }
+        let at = Instant::now();
+        Some(self.counters.iter_mut().filter_map(|counter| counter.sample(at).map(|v| (counter.letter, v))).collect())
+    }
+}
+impl Drop for DiskQuery {
+    fn drop(&mut self) { let _ = unsafe { PdhCloseQuery(self.handle) }; }
+}
+fn pdh_valid(status: u32) -> bool { matches!(status, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA) }
+impl DiskCounter {
+    fn sample(&mut self, at: Instant) -> Option<f32> {
+        let mut raw = PDH_RAW_COUNTER::default();
+        if unsafe { PdhGetRawCounterValue(self.handle, None, &mut raw) } != 0 || !pdh_valid(raw.CStatus) {
+            self.previous = None;
+            return None;
+        }
+        let now = disk_model::Reading { at, stamp: ft(raw.TimeStamp), first: raw.FirstValue, second: raw.SecondValue };
+        if !now.valid() { self.previous = None; return None; }
+        let (old, prior) = self.previous.replace((now, raw))?;
+        if !now.follows(old) { return None; }
+        // WinSDK pdh.h PDH_FMT_NOCAP100 is not projected by windows-rs
+        // 0.62.2. Do not silently clamp an anomalous value to measured idle.
+        const PDH_FMT_NOCAP100: u32 = 0x0000_8000;
+        let mut value = PDH_FMT_COUNTERVALUE::default();
+        if unsafe { PdhCalculateCounterFromRawValue(self.handle, PDH_FMT(PDH_FMT_DOUBLE.0 | PDH_FMT_NOCAP100), &raw, &prior, &mut value) } != 0
+            || !pdh_valid(value.CStatus) {
+            self.previous = None;
+            return None;
+        }
+        // The API was asked for the double union member and validated above.
+        let busy = disk_model::active_fraction(unsafe { value.Anonymous.doubleValue });
+        if busy.is_none() { self.previous = None; }
+        busy
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn activity_is_the_time_not_idle() {
-        assert_eq!(busy((0, 0), (75, 100)), 0.25);
-        assert_eq!(busy((50, 100), (50, 200)), 1.0);
-        // The two clocks are not read at the very same moment.
-        assert_eq!(busy((0, 0), (101, 100)), 0.0);
-        assert_eq!(busy((10, 100), (10, 100)), 0.0);
-        // After a drive was taken out and another has its number.
-        assert_eq!(busy((500, 900), (1, 2)), 0.0);
-    }
+#[test]
+fn no_capacity_demand_cannot_open_an_activity_query() {
+    // CPU/memory/route metadata in the hosted test runner is read-only. The
+    // test does not enumerate its volumes or open a disk provider query.
+    let mut sampler = Sampler::default();
+    let now = sampler.sample_for(false, true);
+    assert!(now.disks.is_empty());
+    assert!(sampler.disk_activity.is_none());
 }

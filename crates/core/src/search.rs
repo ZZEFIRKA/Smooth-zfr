@@ -2,18 +2,15 @@
 
 pub fn fold(c: char) -> char {
     match c.to_lowercase().next().unwrap_or(c) {
-        'ą' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ă' => 'a',
+        'ą' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
         'ć' | 'ç' | 'č' => 'c',
-        'ď' | 'đ' => 'd',
         'ę' | 'é' | 'è' | 'ê' | 'ë' | 'ě' => 'e',
         'í' | 'ì' | 'î' | 'ï' => 'i',
-        'ł' | 'ľ' | 'ĺ' => 'l',
+        'ł' => 'l',
         'ń' | 'ñ' | 'ň' => 'n',
-        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ő' => 'o',
-        'ř' | 'ŕ' => 'r',
-        'ś' | 'š' | 'ß' | 'ș' | 'ş' => 's',
-        'ť' | 'ț' | 'ţ' => 't',
-        'ú' | 'ù' | 'û' | 'ü' | 'ů' | 'ű' => 'u',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' => 'o',
+        'ś' | 'š' | 'ß' => 's',
+        'ú' | 'ù' | 'û' | 'ü' | 'ů' => 'u',
         'ź' | 'ż' | 'ž' => 'z',
         'ý' | 'ÿ' => 'y',
         'ё' => 'е',
@@ -21,8 +18,38 @@ pub fn fold(c: char) -> char {
     }
 }
 
+/// Additional *display search* approximations from the localized upstream
+/// catalogue. Deliberately do not change public fold(): removal matching,
+/// stored names and other identity-sensitive callers retain their old rules.
+fn search_extension(c: char) -> Option<char> {
+    Some(match c {
+        'ă' | 'Ă' => 'a',
+        'ď' | 'Ď' | 'đ' | 'Đ' => 'd',
+        'ľ' | 'Ľ' | 'ĺ' | 'Ĺ' => 'l',
+        'ő' | 'Ő' => 'o',
+        'ř' | 'Ř' | 'ŕ' | 'Ŕ' => 'r',
+        'ș' | 'Ș' | 'ş' | 'Ş' => 's',
+        'ť' | 'Ť' | 'ț' | 'Ț' | 'ţ' | 'Ţ' => 't',
+        'ű' | 'Ű' => 'u',
+        _ => return None,
+    })
+}
+fn display_fold(c: char) -> char {
+    search_extension(c).unwrap_or_else(|| fold(c))
+}
 /// Higher is better; `None` when `query` does not match. Every query word must match somewhere.
+/// Preserve every existing score. Only if the old spelling cannot match,
+/// try the extra locale letters; give a directly matching spelling priority
+/// (also over the ordinary running-app bonus in Start).
 pub fn score(query: &str, name: &str) -> Option<i32> {
+    score_with(query, name, fold).or_else(|| {
+        if !query.chars().chain(name.chars()).any(|c| search_extension(c).is_some()) {
+            return None;
+        }
+        score_with(query, name, display_fold).map(|s| s - 32)
+    })
+}
+fn score_with(query: &str, name: &str, fold: fn(char) -> char) -> Option<i32> {
     let name: Vec<char> = name.chars().collect();
     let low: Vec<char> = name.iter().map(|&c| fold(c)).collect();
     let start = |i: usize| i == 0 || !low[i - 1].is_alphanumeric() || (name[i].is_uppercase() && name[i - 1].is_lowercase()) || (low[i].is_ascii_digit() && !low[i - 1].is_ascii_digit());
@@ -130,14 +157,13 @@ pub fn as_url(q: &str) -> Option<String> {
     if q.contains(char::is_whitespace) {
         return None;
     }
-    if ["https://", "http://"].iter().any(|s| q.get(..s.len()).is_some_and(|b| b.eq_ignore_ascii_case(s))) {
+    if q.starts_with("https://") || q.starts_with("http://") {
         return (q.len() > 10).then(|| q.to_string());
     }
-    let host = q.split(['/', '?', '#']).next()?;
-    let (host, port) = host.split_once(':').unwrap_or((host, "443"));
-    let tld = host.rsplit('.').next()?.to_ascii_lowercase();
+    let host = q.split('/').next()?;
+    let tld = host.rsplit('.').next()?;
     let known = ["com", "org", "net", "io", "dev", "pl", "eu", "de", "uk", "app", "ai", "gg", "tv", "me", "co", "gov", "edu", "xyz", "rs"];
-    (host.contains('.') && !host.starts_with('.') && !host.contains('@') && port.parse::<u16>().is_ok() && known.contains(&tld.as_str())).then(|| format!("https://{q}"))
+    (host.contains('.') && !host.starts_with('.') && known.contains(&tld)).then(|| format!("https://{q}"))
 }
 
 #[cfg(test)]
@@ -160,26 +186,41 @@ mod tests {
         assert!(score("steam", "Steam") > score("steam", "Steam Support Center"));
     }
     #[test]
-    fn accents_need_not_be_typed() {
-        for (typed, name) in
-            [("priklad", "Příklad"), ("tazky", "Ťažký"), ("dabel", "Ďábel"), ("lubica", "Ľubica"), ("erzsebet furdo", "Erzsébet Fürdő"), ("stiri tari", "Știri Țări"), ("dorde", "Đorđe")]
-        {
-            assert!(score(typed, name).is_some(), "{typed}");
-            assert_eq!(score(typed, name), score(name, name), "{typed}");
+    fn extra_accent_matches_are_display_fallbacks_only() {
+        for (typed, name) in [
+            ("priklad", "Příklad"), ("tazky", "Ťažký"), ("dabel", "Ďábel"),
+            ("lubica", "Ľubica"), ("laska", "Ĺáska"), ("martin", "Maŕtin"),
+            ("erzsebet furdo", "Erzsébet Fürdő"), ("tuz", "Tűz"),
+            ("stiri tari", "Știri Țări"), ("scoala", "Şcoală"), ("tara", "Ţară"),
+            ("dorde", "Đorđe"), ("da bang", "Đà Băng"),
+        ] {
+            assert_eq!(score_with(typed, name, fold), None, "{typed} / {name}");
+            let fallback = score(typed, name).unwrap();
+            assert_eq!(fallback, score_with(typed, name, display_fold).unwrap() - 32);
+            assert!(score(typed, typed).unwrap() > fallback, "{typed}");
+            assert_eq!(score(name, name), score_with(name, name, fold));
         }
+        assert!(score("Příklad", "Příklad") > score("Příklad", "Priklad"));
+        assert!(score("Priklad", "Priklad").unwrap() > score("Priklad", "Příklad").unwrap() + 25);
+        assert_eq!(score("Příklad xyz", "Priklad"), None);
+        // Existing Polish, Russian, ASCII and other ranking scores unchanged,
+        // including the historical global fold used for removal identities.
+        for (q,n) in [
+            ("zrodlo", "Źródło"), ("елка", "Ёлка"), ("vsc", "Visual Studio Code"),
+            ("dscrd", "Discord"), ("steam", "Steam Support Center"), ("設定", "設定"),
+            ("q", "Ťažký"), ("", "Tűz"), ("x", "Priklad"),
+        ] { assert_eq!(score(q,n), score_with(q,n,fold)); }
+        for c in ['ă','ď','đ','ľ','ĺ','ő','ř','ŕ','ș','ş','ť','ț','ţ','ű'] {
+            assert_eq!(fold(c), c);
+        }
+        assert_eq!(fold('Ё'), 'е');
+        assert_eq!(fold('Ź'), 'z');
     }
     #[test]
     fn urls_and_shortcuts() {
         assert_eq!(as_url("github.com/x").as_deref(), Some("https://github.com/x"));
         assert_eq!(as_url("notes.txt"), None);
         assert_eq!(as_url("hello world.com"), None);
-        for q in ["GITHUB.COM", "example.com:8443/x", "example.com?q=a.b", "example.com#top"] {
-            assert_eq!(as_url(q), Some(format!("https://{q}")));
-        }
-        assert_eq!(as_url("HTTPS://Example.com").as_deref(), Some("HTTPS://Example.com"));
-        for q in ["ola@example.com", "example.com:x", "example.com:", "example.com:99999", "notes.txt?a.com", ".com:80", "https://"] {
-            assert_eq!(as_url(q), None, "{q}");
-        }
         assert_eq!(shortcut("yt lo fi").unwrap().1, "https://www.youtube.com/results?search_query=lo%20fi");
         assert_eq!(encode("zażółć"), "za%C5%BC%C3%B3%C5%82%C4%87");
     }

@@ -44,6 +44,8 @@ mod spotify;
 mod spotify_volume;
 mod spotify_web;
 mod state;
+mod stats_scope;
+mod power_scope;
 mod surface;
 mod switch_session;
 mod take;

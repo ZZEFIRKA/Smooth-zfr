@@ -24,11 +24,9 @@ struct Candidate {
     signature: Signature,
     connectable: bool,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NewSecurity {
-    Open,
-    Wpa2,
-}
+#[path = "net_wifi_security.rs"]
+mod security_model;
+use security_model::NewSecurity;
 /// No Debug or Clone for a credential. Lifetime is bounded by the current attempt.
 /// Volatile wipe of this owned UTF-8 String; OS/API or allocator copies outside our
 /// ownership cannot be promised wiped. Never log, persist or fetch saved passwords.
@@ -131,11 +129,9 @@ fn security(s: &Signature) -> Option<NewSecurity> {
     match (s.secure, s.auth, s.cipher) {
         (false, DOT11_AUTH_ALGO_80211_OPEN, DOT11_CIPHER_ALGO_NONE) => Some(NewSecurity::Open),
         (true, DOT11_AUTH_ALGO_RSNA_PSK, DOT11_CIPHER_ALGO_CCMP) => Some(NewSecurity::Wpa2),
+        (true, DOT11_AUTH_ALGO_WPA3_SAE, DOT11_CIPHER_ALGO_CCMP) => Some(NewSecurity::Wpa3),
         _ => None, // existing exact Windows profiles work; do not invent a new unsupported security type.
     }
-}
-fn valid_password(p: &str) -> bool {
-    ((8..=63).contains(&p.len()) && p.bytes().all(|c| (0x20..=0x7e).contains(&c))) || (p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 fn choose(interface: GUID, candidates: &[Candidate], ssid: &str, password: Option<Secret>, nonce: &str) -> Option<Intent> {
     let mut rows = candidates.iter().filter(|c| c.view.ssid == ssid);
@@ -166,10 +162,9 @@ fn choose(interface: GUID, candidates: &[Candidate], ssid: &str, password: Optio
         return None;
     }
     let mode = if let Some(password) = password {
-        if security(&first.signature) != Some(NewSecurity::Wpa2) || !valid_password(&password.0) {
-            return None;
-        }
-        Mode::Temporary { security: NewSecurity::Wpa2, password: Some(password) }
+        let security = security(&first.signature)?;
+        security.credentials(&password.0)?;
+        Mode::Temporary { security, password: Some(password) }
     } else if saved.is_some() {
         Mode::Saved
     } else if security(&first.signature) == Some(NewSecurity::Open) {
@@ -199,10 +194,10 @@ fn profile_xml(name: &str, raw: &[u8], security: NewSecurity, password: Option<&
     }
     let (auth, enc, mode, key) = match (security, password) {
         (NewSecurity::Open, None) => ("open", "none", "manual", ProfileXml(String::new())),
-        (NewSecurity::Wpa2, Some(p)) if valid_password(p) => {
-            let key_type = if p.len() == 64 { "networkKey" } else { "passPhrase" };
+        (NewSecurity::Wpa2 | NewSecurity::Wpa3, Some(p)) => {
+            let (auth, key_type) = security.credentials(p)?;
             let escaped = Secret(xml_escape(p));
-            ("WPA2PSK", "AES", "auto", ProfileXml(format!("<sharedKey><keyType>{key_type}</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>", escaped.0)))
+            (auth, "AES", "auto", ProfileXml(format!("<sharedKey><keyType>{key_type}</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>", escaped.0)))
         }
         _ => return None,
     };
@@ -607,6 +602,65 @@ mod tests {
         let p = &f.pending.as_ref().unwrap().intent;
         Association { interface: p.interface, signature: p.signature.clone(), profile: p.profile.clone(), temporary: matches!(&p.mode, Mode::Temporary { .. }) }
     }
+    fn sae(name: &str, known: Option<&str>) -> Candidate {
+        let mut row = candidate(name, true, known);
+        row.signature.auth = DOT11_AUTH_ALGO_WPA3_SAE;
+        row
+    }
+    #[test]
+    fn sae_temporary_association_cannot_downgrade_or_reuse_saved_profile() {
+        let row = sae("Network", Some("old saved"));
+        let t = Fake::new(1, vec![row.clone()]);
+        let mut f = Flow::default();
+        let g = f.begin_with(Some(&t), "Network", Some("fixture-pass".into()), TOKEN).unwrap();
+        let intent = &f.pending.as_ref().unwrap().intent;
+        assert!(matches!(intent.mode, Mode::Temporary { security: NewSecurity::Wpa3, .. }));
+        let xml = intent.temporary_xml(&intent.profile).unwrap();
+        assert!(xml.0.contains("<authentication>WPA3SAE</authentication>") && xml.0.contains("<encryption>AES</encryption>")
+            && xml.0.contains("<keyType>passPhrase</keyType>") && !xml.0.contains("transitionMode") && !xml.0.contains("WPA2PSK"));
+        let exact = association(&f);
+        for bad in [
+            Association { signature: Signature { auth: DOT11_AUTH_ALGO_RSNA_PSK, ..exact.signature.clone() }, ..exact.clone() },
+            Association { signature: Signature { cipher: DOT11_CIPHER_ALGO_GCMP, ..exact.signature.clone() }, ..exact.clone() },
+            Association { interface: GUID::from_u128(2), ..exact.clone() },
+            Association { profile: "old saved".into(), ..exact.clone() },
+        ] {
+            *t.current.borrow_mut() = Some(bad);
+            assert_eq!(f.poll_with(g, false, Some(&t)), Poll::Waiting);
+            assert!(t.commands.borrow().iter().all(|c| c.0 != "persist-new"));
+        }
+        *t.current.borrow_mut() = Some(exact);
+        assert_eq!(f.poll_with(g, false, Some(&t)), Poll::Connected);
+        assert_eq!(t.commands.borrow().iter().map(|c| c.0).collect::<Vec<_>>(), ["temporary", "persist-new"]);
+        // Existing Windows saved profile remains a separate read-only choice.
+        let saved = f.begin_with(Some(&t), "Network", None, TOKEN).unwrap();
+        *t.current.borrow_mut() = Some(association(&f));
+        assert_eq!(f.poll_with(saved, false, Some(&t)), Poll::Connected);
+        assert_eq!(t.commands.borrow().last().unwrap().0, "saved");
+    }
+    #[test]
+    fn sae_security_and_password_are_never_guessed() {
+        let row = sae("Network", None);
+        let t = Fake::new(1, vec![row.clone()]);
+        let mut f = Flow::default();
+        assert!(f.begin_with(Some(&t), "Network", Some("a".repeat(64)), TOKEN).is_none());
+        assert!(f.begin_with(Some(&t), "Network", None, TOKEN).is_none());
+        // WPA2/WPA3 transition ambiguity still requires an exact single signature;
+        // no choosing the strongest/weakest or guessing from the display SSID.
+        let mixed = Fake::new(1, vec![row.clone(), candidate("Network", true, None)]);
+        assert!(f.begin_with(Some(&mixed), "Network", Some("fixture-pass".into()), TOKEN).is_none());
+        for (auth,cipher) in [(DOT11_AUTH_ALGO_WPA3_SAE, DOT11_CIPHER_ALGO_TKIP), (DOT11_AUTH_ALGO_WPA3_SAE, DOT11_CIPHER_ALGO_GCMP),
+            (DOT11_AUTH_ALGO_WPA_PSK, DOT11_CIPHER_ALGO_CCMP), (DOT11_AUTH_ALGO_RSNA, DOT11_CIPHER_ALGO_CCMP), (DOT11_AUTH_ALGO_WPA3_ENT, DOT11_CIPHER_ALGO_CCMP)] {
+            let mut unsupported = row.clone();
+            unsupported.signature.auth = auth;
+            unsupported.signature.cipher = cipher;
+            let unsupported = Fake::new(1, vec![unsupported]);
+            assert!(f.begin_with(Some(&unsupported), "Network", Some("fixture-pass".into()), TOKEN).is_none());
+            assert!(unsupported.commands.borrow().is_empty());
+        }
+        assert!(t.commands.borrow().is_empty() && mixed.commands.borrow().is_empty());
+    }
+
     #[test]
     fn failure_never_saves_and_old_checks_cannot_touch_new_attempt() {
         let t = Fake::new(1, vec![candidate("Network", true, Some("old saved")), candidate("Other", true, None)]);
@@ -734,6 +788,10 @@ mod tests {
         let name = "a<b>&\"c";
         let xml = profile_xml(name, name.as_bytes(), NewSecurity::Wpa2, Some("fixture&<p")).unwrap();
         assert!(xml.0.contains("<name>a&lt;b&gt;&amp;&quot;c</name>") && xml.0.contains("<hex>613C623E262263</hex>") && xml.0.contains("<keyMaterial>fixture&amp;&lt;p</keyMaterial>"));
+        let sae = profile_xml(name, name.as_bytes(), NewSecurity::Wpa3, Some("fixture&<p")).unwrap();
+        assert!(sae.0.contains("<authentication>WPA3SAE</authentication>") && sae.0.contains("<keyType>passPhrase</keyType>") && sae.0.contains("<keyMaterial>fixture&amp;&lt;p</keyMaterial>"));
+        assert!(profile_xml("Network", b"Network", NewSecurity::Wpa3, Some(&"a".repeat(64))).is_none());
+        assert!(profile_xml("Network", b"Network", NewSecurity::Wpa2, Some(&"a".repeat(64))).unwrap().0.contains("<keyType>networkKey</keyType>"));
         let open = profile_xml("Network", b"Network", NewSecurity::Open, None).unwrap();
         assert!(!open.0.contains("sharedKey") && open.0.contains(">manual<"));
         assert!(profile_xml("Network", b"Network", NewSecurity::Wpa2, Some("")).is_none());

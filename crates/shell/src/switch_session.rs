@@ -12,6 +12,7 @@ pub(crate) enum Gesture { New, Repeat, Stale }
 pub(crate) struct SwitchSession {
     gesture: Option<u64>,
     latest: u64,
+    origin: Option<Target>,
     targets: Vec<Target>,
 }
 impl SwitchSession {
@@ -20,13 +21,15 @@ impl SwitchSession {
         else if id == 0 || id <= self.latest { Gesture::Stale }
         else { Gesture::New }
     }
-    pub fn begin(&mut self, id: u64, targets: Vec<Target>) {
+    pub fn begin(&mut self, id: u64, origin: Target, targets: Vec<Target>) {
         if self.classify(id) != Gesture::New { return; }
         self.gesture = Some(id);
         self.latest = id;
+        self.origin = Some(origin);
         self.targets = targets;
     }
     pub fn current(&self) -> Option<u64> { self.gesture }
+    pub fn origin(&self, id: u64) -> Option<Target> { self.owns(id).then_some(self.origin).flatten() }
     pub fn owns(&self, id: u64) -> bool { self.gesture == Some(id) }
     pub fn active(&self) -> bool { self.gesture.is_some() }
     pub fn has_targets(&self) -> bool {
@@ -57,9 +60,45 @@ impl SwitchSession {
     }
     pub fn end(&mut self) {
         self.gesture = None;
+        self.origin = None;
         self.targets.clear();
     }
 }
+/// The recorded external owner is meaningful only while it is actually the
+/// foreground root or the current Smooth input owns focus for that same owner.
+pub(crate) fn origin(observed: Target, own_input: bool, previous: Option<Target>) -> Target {
+    if own_input { previous.unwrap_or(observed) } else { observed }
+}
+
+/// The same exact root+PID must own a delayed activation request. A
+/// numeric holder reused by another process is not the previous gesture.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct FocusLease {
+    pub id:u64,
+    pub holder:Target,
+    pub previous:Option<Target>,
+}
+impl FocusLease{
+    pub fn accepts(self,front:Target)->bool{
+        front==self.holder||self.previous==Some(front)
+    }
+}
+
+/// A quick A completion gets one ordinary foreground attempt even if physical
+/// B arrived before the UI drained A. It must not synthesize compatibility
+/// input, borrow foreground or keep retrying while the newer gesture owns Alt.
+pub(crate) fn focus_attempt(id: u64, latest: u64, allowed: bool, initial: bool) -> Option<bool> {
+    if id == 0 || latest < id || !allowed || (!initial && latest != id) { return None; }
+    Some(initial && latest == id)
+}
+
+/// Keep the usual pointer-monitor selection for external foreground (or
+/// an actual own-input handoff with a proven external prior owner). An
+/// own-only gesture must preserve its exact current input on its own monitor.
+pub(crate) fn open_monitor(front:Target, origin:Target, own:Option<isize>, pointer:isize)->isize{
+    if front==origin {own.unwrap_or(pointer)} else {pointer}
+}
+
 /// Typing is an explicit selection action. Keep the old choice if still visible,
 /// otherwise select the first actual match (and never select an empty result).
 pub(crate) fn select_filtered(old: &[isize], selected: usize, new: &[isize]) -> usize {
@@ -89,7 +128,7 @@ mod tests {
     fn empty_filter_or_all_closed_windows_are_not_a_new_gesture() {
         let mut s = SwitchSession::default();
         assert_eq!(s.classify(1),Gesture::New);
-        s.begin(1,vec![target(10, 1)]);
+        s.begin(1,target(90,9),vec![target(10, 1)]);
         assert_eq!(s.classify(1),Gesture::Repeat);
         assert_eq!(s.classify(1),Gesture::Repeat, "filter has no matches, do not clear it or reseed from the desktop");
         let mut shown = vec![10];
@@ -104,22 +143,22 @@ mod tests {
     #[test]
     fn a_stale_queued_gesture_cannot_reseed_or_own_a_later_session() {
         let mut s=SwitchSession::default();
-        s.begin(4,vec![target(10,1)]);
+        s.begin(4,target(90,9),vec![target(10,1)]);
         assert!(s.owns(4));
         s.end();
         assert_eq!(s.classify(4),Gesture::Stale);
-        s.begin(5,vec![target(20,2)]);
+        s.begin(5,target(90,9),vec![target(20,2)]);
         assert_eq!(s.classify(4),Gesture::Stale);
         assert!(!s.owns(4));
         assert!(s.owns(5));
-        s.begin(4,vec![target(10,1)]); // stale Switch A cannot overwrite B
+        s.begin(4,target(90,9),vec![target(10,1)]); // stale Switch A cannot overwrite B
         assert!(s.target(10).is_none());
         assert!(s.target(20).is_some());
     }
     #[test]
     fn vanished_or_reused_identity_cannot_be_selected_from_the_old_snapshot() {
         let mut s = SwitchSession::default();
-        s.begin(1,vec![target(10, 1), target(20, 2), target(30, 3)]);
+        s.begin(1,target(90,9),vec![target(10, 1), target(20, 2), target(30, 3)]);
         let mut shown = vec![10, 20, 30];
         let mut selected = 1;
         assert!(s.retain_live([target(20, 2), target(30, 3), target(40, 4)], &mut shown, &mut selected));
@@ -129,6 +168,45 @@ mod tests {
         assert_eq!(shown, vec![30]);
         assert!(s.target(20).is_none(), "same numeric HWND in another process is not the original window");
         assert_eq!(selected, NO_SELECTION, "Alt-up must not activate a different window after chosen target vanished");
+    }
+    #[test]
+    fn exact_origin_survives_own_input_but_not_unrelated_or_recycled_owner() {
+        let own=target(40,4);
+        let a=target(10,1);
+        let b=target(20,2);
+        let mut s=SwitchSession::default();
+        s.begin(1,a,vec![b]);
+        assert_eq!(s.origin(1),Some(origin(own,true,Some(a))));
+        assert_ne!(s.origin(1),Some(origin(own,true,Some(target(10,99)))));
+        assert_ne!(s.origin(1),Some(origin(b,false,Some(a))));
+        assert_eq!(s.origin(1),Some(origin(a,false,Some(b))));
+        s.end();s.begin(2,b,vec![a]);
+        assert_eq!(s.origin(1),None);
+        assert_eq!(s.origin(2),Some(b));
+    }
+    #[test]
+    fn a_completed_gesture_never_retries_or_borrows_after_later_physical_capture() {
+        assert_eq!(focus_attempt(1,1,true,true),Some(true));
+        assert_eq!(focus_attempt(1,1,true,false),Some(false));
+        // Latest issued serial survives even after B has already released.
+        assert_eq!(focus_attempt(1,2,true,true),Some(false));
+        assert_eq!(focus_attempt(1,2,true,false),None);
+        assert_eq!(focus_attempt(2,2,true,true),Some(true));
+        assert_eq!(focus_attempt(2,2,false,true),None);
+        assert_eq!(focus_attempt(2,1,true,true),None);
+        let lease=FocusLease{id:1,holder:target(10,1),previous:Some(target(20,2))};
+        assert!(lease.accepts(target(10,1)));
+        assert!(lease.accepts(target(20,2)));
+        assert!(!lease.accepts(target(10,99)));
+        assert!(!lease.accepts(target(20,99)));
+    }
+    #[test]
+    fn only_own_only_gesture_keeps_actual_input_monitor() {
+        let own=target(40,4);
+        let external=target(10,1);
+        assert_eq!(open_monitor(own,own,Some(100),200),100);
+        assert_eq!(open_monitor(own,external,Some(100),200),200);
+        assert_eq!(open_monitor(external,external,None,200),200);
     }
     #[test]
     fn navigation_after_lost_selection_requires_a_new_explicit_choice() {

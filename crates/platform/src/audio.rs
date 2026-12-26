@@ -2,7 +2,7 @@
 #![allow(non_snake_case)] // for `IPolicyConfig`, whose names are not ours
 use crate::util::{process_path, take};
 use crate::Post;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::Duration;
 use windows::core::*;
@@ -10,7 +10,11 @@ use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::*;
 use windows::Win32::Media::Audio::*;
+use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::*;
+
+#[path = "audio_visualizer.rs"]
+mod visualizer;
 
 #[path = "audio_route.rs"]
 mod route;
@@ -368,130 +372,153 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
     });
     tx
 }
-pub const BANDS: usize = 5;
-static LISTENING: AtomicU32 = AtomicU32::new(0);
+pub const BANDS: usize = visualizer::BANDS;
+static LISTENING: AtomicU64 = AtomicU64::new(0);
+fn next_listener() -> Option<u64> {
+    // Never wrap a capture authorization. Saturation is the fail-closed stop
+    // marker; an old generation cannot be accepted by a later listener.
+    let next=LISTENING.fetch_update(SeqCst,SeqCst,|n|n.checked_add(1)).ok()?.checked_add(1)?;
+    (next != u64::MAX).then_some(next)
+}
+fn listening(me:u64)->bool { visualizer::live_generation(me,LISTENING.load(SeqCst)) }
 
-/// Listen to what is being played and report how loud each band is, about 30 times a second.
-/// Only the loudness leaves this function; the sound itself is thrown away.
+/// Visualize the existing default multimedia render endpoint only. No raw
+/// samples leave this worker, and no search for a different/louder output.
 pub fn listen(post: Post<[f32; BANDS]>) {
-    let me = LISTENING.fetch_add(1, Relaxed) + 1;
+    let Some(me)=next_listener() else { return; };
     crate::util::thread("levels", move || {
-        while LISTENING.load(Relaxed) == me {
-            // The output may change or vanish; start over with whatever is there.
-            let _ = capture(me, &post);
-            if LISTENING.load(Relaxed) == me {
-                // A disappeared or unsupported endpoint must leave the bars flat
-                // while we wait to retry, not frozen at its last nonzero sample.
-                post([0.0; BANDS]);
-                std::thread::sleep(Duration::from_millis(500));
-            }
+        let mut flat=true;
+        while listening(me) {
+            let _=capture(me,&post,&mut flat);
+            if !listening(me) {break;}
+            // A disappeared, changed, or unsupported endpoint is not another
+            // device to probe. Clear once, then retry the current default.
+            if !flat {post([0.;BANDS]);flat=true;}
+            std::thread::sleep(Duration::from_millis(500));
         }
     });
 }
-pub fn stop_listening() {
-    LISTENING.fetch_add(1, Relaxed);
+pub fn stop_listening() { let _=next_listener(); }
+
+/// GetMixFormat's allocation and every started client/obtained nonempty
+/// buffer have an exact lifetime, including format rejection, cancellation,
+/// and errors. A malformed/cancelled packet is released unread with zero.
+struct MixAllocation(*mut WAVEFORMATEX);
+impl Drop for MixAllocation {
+    fn drop(&mut self) { if !self.0.is_null() {unsafe{CoTaskMemFree(Some(self.0 as _));}} }
+}
+struct Started<'a>(&'a IAudioClient);
+impl Drop for Started<'_> { fn drop(&mut self) { let _=unsafe{self.0.Stop()}; } }
+struct Packet<'a> { client:&'a IAudioCaptureClient, frames:u32, released:bool }
+impl Packet<'_> {
+    fn consume(mut self)->Result<()> {
+        self.released=true;
+        unsafe{self.client.ReleaseBuffer(self.frames)}
+    }
+}
+impl Drop for Packet<'_> {
+    fn drop(&mut self) { if !self.released {let _=unsafe{self.client.ReleaseBuffer(0)};} }
 }
 
-const N: usize = 1024;
-fn capture(me: u32, post: &Post<[f32; BANDS]>) -> Result<()> {
+/// The pointer must be the OS-owned GetMixFormat allocation (or a full
+/// synthetic fixture). Read the packed base first; only the declared exact
+/// extensible shape permits accessing its additional 22 bytes.
+unsafe fn inspect_mix(f:*const WAVEFORMATEX)->Option<visualizer::Format> {
+    if f.is_null(){return None;}
+    let base=unsafe{std::ptr::read_unaligned(f)};
+    let extension=if base.wFormatTag==visualizer::EXTENSIBLE && base.cbSize==visualizer::EXTENSION_BYTES {
+        let extended=unsafe{std::ptr::read_unaligned(f.cast::<WAVEFORMATEXTENSIBLE>())};
+        let subtype=extended.SubFormat;
+        let samples=extended.Samples;
+        Some((unsafe{samples.wValidBitsPerSample},subtype==KSDATAFORMAT_SUBTYPE_IEEE_FLOAT))
+    } else {None};
+    visualizer::Format::validate(visualizer::Mix{tag:base.wFormatTag,extra:base.cbSize,channels:base.nChannels,
+        rate:base.nSamplesPerSec,bits:base.wBitsPerSample,align:base.nBlockAlign,byte_rate:base.nAvgBytesPerSec,extension})
+}
+fn default_is_current(e:&IMMDeviceEnumerator, here:&str, me:u64)->bool {
+    let before=LISTENING.load(SeqCst);
+    if here.is_empty() || !visualizer::live_generation(me,before){return false;}
+    let id=unsafe{e.GetDefaultAudioEndpoint(eRender,eMultimedia).and_then(|d|d.GetId()).ok().map(take)};
+    visualizer::endpoint_matches(me,before,LISTENING.load(SeqCst),here,id.as_deref())
+}
+
+fn capture(me:u64,post:&Post<[f32;BANDS]>,flat:&mut bool)->Result<()> {
+    use visualizer::{Dance,Ring,N,SILENCE};
     unsafe {
-        let d = enumerator()?.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-        let c: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
-        let f = c.GetMixFormat()?;
-        let (channels, rate, bits) = ((*f).nChannels as usize, (*f).nSamplesPerSec as f32, (*f).wBitsPerSample);
-        let r = c.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 2_000_000, 0, f, None);
-        CoTaskMemFree(Some(f as _));
-        r?;
-        // The shared mix is always 32-bit float.
-        if bits != 32 || channels == 0 {
-            return Ok(());
-        }
-        let cap: IAudioCaptureClient = c.GetService()?;
+        if !listening(me){return Ok(());}
+        let e=enumerator()?;
+        let endpoint=e.GetDefaultAudioEndpoint(eRender,eMultimedia)?;
+        let here=take(endpoint.GetId()?);
+        if !default_is_current(&e,&here,me){return Ok(());}
+        let c:IAudioClient=endpoint.Activate(CLSCTX_ALL,None)?;
+        let mix=MixAllocation(c.GetMixFormat()?);
+        let Some(format)=inspect_mix(mix.0) else{return Ok(());};
+        // Validate the actual sample layout before even initializing a client.
+        if !default_is_current(&e,&here,me){return Ok(());}
+        c.Initialize(AUDCLNT_SHAREMODE_SHARED,AUDCLNT_STREAMFLAGS_LOOPBACK,2_000_000,0,mix.0,None)?;
+        drop(mix);
+        let capacity=c.GetBufferSize()?;
+        if !format.valid_capacity(capacity) || !default_is_current(&e,&here,me){return Ok(());}
+        let cap:IAudioCaptureClient=c.GetService()?;
+        if !default_is_current(&e,&here,me){return Ok(());}
         c.Start()?;
-        let mut ring = vec![0f32; N];
-        let mut at = 0;
-        let mut out = [0f32; BANDS];
-        let mut quiet = 0;
-        while LISTENING.load(Relaxed) == me {
+        let _started=Started(&c);
+        let mut ring=Ring::default();
+        let mut dance=Dance::default();
+        while listening(me) {
             std::thread::sleep(Duration::from_millis(33));
-            let mut any = false;
-            while cap.GetNextPacketSize()? > 0 {
-                let (mut p, mut n, mut flags) = (std::ptr::null_mut(), 0u32, 0u32);
-                cap.GetBuffer(&mut p, &mut n, &mut flags, None, None)?;
-                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || p.is_null();
-                for i in 0..n as usize {
-                    let s = if silent { 0.0 } else { (0..channels).map(|k| *(p as *const f32).add(i * channels + k)).sum::<f32>() / channels as f32 };
-                    ring[at] = s;
-                    at = (at + 1) % N;
+            // A default endpoint change is not permission to keep listening to
+            // the old endpoint. Reprove before processing each batch.
+            if !default_is_current(&e,&here,me){return Ok(());}
+            let mut any=false;
+            let mut drained=false;
+            // A lost/stuck device cannot turn packet draining into an unbounded
+            // loop. Each packet contributes at most the last FFT window.
+            for _ in 0..64 {
+                if !listening(me){return Ok(());}
+                let expected=cap.GetNextPacketSize()?;
+                if expected==0 {drained=true;break;}
+                if format.packet_bytes(expected,capacity).is_none() || !default_is_current(&e,&here,me){return Ok(());}
+                let (mut p,mut n,mut flags)=(std::ptr::null_mut(),0u32,0u32);
+                cap.GetBuffer(&mut p,&mut n,&mut flags,None,None)?;
+                // AUDCLNT_S_BUFFER_EMPTY carries no usable buffer; releasing
+                // a zero-size packet is optional, not a dereference authority.
+                if n==0 {drained=true;break;}
+                let packet=Packet{client:&cap,frames:n,released:false};
+                // GetBuffer can race a default-device change or a stop. A
+                // valid packet layout is not authority from a stale capture.
+                if n!=expected || format.packet_bytes(n,capacity).is_none()
+                    || !default_is_current(&e,&here,me){return Ok(());}
+                if flags&AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32!=0 {ring.clear();}
+                let silent=flags&AUDCLNT_BUFFERFLAGS_SILENT.0 as u32!=0;
+                if !silent && p.is_null(){return Ok(());}
+                let frames=n as usize;
+                for i in frames.saturating_sub(N)..frames {
+                    if !listening(me){return Ok(());}
+                    let mean=if silent {0.0} else {
+                        // Bounds were proved from the validated nBlockAlign
+                        // and the OS packet frame count. A byte pointer need
+                        // not be aligned for f32; use unaligned reads.
+                        let offset=i*format.block_align;
+                        visualizer::frame_mean((0..format.channels).map(|k|
+                            std::ptr::read_unaligned(p.add(offset+k*4).cast::<f32>())),format.channels)
+                    };
+                    ring.push(mean);
                 }
-                any |= n > 0 && !silent;
-                cap.ReleaseBuffer(n)?;
+                any|=!silent;
+                // Consume the whole OS packet; discard its prefix deliberately
+                // when it is longer than the FFT window, never partial release.
+                packet.consume()?;
             }
-            let now = if any { bands(&ring, at, rate) } else { [0.0; BANDS] };
-            for (o, n) in out.iter_mut().zip(now) {
-                // Up at once, down gently.
-                *o = if n > *o { *o + (n - *o) * 0.65 } else { *o * 0.80 + n * 0.20 };
-            }
-            quiet = if out.iter().all(|v| *v < 0.01) { quiet + 1 } else { 0 };
-            if LISTENING.load(Relaxed) == me {
-                if quiet < 4 {
-                    post(out);
-                } else if quiet == 4 {
-                    // Send the exact idle value once before suppressing silent packets.
-                    out = [0.0; BANDS];
-                    post(out);
-                }
+            if !drained || !default_is_current(&e,&here,me){return Ok(());}
+            let db=if any{ring.spectrum(format.rate)}else{[SILENCE;BANDS]};
+            if let Some(levels)=dance.step(db) {
+                if !default_is_current(&e,&here,me){return Ok(());}
+                *flat=levels==[0.;BANDS];
+                post(levels);
             }
         }
-        c.Stop()
-    }
-}
-
-/// Loudness of five bands, 0–1, from the last `N` samples.
-fn bands(ring: &[f32], at: usize, rate: f32) -> [f32; BANDS] {
-    let mut re: Vec<f32> = (0..N).map(|i| ring[(at + i) % N] * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos())).collect();
-    let mut im = vec![0f32; N];
-    fft(&mut re, &mut im);
-    const EDGES: [f32; BANDS + 1] = [50.0, 160.0, 400.0, 1000.0, 3000.0, 10000.0];
-    std::array::from_fn(|b| {
-        let i = |hz: f32| ((hz * N as f32 / rate) as usize).clamp(1, N / 2 - 1);
-        let (lo, hi) = (i(EDGES[b]), i(EDGES[b + 1]).max(i(EDGES[b]) + 1));
-        let peak = (lo..hi).map(|k| re[k].hypot(im[k])).fold(0.0, f32::max) / (N as f32 / 4.0);
-        // Music gets quieter towards the treble; lift it so that all bars dance.
-        let db = 20.0 * (peak * (1.0 + b as f32 * 0.9)).max(1e-6).log10();
-        ((db + 52.0) / 46.0).clamp(0.0, 1.0)
-    })
-}
-fn fft(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j |= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        let (ws, wc) = (-std::f32::consts::TAU / len as f32).sin_cos();
-        for s in (0..n).step_by(len) {
-            let (mut cr, mut ci) = (1.0f32, 0.0f32);
-            for k in s..s + len / 2 {
-                let m = k + len / 2;
-                let (tr, ti) = (re[m] * cr - im[m] * ci, re[m] * ci + im[m] * cr);
-                (re[m], im[m]) = (re[k] - tr, im[k] - ti);
-                re[k] += tr;
-                im[k] += ti;
-                (cr, ci) = (cr * wc - ci * ws, cr * ws + ci * wc);
-            }
-        }
-        len <<= 1;
+        Ok(())
     }
 }
 
@@ -540,14 +567,22 @@ mod tests {
         panic!("no active input");
     }
     #[test]
-    fn a_tone_lights_up_its_band() {
-        for (hz, band) in [(90.0, 0), (250.0, 1), (700.0, 2), (2000.0, 3), (6000.0, 4)] {
-            let ring: Vec<f32> = (0..N).map(|i| (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin() * 0.5).collect();
-            let b = bands(&ring, 0, 48000.0);
-            let top = (0..BANDS).max_by(|x, y| b[*x].total_cmp(&b[*y])).unwrap();
-            assert_eq!(top, band, "{hz} Hz: {b:?}");
+    fn native_mix_adapter_distinguishes_float_from_pcm_and_short_extensions() {
+        assert_eq!((size_of::<WAVEFORMATEX>(),size_of::<WAVEFORMATEXTENSIBLE>()),(18,40));
+        let basic=WAVEFORMATEX{wFormatTag:visualizer::IEEE_FLOAT,nChannels:2,nSamplesPerSec:48000,nAvgBytesPerSec:384000,nBlockAlign:8,wBitsPerSample:32,cbSize:0};
+        unsafe{
+            assert!(inspect_mix(std::ptr::null()).is_none());
+            assert!(inspect_mix(&basic).is_some());
+            let pcm=WAVEFORMATEX{wFormatTag:1,..basic};
+            assert!(inspect_mix(&pcm).is_none(),"32-bit PCM is not float");
+            let short=WAVEFORMATEX{wFormatTag:visualizer::EXTENSIBLE,cbSize:21,..basic};
+            assert!(inspect_mix(&short).is_none(),"do not access an unproved extension");
+            let ext=WAVEFORMATEXTENSIBLE{Format:WAVEFORMATEX{wFormatTag:visualizer::EXTENSIBLE,cbSize:22,..basic},
+                Samples:WAVEFORMATEXTENSIBLE_0{wValidBitsPerSample:32},dwChannelMask:3,SubFormat:KSDATAFORMAT_SUBTYPE_IEEE_FLOAT};
+            assert!(inspect_mix(std::ptr::addr_of!(ext).cast()).is_some());
+            let wrong=WAVEFORMATEXTENSIBLE{SubFormat:GUID::zeroed(),..ext};
+            assert!(inspect_mix(std::ptr::addr_of!(wrong).cast()).is_none());
         }
-        assert_eq!(bands(&vec![0.0; N], 0, 48000.0), [0.0; BANDS]);
     }
 }
 

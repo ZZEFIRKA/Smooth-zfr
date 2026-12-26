@@ -15,7 +15,7 @@ use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
 use smooth_platform::taskbar::Strip;
 use smooth_platform::util::Monitor;
-use smooth_platform::wins::Landing;
+use smooth_platform::wins::{self, Landing};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -58,7 +58,7 @@ pub fn grows_from(st: &State, w: &What) -> Option<Island> {
 /// The island that normally expands, even when the panel is set to float.
 pub fn panel_owner(w: &What) -> Option<Island> {
     match w {
-        What::Home | What::Start | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
+        What::Home | What::Code | What::Clips | What::Shot | What::Update => Some(Island::Pill),
         What::Quick(_) => Some(Island::Status),
         _ => None,
     }
@@ -78,7 +78,17 @@ fn explicit_click_policy(act: &Act) -> win::ClickPolicy {
         _ => Passive,
     }
 }
-fn click_policy(st: &State, act: &Act) -> win::ClickPolicy {
+fn click_policy(st: &State, what:&What, slot:Slot, spot:&crate::ui::Spot) -> win::ClickPolicy {
+    if let Act::Tray(n)=spot.act {
+        use win::ClickPolicy::*;
+        if !spot.native_tray_snapshot_current(st) {return Passive;}
+        let quick=*what==What::Quick(crate::state::Quick::Tray) && matches!(slot,Slot::Pop|Slot::Bar(Island::Status));
+        let bar=match slot {Slot::Bar(i) if *what==What::Island(i)=>crate::views::bar::tray_source(st,i,n,spot.drag.as_deref()),_=>None};
+        if (quick || matches!(bar,Some(crate::views::bar::BarTraySource::NativeGroup(_)))) && matches!(spot.alt,Act::TrayMenu(i) if i==n){return NativeTray;}
+        if matches!(bar,Some(crate::views::bar::BarTraySource::Headset(_))){return NativeTrayLeft;}
+        return Passive;
+    }
+    let act=&spot.act;
     if let Act::Result(invocation) = act {
         // Only the immutable intended action is classified here. Its actual
         // authorization is checked at activation, not by a stale index.
@@ -152,6 +162,25 @@ pub enum Slot {
     Bar(Island),
 }
 
+/// Only thumbnails emitted by the current rendered sheet/pop/cargo may
+/// survive a frame delay. Keep both content and actual HWND-owner identity
+/// (Store windows can use a separate frame PID), and local preview scope.
+#[derive(Clone, Copy)]
+struct ThumbSource {
+    layer: usize,
+    hwnd: isize,
+    listed: u32,
+    raw: u32,
+    monitor: Option<isize>,
+}
+impl ThumbSource {
+    fn live(self) -> bool {
+        self.raw != 0 && wins::matches_listed_pid(self.hwnd, self.listed)
+            && self.monitor.is_none_or(|m| wins::on_monitor(self.hwnd, m))
+            && wins::pid(smooth_platform::util::hwnd(self.hwnd)) == self.raw
+    }
+}
+
 pub struct Overlay {
     pub m: Monitor,
     pub scale: f32,
@@ -171,6 +200,7 @@ pub struct Overlay {
     lens: Lens,
     thumbs: Thumbs,
     thumbs_at: Option<Instant>,
+    thumb_sources: Vec<ThumbSource>,
     // DWM thumbnails live in a separate composition tree. Give both trees the same
     // physical pixel offset each frame instead of starting independent springs.
     slide: Option<(Instant, f32, f32)>,
@@ -186,6 +216,7 @@ pub struct Overlay {
     menu: Option<Surface>,
     /// A context menu anywhere makes a click outside it dismiss-only.
     click_menu_open: bool,
+    profile_inputs_ready: bool,
     tip: Option<Surface>,
     /// The picture under the pointer, and the outline and the shade of the place the window goes to.
     cargo: Option<Surface>,
@@ -207,6 +238,8 @@ pub struct Overlay {
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
     game_input_hidden: bool,
+    /// Temporarily leave the hidden wake edge to an actual native move/size.
+    native_move_edge: bool,
     hide_at: Option<Instant>,
 }
 
@@ -219,8 +252,18 @@ fn preview_step(elapsed: Duration, from: (f32, f32), scale: f32) -> (f32, f32, b
 
 /// The paint surface can finish an exit animation (or a brief hidden-edge
 /// touch effect) while the input region has already changed.
-fn desired_visibility(side: Side, hiding_later: bool, game_input_hidden: bool) -> (bool, bool) {
-    (side != Side::Gone || hiding_later, !game_input_hidden)
+fn desired_visibility(side: Side, hiding_later: bool, game_input_hidden: bool, native_move_edge:bool) -> (bool, bool) {
+    (side != Side::Gone || hiding_later, !game_input_hidden && !(side==Side::Gone&&native_move_edge))
+}
+fn hidden_wake_edge(side:Side,kept_off:bool,native_move_edge:bool)->bool{
+    side!=Side::Here&&!kept_off&&!native_move_edge
+}
+
+/// Fullscreen coverage may end while auto-hide still wants a Gone scene.
+/// In that case neither a scene transition nor a new foreground event will
+/// necessarily raise the newly restored edge. Rearm only that exact input.
+fn hidden_edge_needs_raise(reclaimed: bool, was: Side, side: Side, kept_off: bool, game_input_hidden: bool, native_menu: bool) -> bool {
+    reclaimed && was == Side::Gone && side == Side::Gone && !kept_off && !game_input_hidden && !native_menu
 }
 
 fn corner_enabled(side: Side, kept_off: bool, game_input_hidden: bool) -> bool {
@@ -275,6 +318,7 @@ impl Overlay {
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
             thumbs_at: None,
+            thumb_sources: vec![],
             slide: None,
             strip: None,
             bar: vec![],
@@ -284,6 +328,7 @@ impl Overlay {
             retry_settings_sheet:false,
             menu: None,
             click_menu_open: false,
+            profile_inputs_ready:false,
             tip: None,
             cargo: None,
             target: None,
@@ -298,6 +343,7 @@ impl Overlay {
             warm_until:Instant::now()+Duration::from_millis(850),
             kept_off: false,
             game_input_hidden: false,
+            native_move_edge: false,
             hide_at: None,
         };
         win::visible(show, true);
@@ -362,7 +408,7 @@ impl Overlay {
         } else {
             self.base.SetBrush(&c.CreateColorBrushWithColor(ui_color(col))?)?;
         }
-        if cfg.flat_bar && cfg.background_blur > 0 && st.look.transparency {
+        if cfg.flat_bar && cfg.background_blur > 0 && st.look.transparency && smooth_platform::util::live_glass_supported() {
             let set_blur = || -> Result<()> {
                 let brush = live_blur(c, f32::from(cfg.background_blur) * self.scale, 1.0)?;
                 if cfg.background_fade {
@@ -398,6 +444,10 @@ impl Overlay {
         let height = (layout::strip(st) * self.scale).round() as i32;
         self.strip.get_or_insert_with(|| Strip::new(self.show, win::STRIP)).set(&self.m, st.cfg.bar.edge == Edge::Top, height);
     }
+    pub fn has_strip(&self) -> bool { self.strip.is_some() }
+    pub fn recheck_strip(&mut self, explorer: (isize,u32)) -> Option<u64> {
+        self.strip.as_mut()?.recheck(explorer)
+    }
     /// The part of the monitor the bar needs, down to the edge: `left, top, right, bottom`.
     pub fn area(&self, st: &State) -> (i32, i32, i32, i32) {
         let (m, h) = (&self.m, ((layout::strip(st) + 4.0 - layout::MARGIN) * self.scale).round() as i32);
@@ -428,21 +478,12 @@ impl Overlay {
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
-        let grown = panel.as_ref().and_then(|p| Some((grows_from(st, &p.what)?, views::size(st, &sh, self.ctx, &p.what))));
-        let grown=grown.filter(|(i,_)|st.panels(self.m.id).is_none_or(|p|p.shows(*i)));
+        let grown = panel.as_ref().and_then(|p| Some((grows_from(st, &p.what)?, views::size(st, &sh, self.ctx, &p.what))))
+            .filter(|(i,_)|st.bar_shows(self.m.id,*i));
         let mut places = layout::islands(st, &sh, &mut self.ctx, grown);
+        // A keyboard shortcut still opens its explicit panel when its owner
+        // is not in this display's bar. Use the existing floating geometry.
         let grown=grown.filter(|(i,_)|places.iter().any(|(k,_)|k==i));
-        // Adding a pin changes the width of the whole bar. Keep the switches under the pointer.
-        if matches!(panel.as_ref().map(|p| &p.what), Some(What::Quick(Quick::Tray))) {
-            let old = self.surface(Slot::Bar(Island::Status)).filter(|s| s.what == What::Quick(Quick::Tray));
-            if let (Some(old), Some((_, new))) = (old, places.iter().find(|p| p.0 == Island::Status)) {
-                let dx = old.rect.x - new.x;
-                places.retain_mut(|(i, r)| {
-                    r.x += dx;
-                    *i == Island::Status || (r.x >= layout::MARGIN && r.right() <= self.ctx.w - layout::MARGIN)
-                });
-            }
-        }
         if self.alone {
             if let Some(p) = places.iter_mut().find(|p| p.0 == Island::Pill) {
                 p.1.x = ((self.ctx.w - p.1.w) / 2.0).round();
@@ -523,8 +564,10 @@ impl Overlay {
         let floating = |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| grown.is_none() && in_the_middle(&p.what) == sheet);
         let apps = places.iter().find(|i| i.0 == Island::Apps && st.cfg.bar.magnify).map(|i| i.1);
         let rect_of = |p: &Panel| {
-            let mut available = cx.ctx;
-            if !in_the_middle(&p.what) {
+            let near_bar = panel_owner(&p.what).is_some_and(|i|
+                st.cfg.bar.floating_panels || !places.iter().any(|(k,_)|*k==i));
+            let mut available = if near_bar { layout::popover_room(st, cx.ctx) } else { cx.ctx };
+            if !near_bar && !in_the_middle(&p.what) {
                 available.h -= layout::strip(st);
             }
             let mut s = views::size(st, &sh, available, &p.what);
@@ -537,7 +580,7 @@ impl Overlay {
                 What::Start => layout::start(st, cx.ctx, s),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
-                w if st.cfg.bar.floating_panels && panel_owner(w).is_some() => layout::popover(st, cx.ctx, p.from, s),
+                _ if near_bar => layout::popover(st, cx.ctx, p.from, s),
                 _ => layout::above(st, cx.ctx, p.from, s, 10.0),
             }
         };
@@ -596,11 +639,21 @@ impl Overlay {
         }
         self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
         if self.cargo.is_none() {
+            self.capture_thumb_sources(st);
             self.pictures(motion);
         }
+        self.profile_inputs_ready=!st.display_profiles.pending() && win::display_inputs_current();
         self.mask(st);
         Ok(())
     }
+
+    /// Profile edits retire the old hit map immediately. Neither an aside
+    /// transition nor a failed frame may expose its stale controls again.
+    pub fn invalidate_profile_inputs(&mut self) {
+        self.profile_inputs_ready=false;
+        win::forget_click_map(self.input);
+    }
+    pub fn profile_inputs_ready(&self)->bool { self.profile_inputs_ready && win::display_inputs_current() }
 
     /// The picture of a carried window, if any of it is on this screen.
     fn card(&self, c: &Cargo) -> Option<Rect> {
@@ -640,6 +693,7 @@ impl Overlay {
         }
         if self.cargo.is_some() {
             self.thumbs_at = None;
+            self.capture_thumb_sources(st);
             let list = self.wanted_pictures();
             self.thumbs.show(&list, 9.0 * self.scale);
         }
@@ -679,6 +733,38 @@ impl Overlay {
         let r = if st.cfg.bar.edge == Edge::Bottom { rect(r.x, r.y, r.w, self.ctx.h - r.y) } else { rect(r.x, 0.0, r.w, r.bottom()) };
         Some(px(r, self.scale).offset(self.m.x as f32, self.m.y as f32))
     }
+    /// Rebuild only from a new rendered scene; a device/display recovery
+    /// must never replay a retiring surface or an old delayed thumbnail.
+    pub(crate) fn invalidate_thumbs(&mut self) {
+        self.thumbs_at = None;
+        self.thumb_sources.clear();
+        self.thumbs.recover();
+    }
+    pub(crate) fn thumbs_healthy(&self) -> bool { self.thumbs.healthy() }
+    fn capture_thumb_sources(&mut self, st: &State) {
+        let mut sources = vec![];
+        for (layer, surface) in [&self.sheet, &self.pop, &self.cargo].into_iter().enumerate() {
+            let Some(s) = surface.as_ref() else { continue; };
+            let local = matches!(s.what, What::Windows(_)) && st.own_only(self.m.id);
+            for (h, _) in &s.page.out.thumbs {
+                // The live switch session and per-monitor app projection
+                // determine the rendered candidates, not a global HWND scan.
+                let eligible = match &s.what {
+                    What::Switcher => st.switch.contains(h),
+                    What::Windows(id) => st.windows_on(id, self.m.id).iter().any(|w| w.hwnd == *h),
+                    What::Carried(window) => window == h,
+                    _ => false,
+                };
+                if !eligible { continue; }
+                let Some(w) = st.wins.iter().find(|w| w.hwnd == *h) else { continue; };
+                let lease = ThumbSource { layer, hwnd: *h, listed: w.pid, raw: wins::pid(smooth_platform::util::hwnd(*h)),
+                    monitor: local.then_some(self.m.id) };
+                if lease.live() { sources.push(lease); }
+            }
+        }
+        self.thumb_sources = sources;
+    }
+
     /// Live pictures of windows belong to the compositor, not to our glass, so they are placed by hand.
     fn pictures(&mut self, motion: Motion) {
         let list = self.wanted_pictures();
@@ -698,16 +784,19 @@ impl Overlay {
             self.thumbs_at.get_or_insert_with(|| Instant::now() + if self.sheet.is_some() { motion.content_out() / 2 } else { motion.popover() / 2 });
         }
     }
-    fn wanted_pictures(&self) -> Vec<(isize, Rect)> {
+    fn wanted_pictures(&self) -> Vec<(isize, u32, Rect)> {
         self.pictures_with_offset((0.0, 0.0))
     }
-    fn pictures_with_offset(&self, offset: (f32, f32)) -> Vec<(isize, Rect)> {
+    fn pictures_with_offset(&self, offset: (f32, f32)) -> Vec<(isize, u32, Rect)> {
         let k = self.scale;
         let fixed = (0.0, 0.0);
         [(&self.sheet, fixed), (&self.pop, offset), (&self.cargo, fixed)]
-            .into_iter()
-            .filter_map(|(s, by)| Some((s.as_ref()?, by)))
-            .flat_map(|(s, by)| s.page.out.thumbs.iter().map(move |(h, r)| (*h, px(r.offset(s.rect.x, s.rect.y), k).offset(by.0, by.1))))
+            .into_iter().enumerate()
+            .filter_map(|(layer, (s, by))| Some((layer, s.as_ref()?, by)))
+            .flat_map(|(layer, s, by)| s.page.out.thumbs.iter().filter_map(move |(h, r)| {
+                let source = self.thumb_sources.iter().find(|source| source.layer == layer && source.hwnd == *h && source.live())?;
+                Some((*h, source.raw, px(r.offset(s.rect.x, s.rect.y), k).offset(by.0, by.1)))
+            }))
             .collect()
     }
 
@@ -750,22 +839,25 @@ impl Overlay {
         }
         if self.side == Side::Here && !self.kept_off {
             v.push(mask_rect(layout::edge_strip(st, self.ctx)));
-            for (_, s) in self.bar.iter().filter(|b| matches!(b.1.what, What::Island(_))) {
+            for (_, s) in self.bar.iter().filter(|b| st.bar_shows(self.m.id,b.0) && matches!(b.1.what, What::Island(_))) {
                 v.push(mask_rect(layout::island_grip(st, s.rect)));
             }
         }
-        if self.side != Side::Here && !self.kept_off {
+        if hidden_wake_edge(self.side,self.kept_off,self.native_move_edge) {
             // A thread at the edge brings the bar back.
             let strip = (2.0 * k).round().max(2.0) as i32;
             let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h - strip } else { 0 };
             v.push((0, y, self.m.w, y + strip, 0));
         }
-        let resting: Vec<Rect> = self.bar.iter().filter(|b| self.side.shows(b.0) && matches!(b.1.what, What::Island(_))).map(|b| b.1.rect).collect();
+        let resting: Vec<Rect> = self.bar.iter().filter(|b| self.side.shows(b.0) && st.bar_shows(self.m.id,b.0) && matches!(b.1.what, What::Island(_))).map(|b| b.1.rect).collect();
         for r in resting {
+            // The actually visible alert pill remains interactive, but its
+            // invisible extension must not compete with a native snap edge.
+            if self.native_move_edge&&self.side!=Side::Here{continue;}
             let r = px(self.to_the_edge(st, r), k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
         }
-        for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu].into_iter().flatten()) {
+        for s in self.bar.iter().filter(|b| self.side.shows(b.0) && st.bar_shows(self.m.id,b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu].into_iter().flatten()) {
             let r = px(s.rect, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(st, &s.what, s.rect.h) * k) as i32));
         }
@@ -780,14 +872,15 @@ impl Overlay {
         use crate::drop_policy::Policy;
         if self.kept_off || st.cfg.bar.drag_delay==0 {return Policy::Reject;}
         let exists=match act {
-            Act::App(id)=>st.tasks.iter().any(|t|t.id==*id&&!t.windows.is_empty()),
-            Act::Window(h)=>st.wins.iter().any(|w|w.hwnd==*h),
+            Act::App(id) => !st.windows_on(id, self.m.id).is_empty(),
+            Act::Window(h) => st.wins.iter().any(|w| w.hwnd == *h && (!st.own_only(self.m.id) || w.monitor == self.m.id)),
             _=>false,
         };
         if exists {Policy::Hover}else{Policy::Reject}
     }
     fn publish_click_map(&self, st: &State) {
-        let layers = self.hit_slots().into_iter()
+        if !self.profile_inputs_ready() {win::forget_click_map(self.input);return;}
+        let layers = self.hit_slots(st).into_iter()
             // A click *outside* an open menu only dismisses it, even if a lower
             // island is under the pointer. This mirrors App::press.
             .filter(|slot| !self.click_menu_open || *slot == Slot::Menu)
@@ -796,7 +889,7 @@ impl Overlay {
             Some(win::ClickLayer {
                 rect: f.rect,
                 edge: matches!(f.what, What::Island(_)).then(|| self.to_the_edge(st, f.rect)),
-                page: f.page.click_page(|act| click_policy(st, act),|act|self.drop_policy(st,act),
+                page: f.page.click_page(|spot| click_policy(st,&f.what,slot,spot),|act|self.drop_policy(st,act),
                     if !self.kept_off && st.cfg.home.stash {
                         use crate::drop_policy::Policy;
                         if f.what==What::Island(Island::Pill) {Some((rect(0.0,0.0,f.rect.w,f.rect.h),Policy::Pill))}
@@ -864,16 +957,17 @@ impl Overlay {
         }
         Some(result)
     }
-    fn hit_slots(&self) -> Vec<Slot> {
+    fn hit_slots(&self,st:&State) -> Vec<Slot> {
+        if !self.profile_inputs_ready(){return vec![];}
         let mut slots = vec![Slot::Menu, Slot::Sheet, Slot::Pop];
         // An open panel covers its neighbours.
-        let (open, rest): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.side.shows(b.0)).partition(|b| !matches!(b.1.what, What::Island(_)));
+        let (open, rest): (Vec<_>, Vec<_>) = self.bar.iter().filter(|b| self.side.shows(b.0) && st.bar_shows(self.m.id,b.0)).partition(|b| !matches!(b.1.what, What::Island(_)));
         slots.extend(open.into_iter().chain(rest).map(|b| Slot::Bar(b.0)));
         slots
     }
     /// What is at a point, from the top layer down.
     pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
-        self.hit_slots().into_iter().find_map(|s| {
+        self.hit_slots(st).into_iter().find_map(|s| {
             let f = self.surface(s)?;
             let below = || matches!(f.what, What::Island(_)).then(|| self.to_the_edge(st, f.rect)).filter(|e| e.contains(x, y)).map(|_| (x - f.rect.x, f.rect.h / 2.0));
             let (lx, ly) = f.local(x, y).or_else(below)?;
@@ -893,11 +987,11 @@ impl Overlay {
         self.side == Side::Here && !self.kept_off && layout::edge_strip(st, self.ctx).contains(x, y)
     }
     pub fn island_grip_at(&self, st: &State, x: f32, y: f32) -> Option<Island> {
-        if self.side != Side::Here || self.kept_off {
+        if self.side != Side::Here || self.kept_off || !self.profile_inputs_ready() {
             return None;
         }
         self.bar.iter().find_map(|(i, s)| {
-            (matches!(s.what, What::Island(_)) && layout::island_grip(st, s.rect).contains(x, y)).then_some(*i)
+            (st.bar_shows(self.m.id,*i) && matches!(s.what, What::Island(_)) && layout::island_grip(st, s.rect).contains(x, y)).then_some(*i)
         })
     }
     /// Remove the tray pane immediately, not after the exit animation, before a native tray menu opens.
@@ -937,8 +1031,8 @@ impl Overlay {
             s.page.levels(v, time);
         }
     }
-    pub fn has_wave(&self) -> bool {
-        self.bar.iter().any(|b| self.side.shows(b.0) && b.1.page.has_wave())
+    pub fn has_wave(&self,st:&State) -> bool {
+        self.profile_inputs_ready() && self.bar.iter().any(|b| self.side.shows(b.0) && st.bar_shows(self.m.id,b.0) && b.1.page.has_wave())
     }
 
     /// Send islands over the edge (`false`) or bring them back (`true`), in a wave that starts at
@@ -989,7 +1083,7 @@ impl Overlay {
         if side == Side::Gone {
             // Gone from the screen altogether, so the system can hand it to the video or the game.
             self.hide_at = Some(Instant::now() + time + Duration::from_millis(60));
-            if !self.kept_off {
+            if !self.kept_off&&!self.native_move_edge {
                 win::raise(self.input);
             }
         } else if was == Side::Gone {
@@ -1004,15 +1098,38 @@ impl Overlay {
         win::raise(self.input);
     }
     /// Leave the edge to what is full screen: neither the pointer nor clicks end up with us there.
-    pub fn keep_off(&mut self, st: &State, on: bool) {
-        if std::mem::replace(&mut self.kept_off, on) != on {
+    /// Return true only when this monitor gets its edge back.
+    pub fn keep_off(&mut self, st: &State, on: bool) -> bool {
+        let was = std::mem::replace(&mut self.kept_off, on);
+        if was != on {
             self.mask(st);
+        }
+        was && !on
+    }
+    /// This does not touch any foreign window. A Gone scene has no actual
+    /// control to receive input; remove its wake region and let reconcile
+    /// hide the full-monitor input HWND, not merely its two-pixel region.
+    pub fn yield_native_edge(&mut self,st:&State,on:bool)->bool{
+        let was=std::mem::replace(&mut self.native_move_edge,on);
+        if was!=on{self.mask(st);}
+        was&&!on
+    }
+    /// A deliberate keyboard-opened panel precedes its next scene paint.
+    /// Restore only the requested input HWND, not idle edges on other screens.
+    pub fn wake_explicit_input(&self){
+        if self.native_move_edge&&self.side==Side::Gone{win::visible(self.input,true);}
+    }
+    /// Reclaim a still-hidden edge after mask and visibility reconciliation;
+    /// never raise the paint HWND, disturb a native tray menu or take focus.
+    pub fn rearm_hidden_edge(&self, reclaimed: bool, was: Side, native_menu: bool) {
+        if !self.native_move_edge&&hidden_edge_needs_raise(reclaimed, was, self.side, self.kept_off, self.game_input_hidden, native_menu) {
+            win::raise(self.input);
         }
     }
     /// The pointer touches the edge where the bar is hidden: answer at once.
     pub fn touched(&mut self, st: &State, motion: Motion, x: f32) {
         let time = motion.bloom();
-        if time.is_zero() || self.side == Side::Here {
+        if time.is_zero() || self.side == Side::Here || self.native_move_edge {
             return;
         }
         if self.side == Side::Gone {
@@ -1098,7 +1215,7 @@ impl Overlay {
     /// A native Show Desktop action does not update our logical Side by itself.
     /// Once coverage is recomputed, keep exactly the HWNDs the scene expects.
     pub fn reconcile_visibility(&self) {
-        let (paint, input) = desired_visibility(self.side, self.hide_at.is_some(), self.game_input_hidden);
+        let (paint, input) = desired_visibility(self.side, self.hide_at.is_some(), self.game_input_hidden,self.native_move_edge);
         win::reconcile_visibility(self.show, paint);
         win::reconcile_visibility(self.input, input);
     }
@@ -1153,7 +1270,7 @@ impl Overlay {
         if self.side != Side::Gone {
             win::raise(self.show);
             win::raise(self.input);
-        } else if !self.kept_off {
+        } else if !self.kept_off&&!self.native_move_edge {
             win::raise(self.input);
         }
     }
@@ -1162,7 +1279,13 @@ impl Overlay {
 impl Drop for Overlay {
     fn drop(&mut self) {
         self.thumbs.clear();
+        let had_strip=self.strip.is_some();
         self.strip = None;
+        if had_strip {
+            // Give the queued exact live-window REMOVE its opportunity
+            // before destroying the HWND. Never wait indefinitely for Explorer.
+            let _=smooth_platform::taskbar::finish(Duration::from_millis(80));
+        }
         crate::uia::forget(self.input);
         crate::drop::refuse(self.input);
         win::destroy(self.input);
@@ -1173,6 +1296,19 @@ impl Drop for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_reclaimed_still_hidden_edge_needs_a_raise() {
+        assert!(hidden_edge_needs_raise(true, Side::Gone, Side::Gone, false, false, false));
+        assert!(!hidden_edge_needs_raise(false, Side::Gone, Side::Gone, false, false, false), "no persistent topmost fight");
+        assert!(!hidden_edge_needs_raise(true, Side::Gone, Side::Gone, true, false, false), "still fullscreen");
+        assert!(!hidden_edge_needs_raise(true, Side::Gone, Side::Gone, false, true, false), "input still hidden");
+        assert!(!hidden_edge_needs_raise(true, Side::Gone, Side::Gone, false, false, true), "native tray handoff");
+        for side in [Side::Here, Side::Pill, Side::Panel] {
+            assert!(!hidden_edge_needs_raise(true, Side::Gone, side, false, false, false), "normal scene wake");
+            assert!(!hidden_edge_needs_raise(true, side, Side::Gone, false, false, false), "normal hide transition");
+        }
+    }
+
     #[test]
     fn foreground_click_actions_are_narrow() {
         use win::ClickPolicy::*;
@@ -1221,14 +1357,29 @@ mod tests {
 
     #[test]
     fn visibility_repair_respects_the_hidden_bar_and_game_input() {
-        assert_eq!(desired_visibility(Side::Here, false, false), (true, true));
-        assert_eq!(desired_visibility(Side::Gone, false, false), (false, true));
-        assert_eq!(desired_visibility(Side::Gone, false, true), (false, false));
-        assert_eq!(desired_visibility(Side::Gone, true, true), (true, false));
-        assert_eq!(desired_visibility(Side::Panel, false, false), (true, true));
-        assert_eq!(desired_visibility(Side::Pill, false, true), (true, false));
+        assert_eq!(desired_visibility(Side::Here, false, false,false), (true, true));
+        assert_eq!(desired_visibility(Side::Gone, false, false,false), (false, true));
+        assert_eq!(desired_visibility(Side::Gone, false, true,false), (false, false));
+        assert_eq!(desired_visibility(Side::Gone, true, true,false), (true, false));
+        assert_eq!(desired_visibility(Side::Panel, false, false,false), (true, true));
+        assert_eq!(desired_visibility(Side::Pill, false, true,false), (true, false));
     }
 
+    #[test]
+    fn native_move_yields_only_hidden_wake_edges_and_restores_normal_visibility(){
+        for side in [Side::Gone,Side::Pill,Side::Panel]{
+            assert!(hidden_wake_edge(side,false,false));
+            assert!(!hidden_wake_edge(side,false,true));
+            assert!(!hidden_wake_edge(side,true,false));
+        }
+        assert_eq!(desired_visibility(Side::Gone,false,false,true),(false,false));
+        assert_eq!(desired_visibility(Side::Gone,true,false,true),(true,false));
+        assert_eq!(desired_visibility(Side::Gone,false,false,false),(false,true));
+        for side in [Side::Here,Side::Pill,Side::Panel]{
+            assert_eq!(desired_visibility(side,false,false,true),(true,true));
+        }
+        assert_eq!(desired_visibility(Side::Gone,false,true,false),(false,false));
+    }
     #[test]
     fn the_bar_leaves_only_when_nobody_needs_it() {
         let away = Scene { away: true, ..Default::default() };
