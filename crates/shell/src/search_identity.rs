@@ -343,7 +343,7 @@ enum TrayCommand {
 }
 #[derive(Clone,PartialEq)]
 struct TrayAccess {
-    monitor:isize, group:u16, generation:u64, membership:Vec<String>, control:Option<String>, command:TrayCommand,
+    monitor:isize, group:Option<u16>, generation:u64, membership:Vec<String>, control:Option<String>, command:TrayCommand,
 }
 impl std::fmt::Debug for TrayAccess {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
@@ -361,13 +361,37 @@ pub fn tray_access(st:&State,monitor:isize,group:u16,action:Option<&Act>,control
         Some(Act::Open(w))=>TrayCommand::Open(w.clone()),
         Some(Act::Toggle(w))=>TrayCommand::Toggle(w.clone()),
         Some(Act::Tray(n)|Act::TrayMenu(n))=>{
-            let icon=st.tray.get(*n)?;
-            TrayCommand::Icon{hwnd:icon.hwnd,uid:icon.uid,pid:smooth_platform::tray::owner_pid(icon),callback:icon.callback_identity(),key:st.tray_keys.get(*n).cloned(),menu:matches!(action,Some(Act::TrayMenu(_)))}
+            crate::views::bar::tray_source(st, smooth_core::config::Island::TrayGroup(group), *n, control)?;
+            native_tray_command(st, *n, matches!(action,Some(Act::TrayMenu(_))))?
         }
         _=>return None,
     };
-    Some(ActivationKey(Activation::TrayGroup(TrayAccess{monitor,group,generation:st.tray_access_generation,
+    Some(ActivationKey(Activation::TrayGroup(TrayAccess{monitor,group:Some(group),generation:st.tray_access_generation,
         membership:saved.icons.clone(),control:control.map(str::to_owned),command})))
+}
+fn native_tray_command(st: &State, index: usize, menu: bool) -> Option<TrayCommand> {
+    let icon = st.tray.get(index)?;
+    Some(TrayCommand::Icon { hwnd: icon.hwnd, uid: icon.uid, pid: smooth_platform::tray::owner_pid(icon),
+        callback: icon.callback_identity(), key: st.tray_keys.get(index).cloned(), menu })
+}
+/// Only the resting legacy headset marker is special. An inline Quick tray
+/// occupies the same Status slot but uses native icon keys (or no key).
+pub fn status_headset_spot(slot: crate::overlay::Slot, spot: &crate::ui::Spot) -> bool {
+    slot == crate::overlay::Slot::Bar(smooth_core::config::Island::Status)
+        && matches!(spot.act, Act::Tray(_)) && spot.drag.as_deref() == Some("control:headset")
+}
+
+/// The only native notification icon embedded directly in the *resting*
+/// Status bar is the legacy headset fallback. Other actions stay as before.
+pub fn status_tray_access(st:&State,monitor:isize,spot:&crate::ui::Spot)->Option<ActivationKey>{
+    let Act::Tray(index) = spot.act else { return None; };
+    use crate::views::bar::{self, BarTraySource};
+    use smooth_core::config::Island;
+    if bar::tray_source(st, Island::Status, index, spot.drag.as_deref()) != Some(BarTraySource::Headset(Island::Status)) {
+        return None;
+    }
+    Some(ActivationKey(Activation::TrayGroup(TrayAccess { monitor, group: None, generation: st.tray_access_generation,
+        membership: vec![], control: spot.drag.clone(), command: native_tray_command(st, index, false)? })))
 }
 pub fn tray_runtime_scope(key:Option<&ActivationKey>)->Option<(isize,u64)> {
     match key.map(|k|&k.0){Some(Activation::TrayGroup(access))=>Some((access.monitor,access.generation)),_=>None}
@@ -458,12 +482,15 @@ pub fn keyboard_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crat
         let alternate=tray_access(st,monitor,id,Some(&spot.alt),spot.drag.as_deref());
         if primary.is_none(){return None;}
         Some(PressKey{primary,alternate})
+    }else if status_headset_spot(slot,spot) {
+        Some(PressKey { primary: Some(status_tray_access(st,monitor,spot)?), alternate: activation_key(&spot.alt,guard) })
     }else{press_key(&spot.act,&spot.alt,guard)}
 }
 /// A detached native tray icon needs its exact group epoch and window/key
 /// for pointer release too. Keep other controls' existing drag/click policy.
 pub fn pointer_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crate::ui::Spot,guard:Option<&MenuGuard>)->Option<PressKey>{
-    if matches!(slot,crate::overlay::Slot::Bar(smooth_core::config::Island::TrayGroup(_))) && matches!(spot.act,Act::Tray(_)) {
+    if matches!(slot,crate::overlay::Slot::Bar(smooth_core::config::Island::TrayGroup(_))) && matches!(spot.act,Act::Tray(_))
+        || status_headset_spot(slot,spot) {
         keyboard_key(st,monitor,slot,spot,guard)
     } else { press_key(&spot.act,&spot.alt,guard) }
 }

@@ -1700,7 +1700,9 @@ let _=self.to.media.send(cmd);
         let Some((s,r))=self.screens[n].spot(slot,place).map(|(s,r)|(s.clone(),r)) else{return;};
         let actual=crate::uia::spot_key(&self.st,self.screens[n].m.id,slot,&s,self.search_menu_for(slot));
         let role=s.navigation_role(&self.st);
-        if !what.matches(&actual,role)||matches!(slot,Slot::Bar(Island::TrayGroup(_)))&&actual.is_none(){return;}
+        let bound_tray = matches!(slot,Slot::Bar(Island::TrayGroup(_)))
+            || crate::search_identity::status_headset_spot(slot,&s);
+        if !what.matches(&actual,role)||bound_tray&&actual.is_none(){return;}
         self.abandon_settings_resume_on_input();
         match (what,&s.act) {
             (Ask::Focus(_,_),_) if role.focusable()=>self.focus_on(n,slot,place),

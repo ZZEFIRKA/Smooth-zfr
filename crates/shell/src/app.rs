@@ -352,8 +352,31 @@ struct FocusRequest {
     attempts: u8,
 }
 
+/// A task or search result may identify a hosted Store app by its content
+/// PID, while activation must use the frame HWND's actual owning PID. Keep
+/// both identities, plus the monitor if the rendered task was monitor-local.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CatalogFocus {
+    listed_pid: u32,
+    raw_pid: u32,
+    monitor: Option<isize>,
+}
+impl CatalogFocus {
+    fn new(listed_pid: u32, raw_pid: u32, monitor: Option<isize>) -> Option<Self> {
+        (listed_pid != 0 && raw_pid != 0 && monitor != Some(0)).then_some(Self { listed_pid, raw_pid, monitor })
+    }
+    fn accepts(self, listed_matches: bool, raw_pid: u32, monitor_matches: bool) -> bool {
+        listed_matches && raw_pid == self.raw_pid && (self.monitor.is_none() || monitor_matches)
+    }
+    fn live(self, handle: isize) -> bool {
+        let listed_matches = wins::matches_listed_pid(handle, self.listed_pid);
+        let monitor_matches = self.monitor.is_some_and(|monitor| wins::on_monitor(handle, monitor));
+        self.accepts(listed_matches, wins::pid(util::hwnd(handle)), monitor_matches)
+    }
+}
+
 enum FocusTarget {
-    Window { handle: isize, pid: u32 },
+    Window { handle: isize, pid: u32, catalog: Option<CatalogFocus> },
     App { id: String, known: Vec<isize>, flashed: Option<isize> },
 }
 
@@ -584,9 +607,31 @@ fn fullscreen_keyboard_requests_reveal_only_the_requested_screen() {
 }
 
 #[test]
+fn hosted_catalog_focus_keeps_content_frame_and_monitor_leases_distinct() {
+    // ApplicationFrameWindow PID 11 hosts Store content PID 22. Its tile
+    // must focus HWND owner 11, never mistake content PID for frame PID.
+    let local = CatalogFocus::new(22, 11, Some(2)).unwrap();
+    assert!(local.accepts(true, 11, true));
+    assert!(!local.accepts(true, 22, true), "content is not the raw owner");
+    assert!(!local.accepts(false, 11, true), "same frame, different content on retry");
+    assert!(!local.accepts(true, 99, true), "same content, replaced frame on retry");
+    assert!(!local.accepts(true, 11, false), "window moved off the local bar");
+    assert!(!local.accepts(true, 0, true), "destroyed frame");
+    let everywhere = CatalogFocus::new(22, 11, None).unwrap();
+    assert!(everywhere.accepts(true, 11, false), "default Everywhere and global search can focus another monitor");
+    assert!(!everywhere.accepts(false, 11, true));
+    assert!(!everywhere.accepts(true, 99, true));
+    let ordinary = CatalogFocus::new(33, 33, Some(1)).unwrap();
+    assert!(ordinary.accepts(true, 33, true));
+    assert!(CatalogFocus::new(0, 11, None).is_none());
+    assert!(CatalogFocus::new(22, 0, None).is_none());
+    assert!(CatalogFocus::new(22, 11, Some(0)).is_none());
+}
+
+#[test]
 fn a_launch_can_follow_its_own_window_only_while_the_user_has_not_switched_away() {
     let r = FocusRequest {
-        serial: 1, holder: 11, previous: 12, target: FocusTarget::Window { handle: 21, pid: 30 }, profile: None,
+        serial: 1, holder: 11, previous: 12, target: FocusTarget::Window { handle: 21, pid: 30, catalog: None }, profile: None,
         until: Instant::now(), attempts: 0,
     };
     assert!(r.still_ours(11));
@@ -1683,33 +1728,60 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.select_window_for_pid(handle, monitor, None);
     }
     pub(crate) fn select_window_for_pid(&mut self, handle: isize, monitor: isize, expected: Option<u32>) {
-        self.select_window_inner(handle, monitor, expected, true, None);
+        self.select_window_inner(handle, monitor, expected, true, None, None);
     }
     pub(crate) fn select_completed_switch_window(&mut self, handle: isize, monitor: isize, pid: u32) {
         // The exact gesture has just been completed locally. Activating its
         // chosen HWND is not an unrelated click that should cancel a later Alt.
-        self.select_window_inner(handle, monitor, Some(pid), false, None);
+        self.select_window_inner(handle, monitor, Some(pid), false, None, None);
+    }
+    /// A taskbar tile or its preview already proved the listed PID. Capture
+    /// the actual frame PID separately and never leave the clicked task's
+    /// monitor-local scope during its bounded foreground retry.
+    pub(crate) fn select_task_window(&mut self, id: &str, handle: isize, monitor: isize, listed: u32) {
+        let raw = wins::pid(util::hwnd(handle));
+        let Some(catalog) = CatalogFocus::new(listed, raw, self.st.own_only(monitor).then_some(monitor)) else { return; };
+        if self.st.known_browser_profile(id) {
+            self.select_profile_window_scoped(id, handle, monitor, listed, Some(catalog));
+        } else {
+            self.select_window_inner(handle, monitor, Some(raw), true, None, Some(catalog));
+        }
+    }
+    /// Search captured both identities at result binding time. Preserve
+    /// that existing exact proof across asynchronous restore attempts too;
+    /// search is global, regardless of the app bar's monitor preference.
+    pub(crate) fn select_searched_window(&mut self, handle: isize, monitor: isize, listed: u32, raw: u32) {
+        let Some(catalog) = CatalogFocus::new(listed, raw, None) else { return; };
+        self.select_window_inner(handle, monitor, Some(raw), true, None, Some(catalog));
     }
     pub(crate) fn select_profile_window(&mut self, id: &str, handle: isize, monitor: isize, expected: u32) {
+        self.select_profile_window_scoped(id, handle, monitor, expected, None);
+    }
+    fn select_profile_window_scoped(&mut self, id: &str, handle: isize, monitor: isize, expected: u32, catalog: Option<CatalogFocus>) {
         let os::apps::ProfileLaunch::Ready(p) = self.st.browser_launch(id) else { return; };
         let p = p.clone();
         if !wins::exact_window_identity(handle, expected).is_some_and(|(a, e)| p.matches_window(&a, &e)) { return; }
-        self.select_window_inner(handle, monitor, Some(expected), true, Some(p));
+        // Profile proofs already require the exact Chromium HWND PID; a
+        // hosted-content PID must not weaken that existing equality rule.
+        self.select_window_inner(handle, monitor, Some(expected), true, Some(p), catalog);
     }
-    fn select_window_inner(&mut self, handle: isize, monitor: isize, expected: Option<u32>, cancel_switch: bool, profile: Option<os::apps::BrowserProfile>) {
+    fn select_window_inner(&mut self, handle: isize, monitor: isize, expected: Option<u32>, cancel_switch: bool,
+        profile: Option<os::apps::BrowserProfile>, catalog: Option<CatalogFocus>) {
         self.clear_tray_menu();
         if self.run.hands_off { return; }
         let pid = wins::pid(util::hwnd(handle));
-        if handle == 0 || pid == 0 || expected.is_some_and(|p| p != pid) { return; }
+        if handle == 0 || pid == 0 || expected.is_some_and(|p| p != pid)
+            || catalog.is_some_and(|lease| lease.raw_pid != pid || !lease.live(handle)) { return; }
         if cancel_switch { self.cancel_switch_for_action(); }
         self.accept_click_activation();
         os::shell_trace::note("choose.window", [handle as i64, pid as i64, monitor as i64, wins::foreground() as i64, 0]);
-        let serial = self.begin_focus_request(FocusTarget::Window { handle, pid }, Duration::from_millis(900));
+        let serial = self.begin_focus_request(FocusTarget::Window { handle, pid, catalog }, Duration::from_millis(900));
         if let Some(request) = self.focus_request.as_mut() { request.profile = profile; }
         self.close(false);
         self.try_focus_request(true);
         let front = wins::root_owner(wins::foreground());
-        if self.focus_request.as_ref().is_some_and(|p| p.serial == serial && p.still_ours(front)) {
+        if catalog.is_none_or(|lease| lease.live(handle))
+            && self.focus_request.as_ref().is_some_and(|p| p.serial == serial && p.still_ours(front)) {
             if let Some(previous) = self.borrow_fullscreen_focus(monitor) {
                 let own = wins::root_owner(wins::foreground());
                 if let Some(p) = self.focus_request.as_mut() {
@@ -1796,11 +1868,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 None => launched_window_matches(id, known, *flashed, w.hwnd, self.st.owner.get(&w.hwnd).map_or("", String::as_str), &w.aumid, &w.exe),
             }) {
                 let pid = wins::pid(util::hwnd(w.hwnd));
-                if pid != 0 { request.target = FocusTarget::Window { handle: w.hwnd, pid }; }
+                if pid != 0 { request.target = FocusTarget::Window { handle: w.hwnd, pid, catalog: None }; }
             }
         }
-        if let FocusTarget::Window { handle, pid } = request.target {
-            if wins::pid(util::hwnd(handle)) != pid || request.profile.as_ref().is_some_and(|p|
+        if let FocusTarget::Window { handle, pid, catalog } = request.target {
+            if wins::pid(util::hwnd(handle)) != pid
+                || catalog.is_some_and(|lease| lease.raw_pid != pid || !lease.live(handle))
+                || request.profile.as_ref().is_some_and(|p|
                 !wins::exact_window_identity(handle, pid).is_some_and(|(a, e)| p.matches_window(&a, &e))) {
                 self.finish_focus_request(&request);
                 return;

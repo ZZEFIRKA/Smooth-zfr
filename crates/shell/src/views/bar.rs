@@ -474,6 +474,52 @@ fn control_visible(bar:&smooth_core::config::Bar,key:&str,only:Option<&str>)->bo
     }
 }
 
+/// The native tray icon itself and the legacy WirelessBattery status badge
+/// are different visible owners. Moving control:headset does not pin the
+/// WirelessBattery icon in that group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarTraySource {
+    NativeGroup(u16),
+    Headset(Island),
+}
+
+fn tray_source_from_facts(bar: &smooth_core::config::Bar, island: Island, idx: usize,
+    marker: Option<&str>, key: &str, native_group: Option<u16>, fallback: Option<usize>,
+    icon_visible: bool, windows_icon: bool) -> Option<BarTraySource> {
+    if windows_icon { return None; }
+    if marker == Some("control:headset") {
+        // The fallback is an *ungrouped* native tray icon shown as the
+        // existing badge. Never substitute any other control or measurement.
+        if fallback != Some(idx) || native_group.is_some() { return None; }
+        let visible = match island {
+            Island::Status => control_visible(bar, "control:headset", None),
+            Island::TrayGroup(id) => control_visible(bar, "control:headset", Some("control:headset"))
+                && bar.tray_group(id).is_some_and(|g| g.icons.iter().any(|k| k == "control:headset")),
+            _ => false,
+        };
+        return visible.then_some(BarTraySource::Headset(island));
+    }
+    if !icon_visible || marker != Some(key) { return None; }
+    match island {
+        Island::TrayGroup(id) if native_group == Some(id) => Some(BarTraySource::NativeGroup(id)),
+        _ => None,
+    }
+}
+
+/// Validate the marker of an actual rendered tray spot against the same
+/// fallback and control visibility used by controls(). Does not edit pins.
+pub(crate) fn tray_source(st: &State, island: Island, idx: usize, marker: Option<&str>) -> Option<BarTraySource> {
+    let icon = st.tray.get(idx)?;
+    let key = st.tray_keys.get(idx)?;
+    if st.tray_keys.index(key) != Some(idx) { return None; }
+    let fallback = if marker == Some("control:headset") && device_battery::pinned(st).is_none() {
+        super::quick::wireless_headset(st).map(|(n, _)| n)
+    } else { None };
+    tray_source_from_facts(&st.cfg.bar, island, idx, marker, key,
+        st.tray_keys.group_of(&st.cfg.bar, key), fallback,
+        !icon.hidden || st.cfg.bar.show_hidden_tray, icon.of_windows())
+}
+
 fn controls(f:&mut Flow,st:&State,only:Option<&str>) {
     let c=f.c;
     let day=Date::of(st.now);
@@ -925,6 +971,37 @@ mod tests {
     use smooth_core::stash::{Picture, StashKind};
     use smooth_platform::{media::Track, util::SystemLook};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn wireless_headset_fallback_tracks_the_control_not_a_native_group_pin() {
+        let mut bar = smooth_core::config::Bar::default();
+        let marker = Some("control:headset");
+        let key = "guid:fixture";
+        let idx = 3;
+        let status = Island::Status;
+        assert_eq!(tray_source_from_facts(&bar, status, idx, marker, key, None, Some(idx), false, false),
+            Some(BarTraySource::Headset(status)), "the rendered status badge may show an ungrouped hidden tray icon");
+        let id = bar.place_tray_icon("control:headset".into(), None, None).unwrap();
+        let detached = Island::TrayGroup(id);
+        assert_eq!(tray_source_from_facts(&bar, detached, idx, marker, key, None, Some(idx), false, false),
+            Some(BarTraySource::Headset(detached)), "moving the control never pins its native icon");
+        assert_eq!(tray_source_from_facts(&bar, status, idx, marker, key, None, Some(idx), true, false), None);
+        let other = Island::TrayGroup(bar.place_tray_icon("control:clock".into(), None, None).unwrap());
+        for (island, drag, grouped, fallback, windows) in [
+            (other, marker, None, Some(idx), false),
+            (Island::Apps, marker, None, Some(idx), false),
+            (detached, Some("control:clock"), None, Some(idx), false),
+            (detached, marker, None, Some(idx + 1), false),
+            (detached, marker, None, None, false), // pinned measured badge, missing or different fallback
+            (detached, marker, Some(id), Some(idx), false), // explicitly pinned native icon
+            (detached, marker, None, Some(idx), true),
+        ] { assert_eq!(tray_source_from_facts(&bar, island, idx, drag, key, grouped, fallback, true, windows), None); }
+        assert_eq!(tray_source_from_facts(&bar, detached, idx, Some(key), key, Some(id), None, true, false),
+            Some(BarTraySource::NativeGroup(id)), "ordinary native group access unchanged");
+        assert_eq!(tray_source_from_facts(&bar, detached, idx, Some("guid:other"), key, Some(id), None, true, false), None);
+        bar.hidden_controls.push("control:headset".into());
+        assert_eq!(tray_source_from_facts(&bar, detached, idx, marker, key, None, Some(idx), true, false), None);
+    }
 
     #[test]
     fn application_icon_renderer_honors_both_settings_limits() {

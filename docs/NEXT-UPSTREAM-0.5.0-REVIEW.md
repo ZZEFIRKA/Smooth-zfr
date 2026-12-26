@@ -76,3 +76,24 @@ These follow-up sources require their own Windows-native gate. Synthetic
 fixtures do not establish real browser, game, multi-monitor or native tray
 behavior on the user's hardware. The candidate version and public release
 remain unchanged.
+
+
+## Regression follow-up
+
+The compatibility source (`c1f9c42fc72e8a7e6d0e7a63c33224ed0cf5c545`)
+passed the standard hosted Windows MSVC all-target check: 630 default tests,
+zero failures and 32 opt-in tests ignored. Two source regressions were found
+after that review and are addressed here:
+
+- Preserve the legacy WirelessBattery badge's actual Status or detached
+  headset-control identity, and retain ordinary inline Quick Tray activation.
+  A stale full executable path/PID is not accepted as a legacy headset click.
+  Current exact native popup proof still governs optional bar-raise suppression.
+- Hosted Store/UWP task and search window activation retains both listed
+  content PID and raw frame HWND PID in its bounded focus retries, including
+  the original monitor-local lease. Ordinary raw-PID switcher activation and
+  existing Chromium profile proof remain separate.
+
+These targeted fixes have deterministic model fixtures and require a fresh
+hosted Windows check. No real user headset, Store app, game, or multi-monitor
+desktop has been tested by this review. No new public release or version.

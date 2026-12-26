@@ -330,16 +330,35 @@ pub enum Click {
     Middle,
 }
 
-/// Tell the icon's owner it was clicked at a point on screen.
-pub fn click(i: &Icon, c: Click, x: i32, y: i32, observed: Option<&PopupOwner>) -> bool {
+/// The cached legacy badge must still refer to the same *full* executable
+/// path, not just another file with the same basename. Both values come from
+/// QueryFullProcessImageName; compare without expanding or following aliases.
+fn same_wireless_path(cached: &str, live: &str) -> bool {
+    cached.to_ascii_lowercase().ends_with(r"\wirelessbattery.exe") && live.eq_ignore_ascii_case(cached)
+}
+
+/// The tray catalogue's executable cache is keyed by HWND; a recycled handle
+/// must not turn a stale WirelessBattery badge into a click on another app.
+pub fn wireless_callback_matches(i: &Icon, expected_pid: u32, cached: &str) -> bool {
+    expected_pid != 0 && owner_pid(i) == expected_pid
+        && crate::util::process_path(expected_pid).is_some_and(|live| same_wireless_path(cached, &live))
+        && owner_pid(i) == expected_pid
+}
+
+/// Tell the icon's owner it was clicked at a point on screen. Only the legacy
+/// headset badge has the optional process-path guard; all ordinary tray
+/// notifications use their existing route.
+pub fn click(i: &Icon, c: Click, x: i32, y: i32, observed: Option<&PopupOwner>,
+    headset: Option<(u32, &str)>) -> bool {
     unsafe {
         if i.callback == 0 || !IsWindow(Some(hwnd(i.hwnd))).as_bool()
-            || observed.is_some_and(|owner| popup_owner(i).as_ref() != Some(owner)) {
+            || observed.is_some_and(|owner| popup_owner(i).as_ref() != Some(owner))
+            || headset.is_some_and(|(pid, path)| !wireless_callback_matches(i, pid, path)) {
             return false;
         }
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd(i.hwnd), Some(&mut pid));
-        if pid == 0 { return false; }
+        if pid == 0 || headset.is_some_and(|(expected, _)| pid != expected) { return false; }
         let _ = AllowSetForegroundWindow(pid);
         let modern = i.version >= 4;
         let mut sent = true;
@@ -411,6 +430,16 @@ mod tests {
         assert_eq!(go(&mut l, wire(MODIFY, 7, 4, "Zażółć")), Some(false), "same tip, nothing to redraw");
         assert_eq!(go(&mut l, wire(DELETE, 7, 0, "")), Some(true));
         assert!(l.is_empty());
+    }
+    #[test]
+    fn wireless_badge_path_must_match_the_actual_full_executable() {
+        let cached = r"C:\Devices\WirelessBattery.exe";
+        assert!(same_wireless_path(cached, r"c:\devices\wirelessbattery.exe"));
+        assert!(!same_wireless_path(cached, r"C:\Other\WirelessBattery.exe"));
+        assert!(!same_wireless_path(cached, r"C:\Devices\other.exe"));
+        assert!(!same_wireless_path(r"C:\Devices\other.exe", r"C:\Devices\other.exe"));
+        assert!(!same_wireless_path("WirelessBattery.exe", "WirelessBattery.exe"));
+        assert!(!same_wireless_path(cached, ""));
     }
     #[test]
     fn callback_and_wire_version_changes_publish_even_when_artwork_is_unchanged() {

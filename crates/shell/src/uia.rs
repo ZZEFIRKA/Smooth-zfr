@@ -121,6 +121,7 @@ pub fn spot_key(st:&State,monitor:isize,slot:Slot,spot:&Spot,guard:Option<&crate
     ->Option<crate::search_identity::ActivationKey>{
     match slot{
         Slot::Bar(Island::TrayGroup(id))=>crate::search_identity::tray_access(st,monitor,id,Some(&spot.act),spot.drag.as_deref()),
+        _ if crate::search_identity::status_headset_spot(slot,spot)=>crate::search_identity::status_tray_access(st,monitor,spot),
         _=>crate::search_identity::activation_key(&spot.act,guard),
     }
 }
@@ -147,7 +148,9 @@ pub fn publish(a: &App) {
                 let field=a.st.field_for_action(&spot.act);
                 let Some(id)=encode(slot,p) else{continue;};
                 let search=spot_key(&a.st,s.m.id,slot,spot,a.search_menu_for(slot));
-                let role=if matches!(slot,Slot::Bar(Island::TrayGroup(_)))&&search.is_none(){Role::Label}else{spot.navigation_role(&a.st)};
+                let bound_tray = matches!(slot,Slot::Bar(Island::TrayGroup(_)))
+                    || crate::search_identity::status_headset_spot(slot,spot);
+                let role=if bound_tray && search.is_none(){Role::Label}else{spot.navigation_role(&a.st)};
                 if role.focusable() && field.is_some() && field==a.st.field {out.focus=id;}
                 let hidden = matches!(p, Place::Body(_)) && !f.page.in_view(r);
                 out.nodes.push(Node {
@@ -650,6 +653,28 @@ mod tests {
         assert!(!Ask::Value(None,0.5).matches(&None,Role::Field));
         assert!(!Ask::Text(None,TextValue::new("mock".into())).matches(&None,Role::Button));
     }
+    #[test]
+    fn inline_quick_tray_spot_is_not_a_legacy_headset_control() {
+        use crate::search_identity::status_headset_spot;
+        let slot = Slot::Bar(Island::Status);
+        let regular = mock_spot(Act::Tray(1), Act::TrayMenu(1), Some("guid:fixture"));
+        let unknown = mock_spot(Act::Tray(1), Act::TrayMenu(1), None);
+        let headset = mock_spot(Act::Tray(1), Act::Open(What::Menu(crate::state::Menu::Bar)), Some("control:headset"));
+        let measured = mock_spot(Act::Toggle(What::Quick(crate::state::Quick::Bluetooth)), Act::None, Some("control:headset"));
+        assert!(!status_headset_spot(slot,&regular));
+        assert!(!status_headset_spot(slot,&unknown));
+        assert!(status_headset_spot(slot,&headset));
+        assert!(!status_headset_spot(slot,&measured));
+        assert!(!status_headset_spot(Slot::Pop,&headset));
+        assert!(!status_headset_spot(Slot::Bar(Island::TrayGroup(3)),&headset));
+        let st=State::new(Default::default(),smooth_platform::util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        assert!(spot_key(&st,17,slot,&regular,None).is_none());
+        assert!(spot_key(&st,17,slot,&unknown,None).is_none());
+        assert!(crate::search_identity::pointer_key(&st,17,slot,&regular,None).is_none());
+        assert!(crate::search_identity::keyboard_key(&st,17,slot,&regular,None).is_none());
+        assert_eq!(regular.navigation_role(&st),Role::Button);
+    }
+
     #[test]
     fn detached_provider_and_queued_actions_keep_group_monitor_target_and_generation(){
         use crate::state::{Menu,Quick};

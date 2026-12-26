@@ -5,7 +5,6 @@ use crate::overlay::{grows_from, Slot};
 use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
-use smooth_core::config::Island;
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::removal::Remove;
@@ -263,8 +262,7 @@ impl App {
                 } else if let Some(What::Windows(id)) = self.shown.panel.as_ref().filter(|p| p.monitor == at.monitor).map(|p| &p.what) {
                     if let Some(pid) = self.live_preview_pid(id, h, at.monitor) {
                         let id = id.clone();
-                        if self.st.known_browser_profile(&id) { self.select_profile_window(&id, h, at.monitor, pid); }
-                        else { self.select_window_for_pid(h, at.monitor, Some(pid)); }
+                        self.select_task_window(&id, h, at.monitor, pid);
                     }
                 } else { self.select_window(h, at.monitor); }
             }
@@ -491,7 +489,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     if let Act::Window(handle) = action {
                         if let Some((h, listed, raw)) = invocation.window_target() {
                             if invocation.matches_window_activation(handle, wins::matches_listed_pid(h, listed), wins::pid(util::hwnd(h))) {
-                                self.select_window_for_pid(h, at.monitor, Some(raw));
+                                self.select_searched_window(h, at.monitor, listed, raw);
                             }
                         }
                     } else {
@@ -589,7 +587,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
             Act::Tray(i) => {
                 if self.run.hands_off { return; }
                 let click_key = self.tray_click_key(i, at);
-                if matches!(at.slot, Slot::Bar(Island::TrayGroup(_))) && click_key.is_none() { return; }
+                if !self.tray_dispatch_allowed(i, at, click_key.as_ref()) { return; }
                 let again = self.tray_click.take().is_some_and(|(k, t)| click_key.as_ref() == Some(&k) && t.elapsed() < tray::double_click_time());
                 if let Some((key,pid))=self.st.tray_keys.get(i).cloned().zip(self.st.tray.get(i).map(tray::owner_pid)) {
                     if !again && self.st.cfg.bar.tray_toggle && pid!=0 {
@@ -607,7 +605,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     self.last_tray_open=Some((key,pid,Instant::now(),None));
                 }
                 let began = Instant::now();
-                let sent = self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left });
+                let sent = self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left }, click_key.as_ref());
                 if !sent {
                     // A callback that could not be queued is not the first
                     // half of a double click, nor a successful tray toggle.
@@ -620,7 +618,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     self.close(false);
                 }
             }
-            Act::TrayMenu(i) => { self.tray_icon(i, at, tray::Click::Right); }
+            Act::TrayMenu(i) => { self.tray_icon(i, at, tray::Click::Right, None); }
             Act::SwitchLayout=>{util::cycle_layout();self.after(Tick::KeyboardLayout,60);}
             Act::ClearSettingsSearch => {
                 self.st.drafts.insert(Field::SettingsSearch, TextBox::default());
@@ -828,13 +826,11 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 self.poke(id, Poke::Hop(STEP));
                 // The one at the very back comes next, so clicking again goes through all of them.
                 let h = *w.last().unwrap();
-                if let Some(pid) = self.live_preview_pid(id, h, monitor) { if self.st.known_browser_profile(id) { self.select_profile_window(id, h, monitor, pid); }
-                    else { self.select_window_for_pid(h, monitor, Some(pid)); } }
+                if let Some(pid) = self.live_preview_pid(id, h, monitor) { self.select_task_window(id, h, monitor, pid); }
             }
             None => {
                 self.poke(id, Poke::Hop(STEP));
-                if let Some(pid) = self.live_preview_pid(id, first, monitor) { if self.st.known_browser_profile(id) { self.select_profile_window(id, first, monitor, pid); }
-                    else { self.select_window_for_pid(first, monitor, Some(pid)); } }
+                if let Some(pid) = self.live_preview_pid(id, first, monitor) { self.select_task_window(id, first, monitor, pid); }
             }
         }
     }
@@ -859,10 +855,12 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         }
         self.dirty |= topic::NOTES;
     }
-    fn tray_icon(&mut self, i: usize, at: At, c: tray::Click) -> bool {
+    fn tray_icon(&mut self, i: usize, at: At, c: tray::Click, expected: Option<&crate::app::tray_popup::ClickKey>) -> bool {
         if self.run.hands_off { return false; }
         // Keyboard users can have their pointer on an entirely different monitor.
-        if matches!(at.slot, Slot::Bar(Island::TrayGroup(_))) && self.tray_click_key(i, at).is_none() { return false; }
+        let click_key = self.tray_click_key(i, at);
+        if !self.tray_dispatch_allowed(i, at, click_key.as_ref())
+            || expected.is_some_and(|key| click_key.as_ref() != Some(key)) { return false; }
         if let (Some(t), Some(screen)) = (self.st.tray.get(i).cloned(), self.screen(at.monitor)) {
             let x = screen.m.x + (at.x * screen.scale).round() as i32;
             let y = screen.m.y + (at.y * screen.scale).round() as i32;
@@ -876,7 +874,8 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 }
                 None
             };
-            let sent = tray::click(&t, c, x, y, proof.as_ref().map(|p| &p.owner));
+            let sent = tray::click(&t, c, x, y, proof.as_ref().map(|p| &p.owner),
+                click_key.as_ref().and_then(|key| key.headset_target()));
             self.observe_bar_popup(proof, sent);
             sent
         } else { false }
