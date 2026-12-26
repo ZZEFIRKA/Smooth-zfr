@@ -299,7 +299,7 @@ fn steam_catalog_libs()->std::result::Result<(Vec<PathBuf>,bool),()>{
         Err(_)=>complete=false,
     }
     let mut seen=std::collections::HashSet::new();
-    libs.retain(|p|seen.insert(p.to_string_lossy().replace('/','\\').trim_end_matches('\\').to_lowercase()));
+    libs.retain(|p|seen.insert(p.to_string_lossy().replace('/',"\\").trim_end_matches('\\').to_lowercase()));
     Ok((libs,complete))
 }
 /// Installed Steam games. An unreadable library/manifest is partial, not
