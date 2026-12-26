@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::Packaging::Appx::{GetStagedPackageOrigin, PackageOrigin, PackageOrigin_Inbox};
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RegGetValueW, RRF_RT_REG_SZ, RRF_RT_REG_EXPAND_SZ};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 
@@ -29,7 +29,17 @@ pub struct App {
     pub native: NativePin,
 }
 
+/// Positive observations may be useful even when an individual source
+/// entry is unreadable. Only a complete sample proves missing rows.
+pub struct AppCatalog {pub apps:Vec<App>,pub complete:bool}
+
 impl App {
+    /// Exact launcher key for retaining old rows after a partial refresh.
+    /// No display-name, inferred owner or case-normalized path identity.
+    pub fn catalog_identity(&self)->[String;5] {
+        [self.id.clone(),self.native.model.clone(),self.native.shortcut.clone(),
+            self.native.target.clone(),self.native.arguments.clone()]
+    }
     pub fn browser_profile_hint(&self) -> bool {
         profile::profile_hint(if self.native.target.is_empty() { &self.target } else { &self.native.target }, &self.native.arguments)
     }
@@ -54,13 +64,13 @@ const PACKAGE_NAME: PROPERTYKEY = package(21);
 
 /// Shortcuts that hand something to a common program, such as a prepared command prompt, must
 /// not claim every window of that program. The flag says whether the shortcut has arguments.
-fn own_targets(v: Vec<(App, bool)>) -> Vec<App> {
+fn own_targets(v: Vec<(App, bool)>,complete:bool) -> Vec<App> {
     let windows = std::env::var("SystemRoot").unwrap_or_default().to_lowercase();
     let plain: std::collections::HashSet<String> = v.iter().filter(|a| !a.1).map(|a| a.0.target.to_lowercase()).collect();
     v.into_iter()
         .map(|(mut a, args)| {
             let t = a.target.to_lowercase();
-            if args && (t.starts_with(&windows) || plain.contains(&t)) {
+            if args && (!complete || t.starts_with(&windows) || plain.contains(&t)) {
                 a.target.clear();
             }
             a
@@ -90,57 +100,63 @@ pub fn install_time(a: &App) -> i64 {
         })
         .unwrap_or(0)
 }
-/// Everything in the Start menu's app list.
-pub fn installed() -> Vec<App> {
-    let read = || -> Result<Vec<(App, bool)>> {
+/// Everything in the Start menu's app list. Bind/Next failure is not
+/// an empty catalogue. A single unreadable item is skipped while preserving
+/// positive observations from the rest, but the result is not authoritative.
+pub fn installed_catalog()->Result<AppCatalog>{
+    let read = || -> Result<(Vec<(App,bool)>,bool)> {
         unsafe {
-            let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
-            let list: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
-            let mut out = vec![];
+            let folder: IShellItem=SHGetKnownFolderItem(&FOLDERID_AppsFolder,KF_FLAG_DEFAULT,None)?;
+            let list:IEnumShellItems=folder.BindToHandler(None,&BHID_EnumItems)?;
+            let mut out=vec![];
+            let mut complete=true;
             loop {
-                let mut one = [None];
-                let mut n = 0;
-                if list.Next(&mut one, Some(&mut n)).is_err() || n == 0 {
-                    break;
+                let mut one=[None];
+                let mut n=0;
+                list.Next(&mut one,Some(&mut n))?;
+                if n==0{break;}
+                if n!=1{return Err(Error::from_hresult(E_FAIL));}
+                let Some(i)=one[0].take() else{return Err(Error::from_hresult(E_FAIL));};
+                let Ok(id)=i.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) else{complete=false;continue;};
+                let id=take(id);
+                let Ok(name)=i.GetDisplayName(SIGDN_NORMALDISPLAY) else{complete=false;continue;};
+                let name=take(name);
+                if id.is_empty()||name.is_empty(){complete=false;continue;}
+                let Ok(item)=i.cast::<IShellItem2>() else{complete=false;continue;};
+                let get=|k|prop(&item,k);
+                let mut a=App{id,name,target:get(&PKEY_Link_TargetParsingPath),..Default::default()};
+                a.native=launcher_identity(&item,&a.id);
+                if a.id.contains('!'){
+                    a.place=get(&PACKAGE_PLACE);
+                    a.remove=removable(get(&PACKAGE_NAME));
                 }
-                let Some(i) = one[0].take() else { break };
-                let Ok(id) = i.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) else { continue };
-                let Ok(name) = i.GetDisplayName(SIGDN_NORMALDISPLAY) else { continue };
-                let i = i.cast::<IShellItem2>().ok();
-                let get = |k| i.as_ref().map(|i| prop(i, k)).unwrap_or_default();
-                let mut a = App { id: take(id), name: take(name), target: get(&PKEY_Link_TargetParsingPath), ..Default::default() };
-                if let Some(item) = &i {
-                    a.native = launcher_identity(item, &a.id);
-                }
-                if a.id.contains('!') {
-                    a.place = get(&PACKAGE_PLACE);
-                    a.remove = removable(get(&PACKAGE_NAME));
-                }
-                out.push((a, !get(&PKEY_Link_Arguments).is_empty()));
+                out.push((a,!get(&PKEY_Link_Arguments).is_empty()));
             }
-            Ok(out)
+            Ok((out,complete))
         }
     };
-    let mut v = own_targets(read().unwrap_or_default());
+    let (observed,complete)=read()?;
+    let mut v=own_targets(observed,complete);
     // Manuals and web links next to programs only get in the way.
     v.retain(|a| {
         let t = a.target.to_lowercase();
         !(t.starts_with("http") || a.id.starts_with("http") || [".url", ".chm", ".txt", ".pdf", ".html", ".htm", ".rtf"].iter().any(|e| t.ends_with(e)))
     });
-    let entries = Entries::new(entries());
-    let windows = std::env::var("SystemRoot").unwrap_or_default().to_lowercase() + "\\";
-    for a in v.iter_mut().filter(|a| !a.id.contains('!')) {
-        // What only starts a part of Windows can still have been installed.
-        let own = a.target.get(1..3) == Some(":\\") && !a.target.to_lowercase().starts_with(&windows);
-        a.remove = match (a.id.strip_prefix(STEAM), entries.find(&a.name, if own { &a.target } else { "" })) {
-            (Some(n), _) => Remove::Steam(n.into()),
-            (_, Some(e)) => Remove::Entry(e.clone()),
-            _ if own => Remove::List,
-            _ => Remove::No,
-        };
+    let entries=Entries::new(entries());
+    let windows=std::env::var("SystemRoot").unwrap_or_default().to_lowercase()+"\\";
+    for a in v.iter_mut().filter(|a|!a.id.contains('!')){
+        let own=a.target.get(1..3)==Some(":\\")&&!a.target.to_lowercase().starts_with(&windows);
+        // Extended Steam GameIDs/custom URIs are native launchers, not
+        // proof of an installed app eligible for a Steam uninstall command.
+        a.remove=if let Some(id)=smooth_core::tasks::manifest_steam_id(&a.id){Remove::Steam(id.to_string())}
+            else if a.id.starts_with(STEAM){Remove::No}
+            else if let Some(e)=entries.find(&a.name,if own{&a.target}else{""}){Remove::Entry(e.clone())}
+            else if own{Remove::List}else{Remove::No};
     }
-    v
+    Ok(AppCatalog{apps:v,complete})
 }
+/// Standalone catalogue views/probes retain their simple vector API.
+pub fn installed()->Vec<App>{installed_catalog().map(|r|r.apps).unwrap_or_default()}
 fn removable(full: String) -> Remove {
     // Windows says no to these, although they come from the Store.
     let needed = ["Microsoft.SecHealthUI_", "Microsoft.DesktopAppInstaller_"].iter().any(|n| full.starts_with(n));
@@ -198,7 +214,8 @@ pub fn uninstall(r: &Remove) -> std::result::Result<bool, String> {
             let error = gone.and_then(|d| Ok((d.ExtendedErrorCode()?, d.ErrorText()?))).map_err(|e| e.message())?;
             return if error.0.is_ok() { Ok(true) } else { Err(Error::from(error.0).message()) };
         }
-        Remove::Steam(n) => (format!("steam://uninstall/{n}"), String::new()),
+        Remove::Steam(n) if smooth_core::tasks::steam_app_id(n).is_some() => (format!("steam://uninstall/{n}"), String::new()),
+        Remove::Steam(_) => return Ok(false),
         Remove::Entry(e) => removal::split(&e.command, |p| Path::new(p).is_file()),
     };
     if crate::util::run(&program, &args, false) {
@@ -239,28 +256,106 @@ fn steam_libs(fixed_only: bool) -> Vec<PathBuf> {
     });
     libs
 }
-/// Installed Steam games.
-pub fn steam() -> Vec<App> {
-    use smooth_core::feeds::vdf;
-    let mut out: Vec<App> = vec![];
-    for l in steam_libs(false) {
-        for f in std::fs::read_dir(l.join("steamapps")).into_iter().flatten().flatten() {
-            let n = f.file_name().to_string_lossy().into_owned();
-            if !(n.starts_with("appmanifest_") && n.ends_with(".acf")) {
+/// Distinguish an actually absent Steam registry value from a failed read.
+/// The path is never inferred from a title, process or another account.
+fn steam_catalog_root()->std::result::Result<Option<PathBuf>,()>{
+    let mut buf=[0u16;4096];
+    let mut n=std::mem::size_of_val(&buf) as u32;
+    let rc=unsafe{RegGetValueW(HKEY_CURRENT_USER,w!("Software\\Valve\\Steam"),w!("SteamPath"),
+        RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ,None,Some(buf.as_mut_ptr().cast()),Some(&mut n))};
+    if rc==ERROR_FILE_NOT_FOUND||rc==ERROR_PATH_NOT_FOUND{return Ok(None);}
+    if !rc.is_ok()||n<2||n%2!=0||n as usize>std::mem::size_of_val(&buf){return Err(());}
+    let units=&buf[..n as usize/2];
+    let Some((&0,body))=units.split_last() else{return Err(());};
+    if body.contains(&0){return Err(());}
+    let path=PathBuf::from(String::from_utf16(body).map_err(|_|())?);
+    path.is_absolute().then_some(Some(path)).ok_or(())
+}
+fn read_steam_text(path:&Path,limit:u64)->std::io::Result<String>{
+    use std::io::Read;
+    let mut text=String::new();
+    let n=std::fs::File::open(path)?.take(limit+1).read_to_string(&mut text)?;
+    if n as u64>limit{return Err(std::io::ErrorKind::InvalidData.into());}
+    Ok(text)
+}
+fn steam_catalog_libs()->std::result::Result<(Vec<PathBuf>,bool),()>{
+    use smooth_core::tasks::steam_vdf_pairs;
+    let Some(root)=steam_catalog_root()? else{return Ok((vec![],true));};
+    let mut libs=vec![root.clone()];
+    let at=root.join("steamapps/libraryfolders.vdf");
+    let mut complete=true;
+    match read_steam_text(&at,1024*1024){
+        Ok(t)=>{
+            if let Some(pairs)=steam_vdf_pairs(&t,"libraryfolders",2){
+                let mut found=false;
+                for (_,p) in pairs.into_iter().filter(|(k,_)|k.eq_ignore_ascii_case("path")){
+                    found=true;
+                    let path=PathBuf::from(p.replace("\\\\","\\"));
+                    if path.is_absolute(){libs.push(path);}else{complete=false;}
+                }
+                if !found{complete=false;}
+            }else{complete=false;}
+        }
+        Err(_)=>complete=false,
+    }
+    let mut seen=std::collections::HashSet::new();
+    libs.retain(|p|seen.insert(p.to_string_lossy().replace('/','\\').trim_end_matches('\\').to_lowercase()));
+    Ok((libs,complete))
+}
+/// Installed Steam games. An unreadable library/manifest is partial, not
+/// evidence that its previously observed games have been uninstalled.
+pub fn steam_catalog()->AppCatalog{
+    use smooth_core::tasks::{steam_manifest_file,steam_manifest_id,steam_vdf_pairs};
+    let Ok((libs,mut complete))=steam_catalog_libs() else{return AppCatalog{apps:vec![],complete:false};};
+    let mut apps:Vec<App>=Vec::new();
+    let mut seen=std::collections::HashMap::<u32,usize>::new();
+    for l in libs{
+        let Ok(dir)=std::fs::read_dir(l.join("steamapps")) else{complete=false;continue;};
+        for f in dir{
+            let Ok(f)=f else{complete=false;continue;};
+            let n=f.file_name().to_string_lossy().into_owned();
+            if steam_manifest_file(&n).is_none(){continue;}
+            let Ok(t)=read_steam_text(&f.path(),4*1024*1024) else{complete=false;continue;};
+            let Some(pairs)=steam_vdf_pairs(&t,"AppState",1) else{complete=false;continue;};
+            let ids:Vec<_>=pairs.iter().filter(|(k,_)|k.eq_ignore_ascii_case("appid")).map(|(_,v)|*v).collect();
+            let Some(id)=steam_manifest_id(&n,&ids) else{complete=false;continue;};
+            let names:Vec<_>=pairs.iter().filter(|(k,_)|k.eq_ignore_ascii_case("name")).map(|(_,v)|*v).collect();
+            let [name]=names.as_slice() else{complete=false;continue;};
+            if name.trim().is_empty()||name.chars().any(char::is_control){complete=false;continue;}
+            if name.starts_with("Steamworks"){continue;}
+            let dirs:Vec<_>=pairs.iter().filter(|(k,_)|k.eq_ignore_ascii_case("installdir")).map(|(_,v)|*v).collect();
+            let place=match dirs.as_slice(){
+                [d] if valid_steam_dir(d)=>l.join("steamapps/common").join(d).to_string_lossy().replace('/',"\\"),
+                _=>String::new(),
+            };
+            if let Some(&old)=seen.get(&id){
+                // Duplicate manifests prove one launch AppID, not which
+                // physical install directory represents it.
+                if apps[old].place!=place{apps[old].place.clear();}
                 continue;
             }
-            let Ok(t) = std::fs::read_to_string(f.path()) else { continue };
-            if let (Some(id), Some(name)) = (vdf(&t, "appid").first(), vdf(&t, "name").first()) {
-                let place = vdf(&t, "installdir").first().map(|d| l.join("steamapps/common").join(d).to_string_lossy().replace('/', "\\")).unwrap_or_default();
-                let remove = Remove::Steam(id.to_string());
-                let id = format!("{STEAM}{id}");
-                if !name.starts_with("Steamworks") && !out.iter().any(|a| a.id == id) {
-                    out.push(App { id, name: name.to_string(), place, remove, ..Default::default() });
-                }
-            }
+            seen.insert(id,apps.len());
+            apps.push(App{id:format!("{STEAM}{id}"),name:name.to_string(),place,remove:Remove::Steam(id.to_string()),..Default::default()});
         }
     }
-    out
+    AppCatalog{apps,complete}
+}
+fn valid_steam_dir(d:&str)->bool{
+    if d.is_empty()||d.ends_with('.')||d.ends_with(' ')||d.chars().any(|c|
+        c.is_control()||matches!(c,'/'|'\\'|':'|'<'|'>'|'"'|'|'|'?'|'*')){return false;}
+    // Windows normalizes DOS device basenames even with extensions.
+    let stem=d.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
+    if matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$"|"CLOCK$"){return false;}
+    !stem.strip_prefix("COM").or_else(||stem.strip_prefix("LPT"))
+        .is_some_and(|n|matches!(n,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³"))
+}
+
+pub fn steam()->Vec<App>{steam_catalog().apps}
+
+#[test]
+fn steam_install_metadata_cannot_escape_common(){
+    assert!(valid_steam_dir("Arknights Test Game"));
+    for d in ["",".","..",".. ","../Other","..\\Other","C:\\Elsewhere","/Elsewhere","a:b","a\0b","NUL","con.txt","LPT9","COM¹.txt"]{assert!(!valid_steam_dir(d));}
 }
 
 fn item(id: &str) -> Result<IShellItem> {
@@ -273,8 +368,9 @@ fn item(id: &str) -> Result<IShellItem> {
 
 /// The icon of an app id or of any file. `px` is the wanted size in pixels.
 pub fn icon(id: &str, px: i32) -> Option<Pixels> {
-    if let Some(app) = id.strip_prefix(STEAM) {
-        return steam_icon(app, px);
+    if id.starts_with(STEAM) {
+        let app=smooth_core::tasks::manifest_steam_id(id)?;
+        return steam_icon(&app.to_string(),px);
     }
     unsafe {
         let it = item(id).ok()?;
@@ -811,10 +907,22 @@ pub fn watch(post: crate::Post<()>) -> Option<Watch> {
 mod tests {
     use super::*;
     #[test]
+    fn incomplete_native_catalog_does_not_infer_argument_owner(){
+        let app=App{id:"exact link".into(),target:r"C:\Games\Launcher.exe".into(),
+            native:NativePin{id:"exact link".into(),target:r"C:\Games\Launcher.exe".into(),arguments:"--profile second".into(),..Default::default()},..Default::default()};
+        let key=app.catalog_identity();
+        let complete=own_targets(vec![(app.clone(),true)],true);
+        let partial=own_targets(vec![(app,true)],false);
+        assert!(!complete[0].target.is_empty());
+        assert!(partial[0].target.is_empty());
+        assert_eq!(partial[0].catalog_identity(),key);
+        assert_eq!(partial[0].native.arguments,"--profile second");
+    }
+    #[test]
     fn a_shortcut_with_arguments_does_not_own_the_program() {
         let a = |n: &str, t: &str| App { id: n.into(), name: n.into(), target: t.into(), ..Default::default() };
         let cmd = format!("{}\\system32\\cmd.exe", std::env::var("SystemRoot").unwrap());
-        let v = own_targets(vec![(a("Build prompt", &cmd), true), (a("Mail", r"C:\B\brave.exe"), true), (a("Brave", r"C:\B\brave.exe"), false), (a("Discord", r"C:\D\Update.exe"), true)]);
+        let v = own_targets(vec![(a("Build prompt", &cmd), true), (a("Mail", r"C:\B\brave.exe"), true), (a("Brave", r"C:\B\brave.exe"), false), (a("Discord", r"C:\D\Update.exe"), true)],true);
         assert_eq!(v.iter().map(|a| a.target.is_empty()).collect::<Vec<_>>(), [true, true, false, false]);
     }
 }

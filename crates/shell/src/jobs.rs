@@ -56,7 +56,7 @@ pub enum Msg {
     Icon(String, Option<Pixels>, Option<u64>),
     /// The id and the name of an app that is gone, or what went wrong.
     Uninstalled(String, String, Result<(), String>),
-    Apps(u64, Vec<os::apps::App>),
+    Apps(u64, Option<(Vec<os::apps::App>,bool,bool)>),
     AppsChanged,
     /// What is pinned to the taskbar: the id and the program.
     Pins(Vec<(String, String)>, smooth_core::pins::ReadStatus, os::apps::BrowserProfiles),
@@ -68,7 +68,7 @@ pub enum Msg {
     Towns(Vec<Town>),
     Events(u64, Option<Vec<(String, Option<Vec<Event>>)>>),
     Github(Vec<(Date, u8, u32)>),
-    Limits(u64, Vec<Plan>, Found),
+    Limits(u64, u64, Vec<Plan>, Found),
     Release(crate::update::Answer),
     /// How much of the new version is here, 0–1.
     Fetched(f32),
@@ -364,21 +364,20 @@ pub fn refresh_start_snapshot(link: &Link) {
     });
 }
 
-pub fn apps(link: &Link, generation: u64) {
-    let link = link.clone();
-    thread("apps", move || {
-        let mut v = os::apps::installed();
-        for g in os::apps::steam() {
-            // Steam puts shortcuts of its own into the Start menu.
-            if !v.iter().any(|a| a.name == g.name) {
-                v.push(g);
-            }
-        }
-        v.sort_by_key(|a| a.name.chars().flat_map(|c| smooth_core::search::fold(c).to_lowercase()).collect::<String>());
-        for app in &mut v {
-            app.installed_at = os::apps::install_time(app);
-        }
-        link.send(Msg::Apps(generation, v));
+pub fn apps(link:&Link,generation:u64){
+    let link=link.clone();
+    thread("apps",move||{
+        // A failed native enumeration is not a successful Steam-only
+        // refresh. Do not hand a partial failure to pin/history repairs.
+        let Ok(os::apps::AppCatalog{apps:mut v,complete:native_complete})=os::apps::installed_catalog() else{
+            link.send(Msg::Apps(generation,None));return;
+        };
+        let steam=os::apps::steam_catalog();
+        // Preserve all native shortcuts including same-name launchers.
+        smooth_core::tasks::add_steam_catalog(&mut v,steam.apps,|a|a.id.as_str());
+        v.sort_by_key(|a|a.name.chars().flat_map(|c|smooth_core::search::fold(c).to_lowercase()).collect::<String>());
+        for app in &mut v{app.installed_at=os::apps::install_time(app);}
+        link.send(Msg::Apps(generation,Some((v,native_complete,steam.complete))));
     });
 }
 /// Remove an app, and tell when it is gone. An uninstaller asks questions and starts others to do the
@@ -388,7 +387,11 @@ pub fn uninstall(link: &Link, a: os::apps::App) {
     thread("uninstall", move || {
         let there = || match &a.remove {
             Remove::Entry(e) => os::apps::listed(e),
-            Remove::Steam(_) => os::apps::steam().iter().any(|g| g.id == a.id),
+            Remove::Steam(_) => {
+                let steam=os::apps::steam_catalog();
+                // Unavailable libraries do not prove a game was removed.
+                !steam.complete||steam.apps.iter().any(|g|g.id==a.id)
+            }
             _ => false,
         };
         let done = match os::apps::uninstall(&a.remove) {
@@ -657,7 +660,9 @@ fn claude_read_bytes(access:&ClaudeAccess,ticket:u64,reader:&mut impl std::io::R
     let mut chunk=[0u8;8192];
     loop {
         if !access.allows(ticket){return None;}
-        let n=reader.read(&mut chunk).ok()?;
+        let remaining=expected.checked_sub(bytes.len())?;
+        let limit=chunk.len().min(remaining.saturating_add(1));
+        let n=reader.read(&mut chunk[..limit]).ok()?;
         if !access.allows(ticket){return None;}
         if n==0{break;}
         if n>chunk.len() || bytes.len().checked_add(n)?>expected {return None;}
@@ -665,24 +670,79 @@ fn claude_read_bytes(access:&ClaudeAccess,ticket:u64,reader:&mut impl std::io::R
     }
     (bytes.len()==expected&&access.allows(ticket)).then_some(bytes)
 }
-/// Only our existing specific file. Bound allocation, refuse profile ancestry
-/// and final reparse points, require a single-link file and exact current path
-/// identities of the directory and child. No delete sharing while reading.
+/// Bounded, plain-directory enumeration. An incomplete list is not proof
+/// that a particular history is the sole candidate. No file contents read here.
+fn usage_entries(access:&ClaudeAccess,ticket:u64,path:&std::path::Path,max:usize)->Option<Vec<PathBuf>>{
+    if !access.allows(ticket)||!claude_plain_profile(path)||!access.allows(ticket){return None;}
+    let dir=claude_dir(path)?;
+    let proof=claude_object(&dir,true)?;
+    let expected=claude_local_name(path)?;
+    let current=||access.allows(ticket)&&claude_plain_profile(path)
+        &&proof.name.eq_ignore_ascii_case(&expected)&&claude_object(&dir,true).as_ref()==Some(&proof)
+        &&claude_dir(path).and_then(|d|claude_object(&d,true)).as_ref()==Some(&proof);
+    if !current(){return None;}
+    let mut list=std::fs::read_dir(path).ok()?;
+    let mut out=vec![];
+    loop{
+        if !access.allows(ticket){return None;}
+        let Some(entry)=list.next() else{break;};
+        let entry=entry.ok()?;
+        if out.len()>=max||!access.allows(ticket){return None;}
+        out.push(entry.path());
+    }
+    current().then_some(out)
+}
+fn optional_plain_dir(access:&ClaudeAccess,ticket:u64,path:&std::path::Path)->Option<bool>{
+    if !access.allows(ticket){return None;}
+    let parent=path.parent()?;
+    if !claude_plain_profile(parent)||!access.allows(ticket){return None;}
+    match std::fs::symlink_metadata(path){
+        Ok(_)=>Some(claude_plain_profile(path)&&access.allows(ticket)).filter(|&v|v),
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Some(false),
+        Err(_)=>None,
+    }
+}
+/// An optional Desktop history remains its own source. Never choose between
+/// unproved accounts/files. File candidate discovery is metadata-only.
 fn desktop_plan(access:&ClaudeAccess,ticket:u64)->Option<Plan>{
     if !access.allows(ticket){return None;}
     let mut dirs=Vec::new();
-    if let Some(p)=std::env::var_os("APPDATA"){dirs.push(PathBuf::from(p).join("Claude"));}
+    if let Some(p)=std::env::var_os("APPDATA"){
+        let p=PathBuf::from(p).join("Claude");
+        if optional_plain_dir(access,ticket,&p)?{dirs.push(p);}
+    }
     if let Some(p)=std::env::var_os("LOCALAPPDATA"){
         let root=PathBuf::from(p).join("Claude-Data");
-        if access.allows(ticket) && claude_plain_profile(&root) {
-            for item in std::fs::read_dir(root).into_iter().flatten().take(32).flatten(){
+        if optional_plain_dir(access,ticket,&root)?{
+            for p in usage_entries(access,ticket,&root,32)?{
                 if !access.allows(ticket){return None;}
-                dirs.push(item.path());
+                // Non-directory entries cannot be profile directories.
+                let meta=std::fs::symlink_metadata(&p).ok()?;
+                if meta.is_dir(){if !claude_plain_profile(&p){return None;}dirs.push(p);}
             }
         }
     }
-    dirs.into_iter().filter_map(|dir|read_plan(access,ticket,dir.join("plan-usage-history.json"),true)).max_by_key(|p|p.seen)
+    let mut selected=None;
+    for dir in dirs{
+        if !access.allows(ticket)||!claude_plain_profile(&dir)||!access.allows(ticket){return None;}
+        let p=dir.join("plan-usage-history.json");
+        match std::fs::symlink_metadata(&p){
+            Ok(m)=>{
+                use std::os::windows::fs::MetadataExt;
+                use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                if !m.is_file()||m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT.0!=0
+                    ||m.len()>CLAUDE_MAX as u64||selected.is_some(){return None;}
+                selected=Some(p);
+            }
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(_)=>return None,
+        }
+    }
+    if !access.allows(ticket){return None;}
+    read_plan(access,ticket,selected?,true)
 }
+/// Read one exact local file under current consent. Bound allocation, refuse
+/// redirected ancestry/final links, and verify directory and child identity.
 fn read_plan(access: &ClaudeAccess, ticket: u64, path:PathBuf, desktop:bool) -> Option<Plan> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ};
@@ -699,7 +759,7 @@ fn read_plan(access: &ClaudeAccess, ticket: u64, path:PathBuf, desktop:bool) -> 
             claude_plain_profile(root)&&claude_object(&dir,true).as_ref()==Some(&proof)
                 &&claude_dir(root).and_then(|d|claude_object(&d,true)).as_ref()==Some(&proof)
         };
-        if !access.allows(ticket) || !current_dir(){return None;}
+        if !access.allows(ticket) || !current_dir() || !access.allows(ticket){return None;}
         let mut f=std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&path).ok()?;
         let child=claude_object(&f,false)?;
@@ -764,14 +824,15 @@ fn claude_read_authority_rejects_disabled_stale_and_revoked_workers() {
     assert_eq!(a.read(second,read),Some(7));assert_eq!(calls.get(),2);
 }
 /// Reads the limits the tools left on this computer, and whatever else the settings name.
-pub(crate) fn limits(link: &Link, cfg: &smooth_core::config::Ai, access: &ClaudeAccess) {
-    let (link, cfg, access) = (link.clone(), cfg.clone(), access.clone());
+pub(crate) fn limits(link: &Link, cfg: &smooth_core::config::Ai, access: &ClaudeAccess, codex_access:&ClaudeAccess) {
+    let (link, cfg, access, codex_access) = (link.clone(), cfg.clone(), access.clone(),codex_access.clone());
     let ticket=access.ticket();
+    let codex_ticket=codex_access.ticket();
     thread("limits", move || {
         let mut all: Vec<Plan> = cfg.claude.then(|| read_plan(&access,ticket,claude_file(),false)).flatten().into_iter().collect();
         if cfg.claude && cfg.claude_desktop {all.extend(desktop_plan(&access,ticket));}
-        if cfg.codex {
-            all.extend(codex());
+        if cfg.codex && codex_access.allows(codex_ticket) {
+            all.extend(codex(&codex_access,codex_ticket));
         }
         let files = t3_files();
         let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
@@ -795,10 +856,10 @@ pub(crate) fn limits(link: &Link, cfg: &smooth_core::config::Ai, access: &Claude
         let maker: Vec<String> = all.iter().map(|p| p.maker.clone()).collect();
         all.sort_by_key(|p| match p.id.as_str() {
             "claude" => 0,
-            "codex" => 1,
+            "codex" | usage::CODEX_HISTORY => 1,
             _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
         });
-        if access.current(ticket) { link.send(Msg::Limits(ticket, all, found)); }
+        if access.current(ticket)&&codex_access.current(codex_ticket) { link.send(Msg::Limits(ticket,codex_ticket, all, found)); }
     });
 }
 /// A page, asked for at most every five minutes.
@@ -813,29 +874,107 @@ fn fetched(url: &str) -> String {
     kept.push((url.into(), Instant::now(), text.clone()));
     text
 }
-fn codex() -> Option<Plan> {
-    use std::io::{Read, Seek, SeekFrom};
-    let root = PathBuf::from(std::env::var_os("USERPROFILE")?).join(r".codex\sessions");
-    // Year, month, day: the newest folders are the last ones by name.
-    let newest = |p: &PathBuf| {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        v.sort();
-        v.reverse();
-        v
-    };
-    let days = newest(&root).into_iter().take(2).flat_map(|y| newest(&y).into_iter().take(2)).flat_map(|m| newest(&m).into_iter().take(4));
-    let mut files: Vec<_> = days.take(6).flat_map(|d| newest(&d)).filter_map(|f| Some((age(&f)?, f))).collect();
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.truncate(12);
-    usage::newest_codex(&files,None,|f| {
-        // The limits are repeated all the time, so the end of the file is enough.
-        let mut f = std::fs::File::open(f).ok()?;
-        let len = f.metadata().ok()?.len();
-        f.seek(SeekFrom::Start(len.saturating_sub(512 << 10))).ok()?;
-        let mut b = vec![];
-        f.read_to_end(&mut b).ok()?;
-        Some(b)
+const CODEX_TAIL:usize=512<<10;
+fn usage_tail(access:&ClaudeAccess,ticket:u64,reader:&mut (impl std::io::Read+std::io::Seek),len:u64)->Option<Vec<u8>>{
+    use std::io::SeekFrom;
+    if !access.allows(ticket){return None;}
+    let offset=len.saturating_sub(CODEX_TAIL as u64);
+    reader.seek(SeekFrom::Start(offset)).ok()?;
+    if !access.allows(ticket){return None;}
+    let expected=(len-offset) as usize;
+    // Exact read size plus one excess probe. No append can extend allocation.
+    let bytes=claude_read_bytes(access,ticket,reader,expected)?;
+    if offset==0{return Some(bytes);}
+    // The first line may be a suffix of an unrelated, truncated record.
+    let start=bytes.iter().position(|&b|b==b'\n')?+1;
+    Some(bytes[start..].to_vec())
+}
+fn codex_tail(access:&ClaudeAccess,ticket:u64,path:&std::path::Path)->Option<Vec<u8>>{
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,FILE_SHARE_WRITE};
+    access.read(ticket,||{
+        let root=path.parent()?;
+        let expected=claude_local_name(path)?;
+        if !claude_plain_profile(root)||!access.allows(ticket){return None;}
+        let dir=claude_dir(root)?;
+        let proof=claude_object(&dir,true)?;
+        let root_name=claude_local_name(root)?;
+        let current_dir=||access.allows(ticket)&&claude_plain_profile(root)&&proof.name.eq_ignore_ascii_case(&root_name)
+            &&claude_object(&dir,true).as_ref()==Some(&proof)
+            &&claude_dir(root).and_then(|d|claude_object(&d,true)).as_ref()==Some(&proof);
+        if !current_dir()||!access.allows(ticket){return None;}
+        let mut file=std::fs::OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ.0|FILE_SHARE_WRITE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path).ok()?;
+        let child=claude_object(&file,false)?;
+        if child.volume!=proof.volume||!child.name.eq_ignore_ascii_case(&expected)||!current_dir(){return None;}
+        let before=file.metadata().ok()?;
+        let stamp=before.modified().ok()?;
+        let bytes=usage_tail(access,ticket,&mut file,before.len())?;
+        let after=file.metadata().ok()?;
+        if after.len()!=before.len()||after.modified().ok()?!=stamp||claude_object(&file,false).as_ref()!=Some(&child)
+            ||!current_dir()||!access.allows(ticket){return None;}
+        Some(bytes)
     })
+}
+fn codex(access:&ClaudeAccess,ticket:u64) -> Option<Plan> {
+    if !access.allows(ticket){return None;}
+    let root = PathBuf::from(std::env::var_os("USERPROFILE")?).join(r".codex\sessions");
+    // Only the existing local session tail path, no token/account discovery.
+    // Fixed-width date-directory names and plain directory identities prevent
+    // unrelated entry types or redirected paths from being read as sessions.
+    let newest=|p:&std::path::Path,digits:usize,max:usize|->Option<Vec<PathBuf>>{
+        let mut out=vec![];
+        for child in usage_entries(access,ticket,p,max)?{
+            if !access.allows(ticket){return None;}
+            let name=child.file_name().and_then(|n|n.to_str()).unwrap_or("");
+            if name.len()==digits&&name.bytes().all(|b|b.is_ascii_digit()){
+                if !claude_plain_profile(&child){return None;}
+                out.push(child);
+            }
+        }
+        out.sort();out.reverse();Some(out)
+    };
+    let mut days=vec![];
+    for year in newest(&root,4,128)?.into_iter().take(2){
+        for month in newest(&year,2,32)?.into_iter().take(2){
+            days.extend(newest(&month,2,64)?.into_iter().take(4));
+        }
+    }
+    let mut files=vec![];
+    for day in days.into_iter().take(6){
+        for path in usage_entries(access,ticket,&day,512)?{
+            if !access.allows(ticket){return None;}
+            if path.extension().is_some_and(|e|e=="jsonl"){
+                use std::os::windows::fs::MetadataExt;
+                use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                let Ok(meta)=std::fs::symlink_metadata(&path) else{continue};
+                if !meta.is_file()||meta.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT.0!=0{continue;}
+                let at=meta.modified().ok().and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|d|i64::try_from(d.as_secs()).ok());
+                if let Some(at)=at{files.push((at,path));}
+            }
+        }
+    }
+    files.sort_by_key(|f|std::cmp::Reverse(f.0));files.truncate(12);
+    let plan=usage::newest_codex(&files,None,os::util::now(),|f|codex_tail(access,ticket,f));
+    if access.allows(ticket){plan}else{None}
+}
+#[test]
+fn usage_tail_is_exact_bounded_and_stops_on_revocation(){
+    use std::io::Cursor;
+    let a=ClaudeAccess::new(true);let t=a.ticket();
+    let mut grown=Cursor::new(b"abcd");
+    assert!(usage_tail(&a,t,&mut grown,3).is_none());
+    let mut short=Cursor::new(b"abc");
+    assert!(usage_tail(&a,t,&mut short,4).is_none());
+    let mut exact=Cursor::new(b"abc");
+    assert_eq!(usage_tail(&a,t,&mut exact,3).as_deref(),Some(&b"abc"[..]));
+    let mut large=vec![b'x';CODEX_TAIL+9];let n=large.len();
+    large[n-5]=b'\n';large[n-4..].copy_from_slice(b"tail");
+    assert_eq!(usage_tail(&a,t,&mut Cursor::new(large),n as u64).as_deref(),Some(&b"tail"[..]));
+    a.set_enabled(false);
+    assert!(usage_tail(&a,t,&mut Cursor::new(b"abc"),3).is_none());
 }
 
 /// `screens`: the ones that need a blurred picture, as id, x, y, width, height.

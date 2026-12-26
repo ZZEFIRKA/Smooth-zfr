@@ -3,7 +3,7 @@ use crate::acts::At;
 use crate::app::{App, Tick};
 use crate::overlay::{Cargo, Panel, Side, Slot};
 use crate::state::*;
-use crate::surface::{Place, Poke};
+use crate::surface::{PageKey,PageNavigation,Place,Poke};
 use crate::ui::Role;
 use crate::uia::Ask;
 use crate::views::topic;
@@ -766,6 +766,7 @@ impl App {
                 }
             }
             Slide::Seek(source) => {
+                if self.panel()==Some(&What::Music) && self.st.spotify.connect_selected(self.st.track.is_some()).is_some(){return;}
                 if !smooth_platform::media::transport_source(*source,self.st.media_source,true){return;}
                 if let Some(t) = &mut self.st.track {
                     (t.position, t.at) = (t.duration * v as f64, Instant::now());
@@ -808,6 +809,7 @@ impl App {
         }
         // A song is moved once, when the finger lifts.
         if let (Slide::Seek(source), Some(t)) = (s, &self.st.track) {
+            if self.panel()==Some(&What::Music) && self.st.spotify.connect_selected(self.st.track.is_some()).is_some(){return;}
             if smooth_platform::media::transport_source(*source,self.st.media_source,true){
                 let cmd=smooth_platform::media::Cmd::Seek(t.position).bind(*source);
                 let _=self.to.media.send(cmd);
@@ -1191,6 +1193,11 @@ impl App {
                 return;
             }
             _ if self.clips_key(k, ctrl) => return,
+            VK_PRIOR | VK_NEXT | VK_HOME | VK_END if !menu && !ctrl && !shift && self.st.field.is_none()
+                && matches!(self.grab,Grab::None) && matches!(self.panel(),Some(What::Settings(_))) => {
+                let key=match k{VK_PRIOR=>PageKey::Up,VK_NEXT=>PageKey::Down,VK_HOME=>PageKey::Home,_=>PageKey::End};
+                if self.settings_page_key(key){return;}
+            }
             VK_PRIOR | VK_NEXT if !menu && self.st.field.is_none() && self.focus.is_none() => {
                 if let Some((n,slot))=self.front() {
                     let scrolled=self.screens[n].with(&self.st,self.motion,slot,|cx,s| {
@@ -1248,6 +1255,51 @@ impl App {
             _ => {}
         }
     }
+    fn settings_page_key(&mut self,key:PageKey)->bool{
+        let Some((n,slot))=self.front().filter(|(_,slot)|*slot==Slot::Sheet) else{return false;};
+        let win=self.screens[n].input;
+        let focus=match self.focus{
+            Some((h,s,p))=>{
+                if h!=win||s!=slot{return false;}
+                let Some((spot,_))=self.screens[n].spot(slot,p) else{self.show_focus(None);return false;};
+                if spot.navigation_role(&self.st)==Role::Field||!spot.navigation_role(&self.st).focusable()
+                    ||self.st.field_for_action(&spot.act).is_some()
+                    ||crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,spot,self.search_menu_for(slot))!=self.focus_search{
+                    self.show_focus(None);return false;
+                }
+                Some(p)
+            }
+            None=>None,
+        };
+        let moved=self.screens[n].with(&self.st,self.motion,slot,|cx,s|{
+            let what=s.what.clone();s.page.keyboard_page(cx,&what,key,focus)
+        });
+        let moved=match moved{
+            Some(Ok(v))=>v,
+            Some(Err(_))=>{self.show_focus(None);self.dirty|=topic::VIEW;return true;},
+            None=>return false,
+        };
+        match moved{
+            PageNavigation::Unavailable=>false,
+            PageNavigation::Scrolled=>{self.reveal=false;crate::uia::publish(self);true},
+            PageNavigation::ClearFocus=>{self.reveal=false;self.show_focus(None);crate::uia::publish(self);true},
+            PageNavigation::Focus(p)=>{
+                self.reveal=false;
+                // Reprove the actual post-paint visible control; the caller
+                // already owns the keyboard and has no field, so drawing
+                // the ring must not scroll/paint or change field/focus again.
+                let visible=self.screens[n].surface(slot).is_some_and(|surface|{
+                    surface.page.spot(p).is_some_and(|s|{
+                        let r=s.navigation_role(&self.st);r.focusable()&&r!=Role::Field&&self.st.field_for_action(&s.act).is_none()
+                    })&&surface.page.place(p).is_some_and(|r|surface.page.in_view(r))
+                });
+                if visible{self.show_focus_impl(Some((win,slot,p)),false);}
+                else{self.show_focus(None);crate::uia::publish(self);}
+                true
+            }
+        }
+    }
+
     /// An action started from the keyboard happens on the open panel.
     pub fn keyboard(&self) -> At {
         let monitor = self.shown.panel.as_ref().map_or(self.st.monitor, |p| p.monitor);
@@ -1326,7 +1378,10 @@ impl App {
         self.take_keyboard(self.screens[n].input);
         self.show_focus(Some((self.screens[n].input, slot, p)));
     }
-    pub fn show_focus(&mut self, f: Option<(isize, Slot, Place)>) {
+    pub fn show_focus(&mut self,f:Option<(isize,Slot,Place)>){
+        self.show_focus_impl(f,true);
+    }
+    fn show_focus_impl(&mut self, f: Option<(isize, Slot, Place)>,reveal:bool) {
         if f.is_none() && self.focus.is_none() {
             self.focus_search = None;
             return;
@@ -1344,7 +1399,10 @@ impl App {
         self.focus = f;
         if let Some((w, slot, p)) = f {
             if let Some(n) = self.index(w) {
-                let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.focus(cx, &s.what.clone(), Some(p)));
+                let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
+                    let what=s.what.clone();
+                    if reveal{s.page.focus(cx,&what,Some(p))}else{s.page.focus_visible(cx,&what,Some(p))}
+                });
             }
         }
         crate::uia::focused(self);

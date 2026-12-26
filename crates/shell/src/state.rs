@@ -517,6 +517,8 @@ pub struct Toast {
 pub enum To {
     /// Whoever sent it.
     Sender,
+    /// Content-free native taskbar activity, not launch authority.
+    Activity,
     /// A thread of T3 Code.
     Thread(String),
     Update,
@@ -674,6 +676,14 @@ pub struct State {
     pub naming: Option<(String, bool)>,
 
     pub apps: Vec<os::apps::App>,
+    /// An actual failed or incomplete catalogue read cannot authorize
+    /// persisted pin/history repair; positive rows still serve search.
+    pub catalog_partial:bool,
+    /// A complete native sample independently authorizes native taskbar aliases.
+    pub catalog_native_partial:bool,
+    /// Deny-only duplicate evidence survives incomplete samples, even if
+    /// duplicate rows were filtered out of the visible cold catalogue.
+    pub catalog_ambiguous:HashSet<String>,
     pub wins: Vec<os::wins::Win>,
     /// Window → app id.
     pub owner: HashMap<isize, String>,
@@ -847,6 +857,9 @@ impl State {
             folder: None,
             naming: None,
             apps: vec![],
+            catalog_partial:false,
+            catalog_native_partial:false,
+            catalog_ambiguous:HashSet::new(),
             wins: vec![],
             owner: Default::default(),
             names: Default::default(),
@@ -1015,7 +1028,6 @@ impl State {
     pub fn present_note(&self, n:&mut os::notify::Note)->bool {
         use smooth_core::messenger::{mode,Preview};
         let Some((app,preview))=mode(&self.cfg.alerts.messengers,&n.aumid,&n.app) else{return true;};
-        n.app=app.into();
         if preview!=Preview::Message {
             n.title=app.into();
             n.body=smooth_core::i18n::tr("New activity").into();
@@ -1023,6 +1035,11 @@ impl State {
             n.link=None;
         }
         preview!=Preview::Off
+    }
+    /// A canonical messenger name is presentation only. Keep the original
+    /// Windows app name and AUMID for existing sender resolution.
+    pub fn note_label<'a>(&self, n: &'a os::notify::Note) -> &'a str {
+        smooth_core::messenger::identify(&n.aumid, &n.app).map_or(n.app.as_str(), |app| app)
     }
     pub fn sender(&self, n: &os::notify::Note) -> String {
         let (id, name) = (&n.aumid, &n.app);
@@ -1100,6 +1117,32 @@ impl State {
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)
     }
+    /// Repeated raw launcher IDs may describe different commands. Keep
+    /// presentation rows intact, but never let first-match pick an action.
+    pub fn observe_catalog_authority(&mut self,observed:HashSet<String>,partial:bool,native_complete:bool){
+        if partial{self.catalog_ambiguous.extend(observed);}
+        else{self.catalog_ambiguous=observed;}
+        // Even a complete list may contain conflicting raw launchers.
+        // Never rewrite a saved pin or alias to an ambiguous action ID.
+        let conflict=!self.catalog_ambiguous.is_empty();
+        self.catalog_partial=partial||conflict;
+        self.catalog_native_partial=!native_complete||conflict;
+    }
+    pub fn catalog_id_unambiguous(&self,id:&str)->bool{
+        !self.catalog_ambiguous.contains(&id.to_ascii_lowercase()) &&
+            self.apps.iter().filter(|a|a.id.eq_ignore_ascii_case(id)).take(2).count()<=1
+    }
+    pub fn app_action(&self,id:&str)->Option<&os::apps::App>{
+        self.catalog_id_unambiguous(id).then(||self.app(id)).flatten()
+    }
+    /// Never collapse different windows under a conflict-bearing launcher
+    /// identity (including a raw AUMID omitted from a partial catalogue).
+    /// The existing neutral running-only item still supports window actions.
+    pub fn catalog_window_owner(&self,hwnd:isize,aumid:&str,owner:String)->String{
+        if !self.catalog_id_unambiguous(aumid)||!self.catalog_id_unambiguous(&owner){
+            format!("smooth:unresolved-window:{hwnd}")
+        }else{owner}
+    }
     pub fn pins(&self) -> &[String] {
         if self.cfg.bar.native_taskbar_pins && self.native_taskbar_loaded {
             &self.taskbar_pins
@@ -1167,7 +1210,7 @@ impl State {
     /// A cold start can receive the export before the installed catalogue.
     /// Until then actions on cached tiles must use their saved exact identities.
     pub fn using_cached_start(&self) -> bool {
-        self.native_start.is_none() || self.apps.is_empty() && self.cfg.bar.start_native_seen.is_some()
+        self.catalog_partial || self.native_start.is_none() || self.apps.is_empty() && self.cfg.bar.start_native_seen.is_some()
     }
     pub fn local_start_folders(&self) -> bool {
         !self.uses_native_start() || if self.using_cached_start() {
@@ -1261,7 +1304,7 @@ impl State {
     /// Derive the persisted history update only from a complete ordered native
     /// read and the installed catalog. App applies it via the normal save path.
     pub fn reconciled_start_config(&self) -> Option<smooth_core::config::Config> {
-        if !self.cfg.bar.native_start_pins || self.native_start_status != smooth_core::pins::ReadStatus::Read
+        if self.catalog_partial || !self.cfg.bar.native_start_pins || self.native_start_status != smooth_core::pins::ReadStatus::Read
             || self.apps.is_empty() { return None; }
         let source = self.native_start.as_ref()?;
         let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
@@ -1306,6 +1349,10 @@ impl State {
         // different workers. Rebuild from the last complete resolved observation
         // before a usable fresh source exists, including any intervening local edits.
         // Never treat those cached identities as a complete read for reconciliation.
+        if self.catalog_partial {
+            if let Some(cached)=cached_native_start(&self.cfg.bar){self.native_start_view=Some(cached);}
+            return;
+        }
         let proposed = self.reconciled_start_config();
         let bar = proposed.as_ref().map_or(&self.cfg.bar, |c| &c.bar);
         let cached = cached_native_start(bar);
@@ -1350,6 +1397,12 @@ impl State {
     }
     pub fn rebuild_native_taskbar(&mut self) {
         if !self.native_taskbar_loaded { return; }
+        if self.catalog_native_partial {
+            // Keep the last resolved native view. At cold start use only
+            // the actual native shortcut IDs, never a partial alias guess.
+            if self.taskbar_pins.is_empty(){self.taskbar_pins=self.shortcuts.iter().map(|(id,_)|id.clone()).collect();}
+            return;
+        }
         let apps: Vec<_> = self.apps.iter().filter(|a| !a.browser_profile_hint() && !self.browser_profiles.claimed(&a.id) && !self.browser_profiles.claimed(&a.native.shortcut)).map(|a| a.pin_identity()).collect();
         let source = smooth_core::pins::NativeStart {
             pins: self.shortcuts.iter().map(|(id, target)| smooth_core::pins::NativePin { id: id.clone(), target: if self.browser_profiles.claimed(id) { String::new() } else { target.clone() }, ..Default::default() }).collect(),
@@ -1359,7 +1412,10 @@ impl State {
     }
     pub fn spotify_control(&self)->Option<&(crate::spotify_volume::Source,u8)>{
         if self.external_media(){return None;}
-        self.spotify.volume.as_ref().or_else(||self.spotify.local_volume_allowed.then_some(self.spotify_local_volume.as_ref()).flatten()).filter(|(source,_)|crate::spotify::accepts(source))
+        let web=self.spotify.connect_selected(self.track.is_some());
+        self.spotify.volume.as_ref().filter(|(source,_)|matches!(source,crate::spotify_volume::Source::Web(id,_) if web.is_some_and(|d|d.id==*id)))
+            .or_else(||self.spotify.local_volume_allowed.then_some(self.spotify_local_volume.as_ref()).flatten())
+            .filter(|(source,_)|crate::spotify::accepts(source))
     }
     pub fn external_media(&self) -> bool {
         !self.cfg.bar.spotify_only && self.track.as_ref().is_some_and(|t| !os::media::spotify_source(&t.app))
@@ -1508,6 +1564,45 @@ pub struct AgendaEvent<'a> {
 mod tests {
     use super::*;
     #[test]
+    fn cached_pin_cannot_launch_a_known_duplicate_omitted_from_cold_partial_catalogue(){
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        assert!(st.apps.is_empty());
+        st.observe_catalog_authority(HashSet::from(["same".into()]),true,false);
+        assert!(!st.catalog_id_unambiguous("SAME"));
+        assert!(st.catalog_id_unambiguous("unknown-manual-pin"));
+        assert_eq!(st.catalog_window_owner(22,"SAME","fallback.exe".into()),"smooth:unresolved-window:22");
+        assert_eq!(st.catalog_window_owner(23,"","same".into()),"smooth:unresolved-window:23");
+        assert_eq!(st.catalog_window_owner(24,"other","ordinary.exe".into()),"ordinary.exe");
+        st.observe_catalog_authority(HashSet::new(),true,true);
+        assert!(!st.catalog_id_unambiguous("same"));
+        assert!(st.catalog_partial&&st.catalog_native_partial);
+        // Full enumerations are still not repair authority if identities conflict.
+        st.observe_catalog_authority(HashSet::from(["same".into()]),false,true);
+        assert!(st.catalog_partial&&st.catalog_native_partial);
+        assert!(!st.catalog_id_unambiguous("same"));
+        st.observe_catalog_authority(HashSet::new(),false,true);
+        assert!(st.catalog_id_unambiguous("same"));
+        assert!(!st.catalog_partial&&!st.catalog_native_partial);
+    }
+    #[test]
+    fn native_taskbar_alias_survives_unavailable_steam_without_persisted_repairs(){
+        use smooth_core::pins::ReadStatus;
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        st.cfg.bar.native_taskbar_pins=true;
+        st.catalog_partial=true;
+        st.catalog_native_partial=true;
+        let exe=r"C:\Mock\tool.exe";
+        st.apps.push(os::apps::App{id:"Current".into(),target:exe.into(),..Default::default()});
+        let before=st.cfg.clone();
+        st.accept_native_taskbar(vec![(r"C:\Mock\tool.lnk".into(),exe.into())],ReadStatus::Read);
+        assert_eq!(st.taskbar_pins,[r"C:\Mock\tool.lnk"]);
+        st.catalog_native_partial=false;
+        st.rebuild_native_taskbar();
+        assert_eq!(st.taskbar_pins,["Current"]);
+        assert_eq!(st.cfg,before);
+        assert!(st.reconciled_start_config().is_none());
+    }
+    #[test]
     fn unresolved_window_is_never_an_idle_pin() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: false, animations: false, h24: true, language: smooth_core::config::Lang::En });
         st.cfg.bar.native_start_pins = false;
@@ -1633,7 +1728,7 @@ mod tests {
     #[test]
     fn private_messenger_preview_preserves_identity_without_message_data() {
         let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});
-        let mut n=os::notify::Note{id:9,arrival_ticks:10,at:1,app:"Telegram Desktop".into(),aumid:"Telegram.TelegramDesktop".into(),title:"Example".into(),body:"Login code 123456".into(),link:Some("https://example.org".into()),face:None};
+        let mut n=os::notify::Note{id:9,arrival_ticks:10,at:1,app:"Telegram Desktop".into(),aumid:"Telegram.TelegramDesktop".into(),title:"Example".into(),body:"Login code 123456".into(),link:Some("https://example.org".into()),face:Some(smooth_core::toast::Face{path:"fixture-face".into(),round:true})};
         let key=n.key();
         assert!(st.present_note(&mut n));
         assert_eq!(n.body,"Login code 123456");
@@ -1642,6 +1737,8 @@ mod tests {
         assert!(n.link.is_none() && n.face.is_none() && !n.body.contains("123456"));
         assert_eq!(n.title,"Telegram");
         assert_eq!(n.key(),key);
+        assert_eq!(n.app,"Telegram Desktop");
+        assert_eq!(st.note_label(&n),"Telegram");
         st.cfg.alerts.messengers.insert("Telegram".into(),smooth_core::messenger::Preview::Off);
         assert!(!st.present_note(&mut n));
     }

@@ -339,6 +339,8 @@ fn legacy_table(lang: Lang) -> Option<&'static HashMap<&'static str, &'static st
 
 fn extra(lang:Lang,key:&str)->Option<&'static str>{
     let (ru,pl)=match key {
+        "Recorded usage, account unverified"=>("История лимитов, аккаунт не подтверждён","Historia limitów, konto niepotwierdzone"),
+        "Recorded used"=>("Использовано по записи","Zużycie w zapisie"),
         "Include local usage history"=>("Учитывать локальную историю лимитов","Uwzględnij lokalną historię limitów"),
         "Messengers"=>("Мессенджеры","Komunikatory"),
         "App activity"=>("Активность приложений","Aktywność aplikacji"),

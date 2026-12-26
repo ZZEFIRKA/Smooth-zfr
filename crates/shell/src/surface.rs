@@ -44,6 +44,52 @@ pub enum Place {
     Body(usize),
 }
 
+/// Page navigation is only used by a Settings panel without an active
+/// editor; ordinary text Home/End, search and menu navigation stay separate.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum PageKey { Up, Down, Home, End }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum PageNavigation { Unavailable, Scrolled, ClearFocus, Focus(Place) }
+fn page_offset(key:PageKey,at:f32,height:f32,limit:f32)->f32{
+    match key {
+        PageKey::Home=>0.0,PageKey::End=>limit,
+        PageKey::Up=>(at-height*0.9).clamp(0.0,limit),
+        PageKey::Down=>(at+height*0.9).clamp(0.0,limit),
+    }
+}
+/// Pick an actually visible body control in the new viewport. Page jumps
+/// retain a similar horizontal/vertical position; Home/End use reading
+/// order. An unseen or non-editing-incompatible control is never selected.
+fn page_focus(key:PageKey,at:f32,area:Rect,old:Rect,spots:impl Iterator<Item=(Place,Rect)>)->Option<Place>{
+    let x=old.cx()-area.x;
+    let y=at+(old.cy()-area.y).clamp(0.0,area.h);
+    let visible=spots.filter(|(_,r)|r.w>0.0&&r.h>0.0&&r.cx().is_finite()&&r.cy().is_finite()
+        &&r.right()>0.0&&r.x<area.w&&r.bottom()>at+2.0&&r.y<at+area.h-2.0);
+    match key{
+        PageKey::Home=>visible.min_by(|(_,a),(_,b)|a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))).map(|(p,_)|p),
+        PageKey::End=>visible.max_by(|(_,a),(_,b)|a.bottom().total_cmp(&b.bottom()).then(a.right().total_cmp(&b.right()))).map(|(p,_)|p),
+        _=>visible.min_by(|(_,a),(_,b)|{
+            let score=|r:&Rect|(r.cy()-y).abs()+(r.cx()-x).abs()*0.4;
+            score(a).total_cmp(&score(b))
+        }).map(|(p,_)|p),
+    }
+}
+#[test]
+fn keyboard_page_navigation_keeps_focus_in_current_viewport(){
+    let area=rect(20.,40.,200.,200.);
+    let p=|i,y| (Place::Body(i),rect(10.,y,80.,36.));
+    let spots=[p(0,0.),p(1,180.),p(2,270.),p(3,360.),p(4,510.)];
+    let old=rect(30.,130.,80.,36.);
+    assert_eq!(page_offset(PageKey::Down,0.,200.,360.),180.);
+    assert_eq!(page_focus(PageKey::Down,180.,area,old,spots.into_iter()),Some(Place::Body(2)));
+    assert_eq!(page_focus(PageKey::Up,0.,area,old,spots.into_iter()),Some(Place::Body(0)));
+    assert_eq!(page_focus(PageKey::Home,0.,area,old,spots.into_iter()),Some(Place::Body(0)));
+    assert_eq!(page_focus(PageKey::End,360.,area,old,spots.into_iter()),Some(Place::Body(4)));
+    assert_eq!(page_focus(PageKey::Down,200.,area,old,[p(0,0.),p(4,510.)].into_iter()),None);
+    assert_eq!(page_offset(PageKey::Up,5.,200.,360.),0.);
+    assert_eq!(page_offset(PageKey::Down,355.,200.,360.),360.);
+}
+
 /// The scrolled part. It is painted in strips, and only the ones near the view exist.
 struct Body {
     clip: ContainerVisual,
@@ -791,6 +837,14 @@ impl Page {
 
     /// The frame that shows where the keyboard is.
     pub fn focus(&mut self, cx: &Cx, w: &What, p: Option<Place>) -> Result<()> {
+        self.focus_impl(cx,w,p,true)
+    }
+    /// Page navigation already scrolled and re-proved the new visible
+    /// control. Drawing its ring must not initiate a second body repaint.
+    pub(crate) fn focus_visible(&mut self,cx:&Cx,w:&What,p:Option<Place>)->Result<()>{
+        self.focus_impl(cx,w,p,false)
+    }
+    fn focus_impl(&mut self,cx:&Cx,w:&What,p:Option<Place>,reveal:bool)->Result<()>{
         if let Some(f) = &self.focus {
             f.hide(Duration::ZERO)?;
         }
@@ -817,7 +871,7 @@ impl Page {
                     b.focus = Some(f);
                 }
                 b.focus.as_ref().unwrap().go(px(r, k), q * k, None, Duration::ZERO)?;
-                b.show(cx, w, r)
+                if reveal{b.show(cx,w,r)}else{Ok(())}
             }
         }
     }
@@ -863,6 +917,27 @@ impl Page {
     pub fn page_scroll(&mut self,cx:&Cx,w:&What,down:bool)->Result<bool> {
         let h=self.body.as_ref().map_or(0.0,|b|b.area.h);
         self.scroll(cx,w,h*if down {0.9}else{-0.9})
+    }
+
+    /// Scroll the current Settings body, retaining an actual visible
+    /// non-text focus target for an existing keyboard-focused control.
+    pub(crate) fn keyboard_page(&mut self,cx:&Cx,w:&What,key:PageKey,focus:Option<Place>)->Result<PageNavigation>{
+        let old=focus.and_then(|p|self.place(p));
+        if focus.is_some()&&old.is_none(){return Ok(PageNavigation::Unavailable);}
+        let Some(b)=self.body.as_mut().filter(|b|b.limit()>0.0) else{return Ok(PageNavigation::Unavailable);};
+        let at=page_offset(key,b.scroll,b.area.h,b.limit());
+        let choose=|body:&Body,offset|old.and_then(|r|page_focus(key,offset,body.area,r,body.out.spots.iter().enumerate()
+            .filter(|(_,s)|{let r=s.navigation_role(cx.st);r.focusable()&&r!=Role::Field&&cx.st.field_for_action(&s.act).is_none()})
+            .map(|(i,s)|(Place::Body(i),s.r))));
+        // No guessed positional target. Keep the existing view/focus when
+        // the destination contains no compatible visible control.
+        if focus.is_some()&&choose(b,at).is_none(){return Ok(PageNavigation::Unavailable);}
+        let spring=cx.motion.follow().map(|s|Spring::new(s.omega,1.0));
+        b.go(cx,w,at,spring)?;
+        if focus.is_none(){return Ok(PageNavigation::Scrolled);}
+        // Paint may replace body rows (e.g. a settings integration status
+        // changes). Never carry a pre-scroll positional Place across it.
+        Ok(choose(b,b.scroll).map_or(PageNavigation::ClearFocus,PageNavigation::Focus))
     }
 
     /// Returns whether there was anything to scroll. The pointer may be anywhere on the page.

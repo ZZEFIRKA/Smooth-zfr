@@ -215,7 +215,7 @@ fn callback_checks_state() {
     assert_eq!(callback("GET /callback?code=a&state=b HTTP/1.1", "b").as_deref(), Some("a"));
     assert_eq!(callback("GET /callback?code=a&state=b HTTP/1.1", "x"), None);
 }
-use crate::spotify::{Command, Snapshot};
+use crate::spotify::{Command, ConnectAction, ConnectPlayer, ConnectRows, Snapshot};
 fn token(ticket:Ticket)->Result<String>{
     let (id,raw)={
         let a=authority();if a.ready_saved(marker_absent(),file(SESSION).is_file())!=Some(ticket){return Err(changed());}
@@ -297,7 +297,7 @@ pub struct Library {
     history: bool,
     refresh: i64,
     player: Value,
-    liked: bool,
+    liked: Option<bool>,
     backoff: i64,
     transport_stale: bool,
 }
@@ -319,34 +319,57 @@ fn transport(control: &smooth_platform::media::Cmd, playing: Option<bool>) -> Re
         _ => Err(tr("Unsupported command").into()),
     }
 }
-// Spotify Connect display names can be changed independently of Windows.
-// Bind to the displayed active computer ID and check it again before writing.
-fn desktop_id(device:&Value)->Option<&str>{
-    if device["is_active"]!=true || device["is_restricted"]!=false || device["type"]!="Computer"
-        || device["name"].as_str()?.trim().is_empty() {return None;}
-    device["id"].as_str().filter(|s|!s.is_empty())
+// Use only the fresh active, unrestricted device that was displayed. Device
+// names are labels, not identities, and a Computer can be on another PC.
+fn active_id(device:&Value)->Option<&str>{
+    if device["is_active"]!=true || device["is_restricted"]!=false
+        || device["name"].as_str()?.trim().is_empty(){return None;}
+    device["id"].as_str().filter(|s|!s.trim().is_empty())
 }
-fn same_desktop(device:&Value, expected:&str)->bool{
-    desktop_id(device)==Some(expected)
+fn connect_player(player:&Value)->Option<ConnectPlayer>{
+    let d=&player["device"];
+    let item=&player["item"];
+    Some(ConnectPlayer{
+        id:active_id(d)?.into(),name:d["name"].as_str()?.into(),computer:d["type"]=="Computer",
+        title:item["name"].as_str().unwrap_or_default().into(),
+        artist:item["artists"].as_array().map(|a|a.iter().filter_map(|x|x["name"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+        uri:item["uri"].as_str().filter(|s|!s.is_empty()).map(str::to_owned),
+        playing:player["is_playing"].as_bool()?,
+        liked:None,
+        progress:player["progress_ms"].as_u64().zip(item["duration_ms"].as_u64()).filter(|(pos,len)|*len>0&&pos<=len),
+    })
+}
+fn device_endpoint(path:&str,player:&Value,expected:&str,allowed:bool)->Result<String>{
+    if !allowed || active_id(&player["device"])!=Some(expected){
+        return Err(tr("Playback moved to another device. Try again.").into());
+    }
+    Ok(format!("{path}{}device_id={}",if path.contains('?'){'&'}else{'?'},encode(expected)))
 }
 #[test]
-fn desktop_transport_requires_the_rendered_active_unrestricted_pc(){
+fn transport_binding_requires_exact_live_device_and_view(){
     let pc=json!({"name":"Studio","type":"Computer","is_active":true,"is_restricted":false,"id":"test"});
-    assert!(same_desktop(&pc,"test"));
-    assert!(!same_desktop(&pc,"Other"));
-    for (field,value) in [("type",json!("Smartphone")),("id",json!("")),("name",json!("")),("is_active",json!(false)),("is_restricted",json!(true))]{
-        let mut other=pc.clone();other[field]=value;
-        assert_eq!(desktop_id(&other),None);
+    let player=json!({"device":pc,"is_playing":true,"item":{"name":"Web title","uri":"spotify:track:one","artists":[{"name":"Web artist"}]}});
+    let proof=connect_player(&player).unwrap();
+    assert!(proof.computer&&proof.playing);
+    assert_eq!((proof.id.as_str(),proof.title.as_str(),proof.artist.as_str()),("test","Web title","Web artist"));
+    assert_eq!(device_endpoint("play",&player,"test",true).unwrap(),"play?device_id=test");
+    assert_eq!(device_endpoint("seek?position_ms=1500",&player,"test",true).unwrap(),"seek?position_ms=1500&device_id=test");
+    assert!(device_endpoint("play",&player,"Other",true).is_err());
+    assert!(device_endpoint("play",&player,"test",false).is_err());
+    for (field,value) in [("id",json!("")),("name",json!("")),("is_active",json!(false)),("is_restricted",json!(true)),("is_restricted",Value::Null)]{
+        let mut other=player.clone();other["device"][field]=value;
+        assert!(connect_player(&other).is_none());
+        assert!(device_endpoint("next",&other,"test",true).is_err());
     }
+    let mut remote=player.clone();remote["device"]["type"]=json!("Smartphone");
+    assert!(!connect_player(&remote).unwrap().computer); // existing Web fallback
 }
 fn reported_volume(device: &Value) -> Option<u8> {
     device["volume_percent"].as_u64().filter(|value| *value <= 100).map(|value| value as u8)
 }
 fn volume_device(device: &Value) -> Option<(&str, u8)> {
-    if device["supports_volume"] != true || device["is_restricted"] == true {
-        return None;
-    }
-    Some((device["id"].as_str().filter(|s| !s.is_empty())?, reported_volume(device)?))
+    if device["supports_volume"] != true { return None; }
+    Some((active_id(device)?, reported_volume(device)?))
 }
 fn verified_volume(device: &Value, expected_device: &str) -> Result<u8> {
     let (device, actual) = volume_device(device).ok_or(tr("Spotify did not report the current device’s volume."))?;
@@ -380,6 +403,17 @@ fn accepted_then_refresh<T: Clone>(
 }
 
 impl Library {
+    fn selected_playback(&self,scope:&ConnectRows,index:usize,uri:&str)->Result<Value>{
+        let (rows,context)=match scope{
+            ConnectRows::Collection(expected)=>{
+                let current=self.lists.get(self.selected).filter(|r|&r.uri==expected).ok_or(tr("Library changed. Try again."))?;
+                (&self.tracks,current.uri.as_str())
+            }
+            ConnectRows::Queue{history} if *history==self.history=>(&self.queue,""),
+            _=>return Err(tr("Queue changed. Select the track again.").into()),
+        };
+        playback(rows,index,uri,context)
+    }
     pub fn set_volume(&mut self,ticket:Ticket,expected_device:&str,percent:u8,allowed:impl Fn()->bool)->Result<u8> {
         if self.backoff > util::now() {
             return Err(tr("Spotify rate limit. Retry later.").into());
@@ -415,7 +449,7 @@ impl Library {
         result
     }
 
-    fn run(&mut self,ticket:Ticket,cmd:&Command,player_proof:&mut Option<Value>)->Result<RunOutcome> {
+    fn run(&mut self,ticket:Ticket,cmd:&Command,player_proof:&mut Option<Value>,allowed:impl Fn()->bool)->Result<RunOutcome> {
         let api=Api::new(ticket)?;
         // Obtain the player/device before unrelated playlist/queue reads. An
         // error in a library endpoint cannot erase an authoritative remote
@@ -425,24 +459,52 @@ impl Library {
             *player_proof=Some(player.clone());
             Some(player)
         }else{None};
-        if let Command::Transport(control) | Command::Device(control,_) = cmd {
+        if let Command::Device(action,id)=cmd {
             return accepted_then_refresh(
                 self,
                 |lib| {
                     let player=api.get("me/player")?;
-                    let current = if *control == smooth_platform::media::Cmd::Toggle { player["is_playing"].as_bool() } else { None };
-                    let (verb, mut endpoint) = transport(control, current)?;
-                    if let Command::Device(_,id)=cmd {
-                        if !same_desktop(&player["device"],id){
-                            return Err(tr("Playback moved to another device. Try again.").into());
+                    *player_proof=Some(player.clone());
+                    let (verb,path,body,device_write)=match action {
+                        ConnectAction::Transport(control)=>{
+                            let (verb,path)=transport(control,player["is_playing"].as_bool())?;
+                            (verb,format!("me/player/{path}"),String::new(),true)
                         }
-                        endpoint.push(if endpoint.contains('?'){'&'}else{'?'});
-                        endpoint.push_str("device_id=");
-                        endpoint.push_str(&encode(id));
-                    }
-                    api.send(&format!("me/player/{endpoint}"), verb, "")?;
-                    if let Some(playing) = current {
-                        lib.player["is_playing"] = json!(!playing);
+                        ConnectAction::Select(rows,index,uri)=>{
+                            ("PUT","me/player/play".into(),lib.selected_playback(rows,*index,uri)?.to_string(),true)
+                        }
+                        ConnectAction::Shuffle=>{
+                            let on=player["shuffle_state"].as_bool().ok_or(tr("This control is unavailable for this track"))?;
+                            ("PUT",format!("me/player/shuffle?state={}",!on),String::new(),true)
+                        }
+                        ConnectAction::Repeat=>{
+                            let mode=match player["repeat_state"].as_str(){
+                                Some("context")=>"track",Some("track")=>"off",Some("off")=>"context",
+                                _=>return Err(tr("This control is unavailable for this track").into()),
+                            };
+                            ("PUT",format!("me/player/repeat?state={mode}"),String::new(),true)
+                        }
+                        ConnectAction::Like(uri,liked)=>{
+                            if player["item"]["uri"].as_str()!=Some(uri.as_str()) || uri.is_empty(){
+                                return Err(tr("List changed. Select the track again.").into());
+                            }
+                            (if *liked{"DELETE"}else{"PUT"},format!("me/library?uris={}",encode(uri)),String::new(),false)
+                        }
+                    };
+                    // GET and row validation may be slow. Recheck the view,
+                    // auth and exact active device immediately before the write.
+                    let scoped=device_endpoint(&path,&player,id,allowed())?;
+                    // Even an uncertain HTTP outcome cannot restore the old
+                    // pre-write proof as though no mutation had been attempted.
+                    *player_proof=None;
+                    api.send(if device_write{&scoped}else{&path},verb,&body)?;
+                    match action{
+                        ConnectAction::Transport(smooth_platform::media::Cmd::Toggle)=>{
+                            if let Some(playing)=player["is_playing"].as_bool(){lib.player["is_playing"]=json!(!playing);}
+                        }
+                        ConnectAction::Select(..)=>lib.history=false,
+                        ConnectAction::Like(_,liked)=>{lib.liked=Some(!*liked);if lib.selected==0{lib.tracks.clear();}}
+                        _=>{}
                     }
                     Ok(())
                 },
@@ -451,6 +513,9 @@ impl Library {
                     copy.refresh_snapshot(&api, &Command::Read,None)
                 },
             );
+        }
+        if !matches!(cmd,Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..)){
+            return Err(tr("Playback moved to another device. Try again.").into());
         }
         if matches!(cmd, Command::Read) {
             // A background retry may fail again midway through reading the library. Keep the
@@ -475,47 +540,16 @@ impl Library {
             self.tracks.clear();
         }
         match cmd {
-Command::Select(col,index,id)=>{
-if *col==0{
-self.lists.get(*index).filter(|r|r.uri==*id).ok_or(tr("Library changed. Try again."))?;
-if self.selected!=*index || self.tracks.is_empty(){self.tracks.clear();}
-self.selected=*index;
-
-}else{
-let rows=if *col==1{&self.tracks}else{&self.queue};
-let context=if *col==1{self.lists[self.selected].uri.as_str()}else{""};
-let body=playback(rows,*index,id,context)?;
-api.send("me/player/play","PUT",&body.to_string())?;
-self.history=false;
-}
-}
-Command::Browse(name)=>{self.selected=self.lists.iter().position(|x|x.label==*name).ok_or(tr("Playlist changed"))?;self.tracks.clear();}
+            Command::Select(0,index,id)=>{
+                self.lists.get(*index).filter(|r|r.uri==*id).ok_or(tr("Library changed. Try again."))?;
+                if self.selected!=*index || self.tracks.is_empty(){self.tracks.clear();}
+                self.selected=*index;
+            }
+            Command::Browse(name)=>{self.selected=self.lists.iter().position(|x|x.label==*name).ok_or(tr("Playlist changed"))?;self.tracks.clear();}
             Command::Queue => self.history = false,
             Command::History => self.history = true,
-            Command::Shuffle => {
-                api.send(&format!("me/player/shuffle?state={}", self.player["shuffle_state"] != true), "PUT", "")?;
-            }
-            Command::Repeat => {
-                let mode = match self.player["repeat_state"].as_str() {
-                    Some("context") => "track",
-                    Some("track") => "off",
-                    _ => "context",
-                };
-                api.send(&format!("me/player/repeat?state={mode}"), "PUT", "")?;
-            }
-            Command::Like => {
-                let uri = self.player["item"]["uri"].as_str().ok_or(tr("Play a track first"))?;
-                api.send(&format!("me/library?uris={}", encode(uri)), if self.liked { "DELETE" } else { "PUT" }, "")?;
-                self.liked = !self.liked;
-                if self.selected == 0 {
-                    self.tracks.clear();
-                }
-            }
             _ => {}
         }
-if matches!(cmd,Command::Select(1|2,..)|Command::Shuffle|Command::Repeat|Command::Like){
-std::thread::sleep(Duration::from_millis(220));
-}
         if self.tracks.is_empty() {
             let list = &self.lists[self.selected];
             let id = list.uri.rsplit(':').next().unwrap_or_default();
@@ -533,15 +567,11 @@ std::thread::sleep(Duration::from_millis(220));
                 }
             }
         }
-        let mut player=match prefetched{Some(player)=>player,None=>api.get("me/player")?};
-let current=api.get("me/player/queue")?;
-if player.is_null(){player=json!({});}
-if current["currently_playing"]["uri"].is_string(){player["item"]=current["currently_playing"].clone();}
-        if self.player["item"]["uri"] != player["item"]["uri"] {
-            self.liked = false;
-            if let Some(uri) = player["item"]["uri"].as_str() {
-                self.liked = api.get(&format!("me/library/contains?uris={}", encode(uri))).is_ok_and(|r| r[0] == true);
-            }
+        let player=match prefetched{Some(player)=>player,None=>api.get("me/player")?};
+        let current=api.get("me/player/queue")?;
+        // Never splice a later queue item into this device's earlier player proof.
+        if self.player["item"]["uri"] != player["item"]["uri"] || self.liked.is_none() {
+            self.liked = player["item"]["uri"].as_str().and_then(|uri|api.get(&format!("me/library/contains?uris={}", encode(uri))).ok()?.get(0)?.as_bool());
         }
         self.player = player;
         let (queue,key)=if self.history{(api.get("me/player/recently-played?limit=50")?,"items")}else{(current,"queue")};
@@ -576,26 +606,33 @@ if current["currently_playing"]["uri"].is_string(){player["item"]=current["curre
         }
     }
 
-    pub fn snapshot(&mut self,ticket:Ticket,cmd:&Command)->Snapshot {
+    pub fn snapshot(&mut self,ticket:Ticket,cmd:&Command,allowed:impl Fn()->bool)->Snapshot {
         let mut player_proof=None;
-        let outcome=if self.backoff>util::now(){Err(tr("Spotify rate limit. Retry later.").into())}else{self.run(ticket,cmd,&mut player_proof)};
+        let outcome=if self.backoff>util::now(){Err(tr("Spotify rate limit. Retry later.").into())}else{self.run(ticket,cmd,&mut player_proof,allowed)};
         let fresh=matches!(&outcome,Ok(RunOutcome::Fresh));
         let local_volume_allowed=crate::spotify_volume::read_failed_fallback(matches!(cmd,Command::Read|Command::Queue|Command::History),outcome.is_err(),player_proof.is_some());
         let status=self.outcome_status(cmd,outcome,util::now());
-        let device=player_proof.as_ref().or_else(||fresh.then_some(&self.player)).map(|player|&player["device"]);
-        let mut q = Snapshot {web:true,desktop_device:device.and_then(desktop_id).map(str::to_owned),
-            desktop_name:device.and_then(|d|d["name"].as_str()).unwrap_or_default().into(),playing:self.player["is_playing"]==true,
+        let player=if fresh{Some(&self.player)}else{player_proof.as_ref()};
+        let device=player.map(|p|&p["device"]);
+        let mut proof=player.and_then(connect_player);
+        if let Some(d)=&mut proof{
+            if d.uri.as_deref().is_some_and(|uri|self.player["item"]["uri"].as_str()==Some(uri)){d.liked=self.liked;}
+        }
+        let liked=proof.as_ref().and_then(|d|d.liked)==Some(true);
+        let volume=proof.as_ref().and_then(|_|device.and_then(volume_device)).map(|(device,percent)|(crate::spotify_volume::Source::Web(device.into(),0),percent));
+        let mut q = Snapshot {web:true,connect:proof,playing:player.is_some_and(|p|p["is_playing"]==true),
             heading: self.lists.get(self.selected).map(|l| if self.selected == 0 && l.uri.is_empty() { tr("Liked Songs").into() } else { l.label.clone() }).unwrap_or_default(),
-            liked: self.liked,
+            collection:self.lists.get(self.selected).map(|l|l.uri.clone()),
+            liked,
             ready: true,
             history: self.history,
             status,
-            library_label: if self.liked { tr("Remove from Liked Songs") } else { tr("Save to Liked Songs") }.into(),
+            library_label: if liked { tr("Remove from Liked Songs") } else { tr("Save to Liked Songs") }.into(),
             local_volume_allowed,
-            volume: device.and_then(volume_device).map(|(device,percent)|(crate::spotify_volume::Source::Web(device.into(),0),percent)),
+            volume,
             read_only_volume:device.and_then(reported_volume),
-            shuffle: self.player["shuffle_state"] == true,
-            repeat: matches!(self.player["repeat_state"].as_str(), Some("context" | "track")),
+            shuffle: player.is_some_and(|p|p["shuffle_state"]==true),
+            repeat: player.is_some_and(|p|matches!(p["repeat_state"].as_str(),Some("context"|"track"))),
             ..Default::default()
         };
         for (col, (rows, out)) in [(&self.lists, &mut q.library), (&self.tracks, &mut q.tracks), (&self.queue, &mut q.items)].into_iter().enumerate() {
@@ -668,21 +705,21 @@ fn provider_transport_uses_current_playback_and_refuses_to_guess() {
 
 #[test]
 fn volume_readback_preserves_device_quantization_and_rejects_a_switched_device() {
-    let device = json!({"id":"speaker","supports_volume":true,"volume_percent":20});
+    let device = json!({"id":"speaker","name":"Speaker","is_active":true,"is_restricted":false,"supports_volume":true,"volume_percent":20});
     assert_eq!(verified_volume(&device, "speaker").unwrap(), 20);
     assert!(verified_volume(&device, "other").is_err());
-    let unsupported = json!({"id":"speaker","supports_volume":false,"volume_percent":50});
+    let unsupported = json!({"id":"speaker","name":"Speaker","is_active":true,"is_restricted":false,"supports_volume":false,"volume_percent":50});
     assert_eq!(reported_volume(&unsupported), Some(50));
     assert!(verified_volume(&unsupported, "speaker").is_err());
     assert_eq!(reported_volume(&json!({"volume_percent":255})), None);
 }
 #[test]
 fn web_volume_requires_a_supported_unrestricted_device() {
-    assert_eq!(volume_device(&json!({"id":"active","supports_volume":true,"volume_percent":0})), Some(("active", 0)));
-    assert!(volume_device(&json!({"id":"active","supports_volume":false,"volume_percent":50})).is_none());
-    assert!(volume_device(&json!({"id":"active","supports_volume":true,"is_restricted":true,"volume_percent":50})).is_none());
+    assert_eq!(volume_device(&json!({"id":"active","name":"Speaker","is_active":true,"is_restricted":false,"supports_volume":true,"volume_percent":0})), Some(("active", 0)));
+    assert!(volume_device(&json!({"id":"active","name":"Speaker","is_active":true,"is_restricted":false,"supports_volume":false,"volume_percent":50})).is_none());
+    assert!(volume_device(&json!({"id":"active","name":"Speaker","is_active":true,"is_restricted":true,"supports_volume":true,"volume_percent":50})).is_none());
     assert!(volume_device(&json!({"id":null,"supports_volume":true,"volume_percent":50})).is_none());
-    assert!(volume_device(&json!({"id":"active","supports_volume":true,"volume_percent":101})).is_none());
+    assert!(volume_device(&json!({"id":"active","name":"Speaker","is_active":true,"is_restricted":false,"supports_volume":true,"volume_percent":101})).is_none());
 }
 #[test]
 #[ignore = "personal read-only Spotify check"]
@@ -691,10 +728,10 @@ fn connected() {
     let api=Api::new(ticket).unwrap();
 let state=api.get("me/player").unwrap();
 let d=&state["device"];
-println!("Desktop eligible {}",desktop_id(d).is_some());
+println!("Desktop eligible {}",active_id(d).is_some() && d["type"]=="Computer");
 println!("Spotify session present {} restricted {} playing {} active {} shuffle {} repeat {}",!state.is_null(),state["device"]["is_restricted"],state["is_playing"],state["device"]["is_active"],state["shuffle_state"],state["repeat_state"]);
 let mut lib = Library::default();
-    let q = lib.snapshot(ticket,&Command::Read);
+    let q = lib.snapshot(ticket,&Command::Read,||true);
     println!("Library {} Tracks {} Queue {} Covers {} Status {}", q.library.len(), q.tracks.len(), q.items.len(), q.art.len(), q.status);
     assert!(!q.tracks.is_empty() && !q.art.is_empty());
     unsafe {
@@ -702,7 +739,7 @@ let mut lib = Library::default();
     }
     assert!(crate::icons::load(&q.art[&(1, 0)]).is_some());
     let list = q.library[1].0.clone();
-    let q = lib.snapshot(ticket,&Command::Browse(list));
+    let q = lib.snapshot(ticket,&Command::Browse(list),||true);
     println!("Playlist tracks {} status {}", q.tracks.len(), q.status);
     assert!(!q.tracks.is_empty());
 }
@@ -713,4 +750,24 @@ fn playback_keeps_following_tracks_and_native_context(){
  assert_eq!(playback(&rows,1,"spotify:track:b","").unwrap(),json!({"uris":["spotify:track:b","spotify:track:c"]}));
  assert_eq!(playback(&rows,1,"spotify:track:b","spotify:album:abc").unwrap(),json!({"context_uri":"spotify:album:abc","offset":{"uri":"spotify:track:b"}}));
  assert!(playback(&rows,1,"spotify:track:c","").is_err());
+}
+
+#[test]
+fn queued_track_cannot_retarget_a_different_collection_or_history_tab() {
+    let tracks=vec![Row{uri:"spotify:track:same".into(),..Default::default()}];
+    let mut lib=Library{lists:vec![
+        Row{uri:String::new(),..Default::default()},
+        Row{uri:"spotify:playlist:A".into(),..Default::default()},
+        Row{uri:"spotify:playlist:B".into(),..Default::default()},
+    ],selected:1,tracks:tracks.clone(),queue:tracks,..Default::default()};
+    let a=ConnectRows::Collection("spotify:playlist:A".into());
+    assert_eq!(lib.selected_playback(&a,0,"spotify:track:same").unwrap()["context_uri"],"spotify:playlist:A");
+    lib.selected=2;
+    assert!(lib.selected_playback(&a,0,"spotify:track:same").is_err());
+    lib.selected=0;
+    assert!(lib.selected_playback(&ConnectRows::Collection(String::new()),0,"spotify:track:same").is_ok());
+    let queue=ConnectRows::Queue{history:false};
+    assert!(lib.selected_playback(&queue,0,"spotify:track:same").is_ok());
+    lib.history=true;
+    assert!(lib.selected_playback(&queue,0,"spotify:track:same").is_err());
 }

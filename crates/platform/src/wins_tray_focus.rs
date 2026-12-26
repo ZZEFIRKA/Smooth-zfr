@@ -42,6 +42,43 @@ impl WindowBirth {
     fn live(&self)->bool {Self::capture(self.handle).as_ref()==Some(self)}
 }
 
+/// A shell FLASH is only a wake. Require the current normal taskbar
+/// HWND, its raw process/thread birth and the listed content process lifetime,
+/// and fresh native AUMID/executable matching the cached window. A name from
+/// the catalog or a recycled HWND alone is never evidence of chat activity.
+/// The result is a presentation label, not a launch authority.
+pub fn messenger_attention(w: &Win) -> Option<&'static str> {
+    if w.hwnd == 0 || w.pid == 0 || w.exe.is_empty() { return None; }
+    let h = hwnd(w.hwnd);
+    let birth = WindowBirth::capture(w.hwnd)?;
+    let listed_birth = process_birth(w.pid)?;
+    if !on_taskbar(h) || !matches_listed_pid(w.hwnd, w.pid) { return None; }
+    let current = owner_of(h, w.pid)?;
+    attention_identity(w, &current, birth.live()
+        && process_birth(w.pid) == Some(listed_birth)
+        && matches_listed_pid(w.hwnd, w.pid) && on_taskbar(h))
+}
+fn attention_identity(w: &Win, current: &Owner, live: bool) -> Option<&'static str> {
+    if !live || w.pid == 0 || current.pid != w.pid || current.exe.is_empty()
+        || !current.exe.eq_ignore_ascii_case(&w.exe)
+        || !current.aumid.eq_ignore_ascii_case(&w.aumid) { return None; }
+    smooth_core::messenger::attention_app(&current.aumid, &current.exe)
+}
+#[test]
+fn attention_identity_rejects_replaced_unknown_and_conflicting_sources() {
+    let w=Win { hwnd:1, title:"Fixture".into(), aumid:"Telegram.TelegramDesktop".into(),
+        exe:r"C:\Fixture\Telegram.exe".into(), pid:7, minimized:false, extent:(1,1), monitor:1 };
+    let mut owner=Owner {aumid:w.aumid.clone(),exe:w.exe.clone(),pid:w.pid};
+    assert_eq!(attention_identity(&w,&owner,true),Some("Telegram"));
+    assert_eq!(attention_identity(&w,&owner,false),None);
+    owner.pid=8;
+    assert_eq!(attention_identity(&w,&owner,true),None);
+    owner.pid=7;owner.exe=r"C:\Different\Telegram.exe".into();
+    assert_eq!(attention_identity(&w,&owner,true),None);
+    owner.exe=w.exe.clone();owner.aumid="Discord.exe".into();
+    assert_eq!(attention_identity(&w,&owner,true),None);
+}
+
 /// The exact former foreground of the real tray click. Returning it later
 /// requires the same own input HWND still in front and the former HWND's
 /// process/thread birth; never synthesize input or restore a minimized app.

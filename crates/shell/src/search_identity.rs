@@ -91,7 +91,7 @@ impl Target {
     }
     fn live(&self, st: &State) -> bool {
         match (&self.0.primary, &self.0.guard) {
-            (ActionKey::Launch(id), Guard::App { .. }) => st.app(id).is_some_and(|app| Guard::app(app) == self.0.guard),
+            (ActionKey::Launch(id), Guard::App { .. }) => st.app_action(id).is_some_and(|app| Guard::app(app) == self.0.guard),
             (ActionKey::Window(hwnd), Guard::Window { raw_pid, .. }) => st.wins.iter().find(|w| w.hwnd == *hwnd).is_some_and(|w| Guard::window(w, *raw_pid) == self.0.guard),
             (ActionKey::Launch(_) | ActionKey::Window(_), _) => false,
             (ActionKey::Project(path, _), Guard::Plain) => st.cfg.search.project_folders.contains(path),
@@ -403,6 +403,51 @@ pub fn tray_runtime_scope(key:Option<&ActivationKey>)->Option<(isize,u64)> {
     }
 }
 
+/// Typed controls can occupy the same role and position on a replacement
+/// surface. Preserve their actual command, never displayed labels, draft
+/// contents, values read from fields, or positional row indices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ColourComponent { Hue, Saturation, Lightness }
+#[derive(Clone, PartialEq, Eq)]
+struct Swatch(String);
+impl std::fmt::Debug for Swatch {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Swatch(<redacted>)")}
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+enum TypedControl {
+    Field(Field),
+    Submit(Field),
+    Tint,
+    Setting(crate::state::SettingSlider),
+    Colour(crate::state::ColourSetting,ColourComponent),
+    Choice(crate::state::SettingsChoice),
+    Language(smooth_core::config::Lang),
+    Swatch(crate::state::ColourSetting,Swatch),
+    Hue(crate::state::ColourSetting),
+    Page(crate::state::Page),
+    Autostart(bool),
+}
+impl TypedControl{
+    fn of(act:&Act)->Option<Self>{
+        Some(match act {
+            // Wi-Fi password uses its separate immutable adapter/prompt lease.
+            Act::Field(f) if *f!=Field::WifiPassword=>Self::Field(*f),
+            Act::Submit(f) if *f!=Field::WifiPassword=>Self::Submit(*f),
+            Act::Slide(Slide::Tint)=>Self::Tint,
+            Act::Slide(Slide::Setting(k))=>Self::Setting(*k),
+            Act::Slide(Slide::Colour(k,axis))=>Self::Colour(*k,match axis{
+                0=>ColourComponent::Hue,1=>ColourComponent::Saturation,2=>ColourComponent::Lightness,_=>return None,
+            }),
+            Act::SettingsChoice(k)=>Self::Choice(*k),
+            Act::SettingsLanguage(k)=>Self::Language(*k),
+            Act::SettingsColour(k,value)=>Self::Swatch(*k,Swatch(value.clone())),
+            Act::SettingsHue(k)=>Self::Hue(*k),
+            Act::Open(What::Settings(p))=>Self::Page(*p),
+            Act::Autostart(on)=>Self::Autostart(*on),
+            _=>return None,
+        })
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 enum Activation {
     Search(Invocation),
@@ -420,6 +465,7 @@ enum Activation {
     Calendar(smooth_core::calendar_sync::CalendarTarget),
     TrayGroup(TrayAccess),
     DisplayProfile(smooth_core::display_profiles::Edit),
+    TypedControl(TypedControl),
     RawTray {monitor:isize,slot:crate::overlay::Slot,proof:crate::app::tray_popup::RenderedTray,menu:bool},
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -474,6 +520,8 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::Calendar(target.clone())))
     } else if let Act::Slide(Slide::Brightness(target))=act {
         Some(ActivationKey(Activation::Brightness(*target)))
+    } else if let Some(command)=TypedControl::of(act){
+        Some(ActivationKey(Activation::TypedControl(command)))
     } else {
         ClipCommand::of(act).map(|command| ActivationKey(Activation::Clipboard(command)))
     }
@@ -720,6 +768,22 @@ mod tests {
         st.apps[0].target = r"C:\Other\a.exe".into();
         assert!(resolved(&st, &open).is_none(), "same app id but changed executable");
         assert!(resolved(&st, &admin).is_none());
+    }
+
+    #[test]
+    fn duplicate_raw_launcher_id_never_authorizes_first_match_search_action(){
+        let mut st=state();
+        let launch=primary(&st,0,true);
+        let admin=secondary(&st,0,&Act::Admin("a".into()));
+        let mut other=st.apps[0].clone();
+        other.id="A".into();other.target=r"C:\Other\b.exe".into();
+        st.apps.push(other);
+        assert!(!st.catalog_id_unambiguous("a"));
+        assert!(st.app_action("a").is_none());
+        assert!(resolved(&st,&launch).is_none());
+        assert!(resolved(&st,&admin).is_none());
+        assert!(st.catalog_id_unambiguous("b"));
+        assert!(st.app_action("b").is_some());
     }
 
     #[test]

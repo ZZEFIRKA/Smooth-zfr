@@ -20,7 +20,7 @@ type Element = IUIAutomationElement;
 pub enum Command {
     Read,
     Transport(smooth_platform::media::Cmd),
-    Device(smooth_platform::media::Cmd, String),
+    Device(ConnectAction, String),
     Select(usize,usize,String),
     Queue,
     Shuffle,
@@ -32,6 +32,32 @@ pub enum Command {
     Like,
     Play(usize, String),
 }
+/// Only actions supported by the already configured Spotify playback API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectRows {
+    Collection(String), // the empty URI is the explicit Liked Songs collection
+    Queue { history:bool },
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConnectAction {
+    Transport(smooth_platform::media::Cmd),
+    Select(ConnectRows, usize, String),
+    Shuffle,
+    Repeat,
+    Like(String, bool),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnectPlayer {
+    pub id:String,
+    pub name:String,
+    pub computer:bool,
+    pub title:String,
+    pub artist:String,
+    pub uri:Option<String>,
+    pub playing:bool,
+    pub liked:Option<bool>,
+    pub progress:Option<(u64,u64)>,
+}
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
 pub web:bool,pub playing:bool,pub ids:std::collections::HashMap<(usize,usize),String>,
@@ -39,6 +65,7 @@ pub web:bool,pub playing:bool,pub ids:std::collections::HashMap<(usize,usize),St
     pub library: Vec<(String, String)>,
     pub tracks: Vec<(String, String)>,
     pub heading: String,
+    pub collection:Option<String>,
     pub history: bool,
     pub items: Vec<(String, String)>,
     pub status: String,
@@ -55,8 +82,46 @@ pub web:bool,pub playing:bool,pub ids:std::collections::HashMap<(usize,usize),St
     pub local_volume_allowed:bool,
     pub provider:Option<ProviderKey>,
     pub auth:Option<crate::spotify_web::Ticket>,
-    pub desktop_device:Option<String>,
-    pub desktop_name:String,
+    /// Fresh me/player proof, never inferred from a native GSMTC session.
+    pub connect:Option<ConnectPlayer>,
+}
+impl Snapshot {
+    pub fn connect_selected(&self,native:bool)->Option<&ConnectPlayer>{
+        self.connect.as_ref().filter(|d|self.web && self.provider.is_some_and(|p|p.web) && (d.computer || !native))
+    }
+    /// Preserve library navigation while cached rows refresh, but never render
+    /// an unbound Web mutation. Native-over-remote footer controls stay native.
+    pub fn rendered_command(&self,cmd:Command,native:bool)->Option<Command>{
+        if !self.web || matches!(cmd,Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..)) {
+            return Some(cmd);
+        }
+        let d=self.connect.as_ref().filter(|_|self.provider.is_some_and(|p|p.web))?;
+        let action=match cmd {
+            Command::Select(1,row,id)=>ConnectAction::Select(ConnectRows::Collection(self.collection.clone()?),row,id),
+            Command::Select(2,row,id)=>ConnectAction::Select(ConnectRows::Queue{history:self.history},row,id),
+            Command::Transport(c) if self.connect_selected(native).is_some()=>ConnectAction::Transport(c),
+            Command::Shuffle if self.connect_selected(native).is_some()=>ConnectAction::Shuffle,
+            Command::Repeat if self.connect_selected(native).is_some()=>ConnectAction::Repeat,
+            Command::Like if self.connect_selected(native).is_some()=>ConnectAction::Like(d.uri.clone()?,d.liked?),
+            _=>return None,
+        };
+        Some(Command::Device(action,d.id.clone()))
+    }
+    pub fn current_command(&self,cmd:&Command,native:bool)->bool{
+        if !self.web{return !matches!(cmd,Command::Device(..));}
+        match cmd {
+            Command::Device(action,id)=>self.connect.as_ref().is_some_and(|d|d.id==*id && self.provider.is_some_and(|p|p.web) && match action {
+                ConnectAction::Select(rows,row,id)=>match rows{
+                    ConnectRows::Collection(uri)=>self.collection.as_ref()==Some(uri)&&self.ids.get(&(1,*row))==Some(id),
+                    ConnectRows::Queue{history}=>self.history==*history&&self.ids.get(&(2,*row))==Some(id),
+                },
+                ConnectAction::Like(uri,liked)=>self.connect_selected(native).is_some() && d.uri.as_ref()==Some(uri) && d.liked==Some(*liked),
+                _=>self.connect_selected(native).is_some(),
+            }),
+            Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..)=>true,
+            _=>false,
+        }
+    }
 }
 fn window() -> Option<HWND> {
     unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
@@ -384,7 +449,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<Option<(u64,Option<ProviderK
         let(tx,rx)=channel();let link=link.clone();
         util::thread("spotify",move||{
             let mut web=crate::spotify_web::Library::default();
-            let mut last_connection=None;let mut revision=0u64;
+            let mut last_connection=None;let mut revision=0u64;let mut last_device:Option<(String,bool)>=None;
             for job in rx {
                 let Some((epoch,expected,cmd)):Option<(u64,Option<ProviderKey>,Command)>=job else{
                     let req=VOLUME.lock().unwrap().take();
@@ -405,10 +470,10 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<Option<(u64,Option<ProviderK
                     revision=revision.saturating_add(1);last_connection=Some(connection);
                     // Cleared account-specific cached lists/queue/player, even
                     // when both the old and new providers are Web.
-                    web=Default::default();
+                    web=Default::default();last_device=None;
                     CONTROL.set(Mode::Off,true);
                 }
-                let provider=ProviderKey{web:connection.is_some(),view:epoch,revision};
+                let mut provider=ProviderKey{web:connection.is_some(),view:epoch,revision};
                 // Rebind a previously rendered library only after the worker
                 // verifies the same account. Do not wait for every playlist page.
                 if expected.is_none() && matches!(cmd,Command::Queue) {
@@ -422,7 +487,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<Option<(u64,Option<ProviderK
                 let cmd=if moved{Command::Read}else{cmd};
                 let mut snap=if let Some(ticket)=connection{
                     if matches!(cmd,Command::Page(..)){continue;}
-                    web.snapshot(ticket,&cmd)
+                    web.snapshot(ticket,&cmd,||view_epoch()==epoch&&crate::spotify_web::connection()==Some(ticket))
                 }else{
                     web=Default::default();
                     let mut native=read(&cmd).unwrap_or_else(|_|Snapshot {status:tr("Spotify did not respond. Refresh to retry.").into(),..Default::default()});
@@ -430,6 +495,14 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<Option<(u64,Option<ProviderK
                     native
                 };
                 if view_epoch()!=epoch||crate::spotify_web::connection()!=connection{continue;}
+                let device=snap.connect.as_ref().map(|d|(d.id.clone(),d.computer));
+                if last_device!=device {
+                    // Observed removal/switch, including back to a prior ID,
+                    // retires both queued Web actions and volume gestures.
+                    last_device=device;
+                    revision=revision.saturating_add(1);provider.revision=revision;
+                    CONTROL.set(Mode::Off,true);
+                }
                 snap.provider=Some(provider);
                 snap.auth=connection;
                 if moved{snap.status=tr("Playback moved to another device. Try again.").into();}
@@ -544,6 +617,46 @@ fn native_transport_state_takes_priority_and_web_is_a_fallback() {
     assert_eq!(playback(None, false, true), Playback::Unavailable);
 }
 
+
+#[test]
+fn rendered_connect_actions_never_borrow_native_session_or_retarget(){
+    let mut q=Snapshot{web:true,provider:Some(ProviderKey{web:true,view:7,revision:4}),..Default::default()};
+    let c=smooth_platform::media::Cmd::Toggle;
+    assert!(q.rendered_command(Command::Transport(c),false).is_none());
+    assert!(q.rendered_command(Command::Select(1,0,"X".into()),false).is_none());
+    assert_eq!(q.rendered_command(Command::Queue,false),Some(Command::Queue));
+    q.connect=Some(ConnectPlayer{id:"A".into(),name:"PC".into(),computer:true,title:"Web".into(),artist:"Artist".into(),uri:Some("track".into()),playing:false,liked:Some(false),progress:None});
+    let action=q.rendered_command(Command::Transport(c),true).unwrap();
+    assert_eq!(action,Command::Device(ConnectAction::Transport(c),"A".into()));
+    assert!(q.current_command(&action,true));
+    assert!(!q.current_command(&Command::Transport(c),true));
+    q.collection=Some("spotify:playlist:A".into());
+    q.ids.insert((1,1),"same-track".into());
+    let row=q.rendered_command(Command::Select(1,1,"same-track".into()),true).unwrap();
+    assert!(q.current_command(&row,true));
+    q.collection=Some("spotify:playlist:B".into());
+    assert!(!q.current_command(&row,true)); // same URI/index, different playlist
+    q.collection=Some(String::new());
+    let liked=q.rendered_command(Command::Select(1,1,"same-track".into()),true).unwrap();
+    assert!(q.current_command(&liked,true)); // explicit Liked Songs, not missing
+    q.collection=None;assert!(!q.current_command(&liked,true));
+    q.ids.insert((2,0),"same-track".into());
+    let queue=q.rendered_command(Command::Select(2,0,"same-track".into()),true).unwrap();
+    assert!(q.current_command(&queue,true));
+    q.history=true;
+    assert!(!q.current_command(&queue,true));
+    let like=q.rendered_command(Command::Like,true).unwrap();
+    q.connect.as_mut().unwrap().uri=Some("different song".into());
+    assert!(!q.current_command(&like,true));
+    q.connect.as_mut().unwrap().id="B".into();
+    assert!(!q.current_command(&action,true));
+    q.connect.as_mut().unwrap().computer=false;
+    assert!(q.connect_selected(true).is_none());
+    assert!(q.rendered_command(Command::Transport(c),true).is_none());
+    assert!(q.rendered_command(Command::Transport(c),false).is_some());
+    q.connect=None;
+    assert!(!q.current_command(&action,false));
+}
 pub fn preview() -> Snapshot {
     read(&Command::Read).unwrap_or_default()
 }

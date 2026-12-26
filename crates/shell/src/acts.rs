@@ -219,10 +219,10 @@ impl App {
                 }
             }
             Act::Uninstall(id) => {
-                if self.st.known_browser_profile(&id) { return; }
-                self.expect();
-                self.close(false);
-                if let Some(a) = self.st.app(&id).cloned() {
+                if self.st.catalog_partial || self.st.known_browser_profile(&id) { return; }
+                if let Some(a) = self.st.app_action(&id).cloned() {
+                    self.expect();
+                    self.close(false);
                     if matches!(a.remove, Remove::Package(_)) {
                         self.say(&tr("Uninstalling {}").replace("{}", &a.name), "");
                     }
@@ -244,7 +244,7 @@ impl App {
                 c.bar.icons.remove(&id);
             }),
             Act::CloseApp(id) => {
-                if self.run.hands_off { return; }
+                if self.run.hands_off || !self.st.catalog_id_unambiguous(&id) { return; }
                 for w in self.st.windows_on(&id, at.monitor) {
                     if self.live_preview_pid(&id, w.hwnd, at.monitor).is_some()
                     {
@@ -254,7 +254,8 @@ impl App {
             }
             Act::EndTask(id) => {
                 // A close can be window-local, but killing a process cannot.
-                if self.run.hands_off || self.st.own_only(at.monitor) || self.st.profile_end_task_blocked(&id) { return; }
+                if self.run.hands_off || self.st.own_only(at.monitor) || self.st.profile_end_task_blocked(&id)
+                    || !self.st.catalog_id_unambiguous(&id) { return; }
                 let mut pids: Vec<u32> = self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd) == Some(&id)
                     && wins::matches_listed_pid(w.hwnd, w.pid)).map(|w| w.pid).collect();
                 pids.sort_unstable();
@@ -305,19 +306,22 @@ impl App {
             Act::SpotifyVolume(source, percent) => self.set_spotify_volume(source, percent),
             Act::Spotify(cmd,provider) => {
                 use crate::spotify::Command as Sp;
-                if provider!=self.st.spotify.provider || (provider.is_none()&&!matches!(cmd,Sp::Read)){
-                    self.st.spotify.status=tr("Working…").into();
+                if self.panel()!=Some(&What::Music) || self.st.external_media() || self.run.hands_off || self.run.trial{return;}
+                if provider!=self.st.spotify.provider || provider.is_some_and(|p|p.view!=crate::spotify::view_epoch())
+                    || (provider.is_none()&&!matches!(cmd,Sp::Read))
+                    || (self.st.spotify.web && self.st.spotify.auth!=crate::spotify_web::connection())
+                    || !self.st.spotify.current_command(&cmd,self.st.track.is_some()){
+                    self.st.spotify.status=tr("Playback moved to another device. Try again.").into();
                     self.dirty|=topic::MEDIA;
-                    if provider.is_some(){crate::spotify::request(&self.link,Sp::Read);}
+                    crate::spotify::request(&self.link,Sp::Read);
                     return;
                 }
-if self.st.spotify.web{
-let q=&mut self.st.spotify;
-q.status=tr("Working…").into();
-match &cmd{Sp::Like=>q.liked^=true,Sp::Shuffle=>q.shuffle^=true,Sp::Repeat=>q.repeat^=true,Sp::Queue=>q.history=false,Sp::History=>q.history=true,Sp::Device(media::Cmd::Toggle,_)|Sp::Transport(media::Cmd::Toggle)=>q.playing^=true,_=>{}}
-self.dirty|=topic::MEDIA;
-}
-if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
+                if self.st.spotify.web{
+                    // A queued mutation is not a confirmed playback result.
+                    self.st.spotify.status=tr("Working…").into();
+                    self.dirty|=topic::MEDIA;
+                }
+                if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     self.st.music_offset[1] = 0;
                     self.st.drafts.remove(&Field::MusicFilter);
                 }
@@ -340,6 +344,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                 }
                 if let media::Cmd::Bound(source,action)=c {
                     if !media::transport_source(source,self.st.media_source,true){return;}
+                    if at.slot==Slot::Pop && self.panel()==Some(&What::Music) && self.st.spotify.connect_selected(self.st.track.is_some()).is_some(){return;}
                     if action==media::TransportAction::Toggle {
                         if let Some(t)=&mut self.st.track {
                             (t.position,t.at,t.playing)=(t.now(),Instant::now(),!t.playing);
@@ -350,13 +355,6 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     // reroute a stale control into the Web provider.
                     let _=self.to.media.send(c);
                     return;
-                }
-                let playback = crate::spotify::playback(self.st.track.as_ref().map(|t| t.playing), self.st.spotify.web, self.st.spotify.playing);
-                if self.panel() == Some(&What::Music)
-                    && matches!(playback, crate::spotify::Playback::Web(_))
-                    && matches!(c, media::Cmd::Toggle | media::Cmd::Prev | media::Cmd::Next | media::Cmd::Seek(_))
-                {
-                    return self.act(Act::Spotify(crate::spotify::Command::Transport(c),self.st.spotify.provider), at);
                 }
                 // Native Home/Music controls now always carry a rendered
                 // source. Other selection remains the original action.
@@ -454,6 +452,10 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
             }
             Act::NoteOpen(key, lease) => {
                 if self.run.hands_off || self.run.trial { return; }
+                // Synthetic activity hints are dismiss-only, even if an old
+                // action label tries to route one through NoteOpen.
+                if lease.is_none() && self.st.toast.as_ref().is_some_and(|t|
+                    t.to == To::Activity && t.note.key() == key) { self.dismiss(key, lease); return; }
                 if lease.is_some() && (self.st.notes_lease != lease || !self.notification_demand()) { return; }
                 let note = if lease.is_some() {
                     self.st.notes.iter().find(|n| n.key() == key)
@@ -850,7 +852,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     }
 
     fn focus_app(&mut self, id: String, monitor: isize) {
-        if id.is_empty() || self.run.hands_off {
+        if id.is_empty() || self.run.hands_off || !self.st.catalog_id_unambiguous(&id) {
             return;
         }
         if let Some(h) = self.st.focus_app_window(&id).filter(|h| wins::exists(*h)) {
@@ -872,7 +874,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str, monitor: isize) {
-        if self.run.hands_off { return; }
+        if self.run.hands_off || !self.st.catalog_id_unambiguous(id) { return; }
         self.cancel_switch_for_action();
         let Some(task) = self.st.tasks_on(monitor).into_iter().find(|t| t.id == id) else { return };
         let w: Vec<_> = task.windows.iter().copied().filter(|h| self.live_preview_pid(id, *h, monitor).is_some()).collect();

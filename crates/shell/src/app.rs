@@ -538,6 +538,7 @@ pub struct App {
     /// How full each limit was at the last look: account, limit, length.
     used_up: HashMap<(String, String, i64), usage::Observation>,
     claude_access: jobs::ClaudeAccess,
+    codex_access: jobs::ClaudeAccess,
     /// When T3 Code last wrote something.
     agents_at: Option<(u64, std::time::SystemTime)>,
     // The pointer and the keyboard.
@@ -593,6 +594,7 @@ pub struct App {
     used: (String, i64),
     /// The last notification shown, and when.
     said: (String, Instant),
+    messenger_hint_serial: i64,
     /// How many times in a row the screens could not be set up.
     failed: u32,
     pub last_tray_open:Option<(String,u32,Instant,Option<isize>)>,
@@ -886,6 +888,9 @@ impl App {
         let gfx = Gfx::new()?;
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
+        // Runtime starts before the first authoritative catalogue arrived.
+        st.catalog_partial=true;
+        st.catalog_native_partial=true;
         st.user = util::user_name();
         st.current_user_picture = !run.hands_off;
         st.todos = data.todos;
@@ -901,6 +906,7 @@ impl App {
         let migrate_codes = migrate_codes && store::save(&file("stash.json"), &st.stash).is_err();
         st.battery = power::battery();
         let claude_access=jobs::ClaudeAccess::new(st.cfg.ai.claude&&!run.hands_off);
+        let codex_access=jobs::ClaudeAccess::new(st.cfg.ai.codex&&!run.hands_off);
         st.claude_ready = st.cfg.ai.claude && !run.hands_off && crate::install::claude_ready();
         st.autostart = crate::install::autostart();
         let media_refresh=media::RefreshGate::default();
@@ -939,6 +945,7 @@ impl App {
             walls: HashMap::new(),
             used_up: HashMap::new(),
             claude_access,
+            codex_access,
             agents_at: None,
             hover: None,
             pointer: None,
@@ -982,6 +989,7 @@ impl App {
             level_feed: Default::default(),
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
+            messenger_hint_serial: 0,
             failed: 0,
             last_tray_open:None,
             tray_click: None,
@@ -1519,8 +1527,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Tick::MediaRefresh => self.refresh_media(),
             Tick::LostTrack => {
+                let prior=self.st.spotify.connect_selected(self.st.track.is_some()).is_some();
+                let external=self.st.external_media();
                 self.st.track = None;
                 self.st.cover = None;
+                if self.panel()==Some(&What::Music) && (external || prior!=self.st.spotify.connect_selected(false).is_some()){
+                    // Old remote/native controls (including queued writes) cannot
+                    // survive a source transition. Periodic refresh obtains new proof.
+                    self.reset_spotify_control();
+                }
                 self.dirty |= topic::MEDIA;
             }
             Tick::Spotify => {
@@ -1749,7 +1764,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Tick::Limits => {
-                jobs::limits(&self.link, &self.st.cfg.ai, &self.claude_access);
+                jobs::limits(&self.link, &self.st.cfg.ai, &self.claude_access,&self.codex_access);
                 self.after(Tick::Limits, if self.st.cfg.bar.order.contains(&Island::Ai) { 60_000 } else { 600_000 });
             }
             Tick::Agents if self.st.cfg.alerts.agents != Agents::Off => {
@@ -2272,7 +2287,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     pub fn launch_requested(&mut self, id: String, admin: bool, monitor: isize) {
-        if self.run.hands_off { return; }
+        if self.run.hands_off || !self.st.catalog_id_unambiguous(&id) { return; }
         use os::apps::ProfileLaunch;
         let profile = match self.st.browser_launch(&id) {
             ProfileLaunch::NotProfile => None,
@@ -2504,8 +2519,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             None=>st.cover=None,
         }
         let was_external=st.external_media();
+        let was_connect=st.spotify.connect_selected(st.track.is_some()).is_some();
         st.track=track;
-        if was_external!=st.external_media(){
+        let switched_connect=was_connect!=st.spotify.connect_selected(st.track.is_some()).is_some();
+        if was_external!=st.external_media() || music_open && switched_connect{
             self.reset_spotify_control();
             if !probe && music_open && !self.st.external_media(){crate::spotify::request(&self.link,crate::spotify::Command::Read);}
         }
@@ -2802,22 +2819,55 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
                 self.dirty |= topic::ICONS;
             }
-            Msg::Apps(generation, v) => {
-                if self.apps_inflight != Some(generation) { return; }
-                self.apps_inflight = None;
-                if self.apps_generation != generation {
-                    return;
+            Msg::Apps(generation,sample)=>{
+                use smooth_core::tasks::CatalogUpdate;
+                if self.apps_inflight!=Some(generation){return;}
+                self.apps_inflight=None;
+                if self.apps_generation!=generation{return;}
+                let previous=st.selected;
+                let chosen=search_open.then(||crate::search_identity::selected_target(st)).flatten();
+                let native_complete=sample.as_ref().is_some_and(|(_,native,_)|*native);
+                let duplicates=sample.as_ref().map(|(rows,_,_)|
+                    smooth_core::tasks::duplicate_raw_ids(rows,|a|a.id.as_str())).unwrap_or_default();
+                let (mut rows,partial)=match smooth_core::tasks::catalog_update(&st.apps,sample,|a|a.id.as_str(),
+                    |a|a.native.id.is_empty()){
+                    CatalogUpdate::Keep=>{
+                        let newly_ambiguous=duplicates.iter().any(|id|!st.catalog_ambiguous.contains(id));
+                        st.observe_catalog_authority(duplicates,true,false);
+                        if newly_ambiguous{
+                            self.windows();
+                            self.close_stale_search_menu();
+                            self.dirty|=topic::APPS|topic::SEARCH|topic::VIEW;
+                        }
+                        return;
+                    },
+                    CatalogUpdate::Partial(v)=>(v,true),
+                    CatalogUpdate::Complete(v)=>(v,false),
+                };
+                if partial{
+                    // Cold partial native rows carry only direct launcher IDs;
+                    // a failed refresh with previous rows leaves their
+                    // last-known complete owner evidence unchanged.
+                    if !native_complete{for a in &mut rows{a.target.clear();}}
+                    rows.sort_by_key(|a|a.name.chars().flat_map(|c|smooth_core::search::fold(c).to_lowercase()).collect::<String>());
                 }
-                if !v.is_empty() { st.diagnostics.apps = Some(Instant::now()); }
-                let previous = st.selected;
-                let chosen = search_open.then(|| crate::search_identity::selected_target(st)).flatten();
-                // A failed catalog enumeration cannot replace established launcher
-                // identities with an empty list during a native pin refresh.
-                if !v.is_empty() || st.apps.is_empty() { st.apps = v; }
-                if st.browsing {
-                    st.results = crate::search::refresh(st, st.draft(Field::Search), &st.results);
-                    if search_open { crate::search_identity::restore_selection(st, previous, chosen); }
-                    else { st.selected = 0; }
+                else if !rows.is_empty(){st.diagnostics.apps=Some(Instant::now());}
+                st.observe_catalog_authority(duplicates,partial,native_complete);
+                st.apps=rows;
+                if st.browsing{
+                    st.results=crate::search::refresh(st,st.draft(Field::Search),&st.results);
+                    if search_open{crate::search_identity::restore_selection(st,previous,chosen);}
+                    else{st.selected=0;}
+                }
+                if st.catalog_partial{
+                    // A complete, unambiguous native enumeration remains authoritative
+                    // for runtime native aliases even when Steam is unavailable.
+                    self.st.rebuild_native_taskbar();
+                    self.windows();
+                    // Incomplete identity evidence never repairs persisted pins/layout.
+                    self.close_stale_search_menu();
+                    self.dirty|=topic::APPS|topic::SEARCH|topic::VIEW;
+                    return;
                 }
                 self.mend_pins();
                 self.st.rebuild_native_start();
@@ -2961,8 +3011,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 st.github = v;
                 self.dirty |= topic::GITHUB;
             }
-            Msg::Limits(ticket, accounts, found) => {
-                if !self.claude_access.current(ticket) { return; }
+            Msg::Limits(ticket, codex_ticket, accounts, found) => {
+                if !self.claude_access.current(ticket)||!self.codex_access.current(codex_ticket) { return; }
                 if st.accounts != accounts || st.found != found {
                     (st.accounts, st.found) = (accounts, found);
                     self.dirty |= topic::LIMITS;
@@ -3651,6 +3701,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// Look at the apps again in `ms`, and twice more: Windows takes some seconds to put a new shortcut into its own
     /// list, or to drop one, and does not say when it has.
     fn apps_changed(&mut self, ms: u64) {
+        // A newer invalidated generation cannot authorize pin repair yet.
+        self.st.catalog_partial=true;
+        self.st.catalog_native_partial=true;
         self.apps_at = None;
         self.apps_generation = self.apps_generation.wrapping_add(1);
         self.apps_again = vec![10_000, 4000];
@@ -3662,7 +3715,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let st = &mut self.st;
         // The pre-existing manual layout repair is only for fully custom mode. Native
         // following must not rewrite either saved fallback as a side effect of a read.
-        if st.cfg.bar.native_start_pins || st.cfg.bar.native_taskbar_pins { return; }
+        if st.catalog_partial || st.cfg.bar.native_start_pins || st.cfg.bar.native_taskbar_pins { return; }
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let mend = |v: &[String]| smooth_core::tasks::mend(v, &st.shortcuts, &apps);
         let (bar, start) = (st.cfg.bar.pins.as_deref().map(mend), st.cfg.bar.start_pins.as_deref().map(mend));
@@ -3687,7 +3740,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn windows(&mut self) {
         let list = self.lister.list();
         let st = &mut self.st;
-        let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
+        // The catalogue retains last-known native owner evidence on a
+        // failed refresh and uses fresh targets after complete native reads.
+        // Missing Steam libraries never dissolve ordinary Win32 grouping.
+        let apps:Vec<(&str,&str)>=st.apps.iter().map(|a|(a.id.as_str(),a.target.as_str())).collect();
         let mut owner = HashMap::new();
         for w in &list {
             let id = if st.known_browser_profile(&w.aumid) {
@@ -3700,7 +3756,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     .filter(|a| !st.browser_profiles.claimed(&a.id) && !a.browser_profile_hint())
                     .map(|a| a.id.clone()).unwrap_or_else(|| if !w.exe.is_empty() { w.exe.clone() } else { w.aumid.clone() })
             };
-            owner.insert(w.hwnd, id);
+            owner.insert(w.hwnd,st.catalog_window_owner(w.hwnd,&w.aumid,id));
         }
         let pairs: Vec<(isize, String)> = list.iter().map(|w| (w.hwnd, owner[&w.hwnd].clone())).collect();
         let pins = st.effective_pins();
@@ -3979,6 +4035,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         crate::spotify::reset_view();
         self.st.spotify.volume=None;self.st.spotify.read_only_volume=None;
         self.st.spotify.local_volume_allowed=false;self.st.spotify.provider=None;
+        self.st.spotify.connect=None;
         self.st.spotify_local_volume=None;self.st.spotify_local_muted=false;
         self.st.spotify_volume.retain_source(None);
         self.dirty|=topic::MEDIA;
@@ -3987,7 +4044,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         use crate::spotify_volume::{Mode,Source};
         if self.panel()!=Some(&What::Music)||self.st.external_media()||self.run.hands_off{self.reset_spotify_control();return;}
         let st=&mut self.st;
-        if let Some((Source::Web(_,epoch),_))=&mut st.spotify.volume{
+        let selected=st.spotify.connect_selected(st.track.is_some()).is_some_and(|d|
+            matches!(&st.spotify.volume,Some((Source::Web(id,_),_)) if id==&d.id));
+        if let Some((Source::Web(_,epoch),_))=st.spotify.volume.as_mut().filter(|_|selected){
             *epoch=crate::spotify::control_mode(Mode::Web,*epoch==0);
             st.spotify_local_volume=None;st.spotify_local_muted=false;
         }else if st.spotify.local_volume_allowed{
@@ -4531,12 +4590,24 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if !alerts.messenger_attention || !alerts.in_pill || self.quiet() || self.run.hands_off || self.run.trial
             || self.quit || !self.visible || !self.display_focus_current() || alerts.muted.contains(&id)
             || self.st.toast.as_ref().is_some_and(|t|t.until>Instant::now()) || self.st.code.is_some() {return;}
+        if !self.screens.iter().any(|s| !self.covered.contains(&s.m.id)
+            && s.profile_inputs_ready() && self.st.bar_shows(s.m.id,Island::Pill)
+            && s.surface(Slot::Bar(Island::Pill)).is_some_and(|surface| surface.what==What::Island(Island::Pill))) {return;}
         let Some(w)=self.st.wins.iter().find(|w|w.hwnd==hwnd) else{return};
-        let Some(app)=identify(&w.aumid,"").or_else(||identify(&w.exe,"")).or_else(||identify(&id,"")) else{return;};
-        if alerts.messengers.get(app)==Some(&Preview::Off) || alerts.muted.iter().any(|k|identify(k,"")==Some(app)){return;}
-        let note=notify::Note{id:0,arrival_ticks:0,at:util::now(),app:app.into(),aumid:id,
+        let Some(app)=wins::messenger_attention(w) else{return;};
+        let native_id=if w.aumid.is_empty(){w.exe.clone()}else{w.aumid.clone()};
+        if alerts.messengers.get(app)==Some(&Preview::Off) || alerts.muted.contains(&native_id)
+            || alerts.muted.iter().any(|k|identify(k,"")==Some(app)){return;}
+        let Some(serial)=self.messenger_hint_serial.checked_add(1) else{return;};
+        self.messenger_hint_serial=serial;
+        // A taskbar flash can say only that a proved messenger requested
+        // attention. It cannot authorize opening an arbitrary app or become
+        // a native notification. Each local hint has a unique dismissal key.
+        let note=notify::Note{id:0,arrival_ticks:-serial,at:util::now(),app:app.into(),aumid:native_id,
             title:app.into(),body:tr("New activity").into(),face:None,link:None};
-        self.toast_with_origin(note,false);
+        self.st.toast=Some(Toast {note,until:Instant::now()+Duration::from_secs(alerts.seconds as u64),
+            to:To::Activity,native_lease:None});
+        self.dirty|=topic::NOTES;
     }
     fn notes(&mut self, e: notify::Event) {
         match e {
@@ -4595,7 +4666,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if self.st.cfg.alerts.codes {
             if let Some(d) = smooth_core::codes::find(&format!("{}\n{}", n.title, n.body)) {
                 let from = if n.title.is_empty() { n.app.clone() } else { n.title.clone() };
-                if let Some((id, until)) = self.offer_code(d.clone(), from.clone(), n.at, native_note) {
+                if let Some((id, until)) = self.offer_code(d.clone(), from.clone(), n.at, native_note, messenger) {
                     self.st.code = Some(Code { id, digits: d, from, copied: false, until: until.min(Instant::now() + CODE) });
                     self.dirty |= topic::PILL;
                     return;
@@ -4736,6 +4807,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let seats = usage::seats(&self.st.cfg.ai, &self.st.accounts);
         let mut news = vec![];
         for (p, seat) in self.st.accounts.iter().zip(seats) {
+            // History is a prior observation, not the current signed-in
+            // account. Never trigger a quota warning/recovery from it.
+            if p.historical(){continue;}
             for w in &p.windows {
                 let key = (p.id.clone(), w.label.clone(), w.length);
                 if let Some((reading, change)) = usage::observe(self.used_up.get(&key).copied(), p.seen, w, now) {
@@ -5072,9 +5146,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             // Old built-in rows may have shared the legacy Claude ID with T3.
             // Clear that projection now, not the independently authorized T3
             // source or its settings. The next current worker repopulates it.
-            self.st.accounts.retain(|p| p.id!="claude");
-            self.used_up.retain(|(id,_,_),_| id!="claude");
+            self.st.accounts.retain(|p| p.id!="claude"&&p.id!=usage::CLAUDE_HISTORY);
+            self.used_up.retain(|(id,_,_),_| id!="claude"&&id!=usage::CLAUDE_HISTORY);
             self.st.claude_ready=claude&&crate::install::claude_ready();
+            self.dirty|=topic::LIMITS|topic::VIEW;
+        }
+        let codex=self.st.cfg.ai.codex&&!self.run.hands_off&&!self.quit;
+        if self.codex_access.set_enabled(codex){
+            self.st.accounts.retain(|p|p.id!=usage::CODEX_HISTORY);
+            self.used_up.retain(|(id,_,_),_|id!=usage::CODEX_HISTORY);
             self.dirty|=topic::LIMITS|topic::VIEW;
         }
         self.sync_media_refresh(false);
@@ -5098,18 +5178,32 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             was.bar.order!=now.bar.order {self.st.invalidate_tray_access();}
         if was.alerts.messengers!=now.alerts.messengers {
             self.said.0.clear();
-            self.clear_code_offers();
+            self.clear_restricted_messenger_codes();
             let mut notes=std::mem::take(&mut self.st.notes);
             for n in &mut notes {self.st.present_note(n);}
             self.st.notes=notes;
             self.st.icons.borrow_mut().retain(|key,_|!key.starts_with(FACE));
             self.st.wanted.borrow_mut().retain(|key|!key.starts_with(FACE));
+            // Releasing a presentation restriction may refresh the current
+            // permitted listener, never start a new one without demand.
+            use smooth_core::messenger::Preview;
+            let newly_shown=smooth_core::messenger::APPS.iter().any(|&app|
+                was.alerts.messengers.get(app).copied().unwrap_or_default()!=Preview::Message
+                && now.alerts.messengers.get(app).copied().unwrap_or_default()==Preview::Message);
+            if newly_shown && self.notification_demand() {
+                if let Some(worker)=&self.to.notes {let _=worker.send(notify::Cmd::Look);}
+            }
         }
-        if (was.alerts.messengers!=now.alerts.messengers || !now.alerts.in_pill || self.quiet() ||
-            was.alerts.messenger_attention!=now.alerts.messenger_attention) &&
-            self.st.toast.as_ref().is_some_and(|t|smooth_core::messenger::identify(&t.note.aumid,&t.note.app).is_some()){
-            self.st.toast=None;
-        }
+        if self.st.toast.as_ref().is_some_and(|t| {
+            use smooth_core::messenger::{identify,mode,Preview};
+            mode(&now.alerts.messengers,&t.note.aumid,&t.note.app).is_some_and(|(app,preview)|
+                preview!=was.alerts.messengers.get(app).copied().unwrap_or_default()
+                || !now.alerts.in_pill || self.quiet()
+                || t.to==To::Activity&&(!now.alerts.messenger_attention
+                    || now.alerts.muted.contains(&t.note.aumid)
+                    || now.alerts.muted.iter().any(|id| identify(id,"")==Some(app)))
+                || preview==Preview::Off)
+        }) {self.st.toast=None;self.dirty|=topic::NOTES;}
         if was.alerts.codes && !now.alerts.codes { self.clear_code_offers(); }
         if was.alerts.in_pill && !now.alerts.in_pill && self.st.toast.as_ref().is_some_and(|t| t.native_lease.is_some()) {
             self.st.toast = None;
@@ -5325,6 +5419,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     pub fn quit(&mut self) {
         self.claude_access.set_enabled(false);
+        self.codex_access.set_enabled(false);
         self.quit = true;
         self.clear_media_refresh();
         self.clear_power_scope();
@@ -5333,6 +5428,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.clear_media_refresh();
         self.clear_power_scope();
         self.claude_access.set_enabled(false);
+        self.codex_access.set_enabled(false);
         self.sync_discrete_shortcuts();
         self.to.notes_generation.stop();
         self.to.notes = None;
