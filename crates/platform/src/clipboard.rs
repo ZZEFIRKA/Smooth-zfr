@@ -342,4 +342,26 @@ mod tests {
         assert_eq!((back.w, back.h), (3, 2));
         assert_eq!(back.bgra, want.into_iter().chain([[0, 0, 0, 255]; 3]).flatten().collect::<Vec<u8>>());
     }
+    #[test]
+    fn many_files_are_kept_whole_or_not_at_all() {
+        const MOST_FILES:u32=smooth_core::stash::MAX_DROP_FILES as u32;
+        let kept = |n: u32| {
+            let paths: Vec<String> = (0..n).map(|i| format!(r"C:\Trip\{i}.jpg")).collect();
+            // DROPFILES, as in `write`.
+            let mut b = vec![0u8; 20];
+            b[0] = 20;
+            b[16] = 1;
+            b.extend(paths.iter().flat_map(|p| p.encode_utf16().chain([0])).chain([0]).flat_map(u16::to_le_bytes));
+            unsafe {
+                let g = GlobalAlloc(GMEM_FIXED, b.len()).unwrap();
+                std::ptr::copy_nonoverlapping(b.as_ptr(), g.0 as *mut u8, b.len());
+                let v = dropped_if(g,&||true).unwrap_or_default();
+                let _ = GlobalFree(Some(g));
+                (v == paths, v.len())
+            }
+        };
+        assert_eq!(kept(800), (true, 800));
+        assert_eq!(kept(MOST_FILES), (true, 2000));
+        assert_eq!(kept(MOST_FILES + 1), (false, 0));
+    }
 }

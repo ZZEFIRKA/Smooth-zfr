@@ -14,6 +14,8 @@ pub mod edit;
 pub mod feeds;
 pub mod guard_policy;
 pub mod i18n;
+pub mod locale;
+pub mod multilingual;
 pub mod idle_poll;
 pub mod ics;
 pub mod layout;
@@ -32,6 +34,7 @@ pub mod store;
 pub mod tasks;
 pub mod toast;
 pub mod tray_keys;
+pub mod tray_menu;
 pub mod usage;
 
 pub use smooth_shapes::{color, geom, rect, Rect};

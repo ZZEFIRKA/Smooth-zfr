@@ -59,6 +59,7 @@ pub(super) struct Identity {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Backend {
     Ddc,
+    Hdr,
     Panel,
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -102,7 +103,7 @@ pub(super) fn unique_internal(target: &Identity, all_paths: &[Path]) -> bool {
 pub(super) fn still_bound(binding: &Binding, active: &[Identity], all_paths: Option<&[Path]>) -> bool {
     active.iter().filter(|m|m.monitor==binding.identity.monitor).count()==1
         && active.iter().any(|m| m == &binding.identity)
-        && (binding.backend == Backend::Ddc || all_paths.is_some_and(|paths| unique_internal(&binding.identity, paths)))
+        && (binding.backend != Backend::Panel || all_paths.is_some_and(|paths| unique_internal(&binding.identity, paths)))
 }
 
 /// The LCD API only accepts explicitly reported 0–100 levels. Prefer the lower

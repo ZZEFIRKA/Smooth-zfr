@@ -38,9 +38,36 @@ pub fn arrange(order: &mut Vec<String>, pins: &[String], windows: &[(isize, Stri
     }).collect()
 }
 
+/// Apps that had no window and have one now.
+pub fn opened<'a>(before: &'a [Task], now: &'a [Task]) -> impl Iterator<Item = &'a Task> {
+    now.iter().filter(|t| !t.windows.is_empty() && !before.iter().any(|b| b.id == t.id && !b.windows.is_empty()))
+}
+
+/// The window of an app to bring forward when one of its messages is clicked: the one in use, or else the
+/// one that was used last. `windows` are front to back.
+pub fn to_show(windows: &[isize], active: isize) -> Option<isize> {
+    windows.iter().find(|w| **w == active).or(windows.first()).copied()
+}
+
+/// What is left of `tasks` for a screen that shows only its own windows. `pins`: whether pinned apps stay without one.
+pub fn only(tasks: &[Task], pins: bool, here: impl Fn(isize) -> bool) -> Vec<Task> {
+    let own = tasks.iter().map(|t| Task { id: t.id.clone(), windows: t.windows.iter().copied().filter(|w| here(*w)).collect(), pinned: t.pinned });
+    own.filter(|t| !t.windows.is_empty() || pins && t.pinned).collect()
+}
+
 /// Pins first and in their order, then the rest as it was. For when the pins become known after the open windows.
 pub fn pins_first(order: &mut [String], pins: &[String]) {
     order.sort_by_key(|id| pins.iter().position(|p| p == id).unwrap_or(pins.len()));
+}
+
+/// Whether a Start shortcut already lists a game found in a Steam library.
+pub fn same_steam_game(id: &str, name: &str, game_id: &str, game_name: &str) -> bool {
+    // The shortcut and the manifest can differ in punctuation or trailing spaces.
+    if id.starts_with("steam://rungameid/") {
+        id == game_id
+    } else {
+        name == game_name
+    }
 }
 
 /// Finds the installed app a window belongs to. `apps` are `(id, program behind the shortcut)`.
@@ -81,18 +108,49 @@ pub fn match_app(aumid: &str, exe: &str, apps: &[(&str, &str)]) -> Option<usize>
     })
 }
 
+/// Which task owns a media session? Each window supplies (task, app id, executable).
+/// Some players publish only a file name. Two browser profiles can share that file.
+pub fn media_owner<'a>(source: &str, windows: impl Iterator<Item = (&'a str, &'a str, &'a str)> + Clone) -> Option<&'a str> {
+    if source.is_empty() {
+        return None;
+    }
+    let same = |s: &str| source.eq_ignore_ascii_case(s);
+    let mut exact = windows.clone().filter_map(|(task, app, _)| (same(app) || same(task)).then_some(task));
+    if let Some(first) = exact.next() {
+        return exact.all(|id| id == first).then_some(first);
+    }
+    let file = source.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"));
+    let mut by_exe = windows.filter_map(|(task, _, exe)| (same(exe) || file && exe.rsplit('\\').next().is_some_and(same)).then_some(task));
+    let first = by_exe.next()?;
+    by_exe.all(|id| id == first).then_some(first)
+}
+
+/// Something pinned to the Windows taskbar.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shortcut {
+    pub id: String,
+    /// What it starts, if that is all it does. With arguments it can be anything the program does, such as a web
+    /// page in a window of its own or one profile of a browser.
+    pub program: String,
+    /// The file of the shortcut.
+    pub file: String,
+}
+
 /// The pins, with those that cannot be started exchanged for the app they stand for. That is a helper pinned
-/// from its window, or a name that only the shortcut on the taskbar uses. `shortcuts` are what is pinned there,
-/// `(id, program)`. If the program is in no list of apps, it goes by its path. A pin that nobody recognises stays as it is.
-pub fn mend(pins: &[String], shortcuts: &[(String, String)], apps: &[(&str, &str)]) -> Vec<String> {
+/// from its window, or a name that only the shortcut on the taskbar uses. If the program is in no list of apps, it
+/// goes by its path, and if there is more to it than the program, by the shortcut. A pin that nobody recognises
+/// stays as it is.
+pub fn mend(pins: &[String], shortcuts: &[Shortcut], apps: &[(&str, &str)]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     for p in pins {
         let known = apps.iter().any(|a| a.0 == p);
-        let exe = if p.contains(":\\") { p } else { shortcuts.iter().find(|s| s.0 == *p).map_or("", |s| &s.1) };
+        let shortcut = shortcuts.iter().find(|s| s.id == *p);
+        let exe = if p.contains(":\\") { p } else { shortcut.map_or("", |s| &s.program) };
         let app = if known { None } else { match_app("", exe, apps) };
         let id = match app {
             Some(i) => apps[i].0,
-            None if known || exe.is_empty() || apps.is_empty() => p,
+            None if known || apps.is_empty() => p,
+            None if exe.is_empty() => shortcut.map_or(p, |s| &s.file),
             None => exe,
         };
         let id = id.to_string();
@@ -103,6 +161,13 @@ pub fn mend(pins: &[String], shortcuts: &[(String, String)], apps: &[(&str, &str
     out
 }
 
+/// A window that names itself like a shortcut on the taskbar belongs to that one: it is how the profiles of a browser
+/// stay apart. Apps in the list keep their own names.
+pub fn own_shortcut<'a>(aumid: &str, shortcuts: &'a [Shortcut], apps: &[(&str, &str)]) -> Option<&'a str> {
+    let s = shortcuts.iter().find(|s| !aumid.is_empty() && s.id.eq_ignore_ascii_case(aumid))?;
+    (s.program.is_empty() && !s.file.is_empty() && !apps.iter().any(|a| a.0.eq_ignore_ascii_case(aumid))).then_some(&s.file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,6 +176,38 @@ mod tests {
     }
     fn ids(t: &[Task]) -> String {
         t.iter().map(|t| t.id.as_str()).collect()
+    }
+    #[test]
+    fn steam_shortcuts_can_have_different_titles() {
+        let id = "steam://rungameid/10";
+        assert!(same_steam_game(id, "Game", id, "Game "));
+        assert!(same_steam_game(id, "Game Edition", id, "Game: Edition"));
+    }
+    #[test]
+    fn steam_games_can_share_a_title() {
+        assert!(!same_steam_game("steam://rungameid/10", "Game", "steam://rungameid/20", "Game"));
+    }
+    #[test]
+    fn shortcuts_without_a_steam_id_still_match_by_name() {
+        let id = "steam://rungameid/10";
+        assert!(same_steam_game("Shortcut", "Game", id, "Game"));
+        assert!(!same_steam_game("Shortcut", "Other", id, "Game"));
+    }
+    #[test]
+    fn a_message_shows_the_window_in_use() {
+        assert_eq!(to_show(&[], 7), None);
+        assert_eq!(to_show(&[1, 2], 7), Some(1));
+        // Already in front: that one stays, instead of the next one coming or it being put away.
+        assert_eq!(to_show(&[1], 1), Some(1));
+        assert_eq!(to_show(&[1, 2], 2), Some(2));
+    }
+    #[test]
+    fn apps_that_were_opened() {
+        let t = |id: &str, windows: &[isize]| Task { id: id.into(), windows: windows.to_vec(), pinned: false };
+        let before = [t("a", &[]), t("b", &[1]), t("c", &[2])];
+        let now = [t("a", &[3]), t("b", &[1, 4]), t("c", &[]), t("d", &[5]), t("e", &[])];
+        assert_eq!(opened(&before, &now).map(|t| t.id.as_str()).collect::<String>(), "ad");
+        assert_eq!(opened(&now, &now).count(), 0);
     }
     #[test]
     fn pins_first_then_open_ones() {
@@ -172,6 +269,16 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_with_only_its_own_windows() {
+        let w = [(1, "x".to_string()), (2, "b".into()), (3, "y".into()), (4, "x".into())];
+        let all = arrange(&mut vec![], &s(&["a", "b"]), &w, &[]);
+        let there = only(&all, false, |h| h == 3 || h == 4);
+        assert_eq!(ids(&there), "xy");
+        assert_eq!(there[0].windows, [4], "not the one on the other screen");
+        let main = only(&all, true, |h| h == 1);
+        assert_eq!((ids(&main).as_str(), main[1].windows.len()), ("abx", 0), "pins stay, without a mark");
+    }
+    #[test]
     fn a_helper_belongs_to_its_app() {
         let apps = [("Steam", r"C:\Steam\steam.exe"), ("Vpn", r"C:\P\Vpn\Vpn.Launcher.exe"), ("Go", r"C:\P\go.exe")];
         assert_eq!(match_app("", r"C:\Steam\bin\cef\steamwebhelper.exe", &apps), Some(0));
@@ -184,12 +291,24 @@ mod tests {
     fn pins_that_cannot_be_started_are_exchanged() {
         let apps = [("Edge", r"C:\Edge\msedge.exe"), ("Steam", r"C:\Steam\steam.exe"), ("Vpn", r"C:\P\Vpn\Vpn.Launcher.exe")];
         let shortcuts = [("Vpn.Taskbar", r"C:\P\Vpn\Vpn.Launcher.exe"), ("Only.Pinned", r"D:\only.exe"), ("Edge", r"C:\old.exe")];
-        let shortcuts = shortcuts.map(|(id, exe)| (id.to_string(), exe.to_string()));
+        let shortcuts = shortcuts.map(|(id, exe)| Shortcut { id: id.into(), program: exe.into(), file: format!(r"C:\Pins\{id}.lnk") });
         let pins = s(&["Edge", r"C:\Steam\bin\cef\steamwebhelper.exe", "Vpn.Taskbar", "Gone", r"C:\other.exe", "Steam", "Only.Pinned"]);
         let good = mend(&pins, &shortcuts, &apps);
         assert_eq!(good, s(&["Edge", "Steam", "Vpn", "Gone", r"C:\other.exe", r"D:\only.exe"]));
         assert_eq!(mend(&good, &shortcuts, &apps), good);
         assert_eq!(mend(&pins, &shortcuts, &[]), pins, "before the apps are known");
+    }
+    #[test]
+    fn profiles_of_a_browser_stay_apart() {
+        let apps = [("Browser", r"C:\B\browser.exe")];
+        let own = |n: u8| Shortcut { id: format!("Browser.UserData.Profile{n}"), program: String::new(), file: format!(r"C:\Pins\{n}\Browser.lnk") };
+        let shortcuts = [own(1), own(2), Shortcut { id: "Browser".into(), program: String::new(), file: r"C:\Pins\Browser.lnk".into() }];
+        let pins = s(&["Browser.UserData.Profile1", "Browser", "Browser.UserData.Profile2"]);
+        assert_eq!(mend(&pins, &shortcuts, &apps), s(&[r"C:\Pins\1\Browser.lnk", "Browser", r"C:\Pins\2\Browser.lnk"]));
+        assert_eq!(own_shortcut("Browser.UserData.Profile2", &shortcuts, &apps), Some(r"C:\Pins\2\Browser.lnk"));
+        assert_eq!(own_shortcut("Browser", &shortcuts, &apps), None, "an app of its own");
+        assert_eq!(own_shortcut("", &shortcuts, &apps), None);
+        assert_eq!(own_shortcut("Browser.UserData.Profile3", &shortcuts, &apps), None);
     }
     #[test]
     fn pins_that_come_late_still_lead() {
@@ -200,6 +319,18 @@ mod tests {
         pins_first(&mut o, &pins);
         assert_eq!(ids(&arrange(&mut o, &pins, &w, &[])), "abcx");
     }
+    #[test]
+    fn media_owner_needs_one_task_even_with_several_windows() {
+        let work = ("work.lnk", "Browser.Work", r"C:\Apps\Browser.exe");
+        let home = ("home.lnk", "Browser.Home", work.2);
+        let windows = [work, home, work];
+        assert_eq!(media_owner("browser.WORK", windows.into_iter()), Some("work.lnk"));
+        assert_eq!(media_owner("browser.exe", windows.into_iter()), None);
+        assert_eq!(media_owner(work.2, windows.into_iter()), None);
+        assert_eq!(media_owner("BROWSER.exe", [work, work].into_iter()), Some("work.lnk"));
+        assert_eq!(media_owner("", [("task", "", "")].into_iter()), None);
+    }
+
     #[test]
     fn whose_window() {
         let apps = [

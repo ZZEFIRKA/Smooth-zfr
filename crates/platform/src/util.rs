@@ -100,6 +100,10 @@ pub fn reg_text(root: HKEY, path: &str, name: &str) -> Option<String> {
     let b = reg_bytes(root, path, name)?;
     Some(text(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()))
 }
+/// Live host backdrop blur requires Windows 11 (build 22000+).
+pub fn win11() -> bool {
+    reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|s| s.parse::<u32>().ok()).is_some_and(|b| b >= 22000)
+}
 pub fn reg_set_text(root: HKEY, path: &str, name: &str, value: &str) -> Result<()> {
     let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
     unsafe { RegSetKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name), REG_SZ.0, Some(v.as_ptr() as _), v.len() as u32 * 2).ok() }
@@ -140,19 +144,20 @@ pub struct SystemLook {
     pub h24: bool,
     pub language: smooth_core::config::Lang,
 }
-/// Prefer a supported Windows display language; fall back to the regional format
-/// language for compatibility with the existing Polish automatic mode.
-fn windows_language(ui: u16, locale: &str) -> smooth_core::config::Lang {
-    use smooth_core::config::Lang;
-    match ui & 0x3ff {
-        0x19 => Lang::Ru,
-        0x15 => Lang::Pl,
-        _ => match locale.split(['-', '_']).next().unwrap_or("").to_ascii_lowercase().as_str() {
-            "ru" => Lang::Ru,
-            "pl" => Lang::Pl,
-            _ => Lang::En,
-        }
-    }
+fn language_name(id: u16) -> String {
+    let mut name = [0u16; 85];
+    unsafe { windows::Win32::Globalization::LCIDToLocaleName(id as u32, Some(&mut name), 0) };
+    text(&name)
+}
+/// The languages of the keyboards the user can switch between.
+pub fn typed_languages() -> Vec<String> {
+    let mut all = [windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(); 32];
+    let n = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList(Some(&mut all)) };
+    all.iter().take(n.max(0) as usize).map(|k| language_name(k.0 as usize as u16)).collect()
+}
+fn windows_language(ui:u16, fallback:&str)->smooth_core::config::Lang {
+    let name=language_name(ui);
+    smooth_core::i18n::by_code(smooth_core::locale::detect(if name.is_empty(){fallback}else{&name}))
 }
 /// Use the input language of the foreground thread, independent of the shell locale.
 pub fn keyboard_language() -> u16 {
@@ -420,13 +425,17 @@ mod tests {
 fn windows_ui_and_format_locale_choose_language() {
     use smooth_core::config::Lang;
     assert_eq!(windows_language(0x0419, "en-US"), Lang::Ru);
-    assert_eq!(windows_language(0x0409, "ru-RU"), Lang::Ru);
-    assert_eq!(windows_language(0x0409, "RU_ru"), Lang::Ru);
+    assert_eq!(windows_language(0x0409, "ru-RU"), Lang::En);
+    assert_eq!(windows_language(0x0409, "RU_ru"), Lang::En);
     assert_eq!(windows_language(0x0415, "en-US"), Lang::Pl);
-    assert_eq!(windows_language(0x0409, "pl-PL"), Lang::Pl);
+    assert_eq!(windows_language(0x0409, "pl-PL"), Lang::En);
     assert_eq!(windows_language(0x0419, "pl-PL"), Lang::Ru);
     assert_eq!(windows_language(0x0415, "ru-RU"), Lang::Pl);
     assert_eq!(windows_language(0x0409, "en-US"), Lang::En);
-    assert_eq!(windows_language(0x0407, "de-DE"), Lang::En);
+    assert_eq!(windows_language(0x0407, "de-DE"), Lang::De);
     assert_eq!(windows_language(0x0409, ""), Lang::En);
+}
+
+pub fn windows_accent()->Option<u32>{
+    reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM","AccentColor").map(|c|c.swap_bytes()>>8)
 }

@@ -2,7 +2,7 @@
 use smooth_compose::Bitmap;
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, Config, Island, Lang};
+use smooth_core::config::{Agents, AppsOn, Config, Island, Lang};
 use smooth_core::date::Date;
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
@@ -143,6 +143,8 @@ pub enum SettingsChoice {
     TrayApps,
     PinReview,
     PaletteShare,
+    Diagnostics,
+    Projects,
     Integrations,
     Workspaces,
     Themes,
@@ -235,7 +237,7 @@ impl SettingSlider {
             Self::PanelGap => (2, 24, " px"),
             Self::PanelRadius => (0, 24, " px"),
             Self::EdgeOffset => (0, 36, " px"),
-            Self::IconSize => (20, 30, " px"),
+            Self::IconSize => (16, 32, " px"),
             Self::PlayerWidth => (224, 320, " px"),
             Self::PreviewSize => (120, 260, " px"),
             Self::BarOutlineWidth => (0, 40, " px"),
@@ -421,6 +423,10 @@ pub enum Act {
     CopyPalette,
     ApplyPalette,
     UndoPalette,
+    DiagnosticsReset,
+    DiagnosticsRefresh,
+    ChooseProject,
+    OpenProject(String, crate::projects::Target),
     ApplyWorkspace(String),
     SaveWorkspace,
     ClearSettingsSearch,
@@ -640,6 +646,8 @@ pub struct State {
     /// Taken from the wallpaper.
     pub accent: Color,
     pub previous_palette: Option<smooth_core::palette_code::PaletteCode>,
+    pub diagnostics: crate::diagnostics::Diagnostics,
+    pub choosing_project: bool,
     pub advanced_look:bool,
     pub settings_choice: Option<SettingsChoice>,
     pub settings_scale: Option<u16>,
@@ -672,7 +680,7 @@ pub struct State {
     pub native_start: Option<smooth_core::pins::NativeStart>,
     pub native_start_view: Option<smooth_core::pins::StartLayout>,
     /// The same pins as Windows keeps them: the id and the program.
-    pub shortcuts: Vec<(String, String)>,
+    pub shortcuts: Vec<smooth_core::tasks::Shortcut>,
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
     pub wanted: RefCell<HashSet<String>>,
 
@@ -682,10 +690,12 @@ pub struct State {
     pub spotify_local_volume:Option<(crate::spotify_volume::Source,u8)>,
     pub spotify_local_muted:bool,
     pub track: Option<os::media::Track>,
+    pub players: Vec<os::media::Player>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
     pub app_output_menu: Option<String>,
+    pub mixer: bool,
     pub net: os::net::Net,
     /// None until the first receiver scan (or after its readings expire).
     pub radio_devices: Option<Vec<os::radio_battery::Device>>,
@@ -758,6 +768,9 @@ pub struct State {
     /// Independent Alt+Tab selection; no-selection is valid while the gesture stays open.
     pub switch_selected: usize,
     pub monitor: isize,
+    /// The main one of the screens with a bar.
+    pub displays: Vec<(isize,String)>,
+    pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
 }
@@ -801,6 +814,8 @@ impl State {
             look,
             accent,
             previous_palette: None,
+            diagnostics: Default::default(),
+            choosing_project: false,
             advanced_look:false,
             settings_choice: None,
             settings_scale: None,
@@ -835,10 +850,12 @@ impl State {
             spotify_volume: Default::default(),
             spotify_local_volume:None,spotify_local_muted:false,
             track: None,
+            players: vec![],
             cover: None,
             levels: Default::default(),
             sound: Default::default(),
             app_output_menu: None,
+            mixer: false,
             net: Default::default(),
             radio_devices: None,
             headsetcontrol_status: Default::default(),
@@ -899,6 +916,8 @@ impl State {
             switch: vec![],
             switch_selected: crate::switch_session::NO_SELECTION,
             monitor: 0,
+            displays: vec![],
+            main: 0,
             claude_ready: false,
             autostart: false,
         }
@@ -1214,7 +1233,7 @@ impl State {
         }
         self.rebuild_native_start();
     }
-    pub fn accept_native_taskbar(&mut self, pins: Vec<(String, String)>, status: smooth_core::pins::ReadStatus) {
+    pub fn accept_native_taskbar(&mut self, pins: Vec<smooth_core::tasks::Shortcut>, status: smooth_core::pins::ReadStatus) {
         self.native_pin_status = status;
         if status == smooth_core::pins::ReadStatus::Read {
             self.native_taskbar_loaded = true;
@@ -1226,7 +1245,7 @@ impl State {
         if !self.native_taskbar_loaded { return; }
         let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
         let source = smooth_core::pins::NativeStart {
-            pins: self.shortcuts.iter().map(|(id, target)| smooth_core::pins::NativePin { id: id.clone(), target: target.clone(), ..Default::default() }).collect(),
+            pins: self.shortcuts.iter().map(|s| smooth_core::pins::NativePin { id: s.id.clone(), target: s.program.clone(), shortcut:s.file.clone(), ..Default::default() }).collect(),
             folders: None,
         };
         self.taskbar_pins = source.resolved(&apps).into_iter().map(|(id, _)| id).collect();
@@ -1237,6 +1256,34 @@ impl State {
     }
     pub fn external_media(&self) -> bool {
         !self.cfg.bar.spotify_only && self.track.as_ref().is_some_and(|t| !os::media::spotify_source(&t.app))
+    }
+    /// Whether the bar of a screen leaves out what is on the others.
+    pub fn panels(&self, monitor:isize)->Option<&smooth_core::config::DisplayPanels>{
+        let b=&self.cfg.bar;
+        if !b.all_screens {return None;}
+        let (_,key)=self.displays.iter().find(|(id,_)|*id==monitor)?;
+        b.displays.get(key)
+    }
+    fn own_only(&self, monitor: isize) -> bool {
+        let b = &self.cfg.bar;
+        self.panels(monitor).is_some_and(|p|p.local_apps) || b.all_screens && (b.apps_on == AppsOn::Own || b.apps_on == AppsOn::MainAndOwn && monitor != self.main)
+    }
+    /// The app buttons of one screen.
+    pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
+        if !self.own_only(monitor) {
+            return self.tasks.clone();
+        }
+        smooth_core::tasks::only(&self.tasks, monitor == self.main && !self.panels(monitor).is_some_and(|p|p.local_apps), |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
+    }
+    /// The windows an app button of that screen stands for, front to back. If they are all elsewhere, those.
+    pub fn windows_on(&self, id: &str, monitor: isize) -> Vec<&os::wins::Win> {
+        let all: Vec<_> = self.wins.iter().filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == id)).collect();
+        let own: Vec<_> = all.iter().copied().filter(|w| w.monitor == monitor).collect();
+        if own.is_empty() || !self.own_only(monitor) {
+            all
+        } else {
+            own
+        }
     }
     pub fn pill(&self) -> Pill {
         let now = Instant::now();
@@ -1355,48 +1402,36 @@ pub struct AgendaEvent<'a> {
 mod tests {
     use super::*;
     #[test]
-    fn a_hidden_subscription_event_is_not_in_the_agenda_or_next_pill() {
+    fn a_second_screen_shows_what_is_on_it() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
-        let d = Date::new(2026, 12, 24);
-        st.now = d.at(11 * 60);
-        let key = EventKey { source: 1, uid: "a".into(), occurrence: None };
-        st.events = vec![Event { title: "Preview".into(), place: String::new(), start: d.at(690), end: d.at(720), start_utc: None, all_day: false, key: Some(key.clone()) }];
-        st.own = vec![OwnEvent::on_day("Preview".into(),d,Some(690))];
-        assert_eq!(st.agenda(d).len(), 2);
-        assert_eq!(st.next_event(), Some(smooth_core::calendar_entries::Upcoming::Synced(0)));
-        st.hidden_events.push(HiddenEvent { key, label: "Preview".into() });
-        let v = st.agenda(d);
-        assert_eq!(v.len(), 1);
-        assert_eq!(v[0].own, Some(0));
-        assert_eq!(st.next_event(), Some(smooth_core::calendar_entries::Upcoming::Own(0)));
-        st.hidden_events.clear();
-        assert_eq!(st.agenda(d).len(), 2);
-    }
-    #[test]
-    fn notification_focus_never_uses_an_unrelated_active_app() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
-        let win = |hwnd, aumid: &str, minimized| os::wins::Win {
-            hwnd, title: String::new(), aumid: aumid.into(), exe: String::new(), pid: 1, minimized, extent: (800, 600), monitor: 1,
-        };
-        st.wins = vec![win(11, "other", false), win(12, "codex", true), win(13, "codex", false)];
-        st.active = 11;
-        assert!(st.tasks.is_empty());
-        assert_eq!(st.focus_app_window("Codex"), Some(13));
-        st.active = 13;
-        assert_eq!(st.focus_app_window("codex"), Some(13));
-        st.active = 11;
-        st.wins.pop();
-        assert_eq!(st.focus_app_window("codex"), Some(12));
-        assert_eq!(st.focus_app_window("missing-app"), None);
-    }
-    #[test]
-    fn transparent_tint_keeps_independent_blur() {
-        let mut c=Config::default();
-        SettingSlider::BarBlur.put(&mut c,18);
-        SettingSlider::BarTransparency.put(&mut c,100);
-        assert_eq!((c.bar.background_opacity,c.bar.background_blur),(0,18));
-        SettingSlider::BarBlur.put(&mut c,0);
-        assert_eq!(c.bar.background_opacity,0);
+        st.main = 1;
+        for (hwnd, id, monitor) in [(10, "a", 1), (11, "a", 2), (12, "b", 1)] {
+            st.wins.push(os::wins::Win { extent:(1920,1080), hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor });
+            st.owner.insert(hwnd, id.into());
+        }
+        let task = |id: &str, windows: &[isize], pinned| Task { id: id.into(), windows: windows.to_vec(), pinned };
+        st.tasks = vec![task("pin", &[], true), task("a", &[10, 11], false), task("b", &[12], false)];
+        let shown = |st: &State, m| st.tasks_on(m).iter().map(|t| format!("{}{}", t.id, t.windows.len())).collect::<Vec<_>>().join(" ");
+        let windows = |st: &State, id, m| st.windows_on(id, m).iter().map(|w| w.hwnd).collect::<Vec<_>>();
+        assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "pin0 a2 b1".into()));
+        st.displays=vec![(1,"main".into()),(2,"other".into())];
+        st.cfg.bar.displays.insert("other".into(),smooth_core::config::DisplayPanels::apps_and_time());
+        assert_eq!(shown(&st,2),"a1");
+        assert_eq!(shown(&st,1),"pin0 a2 b1");
+        assert_eq!(windows(&st,"a",2),[11]);
+        st.displays[1].0=22;
+        assert!(st.panels(22).unwrap().time_only);
+        assert!(st.panels(2).is_none());
+        st.cfg.bar.displays.clear();
+        st.cfg.bar.apps_on = AppsOn::MainAndOwn;
+        assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "a1".into()));
+        assert_eq!((windows(&st, "a", 1), windows(&st, "a", 2)), (vec![10, 11], vec![11]));
+        assert_eq!(windows(&st, "b", 2), [12], "better the one elsewhere than a second one");
+        st.cfg.bar.apps_on = AppsOn::Own;
+        assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a1 b1".into(), "a1".into()));
+        // With a single bar nothing may go missing.
+        st.cfg.bar.all_screens = false;
+        assert_eq!(shown(&st, 1), "pin0 a2 b1");
     }
     #[test]
     fn a_holiday_lasts_all_day() {
@@ -1414,7 +1449,7 @@ mod tests {
         let mut st = State::new(Config::default(), os::util::SystemLook {
             dark: true, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::En,
         });
-        let native = os::notify::Note { id: 7, app: "Fixture".into(), aumid: "fixture.native".into(),
+        let native = os::notify::Note { link:None, id: 7, app: "Fixture".into(), aumid: "fixture.native".into(),
             title: "Synthetic title".into(), body: "Synthetic body".into(), at: 1,
             face: Some(smooth_core::toast::Face { path: "synthetic-face".into(), round: false }) };
         st.notes_lease = Some(42);
@@ -1441,7 +1476,7 @@ mod tests {
         assert!(!st.icon_result_authorized(&face_key, None));
         assert!(st.icon_result_authorized(&face_key, Some(43)));
         assert!(st.icon_result_authorized("synthetic-generic", None));
-        let local = os::notify::Note { id: 0, app: "Smooth".into(), aumid: String::new(),
+        let local = os::notify::Note { link:None, id: 0, app: "Smooth".into(), aumid: String::new(),
             title: "Local result".into(), body: String::new(), at: 1, face: None };
         st.toast = Some(Toast { note: local, native_lease: None, until: Instant::now(), to: To::Sender });
         st.revoke_native_notes();

@@ -1,6 +1,6 @@
 # Smooth-zfr
 
-A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.3.0**, maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA), builds on [Smooth 0.4.1 by fursonek](https://github.com/fursonek/smooth/releases/tag/v0.4.1) and [upstream fix be7aef9](https://github.com/fursonek/smooth/commit/be7aef9).
+A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.4.0**, maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA), builds on [Smooth 0.5.0 by fursonek](https://github.com/fursonek/smooth/releases/tag/v0.5.0) with [selected later changes](https://github.com/fursonek/smooth/commit/f8599a8).
 
 [**Download smooth.exe**](https://github.com/ZZEFIRKA/Smooth-zfr/releases/latest/download/smooth.exe)
 
@@ -12,7 +12,7 @@ A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.3.0**, 
 - Running-app taskbar, standard pin/unpin and reversible Show Desktop.
 - Spotify, Windows media, per-app audio routing and optional Bluetooth/compatible USB wireless battery.
 - Calendar, clipboard, screenshot editing and adjustable live window previews.
-- Independent updates, local settings, and English, Polish and Russian languages.
+- Independent updates, local settings, and 16 languages for the base interface. Some fork-specific controls fall back to English.
 
 ## Getting started
 
@@ -23,6 +23,10 @@ Manage updates or quit under **Settings → About**. Use `smooth.exe --restore` 
 Optional Spotify and Google Calendar connections are explained in the [setup guide](SUPPORT.md#optional-connections), including their limitations.
 
 ## Try the new controls
+
+- Pick a panel set for each display under **Settings → Bar → On every screen → Panels by display**. **Apps and time** shows only local windows and a clock. **Custom** lets you hide individual panels, Start or the rest of the status controls. The shared layout supplies the order and available panels. Windows display names identify saved choices.
+- First-time installs start with Windows. Turn this off under **Settings → General**. Updates preserve your choice.
+- Pin project folders in Start. Type `>dir`, `>code` or `>wt` followed by a folder name. About now includes local diagnostics.
 
 - **Settings → Panels → Panel profiles** saves a named layout and its appearance. Type `>` in Start to switch profiles or jump to a settings page. Use **Restore previous layout** to undo a switch. Pins, integrations and permissions stay unchanged.
 - **Bar** adjusts panel spacing and corner radius. **Appearance → Share colours** copies a short code for six colour slots and light, dark or system mode. Paste it into the import field, preview the colours and choose **Apply**. An A means automatic. Codes contain no paths, app lists or account details.

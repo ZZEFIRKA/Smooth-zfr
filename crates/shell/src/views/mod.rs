@@ -46,6 +46,7 @@ pub mod topic {
     pub const CLIP_SELECTION: u32 = 1 << 24;
     /// A live wall-clock second, not a minute/calendar or timer refresh.
     pub const CLOCK_SECONDS: u32 = 1 << 25;
+    pub const PLAYERS: u32 = 1 << 26;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -102,7 +103,8 @@ pub fn topics(w: &What) -> u32 {
         What::Switcher => VIEW | ICONS | EDIT,
         What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
         What::Weather => WEATHER,
-        What::Windows(_) | What::Carried(_) => APPS | ICONS,
+        What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
+        What::Carried(_) => APPS | ICONS,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE,
@@ -113,27 +115,61 @@ pub fn topics(w: &What) -> u32 {
 /// one of their siblings contains the actual clock.
 pub fn live_topics(st: &State, what: &What) -> u32 {
     let all = topics(what);
-    if matches!(what, What::Island(i) if !bar::clock_island(st, *i)) { all & !topic::CLOCK_SECONDS }
+    if matches!(what, What::Island(i) if !bar::clock_island(st, *i) && !(*i==smooth_core::config::Island::Status && st.cfg.bar.displays.values().any(|p|p.time_only))) { all & !topic::CLOCK_SECONDS }
     else { all }
 }
 
-/// While this stays the same a change is painted in place; when it differs, the content cross-fades.
-pub fn key(st: &State, w: &What) -> String {
-    use smooth_core::config::Island as I;
-    match w {
-        What::Island(I::Pill) => match st.pill() {
-            Pill::Media | Pill::Idle | Pill::Shot | Pill::Code => "player".into(),
-            Pill::Toast => st.toast.as_ref().map_or(String::new(), |t| format!("t{}{}", t.note.id, t.note.title)),
-            p => format!("{p:?}"),
-        },
-        What::Island(i) => format!("{i:?}"),
-        What::Windows(_) => "preview".into(),
-        What::Home => format!("home{:?}{}", st.tab, st.month),
-        What::Clips => format!("clips{:?}", st.sort),
-        What::Start => format!("start{}{:?}{:?}{:?}", st.browsing, st.rank, st.folder, st.naming),
-        What::Update => format!("update{:?}", std::mem::discriminant(&st.update.stage)),
-        w => format!("{w:?}"),
+/// What a surface is, in two parts: the panel around the list, and the list in it. The month
+/// in Home is in neither: opening it only makes the panel taller, painted in place.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Key {
+    shell: String,
+    content: String,
+}
+
+/// How much of a surface a change replaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// The same list: paint in place.
+    InPlace,
+    /// The same panel, another list in it: the chrome stays, only the list cross-fades.
+    Content,
+    /// Another panel: the whole page cross-fades.
+    Page,
+}
+
+pub fn change(old: &Key, new: &Key) -> Change {
+    if old.shell != new.shell {
+        Change::Page
+    } else if old.content != new.content {
+        Change::Content
+    } else {
+        Change::InPlace
     }
+}
+
+pub fn key(st: &State, w: &What) -> Key {
+    use smooth_core::config::Island as I;
+    let (shell, content) = match w {
+        What::Island(I::Pill) => (
+            match st.pill() {
+                Pill::Media | Pill::Shot | Pill::Idle | Pill::Code => "player".into(),
+                Pill::Toast => st.toast.as_ref().map_or(String::new(), |t| format!("t{}{}", t.note.id, t.note.title)),
+                p => format!("{p:?}"),
+            },
+            String::new(),
+        ),
+        What::Island(i) => (format!("{i:?}"), String::new()),
+        What::Home => ("home".into(), format!("{:?}", st.tab)),
+        What::Clips => ("clips".into(), format!("{:?}", st.sort)),
+        // The results are chrome, not a list, and the panel changes size: a page change.
+        What::Start => (format!("start{}", st.browsing), format!("{:?}{:?}{:?}",st.rank,st.folder,st.naming)),
+        What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
+        What::Settings(p) => ("settings".into(), format!("{p:?}")),
+        What::Windows(_) => ("preview".into(),String::new()),
+        w => (format!("{w:?}"), String::new()),
+    };
+    Key { shell, content }
 }
 
 /// Size in units of the interface, before scaling.
@@ -153,7 +189,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Quick(q) => quick::size(st, ctx, *q),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
         What::Carried(_) => widgets::PREVIEW,
-        What::Menu(m) => menu::size(st, sh, m),
+        What::Menu(m) => menu::size(st, sh, ctx, m),
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
         What::Welcome(_) => welcome::SIZE,
@@ -220,5 +256,28 @@ pub fn body(ui: &mut Ui, w: &What) {
         What::Update => update::body(ui),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::body(ui, w),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_the_list_changes_under_the_same_chrome() {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+        let mut st = State::new(Default::default(), look);
+        let home = key(&st, &What::Home);
+        st.tab = Tab::Todo;
+        let todo = key(&st, &What::Home);
+        assert_eq!(change(&home, &todo), Change::Content);
+        st.month = true;
+        assert_eq!(change(&todo, &key(&st, &What::Home)), Change::InPlace);
+        assert_eq!(change(&key(&st, &What::Settings(Page::General)), &key(&st, &What::Settings(Page::Look))), Change::Content);
+        let clips = key(&st, &What::Clips);
+        st.sort = smooth_core::stash::Sort::Pictures;
+        assert_eq!(change(&clips, &key(&st, &What::Clips)), Change::Content);
+        assert_eq!(change(&key(&st, &What::Quick(Quick::Main)), &key(&st, &What::Quick(Quick::Wifi))), Change::Page);
+        assert_eq!(change(&key(&st, &What::Welcome(0)), &key(&st, &What::Welcome(1))), Change::Page);
+        assert_eq!(change(&home, &key(&st, &What::Settings(Page::General))), Change::Page);
     }
 }

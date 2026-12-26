@@ -125,13 +125,19 @@ pub fn seats(cfg: &Ai, plans: &[Plan]) -> Vec<Seat> {
         .collect()
 }
 
-/// The same account can be read in more than one way: keep the newest numbers, in the order of first sight.
+/// The same account can be read in more than one way: keep the newest numbers, in the order of first sight. When a limit starts over is
+/// as true as before if only an older reading says it.
 pub fn merge(all: Vec<Plan>) -> Vec<Plan> {
     let mut out: Vec<Plan> = vec![];
     for p in all {
         match out.iter_mut().find(|o| o.id == p.id) {
-            Some(o) if p.seen > o.seen => *o = p,
-            Some(_) => {}
+            Some(o) => {
+                let old = if p.seen > o.seen { std::mem::replace(o, p) } else { p };
+                for w in o.windows.iter_mut().filter(|w| w.resets_at == 0) {
+                    let same = old.windows.iter().find(|x| x.label == w.label && x.length == w.length && x.resets_at > o.seen);
+                    w.resets_at = same.map_or(0, |x| x.resets_at);
+                }
+            }
             None => out.push(p),
         }
     }
@@ -182,11 +188,52 @@ pub fn claude(json: &str, seen: i64) -> Option<Plan> {
     (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, spare: 0 })
 }
 
+/// Session files arrive in descending modification order. A later write can be
+/// unrelated to limits, so compare the readings themselves until no newer one can fit.
+pub fn newest_codex<T>(files: &[(i64, T)], signed_in: Option<i64>, read: impl Fn(&T) -> Option<Vec<u8>>) -> Option<Plan> {
+    let mut best: Option<Plan> = None;
+    for (at, file) in files {
+        if signed_in.is_some_and(|t| *at <= t) || best.as_ref().is_some_and(|p| p.seen >= *at) {
+            break;
+        }
+        let Some(bytes) = read(file) else { continue };
+        // File timestamps alone cannot establish which side of a sign-in a reading belongs to.
+        let fallback = if signed_in.is_some() { 0 } else { *at };
+        let Some(plan) = codex(&String::from_utf8_lossy(&bytes), fallback) else { continue };
+        if signed_in.is_some_and(|t| plan.seen <= t) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|p| p.seen < plan.seen) {
+            best = Some(plan);
+        }
+    }
+    best
+}
+/// The history the Claude app keeps of the limits of the plan. It does not say when they start over, so a limit counts as over once all
+/// of its time has gone by since.
+pub fn claude_app(json: &str, now: i64) -> Option<Plan> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let (seen, last) = v.get("samples")?.as_array()?.iter().filter_map(|s| Some((secs(num(s, &["t"])? / 1000.0), s.get("u")?))).max_by_key(|s| s.0)?;
+    let win = |k: &str, length: i64| {
+        let used = num(last, &[k])?.clamp(0.0, 100.0) as f32;
+        Some(Window { label: String::new(), used: if now - seen >= length { 0.0 } else { used }, resets_at: 0, length })
+    };
+    let windows: Vec<_> = [win("fh", 5 * 3600), win("sd", 7 * DAY)].into_iter().flatten().collect();
+    (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, spare: 0 })
+}
+
 /// The last limits recorded in a Codex session file (one JSON object per line).
 pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
     jsonl.lines().rev().filter(|l| l.contains("rate_limits")).find_map(|l| {
         let v: Value = serde_json::from_str(l).ok()?;
+        if v.get("type").is_some_and(|t| t != "event_msg") || v.pointer("/payload/type").is_some_and(|t| t != "token_count") {
+            return None;
+        }
         let limits = v.pointer("/payload/rate_limits").or_else(|| v.get("rate_limits"))?;
+        // Extra limits (for example, a single model) can follow the plan in the same session.
+        if limits.get("limit_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty() && id != "codex") {
+            return None;
+        }
         // Later unrelated log entries can touch the file without a quota reading.
         let event_seen = v.get("timestamp").and_then(moment).filter(|t| *t > 0);
         let seen = event_seen.unwrap_or(seen);
@@ -202,7 +249,7 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
             let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).filter(|t| t.is_finite() && *t > 0.0)
                 .map(|n| secs(if n > 1e11 { n / 1000.0 } else { n }))
                 .or_else(|| { let at = event_seen?; num(w, &["resets_in_seconds"]).filter(|t| t.is_finite() && *t >= 0.0).map(|t| at.saturating_add(secs(t))) })
-                .filter(|t| *t > 0).unwrap_or(-1);
+                .filter(|t| *t > 0).unwrap_or_else(|| if w.get("resets_at").is_some_and(Value::is_null) {0} else {-1});
             windows.push(Window { label: String::new(), used: used as f32, resets_at, length: long });
         }
         (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, spare: 0 })
@@ -296,6 +343,29 @@ mod tests {
         assert_eq!(p.windows, [win(34.0, 1000, 18000), win(58.5, 2000, 7 * DAY)]);
         assert_eq!(claude(r#"{"rate_limits":{}}"#, 0), None);
         assert_eq!(claude("nope", 0), None);
+    }
+    const APP: &str = r#"{"version":2,"samples":[{"t":100000000,"org":"a","u":{"fh":9,"sd":28}},{"t":101000000,"org":"a","u":{"fh":12,"sd":28}},{"t":99000000,"u":{}}]}"#;
+    #[test]
+    fn reads_the_claude_app() {
+        let used = |now| claude_app(APP, now).unwrap().windows.iter().map(|w| w.used).collect::<Vec<_>>();
+        let p = claude_app(APP, 101_000).unwrap();
+        assert_eq!((p.id.as_str(), p.seen), ("claude", 101_000));
+        assert_eq!(p.windows, [win(12.0, 0, 18000), win(28.0, 0, 7 * DAY)]);
+        assert_eq!((used(101_000 + 17_999), used(101_000 + 18_000), used(101_000 + 7 * DAY)), (vec![12.0, 28.0], vec![0.0, 28.0], vec![0.0, 0.0]));
+        for bad in ["", "[]", "{}", r#"{"samples":[]}"#, r#"{"samples":[{"t":1,"u":{}}]}"#, r#"{"samples":[{"t":"x","u":{"fh":1}}]}"#] {
+            assert_eq!(claude_app(bad, 0), None, "{bad}");
+        }
+    }
+    #[test]
+    fn an_older_reading_can_know_when_it_starts_over() {
+        let line = |resets: i64, seen| claude(&format!(r#"{{"rate_limits":{{"five_hour":{{"used_percentage":5,"resets_at":{resets}}}}}}}"#), seen).unwrap();
+        let app = || claude_app(APP, 101_000).unwrap();
+        for all in [vec![line(110_000, 95_000), app()], vec![app(), line(110_000, 95_000)]] {
+            let m = merge(all);
+            assert_eq!((m.len(), &m[0].windows[..]), (1, &[win(12.0, 110_000, 18000), win(28.0, 0, 7 * DAY)][..]));
+        }
+        assert_eq!(merge(vec![line(100_500, 95_000), app()])[0].windows[0].resets_at, 0, "that one was over before");
+        assert_eq!(merge(vec![app(), line(120_000, 102_000)])[0].windows, [win(5.0, 120_000, 18000)], "a newer one counts whole");
     }
     #[test]
     fn reads_the_last_codex_line() {
@@ -409,6 +479,15 @@ mod tests {
         assert_eq!((w.measured(18000), win(80.0, 0, 0).measured(5)), (None, Some(80.0)));
         assert_eq!((w.gone(9000), w.gone(-1), w.gone(18000)), (Some(0.5), None, None));
         assert_eq!((win(30.0, 7 * DAY, 7 * DAY).runs_out(5 * DAY), win(9.0, 18000, 18000).runs_out(10), win(50.0, 0, 0).runs_out(5)), (None, None, None));
+    }
+    #[test]
+    fn codex_keeps_usage_without_reset_time() {
+        let older = r#"{"payload":{"rate_limits":{"primary":{"used_percent":12,"resets_at":400},"secondary":{"used_percent":22,"resets_at":800}}}}"#;
+        let latest = r#"{"payload":{"rate_limits":{"primary":{"used_percent":91,"window_minutes":300,"resets_at":null},"secondary":{"used_percent":53,"window_minutes":10080,"resets_at":900}}}}"#;
+        let plan = codex(&format!("{older}\n{latest}"), 100).unwrap();
+        assert_eq!(plan.windows, [win(91.0, 0, 18000), win(53.0, 900, 7 * DAY)]);
+        assert_eq!(plan.windows[0].measured(1000), Some(91.0));
+        assert_eq!(plan.windows[0].runs_out(100), None);
     }
     #[test]
     fn says_it_once() {

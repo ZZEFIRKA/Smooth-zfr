@@ -23,6 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Everything that arrives from other threads.
 pub enum Msg {
+    ProjectPicked(Result<Option<String>, ()>),
+    ProjectUnavailable(crate::projects::Target),
     SpotifyLogin(crate::spotify_web::Ticket,std::result::Result<(),String>),
     Spotify(u64,crate::spotify::Snapshot),
     SpotifyLocalVolume(u64,Option<os::audio::SpotifySessionReading>),
@@ -32,6 +34,7 @@ pub enum Msg {
     Launched(u64, bool),
     Track(Option<os::media::Track>),
     Levels(u64, Instant, [f32; os::audio::BANDS]),
+    Players(Vec<os::media::Player>),
     Sound(os::audio::Sound),
     Net(os::net::Net),
     RadioDevices(crate::headsetcontrol::Snapshot),
@@ -53,8 +56,9 @@ pub enum Msg {
     Uninstalled(String, String, Result<(), String>),
     Apps(Vec<os::apps::App>),
     /// What is pinned to the taskbar: the id and the program.
-    Pins(Vec<(String, String)>, smooth_core::pins::ReadStatus),
+    Pins(Vec<smooth_core::tasks::Shortcut>, smooth_core::pins::ReadStatus),
     NativeStart(Option<smooth_core::pins::NativeStart>, smooth_core::pins::ReadStatus),
+    AppsChanged,
     Name(String, String),
     Recent(Vec<(String, String)>),
     Files(String, Vec<os::files::Hit>),
@@ -306,9 +310,13 @@ pub fn refresh_start_snapshot(link: &Link) {
     });
 }
 
+static APPS: AtomicU64 = AtomicU64::new(0);
 pub fn apps(link: &Link) {
     let link = link.clone();
+    let turn = APPS.fetch_add(1, SeqCst) + 1;
     thread("apps", move || {
+        // Quick to read, so the bar does not wait for the list of apps to have its pins.
+
         let mut v = os::apps::installed();
         for g in os::apps::steam() {
             // Steam puts shortcuts of its own into the Start menu.
@@ -317,10 +325,10 @@ pub fn apps(link: &Link) {
             }
         }
         v.sort_by_key(|a| a.name.chars().flat_map(|c| smooth_core::search::fold(c).to_lowercase()).collect::<String>());
-        for app in &mut v {
-            app.installed_at = os::apps::install_time(app);
+        // A newer scan has started in the meantime.
+        if APPS.load(SeqCst) == turn {
+            link.send(Msg::Apps(v));
         }
-        link.send(Msg::Apps(v));
     });
 }
 /// Remove an app, and tell when it is gone. An uninstaller asks questions and starts others to do the
@@ -372,10 +380,19 @@ pub fn files(link: &Link, query: String) {
     let link = link.clone();
     let turn = QUERY.fetch_add(1, SeqCst) + 1;
     thread("files", move || {
-        let hits = os::files::search(&query, 8).unwrap_or_default();
-        // Something else was typed in the meantime.
-        if QUERY.load(SeqCst) == turn {
-            link.send(Msg::Files(query, hits));
+        const MAX: usize = 8;
+        // Something else may be typed in the meantime.
+        let current = || QUERY.load(SeqCst) == turn;
+        let mut hits = os::files::search(&query, MAX).unwrap_or_default();
+        if current() {
+            link.send(Msg::Files(query.clone(), hits.clone()));
+        }
+        if hits.len() < MAX && current() {
+            let more = os::files::elsewhere(&query, MAX - hits.len());
+            if !more.is_empty() && current() {
+                hits.extend(more);
+                link.send(Msg::Files(query, hits));
+            }
         }
     });
 }
@@ -503,7 +520,12 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
     let (link, cfg) = (link.clone(), cfg.clone());
     thread("limits", move || {
         let f = claude_file();
-        let mut all: Vec<Plan> = std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?)).into_iter().collect();
+        let mut all=Vec::new();
+        if cfg.claude {
+            let code=std::fs::read_to_string(&f).ok().and_then(|t|usage::claude(&t,age(&f)?));
+            let desktop=claude_app_file().and_then(claude_app);
+            all.extend(code.into_iter().chain(desktop).max_by_key(|p|p.seen));
+        }
         if cfg.codex {
             all.extend(codex());
         }
@@ -547,6 +569,25 @@ fn fetched(url: &str) -> String {
     kept.push((url.into(), Instant::now(), text.clone()));
     text
 }
+type Dated = (std::time::SystemTime, PathBuf);
+/// In the folder of the Claude app: there is one for each edition of it.
+fn claude_app_file() -> Option<Dated> {
+    const NAME: &str = "plan-usage-history.json";
+    let dir = |v: &str| std::env::var_os(v).map(PathBuf::from);
+    let editions = std::fs::read_dir(dir("LOCALAPPDATA")?.join("Claude-Data")).into_iter().flatten().flatten().map(|e| e.path());
+    let files = editions.chain(dir("APPDATA").map(|d| d.join("Claude"))).map(|d| d.join(NAME));
+    files.filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f))).max_by_key(|f| f.0)
+}
+fn claude_app(f: Dated) -> Option<Plan> {
+    // It is written a few times an hour and looked at more often.
+    static KEPT: std::sync::Mutex<Option<(Dated, String)>> = std::sync::Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap();
+    if kept.as_ref().is_none_or(|k| k.0 != f) {
+        let text = std::fs::read_to_string(&f.1).ok()?;
+        *kept = Some((f, text));
+    }
+    usage::claude_app(&kept.as_ref()?.1, os::util::now())
+}
 fn codex() -> Option<Plan> {
     use std::io::{Read, Seek, SeekFrom};
     let root = PathBuf::from(std::env::var_os("USERPROFILE")?).join(r".codex\sessions");
@@ -560,14 +601,15 @@ fn codex() -> Option<Plan> {
     let days = newest(&root).into_iter().take(2).flat_map(|y| newest(&y).into_iter().take(2)).flat_map(|m| newest(&m).into_iter().take(4));
     let mut files: Vec<_> = days.take(6).flat_map(|d| newest(&d)).filter_map(|f| Some((age(&f)?, f))).collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.iter().take(5).find_map(|(at, f)| {
+    files.truncate(12);
+    usage::newest_codex(&files,None,|f| {
         // The limits are repeated all the time, so the end of the file is enough.
         let mut f = std::fs::File::open(f).ok()?;
         let len = f.metadata().ok()?.len();
         f.seek(SeekFrom::Start(len.saturating_sub(512 << 10))).ok()?;
         let mut b = vec![];
         f.read_to_end(&mut b).ok()?;
-        usage::codex(&String::from_utf8_lossy(&b), *at)
+        Some(b)
     })
 }
 

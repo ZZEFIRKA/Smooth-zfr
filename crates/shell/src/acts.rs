@@ -128,7 +128,7 @@ impl App {
                     }
                 }
                 // A menu of the bar has nothing to do with the panel that is open next to it.
-                if matches!(at.slot, Slot::Bar(i) if self.panel().is_some_and(|p| grows_from(p) != Some(i))) {
+                if matches!(at.slot, Slot::Bar(i) if self.panel().is_some_and(|p| grows_from(&self.st,p) != Some(i))) {
                     // The old panel may have borrowed keyboard focus. Restore its previous
                     // foreground before opening a pointer-only context menu, not after losing it.
                     self.close(true);
@@ -228,7 +228,7 @@ impl App {
                 c.bar.icons.remove(&id);
             }),
             Act::CloseApp(id) => {
-                for h in self.windows_of(&id) {
+                for h in self.windows_of(&id, at.monitor) {
                     wins::close(h);
                 }
             }
@@ -382,7 +382,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     .filter(|t| t.native_lease == lease && t.note.id == id).map(|t| &t.note)).cloned();
                 let Some(n) = note else { return };
                 self.dismiss(id, lease);
-                if !n.aumid.is_empty() { self.focus_app(self.st.sender(&n), at.monitor); }
+                if let Some(link)=n.link {self.act(Act::Url(link),at);} else if !n.aumid.is_empty() { self.focus_app(self.st.sender(&n), at.monitor); }
             }
             Act::NoteDismiss(id, lease) => self.dismiss(id, lease),
             Act::NotesClear(lease) => {
@@ -611,6 +611,25 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     self.dirty |= topic::VIEW;
                 }
             }
+            Act::DiagnosticsReset => {
+                self.st.diagnostics.clear_counts();
+                self.dirty |= topic::VIEW;
+            }
+            Act::DiagnosticsRefresh => self.dirty |= topic::VIEW,
+            Act::ChooseProject => {
+                if self.run.hands_off || self.st.choosing_project { return; }
+                self.st.choosing_project = true;
+                self.dirty |= topic::VIEW;
+                let owner = self.screen(at.monitor).map_or(0, |s| s.input);
+                crate::projects::choose(&self.link, owner);
+            }
+            Act::OpenProject(path, target) => {
+                if !self.run.hands_off && self.st.cfg.search.project_folders.contains(&path) {
+                    self.expect();
+                    self.close(false);
+                    crate::projects::launch(&self.link, path, target);
+                }
+            }
             Act::ApplyWorkspace(name) => {
                 if self.st.cfg.workspaces.contains_key(&name) {
                     self.close(true);
@@ -729,14 +748,14 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         }
     }
 
-    fn windows_of(&self, id: &str) -> Vec<isize> {
-        self.st.tasks.iter().find(|t| t.id == id).map(|t| t.windows.clone()).unwrap_or_default()
+    fn windows_of(&self, id: &str, monitor:isize) -> Vec<isize> {
+        self.st.tasks_on(monitor).iter().find(|t| t.id == id).map(|t| t.windows.clone()).unwrap_or_default()
     }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str, monitor: isize) {
         if self.run.hands_off { return; }
         self.cancel_switch_for_action();
-        let w = self.windows_of(id);
+        let w = self.windows_of(id,monitor);
         let current = wins::root_owner(wins::foreground());
         let external = if self.screens.iter().any(|s| s.input == current) { wins::root_owner(self.before()) } else { current };
         let front = w.iter().position(|h| *h == external);
@@ -788,11 +807,8 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         if let (Some(t), Some(screen)) = (self.st.tray.get(i).cloned(), self.screen(at.monitor)) {
             let x = screen.m.x + (at.x * screen.scale).round() as i32;
             let y = screen.m.y + (at.y * screen.scale).round() as i32;
-            if c == tray::Click::Right && self.panel() == Some(&What::Quick(Quick::Tray)) {
-                self.close(false);
-                for screen in &mut self.screens {
-                    screen.clear_tray_popup(&self.st);
-                }
+            if c == tray::Click::Right || self.shown.panel.is_none() {
+                self.begin_tray_menu(screen.input, t.hwnd, tray::owner_pid(&t));
             }
             tray::click(&t, c, x, y);
         }
@@ -952,9 +968,9 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             Field::Search | Field::Filter | Field::Clips => {}
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
-                let Some(e) = quickadd::parse(&text, today) else { return };
+                let Some(e) = smooth_core::multilingual::parse(&text,today,if f==Field::Agenda {self.st.day}else{today}) else { return };
                 // On another day's page a day has to be named only to mean a different one.
-                let day=e.day_or(if f==Field::Agenda {self.st.day}else{today});
+                let day=e.day;
                 match (f, e.minutes) {
                     (Field::Todo, None) => {
                         self.st.todos.push(Todo { text: e.title, done: false, day });
@@ -972,7 +988,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 clear(self);
             }
             Field::Timer => {
-                if let Some(s) = quickadd::duration(&text) {
+                if let Some(s) = smooth_core::multilingual::duration(&text).or_else(||quickadd::duration(&text)) {
                     clear(self);
                     self.set_field(None);
                     self.timer(s, false);
@@ -1080,16 +1096,16 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
 
     /// The colour under the pointer, and the click that takes it.
     pub fn picked(&mut self, p: Option<(smooth_core::color::Color, i32, i32, bool)>) {
-        self.shown.tip = None;
+        self.shown.picker = None;
         self.dirty |= topic::VIEW;
-        let Some((c, _, _, taken)) = p else { return };
+        let Some((c, x, y, taken)) = p else { return };
         let hex = c.hex();
         if taken {
             self.copy(&hex);
             self.keep(StashKind::Text(hex.clone()));
             self.say(tr("Copied"), &hex);
         } else {
-            self.cursor_tip(hex);
+            self.cursor_tip(hex, x, y);
         }
     }
 
