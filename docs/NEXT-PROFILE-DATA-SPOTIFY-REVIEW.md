@@ -1,0 +1,13 @@
+# Profile, data and Spotify: cumulative review checkpoint
+
+Review-only continuation of `review/runtime-display-input-next` (`8f008d04`). Source commit `51c849fe` has exactly the same tree (`fb34634d853cdd1392eecf0d9ba008537e06f536`) as independently reviewed local merge `973903ef`. The connector creates new commit metadata, not different source. Stable 1.2.0 is unchanged.
+
+## Changes
+- Settings: distinguish missing, unreadable and malformed profiles; preserve proven malformed originals in unique verified recovery copies, reject ambiguous reads, and guard the first write against late external creation/repair. Unsafe first save closes Smooth with an explicit notice after handing the native taskbar back. The existing Start exclusions and layout are not seeded from an unreadable profile. Atomic writes stage unique create-only sibling files.
+- Mutable data: validate to-do list, local and hidden calendar events, clipboard history, screen time and app usage before the shell starts writers, clipboard workers or taskbar takeover. Failed or malformed reads leave original bytes/inbox entries alone. Restore a saved timer through its held exact file handle; preview does not consume it, and failed consumption prevents replacement by a later update.
+- Spotify: authorization generation ties login, token refresh, commands and UI snapshots to the actual session; disconnect invalidates outstanding work before file operations, persists revocation when possible, and explicitly reports current-run-only revocation if durable removal/marker protection fails. Standalone login cannot compete with an already running profile owner. Previous local Windows volume provider and other review fixes are retained.
+
+## Verification
+Exact merged source: **227 portable tests passed** (212 core, 6 malformed-input, 6 motion, 3 shapes); supplementary **15 passed** (OAuth lifecycle 8, volume provider 5, full-source translation scanner 2). Component red/green and independent checked-data/config/OAuth tests passed, including an unreadable synthetic settings file; all seven dynamic mutable-data labels present in both Russian and Polish. Independent merge review confirmed the shared startup/save/session gates, exact original values in both dictionaries, and unchanged protected Win+D, elevated input, Start pins and taskbar behavior.
+
+The **fourth** checkpoint's actual hosted Windows suite passed 515 tests with 29 opt-in tests ignored. This fifth checkpoint has not yet run its own Windows-native gate. Actual user account/OAuth interaction, installed data, live Arknights and multimonitor acceptance remain untested for this source. No release, main/tag change, or user PC configuration change.
