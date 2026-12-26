@@ -14,6 +14,8 @@ pub mod edit;
 pub mod feeds;
 pub mod guard_policy;
 pub mod i18n;
+pub mod locale;
+pub mod multilingual;
 pub mod idle_poll;
 pub mod ics;
 pub mod layout;

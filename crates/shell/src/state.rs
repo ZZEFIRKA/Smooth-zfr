@@ -769,6 +769,7 @@ pub struct State {
     pub switch_selected: usize,
     pub monitor: isize,
     /// The main one of the screens with a bar.
+    pub displays: Vec<(isize,String)>,
     pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
@@ -915,6 +916,7 @@ impl State {
             switch: vec![],
             switch_selected: crate::switch_session::NO_SELECTION,
             monitor: 0,
+            displays: vec![],
             main: 0,
             claude_ready: false,
             autostart: false,
@@ -1256,16 +1258,22 @@ impl State {
         !self.cfg.bar.spotify_only && self.track.as_ref().is_some_and(|t| !os::media::spotify_source(&t.app))
     }
     /// Whether the bar of a screen leaves out what is on the others.
+    pub fn panels(&self, monitor:isize)->Option<&smooth_core::config::DisplayPanels>{
+        let b=&self.cfg.bar;
+        if !b.all_screens {return None;}
+        let (_,key)=self.displays.iter().find(|(id,_)|*id==monitor)?;
+        b.displays.get(key)
+    }
     fn own_only(&self, monitor: isize) -> bool {
         let b = &self.cfg.bar;
-        b.all_screens && (b.apps_on == AppsOn::Own || b.apps_on == AppsOn::MainAndOwn && monitor != self.main)
+        self.panels(monitor).is_some_and(|p|p.local_apps) || b.all_screens && (b.apps_on == AppsOn::Own || b.apps_on == AppsOn::MainAndOwn && monitor != self.main)
     }
     /// The app buttons of one screen.
     pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
         if !self.own_only(monitor) {
             return self.tasks.clone();
         }
-        smooth_core::tasks::only(&self.tasks, monitor == self.main, |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
+        smooth_core::tasks::only(&self.tasks, monitor == self.main && !self.panels(monitor).is_some_and(|p|p.local_apps), |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
     }
     /// The windows an app button of that screen stands for, front to back. If they are all elsewhere, those.
     pub fn windows_on(&self, id: &str, monitor: isize) -> Vec<&os::wins::Win> {
@@ -1406,6 +1414,15 @@ mod tests {
         let shown = |st: &State, m| st.tasks_on(m).iter().map(|t| format!("{}{}", t.id, t.windows.len())).collect::<Vec<_>>().join(" ");
         let windows = |st: &State, id, m| st.windows_on(id, m).iter().map(|w| w.hwnd).collect::<Vec<_>>();
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "pin0 a2 b1".into()));
+        st.displays=vec![(1,"main".into()),(2,"other".into())];
+        st.cfg.bar.displays.insert("other".into(),smooth_core::config::DisplayPanels::apps_and_time());
+        assert_eq!(shown(&st,2),"a1");
+        assert_eq!(shown(&st,1),"pin0 a2 b1");
+        assert_eq!(windows(&st,"a",2),[11]);
+        st.displays[1].0=22;
+        assert!(st.panels(22).unwrap().time_only);
+        assert!(st.panels(2).is_none());
+        st.cfg.bar.displays.clear();
         st.cfg.bar.apps_on = AppsOn::MainAndOwn;
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "a1".into()));
         assert_eq!((windows(&st, "a", 1), windows(&st, "a", 2)), (vec![10, 11], vec![11]));

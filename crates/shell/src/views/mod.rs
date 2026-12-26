@@ -115,7 +115,7 @@ pub fn topics(w: &What) -> u32 {
 /// one of their siblings contains the actual clock.
 pub fn live_topics(st: &State, what: &What) -> u32 {
     let all = topics(what);
-    if matches!(what, What::Island(i) if !bar::clock_island(st, *i)) { all & !topic::CLOCK_SECONDS }
+    if matches!(what, What::Island(i) if !bar::clock_island(st, *i) && !(*i==smooth_core::config::Island::Status && st.cfg.bar.displays.values().any(|p|p.time_only))) { all & !topic::CLOCK_SECONDS }
     else { all }
 }
 
@@ -166,6 +166,7 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Start => (format!("start{}", st.browsing), format!("{:?}{:?}{:?}",st.rank,st.folder,st.naming)),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
+        What::Windows(_) => ("preview".into(),String::new()),
         w => (format!("{w:?}"), String::new()),
     };
     Key { shell, content }

@@ -459,6 +459,42 @@ fn rows(l:&mut List,p:Page) {
     if top==l.a.y && !l.dry {l.ui.center(tr("No results"),l.a.cut_top(60.),14.,400,l.ui.c.dim);}
 }
 
+fn display_panels(l:&mut List) {
+    let st=l.ui.st;
+    if st.displays.is_empty(){return;}
+    l.section(tr("Panels by display"));
+    for (index,(monitor,key)) in st.displays.iter().enumerate(){
+        let current=st.panels(*monitor);
+        let profile=current.cloned().unwrap_or_default();
+        let change=|next:Option<DisplayPanels>|->Change{
+            let key=key.clone();
+            Rc::new(move|c:&mut Config|{
+                if let Some(p)=&next {c.bar.displays.insert(key.clone(),p.clone());}
+                else {c.bar.displays.remove(&key);}
+            })
+        };
+        let title=format!("{} {} · {}",tr("Display"),index+1,key.trim_start_matches(r"\\.\"));
+        l.pick(&title,if *monitor==st.main{tr("Main display")}else{""},&[
+            (tr("Shared"),current.is_none(),change(None)),
+            (tr("Apps and time"),profile.compact,change(Some(DisplayPanels::apps_and_time()))),
+            (tr("Custom"),current.is_some() && !profile.compact,change(Some(if profile.compact{DisplayPanels::default()}else{profile.clone()}))),
+        ]);
+        if current.is_none() || profile.compact {continue;}
+        for &i in &st.cfg.bar.order {
+            let on=profile.shows(i);
+            let mut next=profile.clone();
+            if on {next.hidden.push(i);} else {next.hidden.retain(|x|*x!=i);}
+            let label=match i {Island::TrayGroup(n)=>format!("{} {}",island_name(i),n),_=>island_name(i).into()};
+            l.switch(&label,&title,on,Act::Set(change(Some(next))));
+        }
+        for (text,on,k) in [(tr("Time only"),profile.time_only,0),(tr("Only open apps on this display"),profile.local_apps,1),(tr("Hide Start button"),profile.hide_start,2)] {
+            let mut next=profile.clone();
+            match k {0=>next.time_only^=true,1=>next.local_apps^=true,_=>next.hide_start^=true}
+            l.switch(text,&title,on,Act::Set(change(Some(next))));
+        }
+    }
+}
+
 fn headsetcontrol(l: &mut List) {
     use crate::headsetcontrol::Status;
     let st = l.ui.st;
@@ -583,6 +619,7 @@ fn page_rows(l: &mut List, p: Page) {
                     picks!(cfg.bar.apps_on, bar.apps_on; tr("All") => AppsOn::Everywhere, tr("All on main") => AppsOn::MainAndOwn, tr("Only its own") => AppsOn::Own),
                 );
             }
+            if cfg.bar.all_screens { display_panels(l); }
             l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
             l.pick(
                 tr("Hide by itself"),
@@ -861,6 +898,7 @@ fn page_rows(l: &mut List, p: Page) {
             } else {
                 l.button("Claude Code", tr("Reads your limits from its status line, never your account"), tr("Connect"), Act::ClaudeSetup);
             }
+            l.toggle("Claude",tr("Reads what it writes down on this PC"),cfg.ai.claude,|c|c.ai.claude^=true);
             l.toggle("Codex", tr("Reads what it writes down on this PC"), cfg.ai.codex, |c| c.ai.codex ^= true);
             for (i, s) in cfg.ai.sources.iter().enumerate() {
                 let name = if s.starts_with("https://") { short_url(s) } else { smooth_platform::util::file_stem(s) };
@@ -1103,7 +1141,7 @@ fn language(l: &mut List) {
     let selected = l.ui.st.cfg.general.language;
     let choice = SettingsChoice::Language;
     let open = l.ui.st.settings_choice == Some(choice);
-    let options = [(Lang::Auto, tr("Automatic")), (Lang::En, "English"), (Lang::Pl, "Polski"), (Lang::Ru, "Русский")];
+    let options: Vec<_> = std::iter::once((Lang::Auto,tr("Automatic"))).chain(smooth_core::locale::locales().iter().map(|l|(smooth_core::i18n::by_code(l.code),l.name()))).collect();
     let title = tr("Language");
     let label = options.iter().find(|(k, _)| *k == selected).map(|(_, label)| *label).unwrap_or(tr("Automatic"));
     let width = l.control_width(155.0_f32.min(if l.a.w < 400.0 { l.a.w } else { l.a.w * 0.5 }));
@@ -1226,6 +1264,8 @@ mod tests {
             smooth_core::i18n::set_language(language);
             let mut st = State::new(Config::default(), SystemLook { dark: true, transparency: true, animations: false, h24: true, language });
             st.cfg.general.language = language;
+            st.displays=vec![(1,"DISPLAY1".into()),(2,"DISPLAY2".into())];
+            st.cfg.bar.displays.insert("DISPLAY2".into(),DisplayPanels::default());
             for (w, h) in [(960.0, 720.0), (640.0, 460.0), (440.0, 380.0), (480.0, 270.0)] {
                 let ctx = Ctx { apps: 0, monitor: 2, w, h };
                 let (pw, ph) = (W.min(w - 24.0), H.min(h - 90.0));
@@ -1409,7 +1449,7 @@ mod tests {
             let mut ui = Ui::new(p, &st, ctx);
             body(&mut ui, Page::General);
             let options: Vec<_> = ui.out.spots.iter().filter(|s| matches!(s.act, Act::SettingsLanguage(_))).collect();
-            assert_eq!(options.len(), 4);
+            assert_eq!(options.len(), smooth_core::locale::locales().len()+1);
             assert!(options.iter().any(|s|matches!(s.act,Act::SettingsLanguage(Lang::Ru)) && s.label=="Русский" && s.role==Role::Radio(true)));
             let (w,h)=p.shared().measure("Настройки • Русский", 14.0, 600, None);
             assert!(w > 90.0 && h > 10.0);

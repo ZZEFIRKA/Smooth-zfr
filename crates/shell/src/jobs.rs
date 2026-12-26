@@ -520,7 +520,12 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
     let (link, cfg) = (link.clone(), cfg.clone());
     thread("limits", move || {
         let f = claude_file();
-        let mut all: Vec<Plan> = std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?)).into_iter().collect();
+        let mut all=Vec::new();
+        if cfg.claude {
+            let code=std::fs::read_to_string(&f).ok().and_then(|t|usage::claude(&t,age(&f)?));
+            let desktop=claude_app_file().and_then(claude_app);
+            all.extend(code.into_iter().chain(desktop).max_by_key(|p|p.seen));
+        }
         if cfg.codex {
             all.extend(codex());
         }
@@ -564,6 +569,25 @@ fn fetched(url: &str) -> String {
     kept.push((url.into(), Instant::now(), text.clone()));
     text
 }
+type Dated = (std::time::SystemTime, PathBuf);
+/// In the folder of the Claude app: there is one for each edition of it.
+fn claude_app_file() -> Option<Dated> {
+    const NAME: &str = "plan-usage-history.json";
+    let dir = |v: &str| std::env::var_os(v).map(PathBuf::from);
+    let editions = std::fs::read_dir(dir("LOCALAPPDATA")?.join("Claude-Data")).into_iter().flatten().flatten().map(|e| e.path());
+    let files = editions.chain(dir("APPDATA").map(|d| d.join("Claude"))).map(|d| d.join(NAME));
+    files.filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f))).max_by_key(|f| f.0)
+}
+fn claude_app(f: Dated) -> Option<Plan> {
+    // It is written a few times an hour and looked at more often.
+    static KEPT: std::sync::Mutex<Option<(Dated, String)>> = std::sync::Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap();
+    if kept.as_ref().is_none_or(|k| k.0 != f) {
+        let text = std::fs::read_to_string(&f.1).ok()?;
+        *kept = Some((f, text));
+    }
+    usage::claude_app(&kept.as_ref()?.1, os::util::now())
+}
 fn codex() -> Option<Plan> {
     use std::io::{Read, Seek, SeekFrom};
     let root = PathBuf::from(std::env::var_os("USERPROFILE")?).join(r".codex\sessions");
@@ -577,14 +601,15 @@ fn codex() -> Option<Plan> {
     let days = newest(&root).into_iter().take(2).flat_map(|y| newest(&y).into_iter().take(2)).flat_map(|m| newest(&m).into_iter().take(4));
     let mut files: Vec<_> = days.take(6).flat_map(|d| newest(&d)).filter_map(|f| Some((age(&f)?, f))).collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.iter().take(5).find_map(|(at, f)| {
+    files.truncate(12);
+    usage::newest_codex(&files,None,|f| {
         // The limits are repeated all the time, so the end of the file is enough.
         let mut f = std::fs::File::open(f).ok()?;
         let len = f.metadata().ok()?.len();
         f.seek(SeekFrom::Start(len.saturating_sub(512 << 10))).ok()?;
         let mut b = vec![];
         f.read_to_end(&mut b).ok()?;
-        usage::codex(&String::from_utf8_lossy(&b), *at)
+        Some(b)
     })
 }
 

@@ -269,7 +269,15 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::TrayGroup(id) => return background_apps(f, st, id),
         Island::Status => {
             f.gap(6.0);
-            controls(f, st, None);
+            if st.panels(ctx.monitor).is_some_and(|p|p.time_only) {
+                let clock=st.current_clock();
+                let width=current_clock_width(st,f.sh,&clock,13.5,600).ceil()+18.;
+                f.add(width, |ui,r| {
+                    ui.center(&clock,r,13.5,600,c.text);
+                    let spot=ui.spot(r,tr("Calendar"),16.,Act::Toggle(What::Calendar));
+                    spot.alt=Act::Open(What::Menu(Menu::Bar));
+                });
+            } else {controls(f, st, None);}
             if f.x == 6.0 { f.x = 0.0; return; }
             f.gap(6.0);
             return;
@@ -585,6 +593,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
 
     f.gap(5.0);
+    if !st.panels(ctx.monitor).is_some_and(|p|p.hide_start) {
     f.add(SLOT, |ui, r| {
         let a = r.center(36.0, 32.0);
         ui.out.sprites.push(Sprite { key: START.into(), r: a.center((size + 4.0).min(34.0), (size + 4.0).min(34.0)), draw: Drawn::Mark, magnify: true });
@@ -592,6 +601,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         s.alt = Act::Open(What::Menu(Menu::Power));
         s.pic = Some(START.into());
     });
+    }
     let tasks = st.tasks_on(ctx.monitor);
     let n = tasks.len().min(ctx.apps);
     for t in &tasks[..n] {

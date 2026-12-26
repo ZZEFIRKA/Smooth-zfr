@@ -1,11 +1,16 @@
 # Changelog
 
-For full notes, see the linked releases and [revision handoff](docs/REVISION.md). Smooth-zfr is based on [Smooth 0.4.1](https://github.com/fursonek/smooth/releases/tag/v0.4.1) and [upstream fix be7aef9](https://github.com/fursonek/smooth/commit/be7aef9).
+For full notes, see the linked releases and [revision handoff](docs/REVISION.md). Smooth-zfr is based on [Smooth 0.5.0](https://github.com/fursonek/smooth/releases/tag/v0.5.0) with [selected later changes](https://github.com/fursonek/smooth/commit/f8599a8).
 
-## Unreleased
+## [1.4.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.4.0) - 2026-12-26
 
-- Pin project folders under **Start and search**. Type `>dir`, `>code` or `>wt` followed by a space and a folder name to open a project with Explorer, VS Code or Windows Terminal.
-- View local UI refresh times, graphics errors, recovery counts and data age under **About → Local diagnostics**.
+- Pick a panel set for each display under **Settings → Bar → On every screen → Panels by display**. **Apps and time** shows only local windows and a clock. **Custom** lets you hide individual panels, Start or the rest of the status controls.
+- First-time installs start with Windows. Turn this off under **Settings → General**. Updates preserve your choice.
+- Pin project folders in Start. Type `>dir`, `>code` or `>wt` followed by a folder name. About now includes local diagnostics.
+- Set app icon size from 16 to 32 px, change the middle-click action, float panels, follow the Windows accent or display disk activity.
+- Control playback from window previews. Switcher previews include minimized windows and center the last row. Start watches for installed apps and searches indexed drives.
+- Improved HDR brightness, tray menus, notification links, calendar durations and duplicate screenshot handling. File copies support up to 2,000 paths within the size limit.
+- Choose from 16 interface languages. Some Smooth-zfr controls still use English. Quick entry understands additional languages and fractional timers.
 
 ## [1.3.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.3.0) - 2026-12-26
 

@@ -198,7 +198,7 @@ pub fn edit_copy(source: &std::path::Path, folder: &std::path::Path, now: i64) -
     Err(io::Error::new(ErrorKind::AlreadyExists, "too many edits with the same timestamp"))
 }
 
-pub const MAX_DROP_FILES: usize = 500;
+pub const MAX_DROP_FILES: usize = 2000;
 pub const MAX_PATH_UNITS: usize = 32_767;
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// Validate the DROPFILES header and complete bounded multistring before letting

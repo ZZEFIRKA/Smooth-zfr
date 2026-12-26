@@ -18,16 +18,19 @@ pub fn strip(st: &State) -> f32 {
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
     let spacing = f32::from(st.cfg.bar.panel_gap);
+    let profile = st.panels(ctx.monitor);
     let order = &st.cfg.bar.order;
     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
     let mut items: Vec<_> = order
         .iter()
+        .filter(|i|profile.is_none_or(|p|p.shows(**i)))
         .map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } })
         .filter(|i| !matches!(i.kind, Island::TrayGroup(_) | Island::Status) || i.w > 0.0)
         .collect();
     // The apps take what the others leave.
-    let n = st.tasks_on(ctx.monitor).len();
-    loop {
+    let n = if items.iter().any(|i|i.kind==Island::Apps) {st.tasks_on(ctx.monitor).len()} else {0};
+    if n==0 && profile.is_some_and(|p|p.hide_start) {items.retain(|i|i.kind!=Island::Apps);}
+    while items.iter().any(|i|i.kind==Island::Apps) {
         let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + spacing).sum();
         let (least, room) = (10.0 + bar::SLOT, ctx.w - MARGIN * 2.0 - others);
         ctx.apps = fit_apps(n, bar::SLOT, least, room);
@@ -42,7 +45,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = bar::size(st, sh, *ctx, Island::Apps).0;
     }
-    let mut placed = anchored_row(&items, ctx.w, spacing, MARGIN, |i| st.cfg.bar.anchor(i));
+    let mut placed = anchored_row(&items, ctx.w, spacing, MARGIN, |i| if profile.is_some_and(|p|p.compact) { if i==Island::Status { smooth_core::config::IslandAnchor::Right } else {smooth_core::config::IslandAnchor::Center} } else {st.cfg.bar.anchor(i)});
     if let Some((i, s)) = grown {
         // A panel stays over its island, and one from the side opens away from the pill.
         let at = order.iter().position(|o| *o == i).unwrap_or(mid);
@@ -199,6 +202,28 @@ mod tests {
         assert_eq!(settings(ctx,size,None),middle(ctx,size));
         assert_eq!(ready.field,None);
         assert_eq!(ready.placement.scroll,518.0);
+    }
+    #[test]
+    fn compact_display_has_only_time_until_a_local_window_opens() {
+        let sh=shared();
+        let (mut ctx,mut st)=screen(1920.,1080.);
+        st.main=1;
+        ctx.monitor=2;
+        st.displays=vec![(1,"primary".into()),(2,"secondary".into())];
+        st.cfg.bar.displays.insert("secondary".into(),smooth_core::config::DisplayPanels::apps_and_time());
+        let panels=islands(&st,&sh,&mut ctx,None);
+        assert_eq!(panels.len(),1);
+        assert_eq!(panels[0].0,Island::Status);
+        assert!(panels[0].1.w<150. && panels[0].1.right()>1900.);
+        st.tasks.push(smooth_core::tasks::Task{id:"test".into(),pinned:false,windows:vec![42]});
+        st.wins.push(smooth_platform::wins::Win{hwnd:42,monitor:2,extent:(800,640),title:"Test".into(),aumid:String::new(),exe:String::new(),pid:1,minimized:false});
+        let panels=islands(&st,&sh,&mut ctx,None);
+        assert_eq!(panels.len(),2);
+        let apps=panels.iter().find(|p|p.0==Island::Apps).unwrap().1;
+        assert_eq!(apps.w,bar::SLOT+10.);
+        assert!((apps.cx()-960.).abs()<1.);
+        ctx.monitor=1;
+        assert!(islands(&st,&sh,&mut ctx,None).iter().any(|p|p.0==Island::Pill));
     }
     #[test]
     fn private_popovers_leave_toggle_targets_exposed() {

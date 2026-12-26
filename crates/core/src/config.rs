@@ -56,7 +56,7 @@ choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
 choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
-choice!(Lang { Auto, En, Pl, Ru });
+choice!(Lang { Auto, En, Cs, De, Es, Fr, It, Hu, Pl, Pt, Vi, Tr, Ru, Ja, ZhCn, ZhTw, Ko });
 impl Lang {
     /// Explicit Smooth preferences take precedence over Windows' chosen language.
     pub fn resolve(self, system: Self) -> Self {
@@ -118,6 +118,24 @@ pub enum Island {
     Wallpaper,
     /// A movable group of one or more notification-area icons.
     TrayGroup(u16),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayPanels {
+    pub hidden: Vec<Island>,
+    pub time_only: bool,
+    pub local_apps: bool,
+    pub hide_start: bool,
+    pub compact: bool,
+}
+impl DisplayPanels {
+    pub fn apps_and_time() -> Self {
+        Self { compact:true, local_apps:true, time_only:true, hide_start:true, hidden:vec![] }
+    }
+    pub fn shows(&self, i:Island)->bool {
+        if self.compact {matches!(i,Island::Apps|Island::Status)} else {!self.hidden.contains(&i)}
+    }
 }
 
 impl Island {
@@ -223,6 +241,8 @@ pub struct HeadsetControlApproval {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
+    /// Keyed by the Windows display name, never a transient HMONITOR.
+    pub displays: BTreeMap<String, DisplayPanels>,
     pub edge: Edge,
     pub order: Vec<Island>,
     pub all_screens: bool,
@@ -373,6 +393,7 @@ pub struct Feeds {
 pub struct Ai {
     /// Read what T3 Code knows.
     pub t3: bool,
+    pub claude: bool,
     pub codex: bool,
     /// Files and https addresses with numbers of one's own.
     pub sources: Vec<String>,
@@ -536,6 +557,7 @@ impl Default for Bar {
         Self {
             edge: Edge::Bottom,
             order: vec![Clipboard, Pill, Apps, Status],
+            displays: BTreeMap::new(),
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: true,
@@ -747,7 +769,7 @@ impl Default for Feeds {
 
 impl Default for Ai {
     fn default() -> Self {
-        Self { t3: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
+        Self { t3: true, claude:true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
     }
 }
 impl Ai {
@@ -1264,6 +1286,19 @@ mod tests {
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
 
+    #[test]
+    fn display_profiles_round_trip_without_altering_primary() {
+        let mut c=Config::default();
+        let base=c.bar.order.clone();
+        let key=r"\\.\DISPLAY2";
+        c.bar.displays.insert(key.into(),DisplayPanels::apps_and_time());
+        let next=Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(next.bar.order,base);
+        let other=&next.bar.displays[key];
+        assert!(other.shows(Island::Apps)&&other.shows(Island::Status));
+        assert!(!other.shows(Island::Pill)&&!other.shows(Island::TrayGroup(3)));
+        assert!(other.hide_start && other.time_only && other.local_apps);
+    }
     #[test]
     fn background_panels_round_trip_split_move_and_remove() {
         let mut c = Config::default();

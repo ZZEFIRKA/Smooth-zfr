@@ -8,6 +8,7 @@ Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $env:SMOOTH_HOME = Join-Path (Get-Location) ("target\desktop-test-" + [guid]::NewGuid().ToString('N'))
     $filters = @(
+        'minimized_windows_have_a_picture_too'
         'ui_polish_settings_all_pages_reachable_and_layout_measure_matches_paint'
         'ui_polish_search_compact_keeps_launch_preview_and_complete_context_actions'
         'ui_polish_start_responsive_tiles_and_footer_stay_reachable'

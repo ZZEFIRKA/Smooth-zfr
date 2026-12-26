@@ -704,6 +704,7 @@ impl App {
             smooth_core::i18n::set_language(util::system_look().language);
             windows::core::Error::new(windows::Win32::Foundation::E_FAIL,tr("Smooth could not safely read or preserve settings. Your existing settings were not changed. Check file access and free space, then try again."))
         })?;
+        smooth_core::locale::set_typed(&util::typed_languages());
         media::SPOTIFY_ONLY.store(cfg.bar.spotify_only, std::sync::atomic::Ordering::Relaxed);
         let look = util::system_look();
         win::register()?;
@@ -1019,7 +1020,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             clock_panel_visible(p, s.m.id, |slot| s.surface(slot).map(|surface| &surface.what))));
         panel || self.screens.iter().filter(|s| s.side == Side::Here).any(|s|
             self.st.cfg.bar.order.iter().copied().any(|island|
-                crate::views::bar::clock_island(&self.st, island) &&
+                (crate::views::bar::clock_island(&self.st, island) || island==Island::Status && self.st.panels(s.m.id).is_some_and(|p|p.time_only)) &&
                 s.surface(Slot::Bar(island)).is_some_and(|surface| surface.what == What::Island(island))))
     }
 
@@ -2064,7 +2065,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 // identities with an empty list during a native pin refresh.
                 if !v.is_empty() || st.apps.is_empty() { st.apps = v; }
                 if st.browsing {
-                    st.results = crate::search::results(st, st.draft(Field::Search));
+                    let query=st.draft(Field::Search);
+                    st.results = if search_open && !query.trim().is_empty() {crate::search::refresh(st,query,&st.results)} else {crate::search::results(st,query)};
                     if search_open { crate::search_identity::restore_selection(st, previous, chosen); }
                     else { st.selected = 0; }
                 }
@@ -2351,7 +2353,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             crate::drop::accept(s.input);
         }
         self.st.monitor = self.screens.first().map_or(0, |s| s.m.id);
-        self.st.main = self.st.monitor;
+        self.st.main = self.screens.iter().find(|s|s.m.primary).map_or(self.st.monitor,|s|s.m.id);
+        self.st.displays=self.screens.iter().map(|s|(s.m.id,s.m.name.clone())).collect();
         let px = if self.screens.iter().any(|s| s.scale > 1.55) { 96 } else { 64 };
         if crate::icons::SIZE.swap(px, Relaxed) != px {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
@@ -2787,18 +2790,6 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.apps_again = vec![10_000, 4000];
         self.later(Tick::Apps, ms);
     }
-    fn refresh_search(&mut self) {
-        if self.panel() != Some(&What::Start) {
-            return;
-        }
-        let q = self.st.draft(Field::Search).to_string();
-        if q.trim().is_empty() {
-            return;
-        }
-        self.st.results = crate::search::refresh(&self.st, &q, &self.st.results);
-        self.st.selected = self.st.selected.min(self.st.results.len().saturating_sub(1));
-    }
-
     /// Exchange pins that cannot be started for the apps they stand for.
     fn mend_pins(&mut self) {
         let st = &mut self.st;

@@ -968,9 +968,9 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             Field::Search | Field::Filter | Field::Clips => {}
             Field::Todo | Field::Agenda => {
                 let today = self.st.today();
-                let Some(e) = quickadd::parse(&text, today) else { return };
+                let Some(e) = smooth_core::multilingual::parse(&text,today,if f==Field::Agenda {self.st.day}else{today}) else { return };
                 // On another day's page a day has to be named only to mean a different one.
-                let day=e.day_or(if f==Field::Agenda {self.st.day}else{today});
+                let day=e.day;
                 match (f, e.minutes) {
                     (Field::Todo, None) => {
                         self.st.todos.push(Todo { text: e.title, done: false, day });
@@ -988,7 +988,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 clear(self);
             }
             Field::Timer => {
-                if let Some(s) = quickadd::duration(&text) {
+                if let Some(s) = smooth_core::multilingual::duration(&text).or_else(||quickadd::duration(&text)) {
                     clear(self);
                     self.set_field(None);
                     self.timer(s, false);
