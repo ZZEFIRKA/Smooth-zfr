@@ -54,6 +54,8 @@ pub static CTRL_ESCAPE: AtomicBool = AtomicBool::new(false);
 /// mutable UI-visible boolean. Never let delayed UI completion clear a new one.
 static SWITCH_CAPTURE: smooth_core::switch_capture::SwitchCapture = smooth_core::switch_capture::SwitchCapture::new();
 pub fn active_switch() -> u64 { SWITCH_CAPTURE.active() }
+/// Includes completed physical gestures still queued for the UI.
+pub fn latest_switch() -> u64 { SWITCH_CAPTURE.issued() }
 fn switch_policy_allows() -> bool { ALT_TAB.load(SeqCst) && WANTED.load(SeqCst) }
 pub fn switch_allowed(id: u64) -> bool { switch_policy_allows() && SWITCH_CAPTURE.eligible(id) }
 fn start_switch_capture(expected: u64, back: bool) -> Option<Key> {
@@ -103,6 +105,13 @@ struct Machine {
     alt: bool,
     shift: bool,
     ctrl: bool,
+    // Physical side observations survive an unproved (for example UIPI
+    // denied) zero from GetAsyncKeyState. Only physical events update them.
+    physical_alt: [bool;3],
+    physical_shift: [bool;3],
+    /// Positive physical context also covers Alt held before hook install.
+    physical_alt_context: bool,
+    alt_route: AltRoute,
     alt_kept: bool,
     down: [bool; 256],
     /// Keys whose press never got to Windows.
@@ -114,10 +123,21 @@ struct Machine {
     native_discrete_seen: [bool;256],
     discrete_at: [u32;256],
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AltRoute { #[default] Idle, Native, Smooth }
+
+fn alt_side(v:VIRTUAL_KEY)->Option<usize> {
+    match v { VK_LMENU=>Some(0),VK_RMENU=>Some(1),VK_MENU=>Some(2),_=>None }
+}
+fn shift_side(v:VIRTUAL_KEY)->Option<usize> {
+    match v { VK_LSHIFT=>Some(0),VK_RSHIFT=>Some(1),VK_SHIFT=>Some(2),_=>None }
+}
+
 impl Default for Machine {
     fn default() -> Self {
         Self { win: false, sampled_win:false, win_by_hand: false, win_async: false, win_at: 0,
-            win_armed: false, win_modified: false, used: false, kept: false, alt: false, shift: false, ctrl: false, alt_kept: false, down: [false; 256], eaten: [false; 256], discrete: [false; 256], native_discrete:[false;256],
+            win_armed: false, win_modified: false, used: false, kept: false, alt: false, shift: false, ctrl: false, physical_alt:[false;3], physical_shift:[false;3],
+            physical_alt_context:false, alt_route:AltRoute::Idle, alt_kept: false, down: [false; 256], eaten: [false; 256], discrete: [false; 256], native_discrete:[false;256],
             native_discrete_seen:[false;256], discrete_at:[0;256] }
     }
 }
@@ -203,6 +223,79 @@ impl Machine {
     /// would be taken for shortcuts.
     #[cfg(test)]
     fn agree(&mut self, vk: u16, h: Held) { self.agree_at(vk, h, 0); }
+    fn physical_alt_owned(&self)->bool {
+        self.physical_alt_context || self.physical_alt.iter().any(|&v|v)
+    }
+    /// Synthetic/unrelated input must not borrow a physical Alt gesture or
+    /// retire its capture. Keep the existing injected Win replay path.
+    fn ignore_injected_alt_context(&self,vk:u16,injected:bool)->bool {
+        injected && self.physical_alt_owned() && !matches!(VIRTUAL_KEY(vk),VK_LWIN|VK_RWIN)
+    }
+    /// Physical non-Alt records have actual Alt context even when async
+    /// state is denied (UIPI). The second flag reports a fresh physical Alt
+    /// down with no prior context, not a held repeat or a dual-Alt chord.
+    fn agree_event(&mut self, vk:u16, mut h:Held, now:u32, down:bool, physical:bool, alt_context:bool)->(bool,bool) {
+        let v=VIRTUAL_KEY(vk);
+        let side=alt_side(v);
+        let sampled=h.alt||h.l_alt||h.r_alt;
+        if !physical {
+            // For an injected Win replay, preserve the actual physical Alt
+            // bookkeeping without using it to authorize any synthetic key.
+            // Other injected events during physical Alt are passed unchanged.
+            let keep=self.physical_alt_owned();
+            let old=(self.alt,self.down[VK_LMENU.0 as usize],self.down[VK_RMENU.0 as usize],self.down[VK_MENU.0 as usize]);
+            self.agree_at(vk,h,now);
+            if keep {
+                self.alt=old.0;self.down[VK_LMENU.0 as usize]=old.1;
+                self.down[VK_RMENU.0 as usize]=old.2;self.down[VK_MENU.0 as usize]=old.3;
+            }
+            return (sampled||keep,false);
+        }
+        let restarted=down && !sampled && !alt_context && side.is_some()
+            && self.physical_alt_owned() && self.physical_alt.iter().filter(|&&v|v).count()<=1;
+        if restarted {
+            // A real new Alt press without previous Alt context and
+            // without a second observed side proves the old held gesture
+            // is no longer continuous. Its selection must not be completed.
+            self.physical_alt=[false;3];self.physical_alt_context=false;self.alt=false;
+            for k in [VK_LMENU,VK_RMENU,VK_MENU]{self.down[k.0 as usize]=false;}
+            self.missed_alt_release();
+        }
+        let context=side.is_none()&&alt_context;
+        if context {self.physical_alt_context=true;}
+        if side.is_none()&&!context&&!sampled {
+            // A later real event with neither Alt context nor sampled Alt
+            // proves that a previously missed physical release is over.
+            self.physical_alt=[false;3];self.physical_alt_context=false;
+        }
+        let observed=self.physical_alt.iter().any(|&v|v);
+        h.l_alt|=self.physical_alt[0];h.r_alt|=self.physical_alt[1];
+        h.alt=sampled||context||observed;
+        if !sampled && h.alt {
+            h.shift|=self.physical_shift.iter().any(|&v|v);
+        } else if sampled && !h.shift && shift_side(v).is_none() {
+            // Async Alt was actually visible in this sample, so a missing
+            // Shift release need not contaminate later denied samples.
+            // An all-zero async state alone is never this evidence.
+            self.physical_shift=[false;3];
+        }
+        let alt=h.alt;
+        self.agree_at(vk,h,now);
+        (alt,restarted)
+    }
+    fn missed_alt_release(&mut self) {
+        self.physical_alt_context=false;
+        self.alt_kept=false;
+        self.alt_route=AltRoute::Idle;
+    }
+    fn refuse_initial_switch(&mut self) {
+        // This is the first physical Tab-down, not an already consumed
+        // press. Pass it natively if the capture cannot actually be posted.
+        self.eaten[VK_TAB.0 as usize]=false;
+        self.alt_route=AltRoute::Native;
+        self.alt_kept=false;
+    }
+
     fn agree_at(&mut self, vk: u16, h: Held, now: u32) {
         // The hook observes the previous asynchronous state for the key of this very event.
         // The other modifiers, including those held before the hook started, can be sampled.
@@ -243,6 +336,12 @@ impl Machine {
     #[cfg(test)]
     fn step(&mut self, vk: u16, down: bool, on: &On) -> Verdict { self.step_at(vk, down, on, 0, false) }
     fn step_at(&mut self, vk: u16, down: bool, on: &On, now: u32, injected: bool) -> Verdict {
+        if !injected {
+            if let Some(side)=alt_side(VIRTUAL_KEY(vk)){
+                self.physical_alt[side]=down;if down{self.physical_alt_context=true;}
+            }
+            if let Some(side)=shift_side(VIRTUAL_KEY(vk)){self.physical_shift[side]=down;}
+        }
         let is_win = matches!(VIRTUAL_KEY(vk), VK_LWIN | VK_RWIN);
         if is_win && injected && self.win_by_hand {
             if self.win && self.win_async || self.physical_win_pending(now) {
@@ -368,6 +467,8 @@ impl Machine {
             VK_LMENU | VK_RMENU | VK_MENU => {
                 self.alt = [VK_LMENU, VK_RMENU, VK_MENU].into_iter().any(|k| self.down[k.0 as usize]);
                 if !down && !self.alt {
+                    self.alt_route=AltRoute::Idle;
+                    self.physical_alt_context=false;
                     if on.switching != 0 {
                         out.key = Some(Key::SwitchDone(on.switching));
                     }
@@ -401,11 +502,34 @@ impl Machine {
                 return Verdict { swallow: true, mask: false, key: (down && !(was && k == Key::Mute)).then_some(k) };
             }
         }
-        if v == VK_TAB && self.alt && !self.win && on.alt_tab {
-            self.alt_kept = true;
-            return Verdict { swallow: true, mask: false, key: down.then_some(Key::Switch(on.switching, self.shift)) };
+        if v==VK_TAB {
+            let captured_press=was && self.eaten[vk as usize & 255];
+            if captured_press {
+                // Alt may have gone up, another modifier arrived or policy
+                // changed before Tab-up. Pair the original captured press.
+                let key=(down && self.alt && self.alt_route==AltRoute::Smooth
+                    && !self.win && !self.sampled_win && on.alt_tab && on.switching!=0)
+                    .then_some(Key::Switch(on.switching,self.shift));
+                return Verdict{swallow:true,mask:false,key};
+            }
+            if self.alt && !self.win && !self.sampled_win {
+                let fresh=down && self.alt_route==AltRoute::Idle;
+                if fresh {
+                    // A native first press or an already-held Tab stays
+                    // native for this Alt gesture, even if policy changes.
+                    self.alt_route=if on.alt_tab && !was {AltRoute::Smooth}else{AltRoute::Native};
+                }
+                if self.alt_route==AltRoute::Smooth {
+                    self.alt_kept=true;
+                    let key=(down && on.alt_tab && (fresh || on.switching!=0))
+                        .then_some(Key::Switch(on.switching,self.shift));
+                    return Verdict{swallow:true,mask:false,key};
+                }
+                // Do not let a native Tab fall through to SwitchKey.
+                return out;
+            }
         }
-        if on.switching != 0 && self.alt {
+        if on.switching != 0 && self.alt && on.alt_tab {
             self.alt_kept = true;
             return Verdict { swallow: true, mask: false, key: down.then_some(Key::SwitchKey(on.switching, vk)) };
         }
@@ -647,6 +771,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 };
                 let mut verdict = STATE.with_borrow_mut(|(m, post)| {
                     if privileged && !m.elevated_relevant(vk.0) { return Verdict::default(); }
+                    if m.ignore_injected_alt_context(vk.0,injected){return Verdict::default();}
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
                     let v = vk;
                     let (l_win, r_win) = (held(VK_LWIN), held(VK_RWIN));
@@ -658,19 +783,30 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         SNIP.store(GetTickCount64(), Relaxed);
                     }
                     let (l_alt, r_alt) = (held(VK_LMENU), held(VK_RMENU));
-                    let alt = held(VK_MENU) || l_alt || r_alt;
-                    m.agree_at(v.0, Held { win: l_win || r_win, alt, l_alt, r_alt, shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) }, k.time);
-                    if !alt && (down || !matches!(v, VK_LMENU | VK_RMENU | VK_MENU)) {
+                    let sampled_alt = held(VK_MENU) || l_alt || r_alt;
+                    let (alt,restarted)=m.agree_event(v.0, Held { win:l_win||r_win,alt:sampled_alt,l_alt,r_alt,
+                        shift:held(VK_SHIFT),ctrl:held(VK_CONTROL) }, k.time,down,!injected,k.flags.contains(LLKHF_ALTDOWN));
+                    if restarted {
+                        // Do not complete/select the ambiguous old chord.
+                        // A subsequent real Tab owns a fresh serial.
+                        SWITCH_CAPTURE.dismiss_through(on.switching);
+                        on.switching=0;
+                    } else if !alt && (down || alt_side(v).is_none()) {
                         // We missed an Alt-up (e.g. on the secure desktop).
                         // Complete the exact old gesture, before a new Alt-down
                         // can inherit it. The missing key release already went
                         // to Windows, so no later unrelated Alt needs its mask.
-                        m.alt_kept = false;
+                        m.missed_alt_release();
                         let id = on.switching;
                         if SWITCH_CAPTURE.release(id) && switch_allowed(id) {
                             if let Some(p) = post.as_ref() { p(Key::SwitchDone(id)); }
                         }
                         on.switching = 0;
+                    }
+                    if down && v==VK_TAB && alt && held(v) && m.alt_route==AltRoute::Idle {
+                        // This press already reached Windows before our
+                        // hook observed it; never take only its repeat.
+                        m.alt_route=AltRoute::Native;
                     }
                     if down && !injected && matches!(v,VK_N|VK_V|VK_ESCAPE) {
                         m.reconcile_discrete_target(v.0,k.time,held(v));
@@ -718,20 +854,25 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         }
                     }
                 }
-                STATE.with_borrow(|(_, post)| {
+                let initial_failed=STATE.with_borrow(|(_, post)| {
                     if let (Some(key), Some(p)) = (verdict.key, post.as_ref()) {
                         // The hook owns the physical capture before posting.
-                        // Physical last-Alt release clears only its matching ID;
-                        // the UI may consume the completed event much later.
+                        // Physical last-Alt release clears only its matching ID.
                         let message = match key {
                             Key::Switch(expected, back) => start_switch_capture(expected, back),
                             Key::SwitchDone(id) => (SWITCH_CAPTURE.release(id) && switch_allowed(id)).then_some(key),
                             Key::SwitchKey(id, _) => (active_switch() == id && switch_allowed(id)).then_some(key),
                             _ => Some(key),
                         };
+                        let failed=matches!(key,Key::Switch(0,_)) && message.is_none();
                         if let Some(message) = message { p(message); }
-                    }
+                        failed
+                    } else { matches!(verdict.key,Some(Key::Switch(0,_))) }
                 });
+                if initial_failed {
+                    STATE.with_borrow_mut(|(m,_)|m.refuse_initial_switch());
+                    verdict=Verdict::default();
+                }
                 if is_win && crate::shell_trace::enabled() {
                     crate::shell_trace::note("win.verdict", [verdict.swallow as i64, verdict.mask as i64, matches!(verdict.key, Some(Key::Win)) as i64, matches!(verdict.key, Some(Key::WinBlocked(_))) as i64, on.win as i64]);
                 }
@@ -1188,6 +1329,157 @@ mod tests {
         assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::SwitchKey(1, 0x31)) });
         assert_eq!(v[2], Verdict { swallow: false, mask: true, key: Some(Key::SwitchDone(1)) });
     }
+    /// Simulate the real hook entry with all asynchronous states zero, as
+    /// documented when UIPI blocks access to the elevated foreground.
+    fn zero_async(m:&mut Machine,v:u16,down:bool,context:bool,on:&On)->Verdict {
+        let (alt,restarted)=m.agree_event(v,no_modifiers(),10,down,true,context);
+        if !restarted && !alt && (down||alt_side(VIRTUAL_KEY(v)).is_none()){m.missed_alt_release();}
+        m.step_at(v,down,on,10,false)
+    }
+    #[test]
+    fn elevated_zero_async_repeated_tab_and_second_real_chord_keep_exact_capture() {
+        let mut m=Machine::default();
+        let capture=smooth_core::switch_capture::SwitchCapture::new();
+        zero_async(&mut m,ALT,true,false,&ALL);
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL),Verdict{swallow:true,mask:false,key:Some(Key::Switch(0,false))});
+        let a=capture.start(0).unwrap();
+        let on_a=On{switching:a,..ALL};
+        assert_eq!(zero_async(&mut m,TAB,true,true,&on_a).key,Some(Key::Switch(a,false)));
+        assert!(zero_async(&mut m,TAB,false,true,&on_a).swallow);
+        assert_eq!(zero_async(&mut m,TAB,true,true,&on_a).key,Some(Key::Switch(a,false)));
+        assert!(zero_async(&mut m,TAB,false,true,&on_a).swallow);
+        assert_eq!(zero_async(&mut m,ALT,false,false,&on_a).key,Some(Key::SwitchDone(a)));
+        assert!(capture.release(a));
+        zero_async(&mut m,ALT,true,false,&ALL);
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL).key,Some(Key::Switch(0,false)));
+        let b=capture.start(0).unwrap(); assert!(b>a);
+        let on_b=On{switching:b,..ALL};
+        assert_eq!(zero_async(&mut m,ALT,false,false,&on_b).key,Some(Key::SwitchDone(b)));
+        assert!(zero_async(&mut m,TAB,true,false,&ALL).swallow,"still-held Tab cannot leak after Alt-up");
+        assert!(zero_async(&mut m,TAB,false,false,&ALL).swallow);
+        assert!(capture.release(b));
+    }
+    #[test]
+    fn elevated_context_alone_captures_alt_held_before_hook_and_dual_alt_shift_remain_physical() {
+        let mut m=Machine::default();
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL).key,Some(Key::Switch(0,false)));
+        let on=On{switching:12,..ALL};
+        assert_eq!(zero_async(&mut m,ALT,false,false,&on).key,Some(Key::SwitchDone(12)));
+        zero_async(&mut m,TAB,false,false,&ALL);
+        let mut m=Machine::default();
+        zero_async(&mut m,VK_LSHIFT.0,true,false,&ALL);
+        zero_async(&mut m,ALT,true,false,&ALL);
+        zero_async(&mut m,VK_RMENU.0,true,true,&ALL);
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL).key,Some(Key::Switch(0,true)));
+        assert!(zero_async(&mut m,TAB,false,true,&on).swallow);
+        assert_eq!(zero_async(&mut m,ALT,false,true,&on),Verdict::default());
+        assert!(m.alt);
+        zero_async(&mut m,VK_LSHIFT.0,false,true,&on);
+        assert_eq!(zero_async(&mut m,TAB,true,true,&on).key,Some(Key::Switch(12,false)));
+        assert!(zero_async(&mut m,TAB,false,true,&on).swallow);
+        assert_eq!(zero_async(&mut m,VK_RMENU.0,false,false,&on).key,Some(Key::SwitchDone(12)));
+    }
+    #[test]
+    fn alt_tab_initial_native_or_captured_route_does_not_change_mid_gesture() {
+        let off=On{alt_tab:false,..ALL};
+        let mut m=Machine::default();
+        zero_async(&mut m,ALT,true,false,&off);
+        assert_eq!(zero_async(&mut m,TAB,true,true,&off),Verdict::default());
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL),Verdict::default());
+        assert_eq!(zero_async(&mut m,TAB,false,true,&ALL),Verdict::default());
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL),Verdict::default());
+        zero_async(&mut m,TAB,false,true,&ALL);
+        assert_eq!(zero_async(&mut m,ALT,false,false,&ALL),Verdict::default());
+        zero_async(&mut m,ALT,true,false,&ALL);
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL).key,Some(Key::Switch(0,false)));
+        let on=On{switching:7,..ALL};
+        assert_eq!(zero_async(&mut m,TAB,true,true,&off),Verdict{swallow:true,..Default::default()});
+        assert!(zero_async(&mut m,TAB,false,true,&off).swallow);
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL),Verdict{swallow:true,..Default::default()});
+        assert!(zero_async(&mut m,TAB,false,true,&ALL).swallow);
+        assert_eq!(zero_async(&mut m,ALT,false,false,&on).key,Some(Key::SwitchDone(7)));
+    }
+    #[test]
+    fn context_absence_proves_missed_release_and_injected_flag_does_not_prove_alt() {
+        let mut m=Machine::default();
+        zero_async(&mut m,ALT,true,false,&ALL);
+        zero_async(&mut m,TAB,true,true,&ALL);
+        zero_async(&mut m,TAB,false,true,&ALL);
+        let on=On{switching:4,..ALL};
+        assert_eq!(zero_async(&mut m,0x41,true,false,&on),Verdict::default());
+        assert!(!m.alt && !m.alt_kept && m.alt_route==AltRoute::Idle);
+        zero_async(&mut m,ALT,true,false,&ALL);
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL).key,Some(Key::Switch(0,false)));
+        let mut m=Machine::default();
+        assert_eq!(m.agree_event(TAB,no_modifiers(),10,true,false,true),(false,false));
+        assert_eq!(m.step_at(TAB,true,&ALL,10,true),Verdict::default());
+        let mut m=Machine::default();
+        assert_eq!(zero_async(&mut m,TAB,true,false,&ALL),Verdict::default());
+    }
+
+    #[test]
+    fn missing_same_side_release_then_real_new_down_retires_old_without_selection() {
+        let mut m=Machine::default();
+        let capture=smooth_core::switch_capture::SwitchCapture::new();
+        zero_async(&mut m,ALT,true,false,&ALL);
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL).key,Some(Key::Switch(0,false)));
+        let a=capture.start(0).unwrap();
+        let on_a=On{switching:a,..ALL};
+        zero_async(&mut m,TAB,false,true,&on_a);
+        // No intervening ordinary event or Alt-up; new same-side physical
+        // Alt-down has no previous Alt context. A held repeat does have it.
+        assert_eq!(m.agree_event(ALT,no_modifiers(),11,true,true,true),(true,false));
+        m.step_at(ALT,true,&on_a,11,false);
+        assert_eq!(m.agree_event(ALT,no_modifiers(),12,true,true,false),(false,true));
+        capture.dismiss_through(a);
+        assert!(!capture.eligible(a));
+        assert_eq!(m.step_at(ALT,true,&ALL,12,false),Verdict::default());
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL).key,Some(Key::Switch(0,false)));
+        let b=capture.start(0).unwrap();assert!(b>a);
+        // A second physically observed Alt side is never retired by a
+        // zero sample on a down event for the first.
+        let mut dual=Machine::default();
+        zero_async(&mut dual,ALT,true,false,&ALL);
+        zero_async(&mut dual,VK_RMENU.0,true,true,&ALL);
+        assert_eq!(dual.agree_event(ALT,no_modifiers(),10,true,true,false),(true,false));
+        // Same missed release, but the next real chord uses the other Alt.
+        let mut opposite=Machine::default();
+        zero_async(&mut opposite,ALT,true,false,&ALL);
+        zero_async(&mut opposite,TAB,true,true,&ALL);
+        zero_async(&mut opposite,TAB,false,true,&on_a);
+        assert_eq!(opposite.agree_event(VK_RMENU.0,no_modifiers(),10,true,true,false),(false,true));
+        assert_eq!(opposite.step_at(VK_RMENU.0,true,&ALL,10,false),Verdict::default());
+        assert_eq!(zero_async(&mut opposite,TAB,true,true,&ALL).key,Some(Key::Switch(0,false)));
+        let on_new=On{switching:19,..ALL};
+        assert_eq!(zero_async(&mut opposite,VK_RMENU.0,false,false,&on_new).key,Some(Key::SwitchDone(19)));
+    }
+    #[test]
+    fn injected_alt_events_do_not_borrow_or_finish_physical_context() {
+        let mut m=Machine::default();
+        zero_async(&mut m,ALT,true,false,&ALL);
+        assert!(m.ignore_injected_alt_context(TAB,true));
+        assert!(m.ignore_injected_alt_context(ALT,true));
+        assert!(!m.ignore_injected_alt_context(LWIN,true),"preserve the existing Win replay path");
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL).key,Some(Key::Switch(0,false)));
+        let on=On{switching:3,..ALL};
+        // Context-only capture when hook starts after physical Alt-down.
+        let mut context=Machine::default();
+        zero_async(&mut context,TAB,true,true,&ALL);
+        assert!(context.ignore_injected_alt_context(0x41,true));
+        assert!(context.ignore_injected_alt_context(ALT,true));
+        assert_eq!(zero_async(&mut m,ALT,false,false,&on).key,Some(Key::SwitchDone(3)));
+    }
+    #[test]
+    fn refused_initial_capture_passes_native_repeat_and_release_without_mask() {
+        let mut m=Machine::default();
+        zero_async(&mut m,ALT,true,false,&ALL);
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL).key,Some(Key::Switch(0,false)));
+        m.refuse_initial_switch(); // capture failed before the actual down was consumed
+        assert_eq!(zero_async(&mut m,TAB,true,true,&ALL),Verdict::default());
+        assert_eq!(zero_async(&mut m,TAB,false,true,&ALL),Verdict::default());
+        assert_eq!(zero_async(&mut m,ALT,false,false,&ALL),Verdict::default());
+    }
+
     #[test]
     fn both_physical_alt_keys_finish_on_last_release_only() {
         let mut m = Machine::default();

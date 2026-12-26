@@ -1485,26 +1485,31 @@ impl App {
                 if !keys::switch_allowed(id) { return; }
                 match self.switch_session.classify(id) {
                     Gesture::Stale => return,
-                    Gesture::Repeat => self.choose(if back { -1 } else { 1 }),
+                    Gesture::Repeat => {
+                        if self.switch_gesture_current(id){self.choose(if back { -1 } else { 1 });}
+                        else{self.finish_switch(id);}
+                    },
                     Gesture::New => {
                         // A newer physical gesture is a different session, not
                         // a cycle of an old filtered/queued view.
                         if self.switch_session.active() || self.panel() == Some(&What::Switcher) { self.clear_switch_ui(); }
                         self.cancel_focus_for_new_switch();
-                        let foreground = wins::foreground();
-                        let owner = wins::root_owner(foreground);
+                        let Some((foreground,front,origin))=self.switch_snapshot() else{keys::finish_switch(id);return;};
+                        let owner=front.hwnd;
                         let fallback = self.screens.iter().any(|s| s.input == foreground || s.input == owner)
                             .then_some(self.st.active);
                         self.windows();
                         // Window enumeration can change fullscreen/hook policy.
-                        if !keys::switch_allowed(id) { return; }
+                        if !keys::switch_allowed(id)||!self.display_focus_current()||!self.switch_snapshot().is_some_and(|(_,_,current)|current==origin) {
+                            keys::finish_switch(id);return;
+                        }
                         let targets: Vec<_> = self.st.wins.iter().filter_map(|w| {
                             let pid = wins::pid(util::hwnd(w.hwnd));
                             (pid != 0).then_some(crate::switch_session::Target { hwnd: w.hwnd, pid })
                         }).collect();
                         let (order, selected) = crate::views::switcher::seed_switch(
                             targets.iter().map(|w| w.hwnd).collect(), foreground, owner, fallback, back);
-                        self.switch_session.begin(id, order.iter().filter_map(|h| targets.iter().find(|t| t.hwnd == *h).copied()).collect());
+                        self.switch_session.begin(id, origin, order.iter().filter_map(|h| targets.iter().find(|t| t.hwnd == *h).copied()).collect());
                         self.st.switch = order;
                         self.st.switch_selected = selected;
                         self.st.drafts.remove(&Field::Filter);
@@ -1515,18 +1520,20 @@ impl App {
                 }
             }
             Key::SwitchKey(id,k) => {
-                if self.switch_session.owns(id) && keys::switch_allowed(id) { self.switch_key(id,VIRTUAL_KEY(k)); }
+                if self.switch_gesture_current(id) { self.switch_key(id,VIRTUAL_KEY(k)); }
+                else{self.finish_switch(id);}
             }
             Key::SwitchDone(id) => {
-                if !self.switch_session.owns(id) || !keys::switch_allowed(id) { return; }
+                if !self.switch_gesture_current(id){self.finish_switch(id);return;}
                 // Capture the actual chosen identity before refreshing, so a
                 // disappearing selection cannot become a different target.
                 let to = self.st.switch.get(self.st.switch_selected).copied().and_then(|h| self.live_switch_target(h));
                 let monitor = self.shown.panel.as_ref().filter(|p| p.what == What::Switcher)
                     .map(|p| p.monitor).unwrap_or_else(|| self.here());
+                let front=self.switch_current_front(id);
                 self.finish_switch(id);
-                if let Some(target) = to {
-                    self.select_completed_switch_window(target.hwnd, monitor, target.pid);
+                if let (Some(target),Some((front,origin))) = (to,front) {
+                    self.select_completed_switch_window(target.hwnd, monitor, target.pid,id,front,origin);
                 }
             }
         }
@@ -1536,8 +1543,18 @@ impl App {
         if next != self.st.switch_selected { self.st.switch_selected = next; self.dirty |= topic::VIEW; }
     }
     pub fn open_switcher(&mut self) {
-        if self.switch_session.current().is_some_and(|id| keys::active_switch()==id && keys::switch_allowed(id)) && self.switch_session.has_targets() {
-            self.open(What::Switcher, Some(self.here()), None);
+        if let Some(id)=self.switch_session.current().filter(|id|keys::active_switch()==*id) {
+            if let Some((front,origin))=self.switch_current_front(id){
+                if self.switch_session.has_targets(){
+                    // A rapid second gesture can start with the actual input
+                    // HWND still foreground after its previous sheet closed.
+                    // Without a proven external owner, keep that own-only
+                    // gesture on its monitor rather than moving its input.
+                    let own=self.screens.iter().find(|s|s.input==front.hwnd).map(|s|s.m.id);
+                    let monitor=crate::switch_session::open_monitor(front,origin,own,self.here());
+                    self.open(What::Switcher,Some(monitor),None);
+                }
+            }else{self.finish_switch(id);}
         }
     }
     /// A completion/escape from this exact old gesture never cancels a later
@@ -1571,8 +1588,11 @@ impl App {
         self.dirty |= topic::VIEW;
     }
     pub(crate) fn live_switch_target(&mut self, h: isize) -> Option<crate::switch_session::Target> {
+        let id=self.switch_session.current()?;
+        if !self.switch_gesture_current(id){self.finish_switch(id);return None;}
         let target = self.switch_session.target(h).filter(|_| self.st.switch.contains(&h))?;
         self.refresh_switch_targets_only();
+        if !self.switch_gesture_current(id){self.finish_switch(id);return None;}
         (self.switch_session.target(h) == Some(target) && self.st.switch.contains(&h)
             && wins::pid(util::hwnd(h)) == target.pid).then_some(target)
     }

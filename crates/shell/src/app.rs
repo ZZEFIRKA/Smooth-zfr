@@ -389,6 +389,7 @@ struct FocusRequest {
     /// A denied tray callback gets only the normal, exact-owner path; never
     /// goes through the initial compatibility/synthetic activation branch.
     tray: Option<TrayFocusLease>,
+    completed_switch: Option<crate::switch_session::FocusLease>,
     until: Instant,
     attempts: u8,
 }
@@ -735,7 +736,7 @@ fn denied_tray_fallback_rejects_other_delivery_click_and_focus_paths() {
 #[test]
 fn a_launch_can_follow_its_own_window_only_while_the_user_has_not_switched_away() {
     let r = FocusRequest {
-        serial: 1, holder: 11, previous: 12, target: FocusTarget::Window { handle: 21, pid: 30, catalog: None }, profile: None,tray:None,
+        serial: 1, holder: 11, previous: 12, target: FocusTarget::Window { handle: 21, pid: 30, catalog: None }, profile: None,tray:None,completed_switch:None,
         until: Instant::now(), attempts: 0,
     };
     assert!(r.still_ours(11));
@@ -1971,8 +1972,51 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         still
     }
 
-    fn display_focus_current(&self)->bool {
+    pub(crate) fn display_focus_current(&self)->bool {
         win::display_inputs_current()&&!self.st.display_profiles.pending()
+    }
+    /// Snapshot the actual foreground root and raw PID; never use the
+    /// cached active task as proof of the current keyboard owner.
+    fn switch_front_raw(&self) -> Option<(isize,crate::switch_session::Target)> {
+        let front=wins::foreground();
+        let root=wins::root_owner(front);
+        let pid=wins::pid(util::hwnd(root));
+        (front!=0&&root!=0&&pid!=0&&wins::exists(root)&&wins::foreground()==front)
+            .then_some((front,crate::switch_session::Target{hwnd:root,pid}))
+    }
+    fn switch_front(&self) -> Option<crate::switch_session::Target> {
+        self.switch_front_raw().map(|(_,root)|root)
+    }
+    pub(crate) fn switch_snapshot(&self) -> Option<(isize,crate::switch_session::Target,crate::switch_session::Target)> {
+        let (raw,front)=self.switch_front_raw()?;
+        let own=self.screens.iter().any(|s|s.input==raw||s.input==front.hwnd);
+        let previous=own.then(||{
+            let before=self.click_activation.filter(|(input,_)|*input==raw)
+                .map_or(self.before,|(_,previous)|previous);
+            let root=wins::root_owner(before);
+            let pid=wins::pid(util::hwnd(root));
+            (root!=0&&pid!=0&&wins::exists(root)).then_some(crate::switch_session::Target{hwnd:root,pid})
+        }).flatten();
+        (self.switch_front_raw()==Some((raw,front)))
+            .then_some((raw,front,crate::switch_session::origin(front,own,previous)))
+    }
+    pub(crate) fn switch_current_front(&self,id:u64)->Option<(crate::switch_session::Target,crate::switch_session::Target)> {
+        if !self.display_focus_current()||!keys::switch_allowed(id){return None;}
+        let expected=self.switch_session.origin(id)?;
+        let (_,front,origin)=self.switch_snapshot()?;
+        (expected==origin).then_some((front,origin))
+    }
+    pub(crate) fn switch_gesture_current(&self,id:u64)->bool {
+        self.switch_current_front(id).is_some()
+    }
+    fn switch_target_live(target:crate::switch_session::Target)->bool{
+        wins::exists(target.hwnd)&&wins::root_owner(target.hwnd)==target.hwnd&&wins::pid(util::hwnd(target.hwnd))==target.pid
+    }
+    fn switch_focus_current(&self,lease:crate::switch_session::FocusLease)->bool{
+        self.switch_front().is_some_and(|front|lease.accepts(front))
+    }
+    fn switch_focus_attempt(&self,id:u64,initial:bool)->Option<bool>{
+        crate::switch_session::focus_attempt(id,keys::latest_switch(),self.hook_policy().alt_tab,initial)
     }
     pub(crate) fn cancel_focus_for_new_switch(&mut self) {
         self.passing = None;
@@ -1988,7 +2032,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.cancel(Tick::Passing);
         self.cancel(Tick::FocusRequest);
         self.focus_serial = self.focus_serial.wrapping_add(1);
-        self.focus_request = Some(FocusRequest { serial: self.focus_serial, holder, previous, target, profile: None,tray:None, until: Instant::now() + lifetime, attempts: 0 });
+        self.focus_request = Some(FocusRequest { serial: self.focus_serial, holder, previous, target, profile: None,tray:None,completed_switch:None, until: Instant::now() + lifetime, attempts: 0 });
         self.focus_serial
     }
 
@@ -1998,12 +2042,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.select_window_for_pid(handle, monitor, None);
     }
     pub(crate) fn select_window_for_pid(&mut self, handle: isize, monitor: isize, expected: Option<u32>) {
-        self.select_window_inner(handle, monitor, expected, true, None, None);
+        self.select_window_inner(handle, monitor, expected, true, None, None, None);
     }
-    pub(crate) fn select_completed_switch_window(&mut self, handle: isize, monitor: isize, pid: u32) {
+    pub(crate) fn select_completed_switch_window(&mut self, handle: isize, monitor: isize, pid: u32, gesture:u64, front:crate::switch_session::Target, origin:crate::switch_session::Target) {
         // The exact gesture has just been completed locally. Activating its
         // chosen HWND is not an unrelated click that should cancel a later Alt.
-        self.select_window_inner(handle, monitor, Some(pid), false, None, None);
+        // Closing the sheet clears the generic previous-window field. Carry
+        // the exact actual holder validated at completion, not that mutable field.
+        if self.switch_front()!=Some(front){return;}
+        self.select_window_inner(handle, monitor, Some(pid), false, None, None, Some((gesture,front,origin)));
     }
     /// A taskbar tile or its preview already proved the listed PID. Capture
     /// the actual frame PID separately and never leave the clicked task's
@@ -2014,7 +2061,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if self.st.known_browser_profile(id) {
             self.select_profile_window_scoped(id, handle, monitor, listed, Some(catalog));
         } else {
-            self.select_window_inner(handle, monitor, Some(raw), true, None, Some(catalog));
+            self.select_window_inner(handle, monitor, Some(raw), true, None, Some(catalog), None);
         }
     }
     /// Search captured both identities at result binding time. Preserve
@@ -2022,7 +2069,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// search is global, regardless of the app bar's monitor preference.
     pub(crate) fn select_searched_window(&mut self, handle: isize, monitor: isize, listed: u32, raw: u32) {
         let Some(catalog) = CatalogFocus::new(listed, raw, None) else { return; };
-        self.select_window_inner(handle, monitor, Some(raw), true, None, Some(catalog));
+        self.select_window_inner(handle, monitor, Some(raw), true, None, Some(catalog), None);
     }
     pub(crate) fn select_profile_window(&mut self, id: &str, handle: isize, monitor: isize, expected: u32) {
         self.select_profile_window_scoped(id, handle, monitor, expected, None);
@@ -2033,30 +2080,57 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if !wins::exact_window_identity(handle, expected).is_some_and(|(a, e)| p.matches_window(&a, &e)) { return; }
         // Profile proofs already require the exact Chromium HWND PID; a
         // hosted-content PID must not weaken that existing equality rule.
-        self.select_window_inner(handle, monitor, Some(expected), true, Some(p), catalog);
+        self.select_window_inner(handle, monitor, Some(expected), true, Some(p), catalog, None);
     }
     fn select_window_inner(&mut self, handle: isize, monitor: isize, expected: Option<u32>, cancel_switch: bool,
-        profile: Option<os::apps::BrowserProfile>, catalog: Option<CatalogFocus>) {
+        profile: Option<os::apps::BrowserProfile>, catalog: Option<CatalogFocus>, completed:Option<(u64,crate::switch_session::Target,crate::switch_session::Target)>) {
         self.clear_tray_menu();
         if self.run.hands_off { return; }
         let pid = wins::pid(util::hwnd(handle));
         if handle == 0 || pid == 0 || expected.is_some_and(|p| p != pid)
             || catalog.is_some_and(|lease| lease.raw_pid != pid || !lease.live(handle)) { return; }
+        if completed.is_some_and(|(id,front,_)|self.switch_front()!=Some(front)||self.switch_focus_attempt(id,true).is_none()){return;}
         if cancel_switch { self.cancel_switch_for_action(); }
         self.accept_click_activation();
         os::shell_trace::note("choose.window", [handle as i64, pid as i64, monitor as i64, wins::foreground() as i64, 0]);
         let serial = self.begin_focus_request(FocusTarget::Window { handle, pid, catalog }, Duration::from_millis(900));
-        if let Some(request) = self.focus_request.as_mut() { request.profile = profile; }
+        if completed.is_some_and(|(_,front,_)|self.switch_front()!=Some(front)||
+            !self.focus_request.as_ref().is_some_and(|request|request.holder==front.hwnd)){
+            self.cancel_focus_for_new_switch();return;
+        }
+        if let Some(request) = self.focus_request.as_mut(){
+            request.profile=profile;
+            request.completed_switch=completed.map(|(id,holder,origin)|{
+                let previous=(request.previous==origin.hwnd&&Self::switch_target_live(origin)).then_some(origin);
+                crate::switch_session::FocusLease{id,holder,previous}
+            });
+        }
         self.close(false);
         self.try_focus_request(true);
         let front = wins::root_owner(wins::foreground());
-        if catalog.is_none_or(|lease| lease.live(handle))
-            && self.focus_request.as_ref().is_some_and(|p| p.serial == serial && p.still_ours(front)) {
-            if let Some(previous) = self.borrow_fullscreen_focus(monitor) {
+        if completed.is_none_or(|(id,_,_)|self.switch_focus_attempt(id,true)==Some(true))
+            && catalog.is_none_or(|lease| lease.live(handle))
+            && self.focus_request.as_ref().is_some_and(|p| p.serial == serial && p.still_ours(front)
+                && p.completed_switch.is_none_or(|lease|self.switch_focus_current(lease))) {
+            let switch_front=completed.and_then(|(id,_,_)|
+                self.switch_front().filter(|front|self.focus_request.as_ref().and_then(|p|p.completed_switch)
+                    .is_some_and(|lease|lease.accepts(*front))).map(|front|(id,front)));
+            if completed.is_some()&&switch_front.is_none(){self.cancel_focus_for_new_switch();return;}
+            if let Some(previous) = self.borrow_fullscreen_focus(monitor,switch_front) {
                 let own = wins::root_owner(wins::foreground());
+                let previous_root=wins::root_owner(previous);
+                if completed.is_some(){
+                    let verified=switch_front.map(|(_,prior)|prior).filter(|prior|prior.hwnd==previous_root&&Self::switch_target_live(*prior))
+                        .zip(self.switch_front().filter(|holder|self.screens.iter().any(|s|s.input==holder.hwnd)));
+                    if let Some((prior,holder))=verified{
+                        if let Some(p)=self.focus_request.as_mut(){
+                            if let Some(lease)=p.completed_switch.as_mut(){lease.holder=holder;lease.previous=Some(prior);}
+                        }
+                    }else{self.cancel_focus_for_new_switch();self.before=0;return;}
+                }
                 if let Some(p) = self.focus_request.as_mut() {
                     p.holder = own;
-                    p.previous = wins::root_owner(previous);
+                    p.previous = previous_root;
                 }
                 self.before = 0;
                 self.try_focus_request(false);
@@ -2163,13 +2237,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
     }
 
-    fn borrow_fullscreen_focus(&mut self, monitor: isize) -> Option<isize> {
+    fn borrow_fullscreen_focus(&mut self, monitor: isize, switch:Option<(u64,crate::switch_session::Target)>) -> Option<isize> {
         // This is called only by an explicit app/window action, not by hover or window events.
         let front = wins::foreground();
         if self.has_keyboard() || wins::fullscreen(front).is_none() { return None; }
+        if switch.is_some_and(|(id,owner)|self.switch_focus_attempt(id,true)!=Some(true)||self.switch_front()!=Some(owner)){return None;}
         let screen = self.screens.iter_mut().find(|s| s.m.id == monitor)?;
         screen.vanish(false);
-        if !win::focus_now(screen.input) { return None; }
+        let input=screen.input;
+        if switch.is_some_and(|(id,owner)|self.switch_focus_attempt(id,true)!=Some(true)||self.switch_front()!=Some(owner)||wins::foreground()!=front){return None;}
+        if !win::focus_now(input) { return None; }
         self.before = front;
         self.active = true;
         Some(front)
@@ -2190,7 +2267,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.accept_click_activation();
         os::shell_trace::note("choose.launch", [monitor as i64, admin as i64, wins::foreground() as i64, 0, 0]);
         // Windows can grant the newly launched process focus when we hold it from this click.
-        let _ = self.borrow_fullscreen_focus(monitor);
+        let _ = self.borrow_fullscreen_focus(monitor,None);
         let known = self.st.wins.iter().map(|w| w.hwnd).collect();
         let serial = self.begin_focus_request(FocusTarget::App { id: id.clone(), known, flashed: None }, Duration::from_secs(5));
         if let Some(request) = self.focus_request.as_mut() { request.profile = profile.clone(); }
@@ -2209,6 +2286,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     fn finish_focus_request(&mut self, request: &FocusRequest) {
+        if request.completed_switch.is_some_and(|lease|self.switch_focus_attempt(lease.id,false).is_none()
+            ||self.switch_front()!=Some(lease.holder)||!lease.previous.is_some_and(|p|
+                p.hwnd==request.previous&&Self::switch_target_live(p))){return;}
         if self.display_focus_current() && self.has_keyboard() && wins::root_owner(wins::foreground()) == request.holder
             && request.previous != request.holder && wins::exists(request.previous) {
             wins::front(request.previous);
@@ -2222,6 +2302,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if !self.display_focus_current(){self.cancel_focus_for_new_switch();return;}
         let Some(mut request) = self.focus_request.take() else { return; };
         if request.tray.is_some(){self.try_tray_focus_request(request,initial);return;}
+        if request.completed_switch.is_some_and(|lease|self.switch_focus_attempt(lease.id,initial).is_none()||!self.switch_focus_current(lease)){return;}
         let front = wins::root_owner(wins::foreground());
         if !request.still_ours(front) && front != 0 { return; }
         if Instant::now() >= request.until || request.attempts >= 6 {
@@ -2253,8 +2334,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 return;
             }
             if front != 0 {
+                let compatible=match request.completed_switch {
+                    Some(lease)=>{if !self.switch_focus_current(lease){return;}let Some(v)=self.switch_focus_attempt(lease.id,initial) else{return;};v},
+                    None=>initial,
+                };
                 request.attempts += 1;
-                match wins::activate_attempt(handle, initial) {
+                match wins::activate_attempt(handle, compatible) {
                     Activation::Focused => {
                         os::shell_trace::note("choose.focus", [handle as i64, 1, wins::foreground() as i64, 0, 0]);
                         return;
@@ -2267,6 +2352,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
         }
+        if request.completed_switch.is_some_and(|lease|self.switch_focus_attempt(lease.id,false).is_none()||!self.switch_focus_current(lease)){return;}
         self.focus_request = Some(request);
         self.after(Tick::FocusRequest, 100);
     }
