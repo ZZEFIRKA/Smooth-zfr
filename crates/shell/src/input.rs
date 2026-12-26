@@ -400,6 +400,7 @@ impl App {
     fn press(&mut self, h: isize, button: Button, x: i32, y: i32) {
         if matches!(self.grab,Grab::Scrollbar{..}) {return;}
         let Some(n) = self.index(h) else { return };
+        self.clear_bar_popup();
         if matches!(self.grab, Grab::Window) {
             // Any other button means "never mind".
             win::capture(None);
@@ -502,7 +503,7 @@ impl App {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), search: crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot)), button, x, y, drag: spot.drag.clone(), take: spot.take }
+                Grab::Press { win: h, slot, place, label: spot.label.clone(), search: crate::search_identity::pointer_key(&self.st,self.screens[n].m.id,slot,&spot,self.search_menu_for(slot)), button, x, y, drag: spot.drag.clone(), take: spot.take }
             }
         };
         self.watch_outside();
@@ -568,7 +569,7 @@ impl App {
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
                 if hit != Some((slot, Some(place))) || spot.label != label
-                    || crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot)) != search {
+                    || crate::search_identity::pointer_key(&self.st,monitor,slot,&spot,self.search_menu_for(slot)) != search {
                     return;
                 }
                 let at = At { monitor, slot, from, x, y, keyboard: false };
@@ -801,6 +802,7 @@ let _=self.to.media.send(cmd);
     fn drag_app(&mut self, n: usize, x: f32) {
         let Grab::App(id, _) = &self.grab else { return };
         let id = id.clone();
+        if unresolved_window(&id) { return; }
         let scale = self.screens[n].scale;
         let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| {
             s.page.held = Some(id.clone());
@@ -823,7 +825,7 @@ let _=self.to.media.send(cmd);
         let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| s.page.held = None);
         self.dirty |= topic::APPS;
         if self.st.cfg.bar.native_taskbar_pins { return; }
-        let pins: Vec<String> = self.st.order.iter().filter(|o| self.st.pins().contains(o)).cloned().collect();
+        let pins: Vec<String> = self.st.order.iter().filter(|o| !unresolved_window(o) && self.st.pins().contains(o)).cloned().collect();
         if pins != self.st.pins() {
             self.set(|c| c.bar.pins = Some(pins));
             self.persist_pin_settings();
@@ -1612,9 +1614,17 @@ let _=self.to.media.send(cmd);
     fn drag_window(&self,n:usize,x:f32,y:f32)->Option<crate::drop_policy::Target> {
         let s=&self.screens[n];let (slot,place)=s.hit(&self.st,x,y)?;
         let hwnd=match &s.spot(slot,place?)?.0.act {
-            Act::App(id) => self.st.windows_on(id, s.m.id).first()?.hwnd,
+            Act::App(id) => {
+                // The delayed OLE hover target stores only HWND and PID, not
+                // the profile AUMID/proof. Do not let a same-process profile
+                // replacement authorize a later restore. Ordinary apps keep
+                // their existing hover behavior.
+                if self.st.known_browser_profile(id) || id.starts_with("smooth:unresolved-window:") { return None; }
+                self.st.windows_on(id, s.m.id).first()?.hwnd
+            },
             Act::Window(h) => {
                 if let Some(What::Windows(id)) = s.surface(slot).map(|p| &p.what) {
+                    if self.st.known_browser_profile(id) || id.starts_with("smooth:unresolved-window:") { return None; }
                     if !self.st.windows_on(id, s.m.id).iter().any(|w| w.hwnd == *h) { return None; }
                 }
                 *h
@@ -1622,7 +1632,8 @@ let _=self.to.media.send(cmd);
             _=>return None,
         };
         let listed=self.st.wins.iter().find(|w|w.hwnd==hwnd)?;
-        if !wins::matches_listed_pid(hwnd, listed.pid)
+        if self.st.browser_drag_blocked(listed)
+            || !wins::matches_listed_pid(hwnd, listed.pid)
             || (self.st.own_only(s.m.id) && !wins::on_monitor(hwnd, s.m.id)) { return None; }
         let pid=wins::pid(util::hwnd(hwnd));
         (pid!=0).then_some(crate::drop_policy::Target{hwnd,pid})

@@ -32,6 +32,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 use windows::core::Result;
+#[path = "tray_popup.rs"]
+pub(crate) mod tray_popup;
 use windows::Win32::System::WinRT::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -101,6 +103,7 @@ pub enum Tick {DragRestore,
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    TrayPopup,
 }
 
 #[derive(Clone)]
@@ -108,6 +111,7 @@ struct TrayMenu {
     window: isize,
     uid: u32,
     pid: u32,
+    callback: tray::CallbackIdentity,
     key: String,
     generation: u64,
     monitor: isize,
@@ -343,6 +347,7 @@ struct FocusRequest {
     holder: isize,
     previous: isize,
     target: FocusTarget,
+    profile: Option<os::apps::BrowserProfile>,
     until: Instant,
     attempts: u8,
 }
@@ -454,6 +459,7 @@ pub struct App {
     pub last_ime:Option<(isize,i32,i32,i32)>,
     outside_buttons: u8,
     tray_menu: Option<TrayMenu>,
+    bar_popup: Option<tray_popup::BarPopup>,
     passing: Option<Passing>,
     focus_request: Option<FocusRequest>,
     focus_serial: u64,
@@ -480,7 +486,7 @@ pub struct App {
     /// How many times in a row the screens could not be set up.
     failed: u32,
     pub last_tray_open:Option<(String,u32,Instant,Option<isize>)>,
-    pub tray_click: Option<(usize, Instant)>,
+    pub(crate) tray_click: Option<(tray_popup::ClickKey, Instant)>,
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
     pub(crate) switch_session: crate::switch_session::SwitchSession,
@@ -580,7 +586,7 @@ fn fullscreen_keyboard_requests_reveal_only_the_requested_screen() {
 #[test]
 fn a_launch_can_follow_its_own_window_only_while_the_user_has_not_switched_away() {
     let r = FocusRequest {
-        serial: 1, holder: 11, previous: 12, target: FocusTarget::Window { handle: 21, pid: 30 },
+        serial: 1, holder: 11, previous: 12, target: FocusTarget::Window { handle: 21, pid: 30 }, profile: None,
         until: Instant::now(), attempts: 0,
     };
     assert!(r.still_ours(11));
@@ -797,6 +803,7 @@ impl App {
             last_ime:None,
             outside_buttons: 0,
             tray_menu: None,
+            bar_popup: None,
             covered: vec![],
             reached: vec![],
             revealed: None,
@@ -1475,6 +1482,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Tick::TrayClick => self.tray_click = None,
             Tick::TrayMenu => self.tray_foreground(true),
+            Tick::TrayPopup => { self.tray_popup_input(); }
         }
     }
 
@@ -1617,9 +1625,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         if ACTIVATED.contains(&code) {
             self.activated();
+            let popup_input = self.tray_popup_input();
             for s in &self.screens {
-                // A tray app's own popup must be free to appear over Quick settings.
-                if !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
+                // A known native popup from this exact detached group, or the
+                // existing explicit right-click handoff, may stay above its bar.
+                if popup_input != Some(s.input) && !self.tray_menu.as_ref().is_some_and(|menu| menu.input == s.input) {
                     s.raise();
                 }
             }
@@ -1663,7 +1673,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.cancel(Tick::Passing);
         self.cancel(Tick::FocusRequest);
         self.focus_serial = self.focus_serial.wrapping_add(1);
-        self.focus_request = Some(FocusRequest { serial: self.focus_serial, holder, previous, target, until: Instant::now() + lifetime, attempts: 0 });
+        self.focus_request = Some(FocusRequest { serial: self.focus_serial, holder, previous, target, profile: None, until: Instant::now() + lifetime, attempts: 0 });
         self.focus_serial
     }
 
@@ -1673,14 +1683,20 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.select_window_for_pid(handle, monitor, None);
     }
     pub(crate) fn select_window_for_pid(&mut self, handle: isize, monitor: isize, expected: Option<u32>) {
-        self.select_window_inner(handle, monitor, expected, true);
+        self.select_window_inner(handle, monitor, expected, true, None);
     }
     pub(crate) fn select_completed_switch_window(&mut self, handle: isize, monitor: isize, pid: u32) {
         // The exact gesture has just been completed locally. Activating its
         // chosen HWND is not an unrelated click that should cancel a later Alt.
-        self.select_window_inner(handle, monitor, Some(pid), false);
+        self.select_window_inner(handle, monitor, Some(pid), false, None);
     }
-    fn select_window_inner(&mut self, handle: isize, monitor: isize, expected: Option<u32>, cancel_switch: bool) {
+    pub(crate) fn select_profile_window(&mut self, id: &str, handle: isize, monitor: isize, expected: u32) {
+        let os::apps::ProfileLaunch::Ready(p) = self.st.browser_launch(id) else { return; };
+        let p = p.clone();
+        if !wins::exact_window_identity(handle, expected).is_some_and(|(a, e)| p.matches_window(&a, &e)) { return; }
+        self.select_window_inner(handle, monitor, Some(expected), true, Some(p));
+    }
+    fn select_window_inner(&mut self, handle: isize, monitor: isize, expected: Option<u32>, cancel_switch: bool, profile: Option<os::apps::BrowserProfile>) {
         self.clear_tray_menu();
         if self.run.hands_off { return; }
         let pid = wins::pid(util::hwnd(handle));
@@ -1689,6 +1705,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.accept_click_activation();
         os::shell_trace::note("choose.window", [handle as i64, pid as i64, monitor as i64, wins::foreground() as i64, 0]);
         let serial = self.begin_focus_request(FocusTarget::Window { handle, pid }, Duration::from_millis(900));
+        if let Some(request) = self.focus_request.as_mut() { request.profile = profile; }
         self.close(false);
         self.try_focus_request(true);
         let front = wins::root_owner(wins::foreground());
@@ -1719,6 +1736,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     pub fn launch_requested(&mut self, id: String, admin: bool, monitor: isize) {
         if self.run.hands_off { return; }
+        use os::apps::ProfileLaunch;
+        let profile = match self.st.browser_launch(&id) {
+            ProfileLaunch::NotProfile => None,
+            ProfileLaunch::Ready(p) if !admin => Some(p.clone()),
+            _ => {
+                self.say(tr("That did not work"), &self.st.app_name(&id));
+                return;
+            }
+        };
         self.cancel_switch_for_action();
         self.accept_click_activation();
         os::shell_trace::note("choose.launch", [monitor as i64, admin as i64, wins::foreground() as i64, 0, 0]);
@@ -1726,11 +1752,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let _ = self.borrow_fullscreen_focus(monitor);
         let known = self.st.wins.iter().map(|w| w.hwnd).collect();
         let serial = self.begin_focus_request(FocusTarget::App { id: id.clone(), known, flashed: None }, Duration::from_secs(5));
+        if let Some(request) = self.focus_request.as_mut() { request.profile = profile.clone(); }
         wins::let_forward_from_click();
         self.close(false);
         self.starts(&id);
         let link = self.link.clone();
-        util::thread("launch", move || link.send(Msg::Launched(serial, smooth_platform::apps::launch(&id, admin))));
+        util::thread("launch", move || {
+            let ok = match &profile {
+                Some(expected) => os::apps::launch_browser_profile(expected),
+                None => os::apps::launch(&id, admin),
+            };
+            link.send(Msg::Launched(serial, ok));
+        });
         self.after(Tick::FocusRequest, 100);
     }
 
@@ -1750,16 +1783,25 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.finish_focus_request(&request);
             return;
         }
+        if let Some(p) = &request.profile {
+            if !matches!(self.st.browser_launch(p.id()), os::apps::ProfileLaunch::Ready(current) if current.same_proof(p)) {
+                self.finish_focus_request(&request);
+                return;
+            }
+        }
         if let FocusTarget::App { id, known, flashed } = &request.target {
-            if let Some(w) = self.st.wins.iter().find(|w| !w.minimized && launched_window_matches(
-                id, known, *flashed, w.hwnd, self.st.owner.get(&w.hwnd).map_or("", String::as_str), &w.aumid, &w.exe,
-            )) {
+            if let Some(w) = self.st.wins.iter().find(|w| !w.minimized && match &request.profile {
+                Some(p) => (*flashed == Some(w.hwnd) || !known.contains(&w.hwnd))
+                    && self.st.browser_window_live(p.id(), w),
+                None => launched_window_matches(id, known, *flashed, w.hwnd, self.st.owner.get(&w.hwnd).map_or("", String::as_str), &w.aumid, &w.exe),
+            }) {
                 let pid = wins::pid(util::hwnd(w.hwnd));
                 if pid != 0 { request.target = FocusTarget::Window { handle: w.hwnd, pid }; }
             }
         }
         if let FocusTarget::Window { handle, pid } = request.target {
-            if wins::pid(util::hwnd(handle)) != pid {
+            if wins::pid(util::hwnd(handle)) != pid || request.profile.as_ref().is_some_and(|p|
+                !wins::exact_window_identity(handle, pid).is_some_and(|(a, e)| p.matches_window(&a, &e))) {
                 self.finish_focus_request(&request);
                 return;
             }
@@ -2183,13 +2225,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.say(&tr("{} is uninstalled").replace("{}", &name), "");
                 self.persist_pin_settings();
             }
-            Msg::Pins(v, status) => {
+            Msg::Pins(v, status, profiles) => {
                 self.pins_pending = false;
                 let had_pins = st.taskbar_pins.clone();
                 let had_effective = st.effective_pins();
                 let task_status = st.native_pin_status;
                 let first_complete = !st.native_taskbar_loaded && status == smooth_core::pins::ReadStatus::Read;
-                st.accept_native_taskbar(v, status);
+                let previous_profiles = st.browser_profiles.clone();
+                st.accept_native_taskbar_profiles(v, status, profiles);
+                let profiles_changed = previous_profiles != st.browser_profiles;
                 let source_changed = had_pins != st.taskbar_pins;
                 let effective_changed = had_effective != st.effective_pins();
                 let status_changed = task_status != st.native_pin_status;
@@ -2197,9 +2241,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 // first catalogue. Give fully custom saved pins the same repair
                 // even then; native following never rewrites that fallback.
                 if first_complete { self.mend_pins(); }
-                if effective_changed {
+                if effective_changed || status_changed || profiles_changed {
                     self.windows();
-                    self.dirty |= topic::APPS | topic::SEARCH;
+                    self.dirty |= topic::APPS | topic::SEARCH | topic::VIEW;
                 }
                 if self.pin_comparison_visible() && (source_changed || effective_changed || status_changed) {
                     self.dirty |= topic::VIEW;
@@ -2848,7 +2892,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let age = self.pins_at.map(|t| t.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
         if let Some(forced) = pin_refresh_request(self.pins_pending, &mut self.pins_force_queued,
             force_taskband, demand.taskband_due(age)) {
-            if forced || self.st.native_pin_status == ReadStatus::Unread { self.st.native_pin_status = ReadStatus::Reading; }
+            if forced || self.st.native_pin_status == ReadStatus::Unread {
+                self.st.native_pin_status = ReadStatus::Reading;
+                self.dirty |= topic::APPS | topic::VIEW;
+            }
             self.pins_at = Some(Instant::now());
             self.pins_pending = true;
             jobs::refresh_pin_snapshot(&self.link);
@@ -2906,14 +2953,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let mut owner = HashMap::new();
         for w in &list {
-            let id = smooth_core::tasks::match_app(&w.aumid, &w.exe, &apps).map(|i| st.apps[i].id.clone()).unwrap_or_else(|| {
-                // A pinned program that is not in the app list goes by its path.
-                if !w.exe.is_empty() {
-                    w.exe.clone()
-                } else {
-                    w.aumid.clone()
-                }
-            });
+            let id = if st.known_browser_profile(&w.aumid) {
+                // A known/ambiguous profile does not silently become the
+                // browser-wide group. Keep its actual window available as a
+                // neutral running-only item while profile proof is missing.
+                st.browser_window_owner(w).unwrap_or_else(|| format!("smooth:unresolved-window:{}", w.hwnd))
+            } else {
+                smooth_core::tasks::match_app(&w.aumid, &w.exe, &apps).map(|i| &st.apps[i])
+                    .filter(|a| !st.browser_profiles.claimed(&a.id) && !a.browser_profile_hint())
+                    .map(|a| a.id.clone()).unwrap_or_else(|| if !w.exe.is_empty() { w.exe.clone() } else { w.aumid.clone() })
+            };
             owner.insert(w.hwnd, id);
         }
         let pairs: Vec<(isize, String)> = list.iter().map(|w| (w.hwnd, owner[&w.hwnd].clone())).collect();
@@ -3044,7 +3093,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = self.covered.contains(&id);
-            self.screens[n].keep_off(&self.st, full);
+            let reclaimed = self.screens[n].keep_off(&self.st, full);
+            let was = self.screens[n].side;
             let s = &self.screens[n];
             let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
             // It does not leave from under the pointer, except for something that is full screen.
@@ -3078,6 +3128,17 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.screens[n].vanish(game_input_hidden(self.game, full, panel.is_some() || holding, menu, cargo));
             if self.visible {
                 self.screens[n].reconcile_visibility();
+                // The old fullscreen classification may have suppressed the
+                // preceding shell activation's raise. Auto-hide can leave
+                // the scene Gone, so rearm only this newly unblocked edge.
+                let input = self.screens[n].input;
+                // Pending left/double-click observations never reserve an
+                // edge. Probe only a real reclaimed Gone edge, with the
+                // pre-existing right-click handoff still protected.
+                let native_menu = self.tray_menu.as_ref().is_some_and(|menu| menu.input == input)
+                    || (reclaimed && was == Side::Gone && self.screens[n].side == Side::Gone
+                        && self.tray_popup_input() == Some(input));
+                self.screens[n].rearm_hidden_edge(reclaimed, was, native_menu);
             }
             if pointed {
                 self.after(Tick::Look, 400);
@@ -3683,7 +3744,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let (Some(icon), Some(key)) = (self.st.tray.get(idx), self.st.tray_keys.get(idx)) else { return };
         let pid = tray::owner_pid(icon);
         if pid == 0 || pid == std::process::id() || wins::is_shell(pid) { return; }
-        let mut menu = TrayMenu { window: icon.hwnd, uid: icon.uid, pid, key: key.clone(),
+        let mut menu = TrayMenu { window: icon.hwnd, uid: icon.uid, pid, callback: icon.callback_identity(), key: key.clone(),
             generation: self.st.tray_access_generation, monitor, input, in_panel: false, focus: MenuFocus::Waiting };
         menu.in_panel = self.same_tray_panel(&menu);
         let delay = if menu.in_panel { 500 } else { 3000 };
@@ -3692,6 +3753,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     pub fn resume_tray_input(&mut self, input: isize) {
+        self.clear_bar_popup();
         // An explicit new click may leave the menu behind. Do not fetch focus
         // from an arbitrary foreground process.
         if self.tray_menu.as_ref().is_some_and(|m| m.input == input) && wins::foreground() == input {
@@ -3700,6 +3762,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     fn clear_tray_menu(&mut self) {
+        self.clear_bar_popup();
         self.tray_menu = None;
         self.cancel(Tick::TrayMenu);
     }
@@ -3710,7 +3773,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let live = menu.generation == self.st.tray_access_generation
             && self.screens.iter().any(|s| s.m.id == menu.monitor && s.input == menu.input)
             && self.st.tray_keys.index(&menu.key).and_then(|i| self.st.tray.get(i))
-                .is_some_and(|i| i.hwnd == menu.window && i.uid == menu.uid && tray::owner_pid(i) == menu.pid);
+                .is_some_and(|i| i.hwnd == menu.window && i.uid == menu.uid && tray::owner_pid(i) == menu.pid
+                    && i.callback_identity() == menu.callback);
         if !live || self.run.hands_off || menu.in_panel && !panel {
             self.clear_tray_menu();
             return;
@@ -3739,7 +3803,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         match e {
             tray::Event::Icons(v) => {
                 let targets=|st:&State|st.tray.iter().enumerate().map(|(n,icon)|
-                    (icon.hwnd,icon.uid,st.tray_keys.get(n).cloned())).collect::<Vec<_>>();
+                    (icon.hwnd,icon.uid,icon.callback_identity(),st.tray_keys.get(n).cloned())).collect::<Vec<_>>();
                 let previous_targets=targets(&self.st);
                 let mut icons = self.st.icons.borrow_mut();
                 icons.retain(|k, _| !k.starts_with("tray:"));
@@ -3758,7 +3822,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     i.group_identity((!path.is_empty()).then_some(path.as_str()))
                 }), &self.st.cfg.bar);
                 self.st.tray = v;
-                if targets(&self.st)!=previous_targets {self.st.invalidate_tray_access();}
+                if targets(&self.st)!=previous_targets {
+                    self.st.invalidate_tray_access();
+                    // A different callback target invalidates pending/active
+                    // handoffs and second clicks even with identical artwork.
+                    self.clear_tray_menu();
+                    self.tray_click = None;
+                    self.last_tray_open = None;
+                }
                 self.dirty |= topic::TRAY;
             }
             tray::Event::Balloon { hwnd, title, body } => {

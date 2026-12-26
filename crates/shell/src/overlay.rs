@@ -223,6 +223,13 @@ fn desired_visibility(side: Side, hiding_later: bool, game_input_hidden: bool) -
     (side != Side::Gone || hiding_later, !game_input_hidden)
 }
 
+/// Fullscreen coverage may end while auto-hide still wants a Gone scene.
+/// In that case neither a scene transition nor a new foreground event will
+/// necessarily raise the newly restored edge. Rearm only that exact input.
+fn hidden_edge_needs_raise(reclaimed: bool, was: Side, side: Side, kept_off: bool, game_input_hidden: bool, native_menu: bool) -> bool {
+    reclaimed && was == Side::Gone && side == Side::Gone && !kept_off && !game_input_hidden && !native_menu
+}
+
 fn corner_enabled(side: Side, kept_off: bool, game_input_hidden: bool) -> bool {
     side == Side::Here && !kept_off && !game_input_hidden
 }
@@ -992,9 +999,19 @@ impl Overlay {
         win::raise(self.input);
     }
     /// Leave the edge to what is full screen: neither the pointer nor clicks end up with us there.
-    pub fn keep_off(&mut self, st: &State, on: bool) {
-        if std::mem::replace(&mut self.kept_off, on) != on {
+    /// Return true only when this monitor gets its edge back.
+    pub fn keep_off(&mut self, st: &State, on: bool) -> bool {
+        let was = std::mem::replace(&mut self.kept_off, on);
+        if was != on {
             self.mask(st);
+        }
+        was && !on
+    }
+    /// Reclaim a still-hidden edge after mask and visibility reconciliation;
+    /// never raise the paint HWND, disturb a native tray menu or take focus.
+    pub fn rearm_hidden_edge(&self, reclaimed: bool, was: Side, native_menu: bool) {
+        if hidden_edge_needs_raise(reclaimed, was, self.side, self.kept_off, self.game_input_hidden, native_menu) {
+            win::raise(self.input);
         }
     }
     /// The pointer touches the edge where the bar is hidden: answer at once.
@@ -1161,6 +1178,19 @@ impl Drop for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_reclaimed_still_hidden_edge_needs_a_raise() {
+        assert!(hidden_edge_needs_raise(true, Side::Gone, Side::Gone, false, false, false));
+        assert!(!hidden_edge_needs_raise(false, Side::Gone, Side::Gone, false, false, false), "no persistent topmost fight");
+        assert!(!hidden_edge_needs_raise(true, Side::Gone, Side::Gone, true, false, false), "still fullscreen");
+        assert!(!hidden_edge_needs_raise(true, Side::Gone, Side::Gone, false, true, false), "input still hidden");
+        assert!(!hidden_edge_needs_raise(true, Side::Gone, Side::Gone, false, false, true), "native tray handoff");
+        for side in [Side::Here, Side::Pill, Side::Panel] {
+            assert!(!hidden_edge_needs_raise(true, Side::Gone, side, false, false, false), "normal scene wake");
+            assert!(!hidden_edge_needs_raise(true, side, Side::Gone, false, false, false), "normal hide transition");
+        }
+    }
+
     #[test]
     fn foreground_click_actions_are_narrow() {
         use win::ClickPolicy::*;

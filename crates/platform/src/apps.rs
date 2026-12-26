@@ -30,6 +30,9 @@ pub struct App {
 }
 
 impl App {
+    pub fn browser_profile_hint(&self) -> bool {
+        profile::profile_hint(if self.native.target.is_empty() { &self.target } else { &self.native.target }, &self.native.arguments)
+    }
     pub fn pin_identity(&self) -> NativePin {
         let mut pin = self.native.clone();
         pin.id = self.id.clone();
@@ -360,6 +363,10 @@ pub fn launch(id: &str, admin: bool) -> bool {
         return crate::util::open(id);
     }
     let direct = id.contains(":\\");
+    // A persisted raw link can outlive the in-memory Taskband claims. Never
+    // route a currently recognized browser-profile link through the generic
+    // launcher; this check reads only an explicitly chosen ordinary local link.
+    if direct_profile_shortcut(id) { return false; }
     if admin && !direct {
         // Only a real program can be started as administrator.
         let target = item(id).ok().and_then(|i| i.cast::<IShellItem2>().ok()).map(|i| prop(&i, &PKEY_Link_TargetParsingPath)).unwrap_or_default();
@@ -511,6 +518,132 @@ pub fn taskbar_pin_snapshot() -> (Vec<(String, String)>, smooth_core::pins::Read
     decode_taskbar_pins(&blob, pin)
 }
 
+#[path = "browser_profile_model.rs"]
+mod profile;
+pub use profile::{BrowserProfile, BrowserProfiles, ProfileLaunch};
+pub fn profile_browser_executable(exe: &str) -> bool { profile::browser_name(exe) }
+
+/// Tuple pins and status retain their existing contract. The optional profile
+/// evidence is derived during the same bounded PIDL decode, before duplicate
+/// IDs are collapsed for the legacy tuple view, and only from a complete read.
+pub fn taskbar_snapshot_with_browser_profiles() -> (Vec<(String, String)>, ReadStatus, BrowserProfiles) {
+    let Some(blob) = reg_bytes(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband", "Favorites") else {
+        return (vec![], ReadStatus::Unavailable, BrowserProfiles::default());
+    };
+    let rows = std::cell::RefCell::new(Vec::new());
+    let overflow = std::cell::Cell::new(false);
+    let (pins, status) = decode_taskbar_pins(&blob, |list| {
+        inspect_pin(list, |item, id, explicit, target, args, args_known| {
+            if rows.borrow().len() >= BrowserProfiles::MAX_CLAIMS { overflow.set(true); return; }
+            let hint = profile::profile_hint(target, args) || !args_known && profile::browser_name(target);
+            let shortcut = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH).ok().map(take) };
+            let proof = (hint && explicit && args_known).then(|| checked_profile(id, shortcut.as_deref()?, target, args)).flatten();
+            rows.borrow_mut().push((id.to_owned(), hint, shortcut, proof));
+        })
+    });
+    let profiles = if overflow.get() { BrowserProfiles::overflowed() } else { BrowserProfiles::collect(rows.into_inner()) };
+    let profiles = if status == ReadStatus::Read { profiles } else { profiles.without_proofs() };
+    (pins, status, profiles)
+}
+
+fn checked_profile(id: &str, link: &str, target: &str, args: &str) -> Option<BrowserProfile> {
+    let proof = BrowserProfile::new(id, link, target, args)?;
+    (ordinary_local_file(link) && ordinary_local_file(target)
+        && raw_link_args(link).as_deref() == Some(args)).then_some(proof)
+}
+
+impl BrowserProfiles {
+    pub fn launch_for(&self, id: &str, status: ReadStatus, apps: &[App]) -> ProfileLaunch<'_> {
+        if self.uncertain() && !apps.iter().any(|a| a.id.eq_ignore_ascii_case(id)) && !self.claimed(id) {
+            return ProfileLaunch::Blocked;
+        }
+        self.select(id, status == ReadStatus::Read, |p| {
+            let mut matching = apps.iter().filter(|a| a.id.eq_ignore_ascii_case(id));
+            let compatible = matching.next().is_none_or(|a| profile::same_path(&a.native.shortcut, p.shortcut())
+                && profile::same_path(&a.native.target, p.executable()) && a.native.arguments == p.arguments());
+            compatible && matching.next().is_none()
+                && apps.iter().any(|a| a.native.arguments.is_empty() && !a.target.is_empty() && profile::same_path(&a.target, p.executable()))
+        })
+    }
+    pub fn window_for(&self, id: &str, executable: &str, status: ReadStatus, apps: &[App]) -> Option<&BrowserProfile> {
+        match self.launch_for(id, status, apps) {
+            ProfileLaunch::Ready(p) if profile::same_path(p.executable(), executable) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+fn ordinary_local_file(path: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    if !crate::files::fixed_local_path(path) { return false; }
+    // Top-down: reject a junction/symlink before touching a descendant.
+    let path = Path::new(path);
+    let ancestors: Vec<_> = path.ancestors().collect();
+    ancestors.iter().rev().all(|&part| std::fs::symlink_metadata(part).is_ok_and(|m| {
+        m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 && if part == path { m.is_file() } else { m.is_dir() }
+    }))
+}
+
+// Read the actual .lnk without Resolve or Save. When the abbreviated Shell
+// property is unavailable, an ordinary browser link with explicitly empty
+// arguments is still an ordinary launcher; a missing read is not empty.
+fn raw_link_args(path: &str) -> Option<String> {
+    if !path.to_ascii_lowercase().ends_with(".lnk") || !ordinary_local_file(path) { return None; }
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(path), STGM_READ).ok()?;
+        let mut buf = vec![0u16; 32768];
+        link.GetArguments(&mut buf).ok()?;
+        let len = buf.iter().position(|v| *v == 0)?;
+        if len + 1 >= buf.len() { return None; }
+        String::from_utf16(&buf[..len]).ok()
+    }
+}
+
+fn direct_profile_shortcut(path: &str) -> bool {
+    if !path.to_ascii_lowercase().ends_with(".lnk") || !ordinary_local_file(path) { return false; }
+    let actual = raw_link_args(path);
+    // Raw profile arguments alone are sufficient to forbid a generic link
+    // launch, even if the shell cannot identify its target. Never reinterpret
+    // that marker on a missing/replaced target as an ordinary launch.
+    if actual.as_deref().is_some_and(profile::has_profile_switch) { return true; }
+    let item: Result<IShellItem2> = unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None) };
+    item.is_ok_and(|item| {
+        let target = prop(&item, &PKEY_Link_TargetParsingPath);
+        profile::browser_name(&target) && (actual.is_none() || profile::has_profile_switch(&prop(&item, &PKEY_Link_Arguments)))
+    })
+}
+
+/// Browser profile visuals never resolve shortcut icon locations or network
+/// icon references. Use the already observed ordinary local executable only.
+pub fn browser_icon(executable: &str, px: i32) -> Option<Pixels> {
+    (ordinary_local_file(executable) && profile::browser_name(executable)).then(|| icon(executable, px)).flatten()
+}
+
+/// Launch only an explicitly chosen, currently proven browser profile. A
+/// stale/non-local/replaced shortcut is not run, and we never fall back to the
+/// default browser or elevate. Exact safe profile arguments go to the observed
+/// executable, never through an interpreter or a second link resolution.
+pub fn launch_browser_profile(expected: &BrowserProfile) -> bool {
+    // ShellExecute can inherit an elevated Smooth token. No implicit profile
+    // elevation, even when token inspection itself is inconclusive.
+    if !profile::ordinary_launch_allowed(crate::wins::confirmed_elevated(std::process::id())) { return false; }
+    let (_, status, profiles) = taskbar_snapshot_with_browser_profiles();
+    if status != ReadStatus::Read || !profiles.contains_proof(expected)
+        || !ordinary_local_file(expected.shortcut()) || !ordinary_local_file(expected.executable())
+    {
+        return false;
+    }
+    let fresh = || -> Option<BrowserProfile> {
+        let item: IShellItem2 = unsafe { SHCreateItemFromParsingName(&HSTRING::from(expected.shortcut()), None) }.ok()?;
+        checked_profile(&prop(&item, &PKEY_AppUserModel_ID),
+            expected.shortcut(), &prop(&item, &PKEY_Link_TargetParsingPath), &prop(&item, &PKEY_Link_Arguments))
+    };
+    fresh().is_some_and(|actual| actual.same_proof(expected))
+        && crate::util::run(expected.executable(), expected.arguments(), false)
+}
+
 fn decode_taskbar_pins(blob: &[u8], item: impl Fn(&[u8]) -> Option<(String, String)>) -> (Vec<(String, String)>, smooth_core::pins::ReadStatus) {
     use smooth_core::pins::ReadStatus;
     let mut out: Vec<(String, String)> = vec![];
@@ -542,6 +675,21 @@ mod taskbar_snapshot_tests {
     use smooth_core::pins::ReadStatus;
 
     #[test]
+    fn browser_launch_catalog_needs_an_exact_known_browser_and_no_ambiguous_installed_id() {
+        let exe = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
+        let link = r"C:\Pins\Profile.lnk";
+        let profile = BrowserProfile::new("Chrome.Profile", link, exe, "--profile-directory=Default").unwrap();
+        let records = BrowserProfiles::collect(vec![("Chrome.Profile".into(), true, Some(link.into()), Some(profile))]);
+        let base = App { id: "Chrome".into(), target: exe.into(), ..Default::default() };
+        assert!(matches!(records.launch_for("Chrome.Profile", ReadStatus::Read, std::slice::from_ref(&base)), ProfileLaunch::Ready(_)));
+        assert!(records.window_for("Chrome.Profile", r"D:\Other\chrome.exe", ReadStatus::Read, std::slice::from_ref(&base)).is_none());
+        assert!(matches!(records.launch_for("Chrome.Profile", ReadStatus::Partial, std::slice::from_ref(&base)), ProfileLaunch::Blocked));
+        assert!(matches!(records.launch_for("Chrome.Profile", ReadStatus::Read, &[]), ProfileLaunch::Blocked));
+        let other = App { id: "Chrome.Profile".into(), target: exe.into(), ..Default::default() };
+        assert!(matches!(records.launch_for("Chrome.Profile", ReadStatus::Read, &[base, other]), ProfileLaunch::Blocked));
+    }
+
+    #[test]
     fn environment_alias_expansion_never_needs_display_names() {
         let vars = |name: &str| match name { "ALLUSERSPROFILE" => Some(r"C:\ProgramData".into()), "APPDATA" => Some(r"C:\AppData".into()), _ => None };
         assert_eq!(expand_start_link(r"%ALLUSERSPROFILE%\Start Menu\Programs\Test.lnk", vars), Some(r"C:\ProgramData\Start Menu\Programs\Test.lnk".into()));
@@ -562,6 +710,9 @@ mod taskbar_snapshot_tests {
     }
 }
 fn pin(list: &[u8]) -> Option<(String, String)> {
+    inspect_pin(list, |_, _, _, _, _, _| {})
+}
+fn inspect_pin(list: &[u8], inspect: impl FnOnce(&IShellItem2, &str, bool, &str, &str, bool)) -> Option<(String, String)> {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     // Check the chain of lengths before letting the shell walk it.
     let mut at = 0;
@@ -579,12 +730,25 @@ fn pin(list: &[u8]) -> Option<(String, String)> {
         let i: IShellItem2 = SHCreateItemFromIDList(list.as_ptr() as *const ITEMIDLIST).ok()?;
         let target = prop(&i, &PKEY_Link_TargetParsingPath);
         let mut id = prop(&i, &PKEY_AppUserModel_ID);
+        let explicit = !id.is_empty();
         // With arguments it can be anything that program does, such as a web page in a window of its own.
-        let plain = prop(&i, &PKEY_Link_Arguments).is_empty();
+        let browser = profile::browser_name(&target);
+        let reported = i.GetString(&PKEY_Link_Arguments).ok().map(take);
+        let args = if browser {
+            let link = i.GetDisplayName(SIGDN_FILESYSPATH).ok().map(take).filter(|p| p.to_ascii_lowercase().ends_with(".lnk"));
+            // Corroborate the actual browser link when it is present. A
+            // disagreement, or inaccessible local link, is not plain args.
+            if let Some(path) = link { profile::corroborate_args(reported, raw_link_args(&path)) }
+            else { reported }
+        } else { reported };
+        let args_known = args.is_some() || !browser;
+        let args = args.unwrap_or_default();
+        let plain = args_known && args.is_empty();
         if id.is_empty() && plain { id = target.clone(); }
         if id.is_empty() {
             id = i.GetDisplayName(SIGDN_FILESYSPATH).ok().map(take)?;
         }
+        inspect(&i, &id, explicit, &target, &args, args_known);
         Some((id, if plain { target } else { String::new() }))
     }
 }

@@ -131,6 +131,14 @@ pub fn matches_listed_pid(h:isize,expected:u32)->bool {
     expected!=0 && exists(h) && listed_pid(hwnd(h))==expected
 }
 
+/// Profile pins require the current per-window property, never the process
+/// AUMID fallback used for ordinary applications or a cached HWND identity.
+pub fn exact_window_identity(h: isize, expected_pid: u32) -> Option<(String, String)> {
+    if !matches_listed_pid(h, expected_pid) { return None; }
+    let identity = (window_aumid(hwnd(h))?, process_path(expected_pid)?);
+    matches_listed_pid(h, expected_pid).then_some(identity)
+}
+
 impl Lister {
     /// Front to back.
     pub fn list(&self) -> Vec<Win> {

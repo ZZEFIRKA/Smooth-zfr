@@ -5,6 +5,7 @@ use crate::overlay::{grows_from, Slot};
 use crate::state::*;
 use crate::surface::{Poke, STEP};
 use crate::views::topic;
+use smooth_core::config::Island;
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::removal::Remove;
@@ -174,7 +175,7 @@ impl App {
             }
             Act::Folder(name) => self.show_folder(name),
             Act::NameFolder(key, rename) => {
-                if !self.st.local_start_folders() { return; }
+                if !self.st.local_start_folders() || !rename && unresolved_window(&key) { return; }
                 self.show_folder(self.st.folder.clone());
                 self.st.naming = Some((key.clone(), rename));
                 let mut field = TextBox::new(if rename { &key } else { "" });
@@ -197,6 +198,7 @@ impl App {
                 self.persist_pin_settings();self.show_folder(None);
             }
             Act::StartPin(id, on) => {
+                if on && unresolved_window(&id) { return; }
                 let edit = start_pin_edit(&self.st, &id, on);
                 self.set(edit);self.persist_pin_settings();
                 self.dirty |= topic::VIEW | topic::SEARCH;
@@ -205,6 +207,7 @@ impl App {
                 }
             }
             Act::Uninstall(id) => {
+                if self.st.known_browser_profile(&id) { return; }
                 self.expect();
                 self.close(false);
                 if let Some(a) = self.st.app(&id).cloned() {
@@ -215,6 +218,7 @@ impl App {
                 }
             }
             Act::ChooseIcon(id) => {
+                if unresolved_window(&id) { return; }
                 self.close(false);
                 jobs::choose_icon(&self.link, id);
             }
@@ -230,8 +234,7 @@ impl App {
             Act::CloseApp(id) => {
                 if self.run.hands_off { return; }
                 for w in self.st.windows_on(&id, at.monitor) {
-                    if wins::matches_listed_pid(w.hwnd, w.pid)
-                        && (!self.st.own_only(at.monitor) || wins::on_monitor(w.hwnd, at.monitor))
+                    if self.live_preview_pid(&id, w.hwnd, at.monitor).is_some()
                     {
                         wins::close(w.hwnd);
                     }
@@ -239,7 +242,7 @@ impl App {
             }
             Act::EndTask(id) => {
                 // A close can be window-local, but killing a process cannot.
-                if self.run.hands_off || self.st.own_only(at.monitor) { return; }
+                if self.run.hands_off || self.st.own_only(at.monitor) || self.st.profile_end_task_blocked(&id) { return; }
                 let mut pids: Vec<u32> = self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd) == Some(&id)
                     && wins::matches_listed_pid(w.hwnd, w.pid)).map(|w| w.pid).collect();
                 pids.sort_unstable();
@@ -259,7 +262,9 @@ impl App {
                     if let Some(target) = self.live_switch_target(h) { self.select_window_for_pid(h, at.monitor, Some(target.pid)); }
                 } else if let Some(What::Windows(id)) = self.shown.panel.as_ref().filter(|p| p.monitor == at.monitor).map(|p| &p.what) {
                     if let Some(pid) = self.live_preview_pid(id, h, at.monitor) {
-                        self.select_window_for_pid(h, at.monitor, Some(pid));
+                        let id = id.clone();
+                        if self.st.known_browser_profile(&id) { self.select_profile_window(&id, h, at.monitor, pid); }
+                        else { self.select_window_for_pid(h, at.monitor, Some(pid)); }
                     }
                 } else { self.select_window(h, at.monitor); }
             }
@@ -582,7 +587,10 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
             }
 
             Act::Tray(i) => {
-                let again = self.tray_click.take().is_some_and(|(k, t)| k == i && t.elapsed() < tray::double_click_time());
+                if self.run.hands_off { return; }
+                let click_key = self.tray_click_key(i, at);
+                if matches!(at.slot, Slot::Bar(Island::TrayGroup(_))) && click_key.is_none() { return; }
+                let again = self.tray_click.take().is_some_and(|(k, t)| click_key.as_ref() == Some(&k) && t.elapsed() < tray::double_click_time());
                 if let Some((key,pid))=self.st.tray_keys.get(i).cloned().zip(self.st.tray.get(i).map(tray::owner_pid)) {
                     if !again && self.st.cfg.bar.tray_toggle && pid!=0 {
                         if let Some((old,owner,time,target))=self.last_tray_open.take() {
@@ -598,16 +606,21 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     }
                     self.last_tray_open=Some((key,pid,Instant::now(),None));
                 }
-                if !again {
-                    self.tray_click = Some((i, Instant::now()));
+                let began = Instant::now();
+                let sent = self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left });
+                if !sent {
+                    // A callback that could not be queued is not the first
+                    // half of a double click, nor a successful tray toggle.
+                    self.last_tray_open = None;
+                } else if !again {
+                    self.tray_click = click_key.map(|key| (key, began));
                     self.later(Tick::TrayClick, tray::double_click_time().as_millis() as u64);
                 }
-                self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left });
                 if self.panel() == Some(&What::Quick(Quick::Tray)) {
                     self.close(false);
                 }
             }
-            Act::TrayMenu(i) => self.tray_icon(i, at, tray::Click::Right),
+            Act::TrayMenu(i) => { self.tray_icon(i, at, tray::Click::Right); }
             Act::SwitchLayout=>{util::cycle_layout();self.after(Tick::KeyboardLayout,60);}
             Act::ClearSettingsSearch => {
                 self.st.drafts.insert(Field::SettingsSearch, TextBox::default());
@@ -774,7 +787,11 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             return;
         }
         if let Some(h) = self.st.focus_app_window(&id).filter(|h| wins::exists(*h)) {
-            self.select_window(h, monitor);
+            if self.st.known_browser_profile(&id) {
+                if let Some(pid) = self.st.wins.iter().find(|w| w.hwnd == h).map(|w| w.pid) {
+                    self.select_profile_window(&id, h, monitor, pid);
+                }
+            } else { self.select_window(h, monitor); }
         } else {
             self.launch_requested(id, false, monitor);
         }
@@ -783,7 +800,8 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     fn live_preview_pid(&self, id: &str, h: isize, monitor: isize) -> Option<u32> {
         let w = self.st.windows_on(id, monitor).into_iter().find(|w| w.hwnd == h)?;
         (wins::matches_listed_pid(h, w.pid)
-            && (!self.st.own_only(monitor) || wins::on_monitor(h, monitor))).then_some(w.pid)
+            && (!self.st.own_only(monitor) || wins::on_monitor(h, monitor))
+            && (!self.st.known_browser_profile(id) || self.st.browser_window_live(id, w))).then_some(w.pid)
     }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str, monitor: isize) {
@@ -810,11 +828,13 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 self.poke(id, Poke::Hop(STEP));
                 // The one at the very back comes next, so clicking again goes through all of them.
                 let h = *w.last().unwrap();
-                if let Some(pid) = self.live_preview_pid(id, h, monitor) { self.select_window_for_pid(h, monitor, Some(pid)); }
+                if let Some(pid) = self.live_preview_pid(id, h, monitor) { if self.st.known_browser_profile(id) { self.select_profile_window(id, h, monitor, pid); }
+                    else { self.select_window_for_pid(h, monitor, Some(pid)); } }
             }
             None => {
                 self.poke(id, Poke::Hop(STEP));
-                if let Some(pid) = self.live_preview_pid(id, first, monitor) { self.select_window_for_pid(first, monitor, Some(pid)); }
+                if let Some(pid) = self.live_preview_pid(id, first, monitor) { if self.st.known_browser_profile(id) { self.select_profile_window(id, first, monitor, pid); }
+                    else { self.select_window_for_pid(first, monitor, Some(pid)); } }
             }
         }
     }
@@ -839,16 +859,27 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         }
         self.dirty |= topic::NOTES;
     }
-    fn tray_icon(&mut self, i: usize, at: At, c: tray::Click) {
+    fn tray_icon(&mut self, i: usize, at: At, c: tray::Click) -> bool {
+        if self.run.hands_off { return false; }
         // Keyboard users can have their pointer on an entirely different monitor.
+        if matches!(at.slot, Slot::Bar(Island::TrayGroup(_))) && self.tray_click_key(i, at).is_none() { return false; }
         if let (Some(t), Some(screen)) = (self.st.tray.get(i).cloned(), self.screen(at.monitor)) {
             let x = screen.m.x + (at.x * screen.scale).round() as i32;
             let y = screen.m.y + (at.y * screen.scale).round() as i32;
-            if c == tray::Click::Right {
-                self.begin_tray_menu(i, at.monitor, screen.input);
-            }
-            tray::click(&t, c, x, y);
-        }
+            let input = screen.input;
+            let proof = if matches!(c, tray::Click::Left | tray::Click::Double) {
+                self.prepare_bar_popup(i, at)
+            } else {
+                self.clear_bar_popup();
+                if c == tray::Click::Right {
+                    self.begin_tray_menu(i, at.monitor, input);
+                }
+                None
+            };
+            let sent = tray::click(&t, c, x, y, proof.as_ref().map(|p| &p.owner));
+            self.observe_bar_popup(proof, sent);
+            sent
+        } else { false }
     }
     pub fn copy(&self, t: &str) -> bool {
         // Automatic checks leave the user's clipboard alone.
@@ -888,7 +919,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         self.dirty |= topic::VIEW | topic::SEARCH;
     }
     pub fn drop_pin(&mut self, id: String, target: Act, edge: Option<bool>) {
-        if !self.st.local_start_folders() { return; }
+        if !self.st.local_start_folders() || unresolved_window(&id) || matches!(&target, Act::Launch(other) if unresolved_window(other)) { return; }
         if self.st.uses_native_start() {
             // The exported app order is read-only. Drag to a folder or the centre of
             // another app to edit local folder membership, never fake a native reorder.
@@ -937,7 +968,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         }
     }
     fn move_pin(&mut self, id: String, name: Option<String>) {
-        if !self.st.local_start_folders() { return; }
+        if !self.st.local_start_folders() || unresolved_window(&id) { return; }
         let visible = crate::views::start::pinned(&self.st);
         if self.st.cfg.bar.native_start_pins && !visible.iter().any(|p| p.eq_ignore_ascii_case(&id)) { return; }
         let aliases = self.st.start_aliases(&id);

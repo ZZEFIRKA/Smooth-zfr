@@ -7,6 +7,7 @@ use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 #[path = "file_index_model.rs"]
 mod model;
 pub use model::Hit;
+pub(super) use model::path_key as local_path_key;
 
 const DRIVE_FIXED: u32 = 3;
 

@@ -339,7 +339,7 @@ impl std::fmt::Debug for SpotifyCommandKey{
 #[derive(Clone,PartialEq)]
 enum TrayCommand {
     Surface, Passive, SwitchLayout, Open(What), Toggle(What),
-    Icon {hwnd:isize,uid:u32,key:Option<String>,menu:bool},
+    Icon {hwnd:isize,uid:u32,pid:u32,callback:smooth_platform::tray::CallbackIdentity,key:Option<String>,menu:bool},
 }
 #[derive(Clone,PartialEq)]
 struct TrayAccess {
@@ -362,7 +362,7 @@ pub fn tray_access(st:&State,monitor:isize,group:u16,action:Option<&Act>,control
         Some(Act::Toggle(w))=>TrayCommand::Toggle(w.clone()),
         Some(Act::Tray(n)|Act::TrayMenu(n))=>{
             let icon=st.tray.get(*n)?;
-            TrayCommand::Icon{hwnd:icon.hwnd,uid:icon.uid,key:st.tray_keys.get(*n).cloned(),menu:matches!(action,Some(Act::TrayMenu(_)))}
+            TrayCommand::Icon{hwnd:icon.hwnd,uid:icon.uid,pid:smooth_platform::tray::owner_pid(icon),callback:icon.callback_identity(),key:st.tray_keys.get(*n).cloned(),menu:matches!(action,Some(Act::TrayMenu(_)))}
         }
         _=>return None,
     };
@@ -459,6 +459,13 @@ pub fn keyboard_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crat
         if primary.is_none(){return None;}
         Some(PressKey{primary,alternate})
     }else{press_key(&spot.act,&spot.alt,guard)}
+}
+/// A detached native tray icon needs its exact group epoch and window/key
+/// for pointer release too. Keep other controls' existing drag/click policy.
+pub fn pointer_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crate::ui::Spot,guard:Option<&MenuGuard>)->Option<PressKey>{
+    if matches!(slot,crate::overlay::Slot::Bar(smooth_core::config::Island::TrayGroup(_))) && matches!(spot.act,Act::Tray(_)) {
+        keyboard_key(st,monitor,slot,spot,guard)
+    } else { press_key(&spot.act,&spot.alt,guard) }
 }
 pub fn selected_target(st: &State) -> Option<Target> {
     st.results.get(st.selected).and_then(target).cloned()
@@ -758,4 +765,17 @@ fn spotify_volume_activation_cannot_retarget_same_position_or_provider() {
     let pressed=press_key(&slider(a.clone()),&Act::None,None).unwrap();
     assert_eq!(Some(pressed),press_key(&slider(a.clone()),&Act::None,None));
     assert_ne!(Some(key),activation_key(&Act::SpotifyVolume(a,0),None));
+}
+
+#[cfg(test)]
+#[test]
+fn tray_access_callback_encoding_is_part_of_the_exact_command() {
+    use smooth_platform::tray::CallbackIdentity;
+    let build = |message, version| TrayCommand::Icon {
+        hwnd: 3, uid: 5, pid: 7, callback: CallbackIdentity { message, version },
+        key: Some("guid:fixture".into()), menu: false,
+    };
+    assert!(build(1234, 3) == build(1234, 3));
+    assert!(build(1234, 3) != build(1234, 4));
+    assert!(build(1234, 4) != build(5678, 4));
 }

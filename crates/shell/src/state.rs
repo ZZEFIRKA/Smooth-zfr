@@ -683,6 +683,8 @@ pub struct State {
     pub native_start_view: Option<smooth_core::pins::StartLayout>,
     /// The same pins as Windows keeps them: the id and the program.
     pub shortcuts: Vec<(String, String)>,
+    /// Ephemeral proof from the same complete Taskband read, not config.
+    pub browser_profiles: os::apps::BrowserProfiles,
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
     pub wanted: RefCell<HashSet<String>>,
 
@@ -775,6 +777,8 @@ pub struct State {
     pub autostart: bool,
 }
 
+pub(crate) fn unresolved_window(id: &str) -> bool { id.starts_with("smooth:unresolved-window:") }
+
 fn cached_native_start(bar: &smooth_core::config::Bar) -> Option<smooth_core::pins::StartLayout> {
     if bar.start_protect_legacy && bar.start_native_seen.is_none() { return None; }
     let seen = bar.start_native_seen.as_deref()?;
@@ -844,6 +848,7 @@ impl State {
             native_start: None,
             native_start_view,
             shortcuts: vec![],
+            browser_profiles: os::apps::BrowserProfiles::default(),
             icons: Default::default(),
             wanted: Default::default(),
             music_offset: [0; 3],
@@ -965,7 +970,19 @@ impl State {
     }
     /// The picture for an app or file, or nothing yet; a missing one is asked for.
     pub fn icon(&self, key: &str) -> Option<Rc<Bitmap>> {
-        if !self.face_authorized(key) { return None; }
+        if !self.face_authorized(key) || unresolved_window(key) { return None; }
+        // Use the ordinary local browser icon, not an arbitrary .lnk icon
+        // reference which could be remote. Profile IDs stay distinct in UI.
+        let browser_key;
+        let key = if self.browser_profiles.claimed(key) {
+            match self.browser_launch(key) {
+                os::apps::ProfileLaunch::Ready(p) => {
+                    browser_key = format!("{}{}", crate::icons::BROWSER, p.executable());
+                    browser_key.as_str()
+                },
+                _ => return None,
+            }
+        } else { key };
         let icons = self.icons.borrow();
         match icons.get(key) {
             Some(i) => i.clone(),
@@ -989,16 +1006,65 @@ impl State {
             return None;
         }
         self.wins.iter()
-            .filter(|w| self.owner.get(&w.hwnd).is_some_and(|a| a.eq_ignore_ascii_case(id)) || w.aumid.eq_ignore_ascii_case(id) || w.exe.eq_ignore_ascii_case(id))
+            .filter(|w| {
+                if self.known_browser_profile(id) { return self.browser_window_live(id, w); }
+                self.owner.get(&w.hwnd).is_some_and(|a| a.eq_ignore_ascii_case(id)) || w.aumid.eq_ignore_ascii_case(id) || w.exe.eq_ignore_ascii_case(id)
+            })
             .min_by_key(|w| (w.hwnd != self.active, w.minimized))
             .map(|w| w.hwnd)
     }
 
     pub fn app_name(&self, id: &str) -> String {
+        if unresolved_window(id) {
+            if let Some(w) = self.wins.iter().find(|w| self.owner.get(&w.hwnd).is_some_and(|owner| owner == id)) { return w.title.clone(); }
+        }
+        if let Some(p) = self.browser_profiles.display(id) {
+            return format!("{} ({})", os::util::file_stem(p.shortcut()), p.label());
+        }
         if let Some(a) = self.app(id) {
             return a.name.clone();
         }
         self.names.get(id).cloned().unwrap_or_else(|| os::util::file_stem(id))
+    }
+    pub fn known_browser_profile(&self, id: &str) -> bool {
+        self.browser_profiles.claimed(id) || self.apps.iter().any(|a| a.id.eq_ignore_ascii_case(id) && a.browser_profile_hint())
+    }
+    pub fn browser_drag_blocked(&self, w: &os::wins::Win) -> bool {
+        if self.known_browser_profile(&w.aumid) { return true; }
+        if !os::apps::profile_browser_executable(&w.exe) { return false; }
+        match os::wins::exact_window_identity(w.hwnd, w.pid) {
+            Some((id, _)) => self.known_browser_profile(&id),
+            None => self.browser_profiles.has_browser_executable(&w.exe),
+        }
+    }
+    pub fn browser_launch(&self, id: &str) -> os::apps::ProfileLaunch<'_> {
+        use os::apps::ProfileLaunch;
+        if unresolved_window(id) { return ProfileLaunch::Blocked; }
+        match self.browser_profiles.launch_for(id, self.native_pin_status, &self.apps) {
+            ProfileLaunch::NotProfile if self.apps.iter().any(|a| a.id.eq_ignore_ascii_case(id) && a.browser_profile_hint()) => ProfileLaunch::Blocked,
+            ProfileLaunch::NotProfile if !id.contains(":\\") && !id.starts_with("steam:")
+                && !self.apps.iter().any(|a| a.id.eq_ignore_ascii_case(id))
+                && (self.pins().iter().any(|p| p.eq_ignore_ascii_case(id))
+                    || self.start_layout().pins.iter().any(|p| p.eq_ignore_ascii_case(id)))
+                && !self.shortcuts.iter().any(|(p, target)| p.eq_ignore_ascii_case(id) && !target.is_empty()) => ProfileLaunch::Blocked,
+            other => other,
+        }
+    }
+    /// A profile action never uses the ordinary executable/owner heuristic.
+    pub fn browser_window_live(&self, id: &str, w: &os::wins::Win) -> bool {
+        let os::apps::ProfileLaunch::Ready(proof) = self.browser_launch(id) else { return false; };
+        proof.matches_window(&w.aumid, &w.exe)
+            && os::wins::exact_window_identity(w.hwnd, w.pid).is_some_and(|(a, e)| proof.matches_window(&a, &e))
+    }
+    pub fn browser_window_owner(&self, w: &os::wins::Win) -> Option<String> {
+        if !self.browser_profiles.claimed(&w.aumid) || !self.browser_window_live(&w.aumid, w) { return None; }
+        let proof = self.browser_profiles.window_for(&w.aumid, &w.exe, self.native_pin_status, &self.apps)?;
+        Some(self.effective_pins().into_iter().find(|p| p.eq_ignore_ascii_case(proof.id())).unwrap_or_else(|| proof.id().into()))
+    }
+    pub fn profile_end_task_blocked(&self, id: &str) -> bool {
+        unresolved_window(id) || self.known_browser_profile(id) || self.wins.iter().any(|w|
+            self.owner.get(&w.hwnd).is_some_and(|a| a.eq_ignore_ascii_case(id))
+                && self.wins.iter().any(|other| other.pid == w.pid && self.known_browser_profile(&other.aumid)))
     }
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)
@@ -1016,11 +1082,13 @@ impl State {
         let known: Vec<_> = self.apps.iter().map(|a| a.id.as_str()).collect();
         smooth_core::pins::project(self.pins(), self.cfg.bar.start_pins.as_deref(), &known,
             !self.cfg.bar.native_taskbar_pins && !self.cfg.bar.native_start_pins && self.cfg.bar.follow_start_pins)
+            .into_iter().filter(|id| !unresolved_window(id)).collect()
     }
     /// Ordinary user dock pin/unpin. This is a config transaction, not an
     /// Explorer or Start write. Native following only restores/excludes a
     /// currently imported pin and preserves the independent custom fallback.
     pub fn change_dock_pin(&self, cfg: &mut Config, id: &str, on: bool) -> bool {
+        if on && unresolved_window(id) { return false; }
         if cfg.bar.native_taskbar_pins {
             if !self.pins().iter().any(|p| p.eq_ignore_ascii_case(id)) { return false; }
             if on { cfg.bar.allow_dock_pin(id); }
@@ -1104,6 +1172,7 @@ impl State {
             .and_then(|seen| seen.iter().find(|pin| pin.names(id))).map(|pin| pin.raw.clone())
     }
     pub fn change_start_pin(&self, cfg: &mut smooth_core::config::Config, id: &str, on: bool) {
+        if on && unresolved_window(id) { return; }
         let aliases = self.start_aliases(id);
         let current_native_known = !self.using_cached_start() && self.native_start_status == smooth_core::pins::ReadStatus::Read;
         let native_history_known = self.cfg.bar.start_native_seen.is_some() || current_native_known;
@@ -1232,19 +1301,27 @@ impl State {
         }
         self.rebuild_native_start();
     }
+    #[cfg(test)]
     pub fn accept_native_taskbar(&mut self, pins: Vec<(String, String)>, status: smooth_core::pins::ReadStatus) {
+        self.accept_native_taskbar_profiles(pins, status, os::apps::BrowserProfiles::default());
+    }
+    pub fn accept_native_taskbar_profiles(&mut self, pins: Vec<(String, String)>, status: smooth_core::pins::ReadStatus, mut profiles: os::apps::BrowserProfiles) {
         self.native_pin_status = status;
         if status == smooth_core::pins::ReadStatus::Read {
+            profiles.retain_claims(&self.browser_profiles);
+            self.browser_profiles = profiles;
             self.native_taskbar_loaded = true;
             self.shortcuts = pins;
             self.rebuild_native_taskbar();
+        } else {
+            self.browser_profiles.observe_incomplete(&profiles);
         }
     }
     pub fn rebuild_native_taskbar(&mut self) {
         if !self.native_taskbar_loaded { return; }
-        let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
+        let apps: Vec<_> = self.apps.iter().filter(|a| !a.browser_profile_hint() && !self.browser_profiles.claimed(&a.id) && !self.browser_profiles.claimed(&a.native.shortcut)).map(|a| a.pin_identity()).collect();
         let source = smooth_core::pins::NativeStart {
-            pins: self.shortcuts.iter().map(|(id, target)| smooth_core::pins::NativePin { id: id.clone(), target: target.clone(), ..Default::default() }).collect(),
+            pins: self.shortcuts.iter().map(|(id, target)| smooth_core::pins::NativePin { id: id.clone(), target: if self.browser_profiles.claimed(id) { String::new() } else { target.clone() }, ..Default::default() }).collect(),
             folders: None,
         };
         self.taskbar_pins = source.resolved(&apps).into_iter().map(|(id, _)| id).collect();
@@ -1391,6 +1468,36 @@ pub struct AgendaEvent<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unresolved_window_is_never_an_idle_pin() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: false, animations: false, h24: true, language: smooth_core::config::Lang::En });
+        st.cfg.bar.native_start_pins = false;
+        st.cfg.bar.native_taskbar_pins = false;
+        let id = "smooth:unresolved-window:45";
+        let before = st.cfg.clone();
+        let mut cfg = before.clone();
+        assert!(!st.change_dock_pin(&mut cfg, id, true));
+        st.change_start_pin(&mut cfg, id, true);
+        assert_eq!(cfg, before);
+        st.cfg.bar.pins = Some(vec![id.into(), "other".into()]);
+        assert_eq!(st.effective_pins(), vec!["other"]);
+        assert!(st.icon(id).is_none() && !st.wanted.borrow().contains(id));
+    }
+    #[test]
+    fn unresolved_saved_pin_does_not_fall_back_to_generic_app_launch() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: false, animations: false, h24: true, language: smooth_core::config::Lang::En });
+        st.cfg.bar.native_start_pins = false;
+        st.cfg.bar.native_taskbar_pins = false;
+        st.cfg.bar.pins = Some(vec!["Chrome.Profile".into(), "Chrome".into()]);
+        st.cfg.bar.exclude_dock_pin("Chrome.Profile".into());
+        st.apps.push(os::apps::App { id: "Chrome".into(), ..Default::default() });
+        assert!(matches!(st.browser_launch("Chrome.Profile"), os::apps::ProfileLaunch::Blocked));
+        assert!(matches!(st.browser_launch("Chrome"), os::apps::ProfileLaunch::NotProfile));
+        let before = st.cfg.clone();
+        st.accept_native_taskbar_profiles(vec![], smooth_core::pins::ReadStatus::Partial, Default::default());
+        assert_eq!(st.cfg, before);
+        assert!(st.cfg.bar.dock_pin_excluded("Chrome.Profile"));
+    }
     #[test]
     fn a_hidden_subscription_event_is_not_in_the_agenda_or_next_pill() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });

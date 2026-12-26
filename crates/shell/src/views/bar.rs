@@ -619,7 +619,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let s = ui.spot(r.center(38.0, 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
             s.tip = Some(name.clone());
-            if !st.cfg.bar.native_taskbar_pins { s.drag = Some(t.id.clone()); }
+            if !st.cfg.bar.native_taskbar_pins && !unresolved_window(&t.id) { s.drag = Some(t.id.clone()); }
             s.pic = Some(t.id.clone());
             let icon = rect(r.cx() - size / 2.0, r.cy() - size / 2.0 - 1.0, size, size);
             let key = st.cfg.bar.icons.get(&t.id).unwrap_or(&t.id);

@@ -57,7 +57,7 @@ pub enum Msg {
     Apps(u64, Vec<os::apps::App>),
     AppsChanged,
     /// What is pinned to the taskbar: the id and the program.
-    Pins(Vec<(String, String)>, smooth_core::pins::ReadStatus),
+    Pins(Vec<(String, String)>, smooth_core::pins::ReadStatus, os::apps::BrowserProfiles),
     NativeStart(Option<smooth_core::pins::NativeStart>, smooth_core::pins::ReadStatus),
     Name(String, String),
     Recent(Vec<(String, String)>),
@@ -310,8 +310,8 @@ pub fn stats(link: &Link) -> Sender<StatsRequest> {
 pub fn refresh_pin_snapshot(link: &Link) {
     let link = link.clone();
     thread("Windows taskbar pins", move || {
-        let (pins, status) = os::apps::taskbar_pin_snapshot();
-        link.send(Msg::Pins(pins, status));
+        let (pins, status, profiles) = os::apps::taskbar_snapshot_with_browser_profiles();
+        link.send(Msg::Pins(pins, status, profiles));
     });
 }
 /// A slow Taskband COM read must not stall fresh Start pins.

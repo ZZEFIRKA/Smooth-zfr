@@ -35,6 +35,10 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
 
             let windows = st.windows_on(id, monitor).len();
             let open = windows > 0;
+            // Ambiguous profiles are running HWNDs, never persistent apps.
+            if unresolved_window(id) {
+                return if open { vec![i(g::CLOSE, tr("Close"), Act::CloseApp(id.clone()))] } else { vec![] };
+            }
             let game = id.starts_with("steam:");
             let mut v = vec![];
             if open && !game {
@@ -42,7 +46,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             } else if !open {
                 v.push(i(g::WINDOW, tr("Open"), Act::Launch(id.clone())));
             }
-            if !game {
+            if !game && !st.known_browser_profile(id) {
                 v.push(i(g::SHIELD, tr("Run as administrator"), Act::Admin(id.clone())));
             }
             v.extend(search::place(st, id).map(|(glyph, label, act)| i(glyph, label, act)));
@@ -63,7 +67,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 v.push(None);
                 v.push(i(g::CLOSE, if windows > 1 { tr("Close all windows") } else { tr("Close") }, Act::CloseApp(id.clone())));
                 // Explorer is also the desktop.
-                if !st.own_only(monitor) && !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) {
+                if !st.own_only(monitor) && !id.eq_ignore_ascii_case(smooth_core::tasks::EXPLORER) && !st.profile_end_task_blocked(id) {
                     v.push(bad(g::STOP, tr("End task"), Act::EndTask(id.clone())));
                 }
             }
@@ -79,6 +83,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v
         },
         Menu::MoveTo(id) => {
+            if unresolved_window(id) { return vec![]; }
             let mut v = vec![i(g::ADD, tr("New folder…"), Act::NameFolder(id.clone(), false))];
             for (name, ids) in &st.start_layout().folders {
                 if ids.contains(id) {
@@ -90,6 +95,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v
         }
         Menu::StartApp(id) => {
+            if unresolved_window(id) { return vec![]; }
             let [run, pins, gone] = search::with_app(st, id);
             let mut v = vec![i(g::WINDOW, tr("Open"), Act::Launch(id.clone()))];
             v.extend(run.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));

@@ -52,6 +52,8 @@ pub fn actions(st:&State,h:&Hit)->Vec<(char,&'static str,Act)> {
 }
 /// Where the program of an app is.
 pub fn place(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
+    // Do not reveal an executable or unverified link as the profile's shortcut.
+    if st.known_browser_profile(id) { return None; }
     let a = st.app(id);
     let act = match a {
         // A pinned program goes by its path.
@@ -104,7 +106,7 @@ pub fn start_pin_action(st: &State, id: &str) -> (char, &'static str, Act) {
 /// What else can be done with an app: to run it, to have it at hand, to be rid of it.
 pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
     let mut run = vec![];
-    if !id.starts_with("steam:") {
+    if !id.starts_with("steam:") && !st.known_browser_profile(id) {
         run.push((g::SHIELD, tr("Run as administrator"), Act::Admin(id.into())));
     }
     run.extend(place(st, id));
@@ -115,7 +117,7 @@ pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
     v.push(start_pin_action(st, id));
     v.push(bar_pin_action(st, id));
     v.extend(bar_keep_action(st, id));
-    let gone = match st.app(id).map_or(&Remove::No, |a| &a.remove) {
+    let gone = match if st.known_browser_profile(id) { &Remove::No } else { st.app(id).map_or(&Remove::No, |a| &a.remove) } {
         Remove::No => vec![],
         // Steam asks by itself, and the list of Windows has a button of its own.
         Remove::Steam(_) => vec![(g::DELETE, tr("Uninstall…"), Act::Uninstall(id.into()))],

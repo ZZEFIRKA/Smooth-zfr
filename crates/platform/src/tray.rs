@@ -13,6 +13,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[path = "tray_popup.rs"]
+mod popup;
+pub use popup::{PopupOwner, popup_owner, sample as popup_sample};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Icon {
     pub hwnd: isize,
@@ -25,7 +29,18 @@ pub struct Icon {
     version: u32,
 }
 
+/// The registered notification message and negotiated wire format are part
+/// of a click target, even when its visible icon/HWND/UID never change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallbackIdentity {
+    pub message: u32,
+    pub version: u32,
+}
+
 impl Icon {
+    pub fn callback_identity(&self) -> CallbackIdentity {
+        CallbackIdentity { message: self.callback, version: self.version }
+    }
     /// Native GUIDs survive window recreation; process path and UID are a fallback only.
     pub fn group_identity(&self, process_path: Option<&str>) -> smooth_core::tray_keys::Identity {
         smooth_core::tray_keys::Identity::new(self.guid, process_path, &self.tip, self.uid)
@@ -114,8 +129,11 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             true
         }),
         SETVERSION => at.map(|i| {
+            // The UI's callback payload changes with the negotiated version.
+            // Publish a new snapshot even though the artwork is unchanged.
+            let changed = list[i].version != r.version;
             list[i].version = r.version;
-            false
+            changed
         }),
         ADD | MODIFY => {
             // A late, self-contained update can recover an ADD sent to Explorer during startup.
@@ -313,18 +331,21 @@ pub enum Click {
 }
 
 /// Tell the icon's owner it was clicked at a point on screen.
-pub fn click(i: &Icon, c: Click, x: i32, y: i32) {
+pub fn click(i: &Icon, c: Click, x: i32, y: i32, observed: Option<&PopupOwner>) -> bool {
     unsafe {
-        if i.callback == 0 || !IsWindow(Some(hwnd(i.hwnd))).as_bool() {
-            return;
+        if i.callback == 0 || !IsWindow(Some(hwnd(i.hwnd))).as_bool()
+            || observed.is_some_and(|owner| popup_owner(i).as_ref() != Some(owner)) {
+            return false;
         }
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd(i.hwnd), Some(&mut pid));
+        if pid == 0 { return false; }
         let _ = AllowSetForegroundWindow(pid);
         let modern = i.version >= 4;
-        let send = |msg: u32| {
+        let mut sent = true;
+        let mut send = |msg: u32| {
             let (w, l) = if modern { (((y as u16 as usize) << 16) | x as u16 as usize, ((i.uid << 16) | msg) as isize) } else { (i.uid as usize, msg as isize) };
-            let _ = SendNotifyMessageW(hwnd(i.hwnd), i.callback, WPARAM(w), LPARAM(l));
+            sent &= SendNotifyMessageW(hwnd(i.hwnd), i.callback, WPARAM(w), LPARAM(l)).is_ok();
         };
         send(WM_MOUSEMOVE);
         match c {
@@ -351,6 +372,7 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32) {
                 send(WM_MBUTTONUP);
             }
         }
+        sent
     }
 }
 pub fn owner_pid(i: &Icon) -> u32 {
@@ -389,6 +411,28 @@ mod tests {
         assert_eq!(go(&mut l, wire(MODIFY, 7, 4, "Zażółć")), Some(false), "same tip, nothing to redraw");
         assert_eq!(go(&mut l, wire(DELETE, 7, 0, "")), Some(true));
         assert!(l.is_empty());
+    }
+    #[test]
+    fn callback_and_wire_version_changes_publish_even_when_artwork_is_unchanged() {
+        let mut icons = vec![];
+        let apply_wire = |icons: &mut Vec<Icon>, bytes: Vec<u8>| apply(icons, &parse(&bytes).unwrap(), |_| None);
+        assert_eq!(apply_wire(&mut icons, wire(ADD, 7, NIF_MESSAGE.0, "")), Some(true));
+        let old = icons[0].clone();
+        assert_eq!(old.callback_identity(), CallbackIdentity { message: 1234, version: 0 });
+        let mut set = wire(SETVERSION, 7, 0, "");
+        set[808..812].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(apply_wire(&mut icons, set.clone()), Some(true));
+        let modern = icons[0].clone();
+        assert_eq!(modern.callback_identity(), CallbackIdentity { message: 1234, version: 4 });
+        assert_ne!(modern.callback_identity(), old.callback_identity());
+        assert_eq!((modern.hwnd, modern.uid, modern.guid), (old.hwnd, old.uid, old.guid));
+        assert_eq!(apply_wire(&mut icons, set), Some(false), "same version is not churn");
+        let mut change = wire(MODIFY, 7, NIF_MESSAGE.0, "");
+        change[24..28].copy_from_slice(&9876u32.to_le_bytes());
+        assert_eq!(apply_wire(&mut icons, change.clone()), Some(true));
+        assert_eq!(icons[0].callback_identity(), CallbackIdentity { message: 9876, version: 4 });
+        assert_eq!((icons[0].hwnd, icons[0].uid, icons[0].guid), (old.hwnd, old.uid, old.guid));
+        assert_eq!(apply_wire(&mut icons, change), Some(false), "same callback is not churn");
     }
     #[test]
     fn recover_complete_update_only() {
