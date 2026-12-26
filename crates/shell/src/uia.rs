@@ -119,9 +119,11 @@ pub fn decode(id:usize)->Option<(Slot,Place)>{
 }
 pub fn spot_key(st:&State,monitor:isize,slot:Slot,spot:&Spot,guard:Option<&crate::search_identity::MenuGuard>)
     ->Option<crate::search_identity::ActivationKey>{
+    if !spot.native_tray_snapshot_current(st){return None;}
     match slot{
         Slot::Bar(Island::TrayGroup(id))=>crate::search_identity::tray_access(st,monitor,id,Some(&spot.act),spot.drag.as_deref()),
         _ if crate::search_identity::status_headset_spot(slot,spot)=>crate::search_identity::status_tray_access(st,monitor,spot),
+        _ if matches!(spot.act,crate::state::Act::Tray(_))=>crate::search_identity::raw_tray_access(st,monitor,slot,spot,false),
         _=>crate::search_identity::activation_key(&spot.act,guard),
     }
 }
@@ -607,7 +609,7 @@ mod tests {
     }
 
     fn mock_spot(act:Act,alt:Act,control:Option<&str>)->Spot{
-        Spot{r:Rect::default(),act,alt,label:"Synthetic".into(),detail:String::new(),role:Role::Button,
+        Spot{native_tray:None,r:Rect::default(),act,alt,label:"Synthetic".into(),detail:String::new(),role:Role::Button,
             glow:None,value:0.,tip:None,drag:control.map(str::to_owned),take:None,pic:None}
     }
     #[test]
@@ -673,7 +675,7 @@ mod tests {
         assert!(spot_key(&st,17,slot,&unknown,None).is_none());
         assert!(crate::search_identity::pointer_key(&st,17,slot,&regular,None).is_none());
         assert!(crate::search_identity::keyboard_key(&st,17,slot,&regular,None).is_none());
-        assert_eq!(regular.navigation_role(&st),Role::Button);
+        assert_eq!(regular.navigation_role(&st),Role::Label);
     }
 
     #[test]

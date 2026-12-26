@@ -105,6 +105,7 @@ pub enum Tick {DragRestore,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
     TrayPopup,
+    TrayHandoff,
 }
 
 #[derive(Clone)]
@@ -113,7 +114,9 @@ struct TrayMenu {
     uid: u32,
     pid: u32,
     callback: tray::CallbackIdentity,
-    key: String,
+    key: Option<String>,
+    index:usize,
+    registration:u64,
     generation: u64,
     monitor: isize,
     input: isize,
@@ -382,8 +385,41 @@ struct FocusRequest {
     previous: isize,
     target: FocusTarget,
     profile: Option<os::apps::BrowserProfile>,
+    /// A denied tray callback gets only the normal, exact-owner path; never
+    /// goes through the initial compatibility/synthetic activation branch.
+    tray: Option<TrayFocusLease>,
     until: Instant,
     attempts: u8,
+}
+
+struct TrayFocusLease {
+    key: tray_popup::ClickKey,
+    owner: tray::PopupOwner,
+    window: wins::TrayWindow,
+    catalog:CatalogFocus,
+    app_id:String,
+    executable:String,
+    holder:isize,
+    stamp:u32,
+    previous:Option<wins::TrayReturn>,
+}
+
+/// The exact native denied result, never merely a failed foreground grant,
+/// and only an actual pointer left click (not a right/double/key/UIA action).
+fn tray_denied_click(c:tray::Click,d:tray::Delivery,keyboard:bool)->bool {
+    !keyboard&&c==tray::Click::Left&&d==tray::Delivery::AccessDenied
+}
+fn tray_attempt_current(initial:bool,holder:isize,input:isize,foreground:isize,same_input:bool)->bool {
+    same_input&&holder!=0&&foreground==holder&&(initial||holder==input)
+}
+fn tray_ordinary_executable(exe:&str,id:&str)->bool {
+    if exe.is_empty()||id.is_empty()||id.starts_with("smooth:unresolved-window:"){return false;}
+    let Some(name)=exe.rsplit(['\\','/']).next() else{return false;};
+    // No browser-profile guess from a global tray icon. Reject ordinary
+    // browser hosts as well as the separately checked profile catalog.
+    !["chrome.exe","msedge.exe","msedgewebview2.exe","brave.exe","firefox.exe","opera.exe","opera_gx.exe",
+        "vivaldi.exe","chromium.exe","waterfox.exe","librewolf.exe","thorium.exe","floorp.exe","arc.exe",
+        "iexplore.exe","yandex.exe","browser.exe"].iter().any(|e|name.eq_ignore_ascii_case(e))
 }
 
 /// A task or search result may identify a hosted Store app by its content
@@ -516,6 +552,10 @@ pub struct App {
     /// Whose keyboard it was before a panel took it.
     before: isize,
     click_activation: Option<(isize, isize)>,
+    /// A tray's physical borrow carries the original native window identity.
+    click_tray_activation: Option<tray_popup::TrayBorrow>,
+    tray_release:Option<win::NativeTrayUp>,
+    tray_handoff: Option<tray_popup::TrayHandoff>,
     explorer_bar: Option<(isize, u32)>,
     active: bool,
     pub last_ime:Option<(isize,i32,i32,i32)>,
@@ -668,9 +708,32 @@ fn hosted_catalog_focus_keeps_content_frame_and_monitor_leases_distinct() {
 }
 
 #[test]
+fn denied_tray_fallback_rejects_other_delivery_click_and_focus_paths() {
+    use tray::{Click,Delivery,Failure};
+    assert!(tray_denied_click(Click::Left,Delivery::AccessDenied,false));
+    for delivery in [Delivery::Stale,Delivery::Invalid,Delivery::Failed,Delivery::Queued,
+        Delivery::Partial{accepted:1,reason:Failure::AccessDenied}] {
+        assert!(!tray_denied_click(Click::Left,delivery,false));
+    }
+    for c in [Click::Right,Click::Double,Click::Middle]{assert!(!tray_denied_click(c,Delivery::AccessDenied,false));}
+    assert!(!tray_denied_click(Click::Left,Delivery::AccessDenied,true));
+    assert!(tray_attempt_current(true,42,10,42,true));
+    assert!(!tray_attempt_current(false,42,10,42,true)); // one ordinary immediate attempt, never delayed
+    assert!(tray_attempt_current(false,10,10,10,true)); // actual borrowed source input
+    assert!(!tray_attempt_current(false,10,10,42,true)); // returned to game/unrelated window
+    assert!(!tray_attempt_current(false,10,10,10,false)); // any subsequent input revokes
+    assert!(!tray_attempt_current(true,0,10,0,true));
+    assert!(tray_ordinary_executable(r"C:\Programs\vpn.exe","vpn"));
+    for exe in [r"C:\Apps\CHROME.EXE",r"C:\Apps\Firefox.exe",r"C:\Apps\msedge.exe",""]{
+        assert!(!tray_ordinary_executable(exe,"app"));
+    }
+    assert!(!tray_ordinary_executable("app.exe","smooth:unresolved-window:1"));
+}
+
+#[test]
 fn a_launch_can_follow_its_own_window_only_while_the_user_has_not_switched_away() {
     let r = FocusRequest {
-        serial: 1, holder: 11, previous: 12, target: FocusTarget::Window { handle: 21, pid: 30, catalog: None }, profile: None,
+        serial: 1, holder: 11, previous: 12, target: FocusTarget::Window { handle: 21, pid: 30, catalog: None }, profile: None,tray:None,
         until: Instant::now(), attempts: 0,
     };
     assert!(r.still_ours(11));
@@ -879,6 +942,9 @@ impl App {
             soft: false,
             before: 0,
             click_activation: None,
+            click_tray_activation:None,
+            tray_release:None,
+            tray_handoff:None,
             passing: None,
             focus_request: None,
             focus_serial: 0,
@@ -1649,6 +1715,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Tick::TrayClick => self.tray_click = None,
             Tick::TrayMenu => self.tray_foreground(true),
             Tick::TrayPopup => { self.tray_popup_input(); }
+            Tick::TrayHandoff => { self.tray_handoff_input(); }
         }
     }
 
@@ -1656,17 +1723,21 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     fn event(&mut self, e: Ev) {
         match e {
-            Ev::ClickActivation(input, previous) => {
-                if win::display_inputs_current() && !self.run.hands_off && previous != 0 && wins::exists(previous)
-                    && self.screens.iter().any(|s| s.input == input) && !self.screens.iter().any(|s| s.input == previous) {
-                    self.focus_request = None;
-                    self.cancel(Tick::FocusRequest);
-                    self.before = previous;
-                    self.click_activation = Some((input, previous));
-                    os::shell_trace::note("click.borrow", [input as i64, previous as i64, wins::foreground() as i64, 0, 0]);
+            Ev::ClickActivation(input,previous,intent,proof)=>{
+                self.cancel_tray_loan();
+                if intent==win::ClickIntent::Tray && !proof.is_some_and(|p|p.previous.hwnd()==previous&&p.down.input==input){return;}
+                if win::display_inputs_current()&&!self.run.hands_off&&previous!=0&&wins::exists(previous)&&
+                    self.screens.iter().any(|s|s.input==input)&&!self.screens.iter().any(|s|s.input==previous){
+                    self.focus_request=None;self.cancel(Tick::FocusRequest);
+                    if intent==win::ClickIntent::Tray {
+                        self.click_activation=None;self.before=0;self.click_tray_activation=proof;
+                        self.passing=None;self.cancel(Tick::Passing);
+                    }else{self.before=previous;self.click_activation=Some((input,previous));}
+                    os::shell_trace::note("click.borrow",[input as i64,previous as i64,wins::foreground() as i64,0,0]);
                 }
             }
             Ev::Active(h, on) => {
+                if !on&&(self.tray_handoff.as_ref().is_some_and(|p|p.input()==h)||self.click_tray_activation.is_some_and(|p|p.down.input==h)){self.cancel_tray_loan();}
                 if !self.screens.iter().any(|s| s.input == h) {
                     return;
                 }
@@ -1810,6 +1881,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         if ACTIVATED.contains(&code) {
             self.activated();
+            self.tray_handoff_input();
             let popup_input = self.tray_popup_input();
             for s in &self.screens {
                 // A known native popup from this exact detached group, or the
@@ -1823,6 +1895,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Something is about to be started: its window is to have the keyboard.
     pub fn expect(&mut self) {
+        self.cancel_tray_loan();
         self.focus_request = None;
         let known = self.st.wins.iter().filter(|w| !w.minimized).map(|w| w.hwnd).collect();
         let holder = wins::foreground();
@@ -1862,7 +1935,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.cancel(Tick::Passing);
         self.cancel(Tick::FocusRequest);
         self.focus_serial = self.focus_serial.wrapping_add(1);
-        self.focus_request = Some(FocusRequest { serial: self.focus_serial, holder, previous, target, profile: None, until: Instant::now() + lifetime, attempts: 0 });
+        self.focus_request = Some(FocusRequest { serial: self.focus_serial, holder, previous, target, profile: None,tray:None, until: Instant::now() + lifetime, attempts: 0 });
         self.focus_serial
     }
 
@@ -1938,6 +2011,105 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
     }
 
+    /// Current catalog proof for the one potential window, not a process
+    /// basename guess or an independently chosen browser-profile launch.
+    fn tray_fallback_catalog(&self,window:&wins::TrayWindow,catalog:CatalogFocus)->Option<(String,String)> {
+        let h=window.handle();let owner=window.owner();
+        if catalog.raw_pid!=owner||catalog.listed_pid!=owner||!catalog.live(h)||!window.still_sole(){return None;}
+        let mut candidates=self.st.wins.iter().filter(|w|w.hwnd==h&&w.pid==owner);
+        let w=candidates.next()?;if candidates.next().is_some(){return None;}
+        let id=self.st.owner.get(&h)?;
+        let exe=util::process_path(owner)?;
+        if !exe.eq_ignore_ascii_case(&w.exe)||!tray_ordinary_executable(&exe,id)
+            ||self.st.known_browser_profile(id)||self.st.known_browser_profile(&w.aumid){return None;}
+        (catalog.live(h)&&window.still_sole()).then_some((id.clone(),exe))
+    }
+
+    /// Only after the real pointer left action's entire callback was denied.
+    /// A true result means this scoped request owns completion/denial; not a
+    /// promise that Windows already granted foreground. The caller must not
+    /// close the Quick tray or start a generic callback handoff on this route.
+    pub(crate) fn tray_denied_fallback(&mut self,i:usize,at:crate::acts::At,c:tray::Click,delivery:tray::Delivery,
+        key:&tray_popup::ClickKey,owner:&tray::PopupOwner,stamp:Option<u32>,callback_front:isize)->bool {
+        if !tray_denied_click(c,delivery,at.keyboard)||!self.visible||self.run.hands_off||self.run.trial
+            ||!self.display_focus_current()||at.monitor!=key.monitor()||self.tray_click_key(i,at).as_ref()!=Some(key){return false;}
+        let Some(stamp)=stamp.filter(|s|win::last_input_stamp()==Some(*s)) else{return false;};
+        let Some(icon)=self.tray_fallback_icon(key) else{return false;};
+        if owner.pid()!=key.owner_pid()||tray::popup_owner(icon).as_ref()!=Some(owner){return false;}
+        let Some(window)=wins::sole_tray_window(owner.pid(),owner.process_created()) else{return false;};
+        let Some(catalog)=CatalogFocus::new(owner.pid(),owner.pid(),self.st.own_only(at.monitor).then_some(at.monitor)) else{return false;};
+        let Some((app_id,executable))=self.tray_fallback_catalog(&window,catalog) else{return false;};
+        let holder=wins::foreground();let input=key.input();
+        if holder==0||holder!=callback_front||win::last_input_stamp()!=Some(stamp)||!self.display_focus_current(){return false;}
+        let previous=self.tray_borrow(key).filter(|(h,_)|*h==holder&&holder==input).map(|(_,proof)|proof);
+        // If a gesture borrowed the source HWND, that exact former-window
+        // proof is reused. Never create a new return authorization now.
+        self.accept_click_activation();
+        self.cancel_switch_for_action();
+        let handle=window.handle();let pid=window.owner();
+        self.begin_focus_request(FocusTarget::Window{handle,pid,catalog:Some(catalog)},Duration::from_millis(900));
+        // Only this scoped lease owns the exact former-window proof now.
+        // Generic activation/cancellation must never restore the old game.
+        self.before=0;
+        if let Some(request)=&mut self.focus_request {
+            request.previous=request.holder; // no generic prior HWND return/retry path
+            request.tray=Some(TrayFocusLease{key:key.clone(),owner:*owner,window,catalog,app_id,executable,holder,stamp,previous});
+        }
+        self.try_focus_request(true);
+        true
+    }
+
+    fn tray_focus_live(&self,lease:&TrayFocusLease)->bool {
+        if self.st.own_only(lease.key.monitor())!=lease.catalog.monitor.is_some(){return false;}
+        let Some(icon)=self.tray_fallback_icon(&lease.key) else{return false;};
+        if tray::popup_owner(icon).as_ref()!=Some(&lease.owner){return false;}
+        self.tray_fallback_catalog(&lease.window,lease.catalog).is_some_and(|(id,exe)|
+            id==lease.app_id&&exe.eq_ignore_ascii_case(&lease.executable))
+    }
+    fn tray_focus_failed(&mut self,lease:&TrayFocusLease) {
+        if self.display_focus_current()&&win::last_input_stamp()==Some(lease.stamp)&&wins::foreground()==lease.holder {
+            if let Some(previous)=lease.previous {let _=previous.return_if_owned(lease.key.input(),lease.stamp);self.active=self.has_keyboard();}
+            if win::last_input_stamp()==Some(lease.stamp){self.say(tr("That did not work"),tr("Windows blocked this tray action. Open the app directly."));}
+        }
+    }
+    fn tray_focus_succeeded(&mut self,lease:&TrayFocusLease) {
+        if !self.display_focus_current()||win::last_input_stamp()!=Some(lease.stamp)||!lease.window.focused()
+            ||!self.tray_focus_live(lease)||!lease.window.focused()||win::last_input_stamp()!=Some(lease.stamp){return;}
+        // Only the Quick surface that initiated the request is closed. A
+        // later user-opened panel cancels this focus request through open().
+        if self.shown.panel.as_ref().is_some_and(|p|p.what==What::Quick(Quick::Tray)&&p.monitor==lease.key.monitor()) {
+            self.close(false);
+        }
+    }
+    fn try_tray_focus_request(&mut self,mut request:FocusRequest,initial:bool) {
+        let Some(lease)=request.tray.as_ref() else{return;};
+        let same_input=win::last_input_stamp()==Some(lease.stamp);
+        if !same_input||!self.display_focus_current(){return;}
+        if !self.tray_focus_live(lease){self.tray_focus_failed(lease);return;}
+        let same_input=win::last_input_stamp()==Some(lease.stamp);
+        if !same_input{return;}
+        if lease.window.focused(){self.tray_focus_succeeded(lease);return;}
+        let front=wins::foreground();
+        if !tray_attempt_current(initial,lease.holder,lease.key.input(),front,same_input) {
+            if front==lease.holder{self.tray_focus_failed(lease);}
+            return;
+        }
+        if Instant::now()>=request.until||request.attempts>=6{self.tray_focus_failed(lease);return;}
+        let Some(icon)=self.tray_fallback_icon(&lease.key) else{self.tray_focus_failed(lease);return;};
+        request.attempts+=1;
+        let outcome=lease.window.activate(lease.holder,lease.stamp,icon,&lease.owner,initial,lease.catalog.monitor);
+        match outcome {
+            wins::Activation::Focused=>self.tray_focus_succeeded(lease),
+            wins::Activation::Pending if lease.holder==lease.key.input()
+                && wins::foreground()==lease.holder&&win::last_input_stamp()==Some(lease.stamp)=>{
+                    self.focus_request=Some(request);self.after(Tick::FocusRequest,100);
+                }
+            // No foreground borrowing means one immediate real-gesture
+            // attempt only. Never chase the user back to their game.
+            _=>self.tray_focus_failed(lease),
+        }
+    }
+
     fn borrow_fullscreen_focus(&mut self, monitor: isize) -> Option<isize> {
         // This is called only by an explicit app/window action, not by hover or window events.
         let front = wins::foreground();
@@ -1996,6 +2168,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // Do not activate or return focus for that retired display epoch.
         if !self.display_focus_current(){self.cancel_focus_for_new_switch();return;}
         let Some(mut request) = self.focus_request.take() else { return; };
+        if request.tray.is_some(){self.try_tray_focus_request(request,initial);return;}
         let front = wins::root_owner(wins::foreground());
         if !request.still_ours(front) && front != 0 { return; }
         if Instant::now() >= request.until || request.attempts >= 6 {
@@ -2079,8 +2252,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Another window came to the front.
     fn activated(&mut self) {
-        let h = wins::root_owner(wins::foreground());
-        if h != 0 && self.focus_request.as_ref().is_some_and(|p| !p.still_ours(h)) {
+        let front=wins::foreground();let h=wins::root_owner(front);
+        let tray_changed=self.focus_request.as_ref().and_then(|r|r.tray.as_ref()).is_some_and(|r|
+            front!=r.holder||win::last_input_stamp()!=Some(r.stamp)||!self.display_focus_current());
+        if tray_changed {
+            // A genuine async exact owner focus can finish its own request;
+            // any other foreground/input change only cancels it, with no
+            // return/hook/activation to a later unrelated user window.
+            if let Some(request)=self.focus_request.take() {
+                if let Some(lease)=request.tray.as_ref(){self.tray_focus_succeeded(lease);}
+            }
+            self.cancel(Tick::FocusRequest);
+        } else if h != 0 && self.focus_request.as_ref().is_some_and(|p| !p.still_ours(h)) {
             // The chosen app may have focused itself, or the user switched away. Either way,
             // an old click must not reclaim the foreground when a delayed window finally shows.
             self.focus_request = None;
@@ -2735,7 +2918,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn invalidate_display_topology(&mut self) {
         self.clear_power_scope();
         self.st.display_profiles.invalidate();
-        self.cancel_focus_for_new_switch();self.click_activation=None;
+        self.cancel_focus_for_new_switch();self.click_activation=None;self.cancel_tray_loan();
         self.st.invalidate_tray_access();self.clear_tray_menu();
         for s in &mut self.screens {s.invalidate_profile_inputs();}
         win::set_drop_access(false,false);
@@ -2952,6 +3135,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         win::set_drop_access(false,false);
         self.drag_hover.suspend();
         self.cancel(Tick::DragRestore);
+        self.cancel_tray_loan();
         self.finish_click_activation();
         self.focus_request = None;
         self.cancel(Tick::FocusRequest);
@@ -3435,6 +3619,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
         let handoff = self.focus_request.as_ref().and_then(|r| r.focused_holder(wins::foreground()));
+        let tray_hold=self.tray_handoff_input();
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = self.covered.contains(&id);
@@ -3470,7 +3655,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             // Closing Start must not hide the HWND that is lending focus to a launch or an
             // asynchronous restore. It stays input-empty on the covered monitor; no dock appears.
-            let holding = handoff == Some(self.screens[n].input);
+            let holding = handoff == Some(self.screens[n].input) || tray_hold==Some(self.screens[n].input);
             self.screens[n].vanish(game_input_hidden(self.game, full, panel.is_some() || holding, menu, cargo));
             if self.visible {
                 self.screens[n].reconcile_visibility();
@@ -3610,6 +3795,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// keyboard later; this avoids wallpaper engines seeing our monitor-sized input HWND as
     /// a foreground fullscreen application just because a volume slider or a menu opened.
     pub fn open_with_keyboard(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, keyboard: bool) {
+        self.cancel_tray_loan();
         if matches!(what,What::Settings(_)) || matches!(self.panel(),Some(What::Settings(_))) {
             self.st.display_profiles.retire_edits();
         }
@@ -3686,6 +3872,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        self.cancel_tray_loan();
         if matches!(what,What::Settings(_)) || matches!(self.panel(),Some(What::Settings(_))) {
             self.st.display_profiles.retire_edits();
         }
@@ -3719,6 +3906,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Save who actually had focus even when a passive popup only takes the keyboard later.
     pub fn take_keyboard(&mut self, h: isize) {
+        self.cancel_tray_loan();
         self.soft = false;
         self.cancel(Tick::Unhover);
         if self.run.hands_off {
@@ -3750,6 +3938,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.watch_outside();
     }
     fn return_keyboard(&mut self) {
+        if self.click_tray_activation.is_some()||self.tray_handoff.is_some(){self.cancel_tray_loan();self.before=0;return;}
         if !self.run.hands_off && self.has_keyboard() && self.before != 0 && wins::exists(self.before) {
             self.active = false;
             // Do not restore a minimized external window merely because a popup became passive.
@@ -3761,17 +3950,19 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// own focus request (or an intentional Start panel). Don't restore it as a cancelled click.
     pub fn accept_click_activation(&mut self) {
         self.click_activation = None;
+        self.click_tray_activation=None;
     }
     /// Click-to-drag, a mismatched release, menu dismissal or lost capture is not an app launch.
     /// Return focus only if this exact borrowed input HWND still owns it; never steal a later
     /// user's unrelated foreground choice.
     pub fn finish_click_activation(&mut self) {
-        if let Some((input, previous)) = self.click_activation.take() {
-            if wins::foreground() == input && wins::exists(previous) {
-                wins::front(previous);
-                self.active = self.has_keyboard();
-            }
-            if self.before == previous { self.before = 0; }
+        if let Some(proof)=self.click_tray_activation.take(){
+            if self.display_focus_current()&&win::last_input_stamp()==Some(proof.stamp){proof.finish();}
+            self.active=self.has_keyboard();
+        }
+        if let Some((input,previous))=self.click_activation.take(){
+            if wins::foreground()==input&&wins::exists(previous){wins::front(previous);self.active=self.has_keyboard();}
+            if self.before==previous{self.before=0;}
         }
     }
     fn should_watch_outside(&self) -> bool {
@@ -4012,6 +4203,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.open_menu_with_keyboard(what, monitor, x, y, false);
     }
     pub fn open_menu_with_keyboard(&mut self, what: What, monitor: isize, x: f32, y: f32, keyboard: bool) {
+        self.cancel_tray_loan();
         self.search_menu_guard = None;
         self.focus_request = None;
         self.cancel(Tick::FocusRequest);
@@ -4163,10 +4355,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// No foreground takeover is requested; the tray callback may open its own menu.
     pub fn begin_tray_menu(&mut self, idx: usize, monitor: isize, input: isize) {
         if self.run.hands_off || self.run.trial { return; }
-        let (Some(icon), Some(key)) = (self.st.tray.get(idx), self.st.tray_keys.get(idx)) else { return };
+        let Some(icon)=self.st.tray.get(idx)else{return;};
+        let Some(registration)=tray::registration(icon)else{return;};
         let pid = tray::owner_pid(icon);
         if pid == 0 || pid == std::process::id() || wins::is_shell(pid) { return; }
-        let mut menu = TrayMenu { window: icon.hwnd, uid: icon.uid, pid, callback: icon.callback_identity(), key: key.clone(),
+        let mut menu = TrayMenu { window: icon.hwnd, uid: icon.uid, pid, callback: icon.callback_identity(), key: self.st.tray_keys.get(idx).cloned(),index:idx,registration,
             generation: self.st.tray_access_generation, monitor, input, in_panel: false, focus: MenuFocus::Waiting };
         menu.in_panel = self.same_tray_panel(&menu);
         let delay = if menu.in_panel { 500 } else { 3000 };
@@ -4183,7 +4376,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
     }
 
-    fn clear_tray_menu(&mut self) {
+    pub(crate) fn clear_tray_menu(&mut self) {
         self.clear_bar_popup();
         self.tray_menu = None;
         self.cancel(Tick::TrayMenu);
@@ -4194,9 +4387,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let panel = self.same_tray_panel(&menu);
         let live = menu.generation == self.st.tray_access_generation
             && self.screens.iter().any(|s| s.m.id == menu.monitor && s.input == menu.input)
-            && self.st.tray_keys.index(&menu.key).and_then(|i| self.st.tray.get(i))
-                .is_some_and(|i| i.hwnd == menu.window && i.uid == menu.uid && tray::owner_pid(i) == menu.pid
-                    && i.callback_identity() == menu.callback);
+            && self.st.tray_keys.get(menu.index)==menu.key.as_ref()
+            && self.st.tray.get(menu.index).is_some_and(|i| i.hwnd == menu.window && i.uid == menu.uid && tray::owner_pid(i) == menu.pid
+                    && i.callback_identity() == menu.callback && tray::registration(i)==Some(menu.registration));
         if !live || self.run.hands_off || menu.in_panel && !panel {
             self.clear_tray_menu();
             return;
@@ -4225,7 +4418,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         match e {
             tray::Event::Icons(v) => {
                 let targets=|st:&State|st.tray.iter().enumerate().map(|(n,icon)|
-                    (icon.hwnd,icon.uid,icon.callback_identity(),st.tray_keys.get(n).cloned())).collect::<Vec<_>>();
+                    (icon.hwnd,icon.uid,icon.callback_identity(),icon.registration_id(),st.tray_keys.get(n).cloned())).collect::<Vec<_>>();
                 let previous_targets=targets(&self.st);
                 let mut icons = self.st.icons.borrow_mut();
                 icons.retain(|k, _| !k.starts_with("tray:"));
@@ -4249,6 +4442,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     // A different callback target invalidates pending/active
                     // handoffs and second clicks even with identical artwork.
                     self.clear_tray_menu();
+                    // A queued grant cannot outlive this actual registration.
+                    self.tray_handoff_input();
                     self.tray_click = None;
                     self.last_tray_open = None;
                 }
@@ -4582,7 +4777,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             // Old composed maps may still contain an island or a Start icon
             // which the user just hid. Cancel these leases before any native
             // pointer/drop/worker callback can use the retiring scene.
-            self.st.invalidate_tray_access();self.clear_tray_menu();
+            self.st.invalidate_tray_access();self.clear_tray_menu();self.cancel_tray_loan();
             for s in &mut self.screens {s.invalidate_profile_inputs();}
             self.drag_hover.suspend();self.cancel(Tick::DragRestore);
             self.hover=None;self.shown.tip=None;self.cancel(Tick::Tip);

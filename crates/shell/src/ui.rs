@@ -123,6 +123,7 @@ pub fn action_available(st: &State, act: &Act) -> bool {
 
 #[derive(Clone)]
 pub struct Spot {
+    pub(crate) native_tray: Option<crate::app::tray_popup::RenderedTray>,
     pub r: Rect,
     pub act: Act,
     /// Right click.
@@ -146,9 +147,23 @@ pub struct Spot {
     pub pic: Option<String>,
 }
 impl Spot {
+    /// A native tray action must still denote the registration that was drawn.
+    /// Local controls and the headset's alternate local menu are unchanged.
+    pub(crate) fn native_tray_snapshot_current(&self,st:&State)->bool {
+        match self.act {
+            Act::Tray(n)=>self.native_tray.is_some_and(|p|p.snapshot_current(st,n)),
+            _=>true,
+        }
+    }
+    pub(crate) fn native_tray_current(&self,st:&State)->bool {
+        match self.act {
+            Act::Tray(n)=>self.native_tray.is_some_and(|p|p.current(st,n)),
+            _=>true,
+        }
+    }
     pub fn navigation_role(&self, st: &State) -> Role {
-        if action_available(st,&self.act) { self.role }
-        else if action_available(st,&self.alt) { Role::Context }
+        if self.native_tray_snapshot_current(st) && action_available(st,&self.act) { self.role }
+        else if !matches!(self.alt,Act::TrayMenu(_)) && action_available(st,&self.alt) { Role::Context }
         else { Role::Label }
     }
 }
@@ -255,7 +270,9 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// Make an area clickable.
     pub fn spot(&mut self, r: Rect, label: &str, glow: f32, act: Act) -> &mut Spot {
+        let native_tray=if let Act::Tray(n)=act {crate::app::tray_popup::RenderedTray::capture(self.st,n)}else{None};
         self.out.spots.push(Spot {
+            native_tray,
             r,
             act,
             alt: Act::None,

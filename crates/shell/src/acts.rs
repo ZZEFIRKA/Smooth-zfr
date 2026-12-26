@@ -26,6 +26,9 @@ pub struct At {
     pub keyboard: bool,
 }
 
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum TrayDispatch {Queued, Fallback, Failed}
+
 /// Convert the menu action to the exact config transaction consumed by App::set.
 /// Kept separate so the production commit path can be regression-tested without a live shell.
 pub(crate) fn start_pin_edit(st: &State, id: &str, on: bool) -> impl FnOnce(&mut smooth_core::config::Config) + use<> {
@@ -629,17 +632,28 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
             Act::Tray(i) => {
                 if self.run.hands_off { return; }
                 let click_key = self.tray_click_key(i, at);
-                if !self.tray_dispatch_allowed(i, at, click_key.as_ref()) { return; }
+                if !self.tray_dispatch_allowed(i,at,click_key.as_ref()) {
+                    self.say(tr("That did not work"),tr("Could not verify this tray icon. Open the app directly."));return;
+                }
                 let again = self.tray_click.take().is_some_and(|(k, t)| click_key.as_ref() == Some(&k) && t.elapsed() < tray::double_click_time());
                 if let Some((key,pid))=self.st.tray_keys.get(i).cloned().zip(self.st.tray.get(i).map(tray::owner_pid)) {
                     if !again && self.st.cfg.bar.tray_toggle && pid!=0 {
                         if let Some((old,owner,time,target))=self.last_tray_open.take() {
-                            let candidate=target.or_else(||(time.elapsed().as_secs()<4).then(wins::foreground));
+                            let foreground=wins::foreground();
+                            let root=wins::root_owner(foreground);
+                            let candidate=target.or_else(||(time.elapsed().as_secs()<4).then_some(root));
                             if key==old && owner==pid {
-                                if let Some(win)=self.st.wins.iter().find(|w|Some(w.hwnd)==candidate && w.pid==pid && !w.minimized && wins::exists(w.hwnd)){
-                                    wins::minimize(win.hwnd);
-                                    if self.panel()==Some(&What::Quick(Quick::Tray)){self.close(false);}
-                                    return;
+                                if let Some(win)=self.st.wins.iter().find(|w|Some(w.hwnd)==candidate && w.pid==pid &&
+                                    crate::app::tray_popup::can_toggle_minimize(w.hwnd,pid,root,wins::pid(util::hwnd(foreground)),
+                                        wins::pid(util::hwnd(w.hwnd)),!w.minimized&&wins::exists(w.hwnd))){
+                                    // Native foreground and registration can change while enumerating
+                                    // cached windows. A failed recheck is an ordinary open click.
+                                    if wins::foreground()==foreground && wins::activation_status(win.hwnd)==wins::Activation::Focused &&
+                                        click_key.as_ref().and_then(|k|k.current_icon(&self.st)).is_some(){
+                                        wins::minimize(win.hwnd);
+                                        if self.panel()==Some(&What::Quick(Quick::Tray)){self.close(false);}
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -648,7 +662,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                 }
                 let began = Instant::now();
                 let sent = self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left }, click_key.as_ref());
-                if !sent {
+                if sent!=TrayDispatch::Queued {
                     // A callback that could not be queued is not the first
                     // half of a double click, nor a successful tray toggle.
                     self.last_tray_open = None;
@@ -656,7 +670,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     self.tray_click = click_key.map(|key| (key, began));
                     self.later(Tick::TrayClick, tray::double_click_time().as_millis() as u64);
                 }
-                if self.panel() == Some(&What::Quick(Quick::Tray)) {
+                if sent==TrayDispatch::Queued && self.panel() == Some(&What::Quick(Quick::Tray)) {
                     self.close(false);
                 }
             }
@@ -900,30 +914,46 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         if self.st.toast.as_ref().is_some_and(|t| t.native_lease == lease && t.note.key() == key) { self.st.toast = None; }
         self.dirty |= topic::NOTES;
     }
-    fn tray_icon(&mut self, i: usize, at: At, c: tray::Click, expected: Option<&crate::app::tray_popup::ClickKey>) -> bool {
-        if self.run.hands_off { return false; }
+    fn tray_icon(&mut self,i:usize,at:At,c:tray::Click,expected:Option<&crate::app::tray_popup::ClickKey>)->TrayDispatch {
+        use TrayDispatch::*;
+        if self.run.hands_off{return Failed;}
         // Keyboard users can have their pointer on an entirely different monitor.
-        let click_key = self.tray_click_key(i, at);
-        if !self.tray_dispatch_allowed(i, at, click_key.as_ref())
-            || expected.is_some_and(|key| click_key.as_ref() != Some(key)) { return false; }
-        if let (Some(t), Some(screen)) = (self.st.tray.get(i).cloned(), self.screen(at.monitor)) {
-            let x = screen.m.x + (at.x * screen.scale).round() as i32;
-            let y = screen.m.y + (at.y * screen.scale).round() as i32;
-            let input = screen.input;
-            let proof = if matches!(c, tray::Click::Left | tray::Click::Double) {
-                self.prepare_bar_popup(i, at)
-            } else {
-                self.clear_bar_popup();
-                if c == tray::Click::Right {
-                    self.begin_tray_menu(i, at.monitor, input);
-                }
-                None
-            };
-            let sent = tray::click(&t, c, x, y, proof.as_ref().map(|p| &p.owner),
-                click_key.as_ref().and_then(|key| key.headset_target()));
-            self.observe_bar_popup(proof, sent);
-            sent
-        } else { false }
+        let Some(key)=self.tray_click_key(i,at)else{
+            self.say(tr("That did not work"),tr("Could not verify this tray icon. Open the app directly."));return Failed;
+        };
+        if expected.is_some_and(|old|old!=&key)||!self.tray_dispatch_allowed(i,at,Some(&key)) ||
+            c==tray::Click::Right&&key.headset_target().is_some(){return Failed;}
+        let (Some(t),Some(screen))=(key.current_icon(&self.st).cloned(),self.screen(at.monitor))else{return Failed;};
+        let Some(owner)=tray::popup_owner(&t)else{return Failed;};
+        let x=screen.m.x+(at.x*screen.scale).round() as i32;
+        let y=screen.m.y+(at.y*screen.scale).round() as i32;
+        let input=screen.input;
+        let proof=if matches!(c,tray::Click::Left|tray::Click::Double){self.prepare_bar_popup(i,at)}else{
+            self.clear_bar_popup();
+            if c==tray::Click::Right {self.begin_tray_menu(i,at.monitor,input);}
+            None
+        };
+        let callback_front=wins::foreground();
+        let stamp=self.tray_release_stamp(&key,at,c).filter(|_|wins::foreground()==callback_front);
+        let result=tray::click(&t,c,x,y,Some(&owner),key.headset_target());
+        self.observe_bar_popup(proof,result.queued());
+        if result.queued(){
+            if !at.keyboard&&result.foreground_granted(){self.begin_tray_handoff(&key,owner,stamp);}
+            return Queued;
+        }
+        // A partial/denied packet is never retried. The distinct, explicit
+        // left-action fallback can only use an already-proven visible owner
+        // window and never forwards arbitrary messages across integrity.
+        if c==tray::Click::Right{self.clear_tray_menu();}
+        if result.denied_without_delivery(){
+            if self.tray_denied_fallback(i,at,c,result.delivery,&key,&owner,stamp,callback_front){return Fallback;}
+            self.say(tr("That did not work"),tr("Windows blocked this tray action. Open the app directly."));
+        }else if matches!(result.delivery,tray::Delivery::Partial{..}|tray::Delivery::Failed){
+            self.say(tr("That did not work"),tr("The tray app did not accept the complete click."));
+        }else if matches!(result.delivery,tray::Delivery::Stale|tray::Delivery::Invalid){
+            self.say(tr("That did not work"),tr("Could not verify this tray icon. Open the app directly."));
+        }
+        Failed
     }
     pub fn copy(&self, t: &str) -> bool {
         // Automatic checks leave the user's clipboard alone.

@@ -26,8 +26,8 @@ pub enum Button {
 pub enum Ev {
     Move(isize, i32, i32),
     Leave(isize),
-    Press(isize, Button, i32, i32),
-    Release(isize, Button, i32, i32),
+    Press(isize, Button, i32, i32, Option<NativeTrayDown>),
+    Release(isize, Button, i32, i32, Option<NativeTrayUp>),
     /// The mouse was taken away in the middle of a drag.
     Lost,
     Wheel(isize, i32, i32, i32),
@@ -38,7 +38,7 @@ pub enum Ev {
     OverlayVisibility(isize),
     /// A real click intended to open an app temporarily requested foreground activation.
     /// Preserve the actual external foreground before Windows changes it.
-    ClickActivation(isize, isize),
+    ClickActivation(isize, isize, ClickIntent, Option<crate::app::tray_popup::TrayBorrow>),
     /// The shell hook: code and window.
     Shell(u32, isize),
     Clipboard,
@@ -80,6 +80,8 @@ thread_local! {
     // Runtime consent gate is changed synchronously when settings/visibility change, before repaint.
     static DROP_ACCESS: Cell<(bool,bool)> = const {Cell::new((false,false))};
     static CLICK_PENDING: Cell<Option<(isize, Button)>> = const { Cell::new(None) };
+    static TRAY_DOWN: Cell<Option<NativeTrayDown>> = const {Cell::new(None)};
+    static TRAY_SERIAL: Cell<u64> = const {Cell::new(0)};
 }
 
 /// A copy of the page's hit geometry, without callbacks or model borrows in WndProc.
@@ -89,14 +91,21 @@ pub(crate) enum ClickPolicy {
     Passive,
     Left,
     App,
+    NativeTray,
+    NativeTrayLeft,
 }
 impl ClickPolicy {
-    fn allows(self, button: Button) -> bool {
-        matches!((self, button), (Self::Left | Self::App, Button::Left) | (Self::App, Button::Middle))
+    fn intent(self, button:Button)->Option<ClickIntent> {
+        match (self,button) {
+            (Self::Left|Self::App,Button::Left)|(Self::App,Button::Middle)=>Some(ClickIntent::App),
+            (Self::NativeTray|Self::NativeTrayLeft,Button::Left)|(Self::NativeTray,Button::Right)=>Some(ClickIntent::Tray),
+            _=>None,
+        }
     }
 }
 #[derive(Clone, Debug)]
 pub(crate) struct ClickSpot {
+    pub native_tray:Option<crate::app::tray_popup::RenderedTray>,
     pub rect: Rect,
     pub policy: ClickPolicy,
     pub drop: crate::drop_policy::Policy,
@@ -122,13 +131,16 @@ impl ClickPage {
         };
         spots.iter().rev().find(|s|s.rect.contains(x,y)).map_or(Policy::Reject,|s|s.drop)
     }
-    fn allows(&self, x: f32, y: f32, button: Button) -> bool {
+    #[cfg(test)]
+    fn allows(&self,x:f32,y:f32,button:Button)->bool { self.intent(x,y,button).is_some() }
+    fn spot_at(&self,x:f32,y:f32)->Option<&ClickSpot>{
         let (spots, x, y) = match self.body.as_ref().filter(|b| b.area.contains(x, y)) {
             Some(b) => (&b.spots, x - b.area.x, y - b.area.y + b.scroll),
             None => (&self.chrome, x, y),
         };
-        spots.iter().rev().find(|s| s.rect.contains(x, y)).is_some_and(|s| s.policy.allows(button))
+        spots.iter().rev().find(|s| s.rect.contains(x, y))
     }
+    fn intent(&self,x:f32,y:f32,button:Button)->Option<ClickIntent>{self.spot_at(x,y)?.policy.intent(button)}
 }
 #[derive(Clone, Debug)]
 pub(crate) struct ClickLayer {
@@ -157,7 +169,7 @@ pub(crate) struct ClickMap {
     pub desktop: Option<Rect>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClickIntent { App, Desktop }
+pub(crate) enum ClickIntent { App, Desktop, Tray }
 impl ClickMap {
     fn drop_at(&self,x:i32,y:i32)->crate::drop_policy::Policy {
         use crate::drop_policy::Policy;
@@ -170,11 +182,20 @@ impl ClickMap {
     fn intent(&self, x: i32, y: i32, button: Button) -> Option<ClickIntent> {
         if self.scale <= 0.0 || !self.scale.is_finite() { return None; }
         let (dx, dy) = (x as f32 / self.scale, y as f32 / self.scale);
-        if let Some(allowed) = self.layers.iter().find_map(|layer| layer.point(dx, dy).map(|(x, y)| layer.page.allows(x, y, button))) {
-            return allowed.then_some(ClickIntent::App);
+        // The first actual layer masks all underneath, including passive
+        // spots and blank portions. Only a native tray spot yields Tray.
+        if let Some(intent) = self.layers.iter().find_map(|layer| layer.point(dx, dy).map(|(x, y)| layer.page.intent(x, y, button))) {
+            return intent;
         }
         (button == Button::Left && self.desktop.is_some_and(|r| r.contains(x as f32, y as f32)))
             .then_some(ClickIntent::Desktop)
+    }
+    fn native_tray(&self,x:i32,y:i32,button:Button)->Option<crate::app::tray_popup::RenderedTray>{
+        if !self.scale.is_finite()||self.scale<=0.0{return None;}
+        let (x,y)=(x as f32/self.scale,y as f32/self.scale);
+        let (layer,(x,y))=self.layers.iter().find_map(|l|l.point(x,y).map(|p|(l,p)))?;
+        let spot=layer.page.spot_at(x,y)?;
+        (spot.policy.intent(button)==Some(ClickIntent::Tray)).then_some(spot.native_tray).flatten()
     }
     #[cfg(test)]
     fn allows(&self, x: i32, y: i32, button: Button) -> bool { self.intent(x, y, button).is_some() }
@@ -192,7 +213,7 @@ pub(crate) fn prove_display_epoch(epoch:u64)->bool {
 fn retire_display_maps() {
     DISPLAY_EPOCH.set(display_epoch().saturating_add(1));
     CLICK_MAPS.with_borrow_mut(|maps|maps.clear());
-    CLICK_PENDING.set(None);DROP_ACCESS.set((false,false));
+    CLICK_PENDING.set(None);TRAY_DOWN.set(None);DROP_ACCESS.set((false,false));
 }
 #[cfg(test)]
 #[test]
@@ -216,11 +237,15 @@ pub(crate) fn drop_at(input:isize,x:i32,y:i32)->crate::drop_policy::Policy {
     CLICK_MAPS.with_borrow(|maps|maps.get(&input).map_or(crate::drop_policy::Policy::Reject,|map|map.drop_at(x,y))).allowed(stash,hover)
 }
 fn click_intent(input: isize, x: i32, y: i32, button: Button) -> Option<ClickIntent> {
-    CLICK_MAPS.with_borrow(|maps| maps.get(&input).and_then(|map| map.intent(x, y, button)))
+    let intent=CLICK_MAPS.with_borrow(|maps| maps.get(&input).and_then(|map| map.intent(x, y, button)))?;
+    // Shift+right is our local tray-app menu, not a native callback.
+    if intent==ClickIntent::Tray && button==Button::Right && held(VK_SHIFT){return None;}
+    Some(intent)
 }
 pub(crate) fn forget_click_map(h: isize) {
     CLICK_MAPS.with_borrow_mut(|maps| { maps.remove(&h); });
     if CLICK_PENDING.get().is_some_and(|(input, _)| input == h) { CLICK_PENDING.set(None); }
+    if TRAY_DOWN.get().is_some_and(|p|p.input==h){TRAY_DOWN.set(None);}
 }
 
 /// Explicit pointer interaction with an app's icon/launch target can actually take
@@ -237,6 +262,7 @@ fn wants_click_foreground(front: HWND, intent: ClickIntent) -> bool {
     if pid == 0 || pid == unsafe { GetCurrentProcessId() } { return false; }
     match intent {
         ClickIntent::App => smooth_platform::wins::elevated(pid) || smooth_platform::wins::fullscreen(id(front)).is_some(),
+        ClickIntent::Tray=>tray_foreground_policy(smooth_platform::wins::confirmed_elevated(pid),smooth_platform::wins::fullscreen(id(front)).is_some()),
         // Do NOT activate before an ordinary desktop toggle, especially the
         // second click on Progman: that can destroy native restoration state.
         // Borrow only for a real click whose current target cannot accept
@@ -246,25 +272,78 @@ fn wants_click_foreground(front: HWND, intent: ClickIntent) -> bool {
             smooth_platform::elevated_input::medium_can_send_to(pid)),
     }
 }
+pub(crate) fn last_input_stamp()->Option<u32> {
+    let mut i=LASTINPUTINFO{cbSize:size_of::<LASTINPUTINFO>() as u32,dwTime:0};
+    unsafe {GetLastInputInfo(&mut i).as_bool().then_some(i.dwTime)}
+}
+fn tray_foreground_policy(elevated:Option<bool>,fullscreen:bool)->bool {elevated==Some(true)||fullscreen}
+
+/// The OS-classified hardware mouse message (Windows includes trusted UIAccess
+/// in this class). Unknown/sent/injected/system messages or a later last-input
+/// observation have no new foreground/fallback privilege.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct NativeTrayDown {pub serial:u64,pub input:isize,pub button:Button,pub rendered:crate::app::tray_popup::RenderedTray,pub stamp:u32}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct NativeTrayUp {pub down:NativeTrayDown,pub stamp:u32,pub foreground:isize}
+fn current_hardware_stamp(hardware:bool,message:u32,last:Option<u32>)->Option<u32>{(hardware&&last==Some(message)).then_some(message)}
+fn hardware_mouse_stamp()->Option<u32> {
+    use windows::Win32::UI::Input::{GetCurrentInputMessageSource,INPUT_MESSAGE_SOURCE,IMDT_MOUSE,IMO_HARDWARE};
+    let mut source=INPUT_MESSAGE_SOURCE::default();
+    unsafe{GetCurrentInputMessageSource(&mut source).ok()?;}
+    let message=unsafe{GetMessageTime()} as u32;
+    current_hardware_stamp(source.deviceType==IMDT_MOUSE&&source.originId==IMO_HARDWARE,message,last_input_stamp())
+}
+fn tray_message_target(input:isize,x:i32,y:i32,button:Button)->Option<crate::app::tray_popup::RenderedTray>{
+    if click_intent(input,x,y,button)!=Some(ClickIntent::Tray){return None;}
+    CLICK_MAPS.with_borrow(|maps|maps.get(&input)?.native_tray(x,y,button))
+}
+fn tray_down(input:isize,button:Button,x:i32,y:i32)->Option<NativeTrayDown>{
+    TRAY_DOWN.set(None);
+    let rendered=tray_message_target(input,x,y,button)?;
+    let stamp=hardware_mouse_stamp()?;
+    let serial=TRAY_SERIAL.get().checked_add(1)?;TRAY_SERIAL.set(serial);
+    let p=NativeTrayDown{serial,input,button,rendered,stamp};TRAY_DOWN.set(Some(p));Some(p)
+}
+fn matching_tray_up(down:NativeTrayDown,input:isize,button:Button,rendered:Option<crate::app::tray_popup::RenderedTray>,stamp:Option<u32>,foreground:isize)->Option<NativeTrayUp>{
+    let stamp=stamp?;
+    (down.input==input&&down.button==button&&rendered==Some(down.rendered)&&foreground!=0&&stamp.wrapping_sub(down.stamp)<=10_000).then_some(NativeTrayUp{down,stamp,foreground})
+}
+fn tray_up(input:isize,button:Button,x:i32,y:i32)->Option<NativeTrayUp>{
+    let down=TRAY_DOWN.take()?;
+    matching_tray_up(down,input,button,tray_message_target(input,x,y,button),hardware_mouse_stamp(),id(unsafe{GetForegroundWindow()}))
+}
+
 fn activation_button(message: u32) -> Option<Button> {
     match message {
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => Some(Button::Left),
         WM_MBUTTONDOWN => Some(Button::Middle),
+        WM_RBUTTONDOWN => Some(Button::Right),
         _ => None,
     }
 }
-unsafe fn click_foreground_if_requested(h: HWND, button: Button, x: i32, y: i32) {
+unsafe fn click_foreground_if_requested(h: HWND, button: Button, x: i32, y: i32, native:Option<NativeTrayDown>) {
     let me = id(h);
     let requested = CLICK_PENDING.take() == Some((me, button));
     let Some(intent) = click_intent(me, x, y, button) else { return };
     unsafe {
         let previous = GetForegroundWindow();
+        if intent==ClickIntent::Tray {
+            // Never borrow from a naked WM_MOUSEACTIVATE or posted down. Only
+            // this exact hardware-classified, current rendered down can lend focus.
+            let Some(down)=native.filter(|p|p.input==me&&p.button==button&&last_input_stamp()==Some(p.stamp))else{return;};
+            if !GetCapture().is_invalid()||!wants_click_foreground(previous,intent){return;}
+            let Some(proof)=smooth_platform::wins::TrayReturn::capture(id(previous))else{return;};
+            if GetForegroundWindow()!=previous||last_input_stamp()!=Some(down.stamp){return;}
+            push(Ev::ClickActivation(me,id(previous),intent,Some(crate::app::tray_popup::TrayBorrow::new(proof,down))));
+            let _=SetForegroundWindow(h);
+            return;
+        }
         if !requested {
             // WS_EX_NOACTIVATE is retained for passive content. Some pointer paths
             // can omit WM_MOUSEACTIVATE entirely, so also recognize the real
             // button-down itself, without manufacturing a mouse/keyboard event.
             if !GetCapture().is_invalid() || !wants_click_foreground(previous, intent) { return; }
-            push(Ev::ClickActivation(me, id(previous)));
+            push(Ev::ClickActivation(me,id(previous),intent,None));
         }
         // MA_ACTIVATE normally does this through the real pointer gesture. If Windows
         // hasn't switched yet, retry on that very button-down, not by injecting input.
@@ -276,14 +355,53 @@ unsafe fn click_foreground_if_requested(h: HWND, button: Button, x: i32, y: i32)
 mod click_activation_tests {
     use super::*;
     use smooth_core::rect;
-    fn spot(r: Rect, policy: ClickPolicy) -> ClickSpot { ClickSpot { rect: r, policy, drop:crate::drop_policy::Policy::Reject } }
+    fn spot(r: Rect, policy: ClickPolicy) -> ClickSpot { ClickSpot { native_tray:None, rect: r, policy, drop:crate::drop_policy::Policy::Reject } }
     fn page(spots: Vec<ClickSpot>) -> ClickPage { ClickPage { chrome: spots, body: None, stash:None } }
+    #[test]
+    fn tray_os_input_matches_exact_message_stamp_and_native_down_identity(){
+        use crate::app::tray_popup::RenderedTray;
+        assert_eq!(current_hardware_stamp(true,500,Some(500)),Some(500));
+        for (hw,last) in [(false,Some(500)),(true,Some(501)),(true,None)]{assert_eq!(current_hardware_stamp(hw,500,last),None);}
+        assert!(!tray_foreground_policy(None,false));assert!(!tray_foreground_policy(Some(false),false));
+        assert!(tray_foreground_policy(Some(true),false));assert!(tray_foreground_policy(None,true));
+        let proof=RenderedTray::fixture(8);
+        let down=NativeTrayDown{serial:9,input:10,button:Button::Left,rendered:proof,stamp:500};
+        assert_eq!(matching_tray_up(down,10,Button::Left,Some(proof),Some(520),11).unwrap().down,down);
+        for (h,b,p,t,f) in [(11,Button::Left,Some(proof),Some(520),11),(10,Button::Right,Some(proof),Some(520),11),
+            (10,Button::Left,Some(RenderedTray::fixture(9)),Some(520),11),(10,Button::Left,None,Some(520),11),
+            (10,Button::Left,Some(proof),None,11),(10,Button::Left,Some(proof),Some(499),11),
+            (10,Button::Left,Some(proof),Some(20_000),11),(10,Button::Left,Some(proof),Some(520),0)] {
+            assert!(matching_tray_up(down,h,b,p,t,f).is_none());
+        }
+    }
+    #[test]
+    fn only_native_tray_spots_request_tray_foreground_on_left_and_right() {
+        use ClickPolicy::*;
+        assert_eq!(NativeTray.intent(Button::Left),Some(ClickIntent::Tray));
+        assert_eq!(NativeTray.intent(Button::Right),Some(ClickIntent::Tray));
+        assert_eq!(NativeTray.intent(Button::Middle),None);
+        assert_eq!(NativeTrayLeft.intent(Button::Left),Some(ClickIntent::Tray));
+        assert_eq!(NativeTrayLeft.intent(Button::Right),None);
+        assert_eq!(Passive.intent(Button::Left),None);
+        assert_eq!(App.intent(Button::Right),None);
+        let r=rect(0.,0.,30.,30.);
+        let map=ClickMap {scale:1.,layers:vec![ClickLayer { rect:r,edge:None,page:page(vec![spot(r,NativeTray),spot(r,Passive)]) }],desktop:None};
+        assert_eq!(map.intent(10,10,Button::Left),None);
+        assert_eq!(map.intent(10,10,Button::Right),None);
+        let native=crate::app::tray_popup::RenderedTray::fixture(8);
+        let mut map=ClickMap {scale:1.,layers:vec![ClickLayer { rect:r,edge:None,page:page(vec![ClickSpot {native_tray:Some(native),rect:r,policy:NativeTray,drop:crate::drop_policy::Policy::Reject}])}],desktop:None};
+        assert_eq!(map.native_tray(10,10,Button::Left),Some(native));
+        assert_eq!(map.native_tray(10,10,Button::Right),Some(native));
+        assert_eq!(map.native_tray(10,10,Button::Middle),None);
+        map.layers[0].page.chrome.push(spot(r,Passive));
+        assert_eq!(map.native_tray(10,10,Button::Left),None);
+    }
     #[test]
     fn drop_geometry_accepts_only_explicit_zone_and_masks_lower_layers() {
         use crate::drop_policy::Policy;
-        let mut lower=page(vec![ClickSpot{rect:rect(0.,0.,100.,100.),policy:ClickPolicy::App,drop:Policy::Hover}]);
+        let mut lower=page(vec![ClickSpot{native_tray:None,rect:rect(0.,0.,100.,100.),policy:ClickPolicy::App,drop:Policy::Hover}]);
         lower.stash=Some((rect(0.,0.,20.,20.),Policy::Pill));
-        let upper=ClickPage{chrome:vec![],body:Some(ClickBody{area:rect(5.,5.,30.,30.),scroll:40.,spots:vec![ClickSpot{rect:rect(0.,40.,10.,30.),policy:ClickPolicy::App,drop:Policy::Hover}]}),stash:None};
+        let upper=ClickPage{chrome:vec![],body:Some(ClickBody{area:rect(5.,5.,30.,30.),scroll:40.,spots:vec![ClickSpot{native_tray:None,rect:rect(0.,40.,10.,30.),policy:ClickPolicy::App,drop:Policy::Hover}]}),stash:None};
         let map=ClickMap{scale:2.,layers:vec![ClickLayer{rect:rect(10.,10.,40.,40.),edge:None,page:upper},ClickLayer{rect:rect(0.,0.,100.,100.),edge:Some(rect(0.,100.,100.,10.)),page:lower}],desktop:Some(rect(500.,500.,12.,20.))};
         assert_eq!(map.drop_at(10,10),Policy::Pill);
         assert_eq!(map.drop_at(30,30),Policy::Hover,"scrolled actual app spot");
@@ -297,7 +415,7 @@ mod click_activation_tests {
     fn disabling_stash_immediately_blocks_old_painted_drop_map() {
         use crate::drop_policy::Policy;
         let input=123456;
-        let mut p=page(vec![ClickSpot{rect:rect(0.,0.,100.,100.),policy:ClickPolicy::App,drop:Policy::Hover}]);
+        let mut p=page(vec![ClickSpot{native_tray:None,rect:rect(0.,0.,100.,100.),policy:ClickPolicy::App,drop:Policy::Hover}]);
         p.stash=Some((rect(0.,0.,20.,20.),Policy::Pill));
         publish_click_map(input,ClickMap{scale:1.,layers:vec![ClickLayer{rect:rect(0.,0.,100.,100.),edge:None,page:p}],desktop:None});
         set_drop_access(true,true);assert_eq!(drop_at(input,10,10),Policy::Pill);
@@ -440,21 +558,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 push(Ev::Leave(me));
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-                click_foreground_if_requested(h, Button::Left, x, y);
-                push(Ev::Press(me, Button::Left, x, y));
+                let native=tray_down(me,Button::Left,x,y);
+                click_foreground_if_requested(h,Button::Left,x,y,native);
+                push(Ev::Press(me,Button::Left,x,y,native));
             }
             WM_RBUTTONDOWN => {
-                CLICK_PENDING.set(None);
-                push(Ev::Press(me, Button::Right, x, y));
+                let native=tray_down(me,Button::Right,x,y);
+                click_foreground_if_requested(h,Button::Right,x,y,native);
+                push(Ev::Press(me,Button::Right,x,y,native));
             }
             WM_MBUTTONDOWN => {
-                click_foreground_if_requested(h, Button::Middle, x, y);
-                push(Ev::Press(me, Button::Middle, x, y));
+                TRAY_DOWN.set(None);
+                click_foreground_if_requested(h,Button::Middle,x,y,None);
+                push(Ev::Press(me,Button::Middle,x,y,None));
             }
-            WM_LBUTTONUP => push(Ev::Release(me, Button::Left, x, y)),
-            WM_RBUTTONUP => push(Ev::Release(me, Button::Right, x, y)),
-            WM_MBUTTONUP => push(Ev::Release(me, Button::Middle, x, y)),
-            WM_CAPTURECHANGED => push(Ev::Lost),
+            WM_LBUTTONUP=>push(Ev::Release(me,Button::Left,x,y,tray_up(me,Button::Left,x,y))),
+            WM_RBUTTONUP=>push(Ev::Release(me,Button::Right,x,y,tray_up(me,Button::Right,x,y))),
+            WM_MBUTTONUP=>{TRAY_DOWN.set(None);push(Ev::Release(me,Button::Middle,x,y,None));},
+            WM_CAPTURECHANGED=>{TRAY_DOWN.set(None);push(Ev::Lost);},
             WM_MOUSEWHEEL => {
                 let mut p = POINT { x, y };
                 let _ = ScreenToClient(h, &mut p);
@@ -472,11 +593,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     let mut at = POINT::default();
                     if GetCapture().is_invalid() && GetCursorPos(&mut at).is_ok() && ScreenToClient(h, &mut at).as_bool() {
                         let previous = GetForegroundWindow();
-                        if click_intent(me, at.x, at.y, button).is_some_and(|intent| wants_click_foreground(previous, intent)) {
+                        if let Some(intent)=click_intent(me, at.x, at.y, button).filter(|intent|*intent!=ClickIntent::Tray&&wants_click_foreground(previous,*intent)) {
                             // Explicit click, not hover: let Windows activate this input HWND
                             // itself and remember the real foreground for a cancelled gesture.
-                            CLICK_PENDING.set(Some((me, button)));
-                            push(Ev::ClickActivation(me, id(previous)));
+                            CLICK_PENDING.set(Some((me,button)));
+                            push(Ev::ClickActivation(me,id(previous),intent,None));
                             return LRESULT(MA_ACTIVATE as isize);
                         }
                     }

@@ -511,7 +511,8 @@ mod tests {
     fn all_legacy_polish_and_russian_values_win() {
         // All 757 original PL and 1017 original RU values (including the
         // 158 differing RU translations) still win. The released main adds
-        // exactly eight Polish and seven Russian display-profile labels.
+        // exactly eight Polish and seven Russian display-profile labels;
+        // the tray bugfix appends exactly three diagnostics to each.
         const PL_DISPLAY:&str=concat!(
             "Panels by display = Panele według ekranu\n",
             "Main display = Ekran główny\n",
@@ -529,19 +530,27 @@ mod tests {
             "Time only = Только время\n",
             "Only open apps on this display = Только окна этого монитора\n",
             "Hide Start button = Скрыть кнопку «Пуск»\n");
-        for (lang, original_size, data, added) in [(Lang::Pl,757,include_str!("pl.txt"),PL_DISPLAY),(Lang::Ru,1017,include_str!("ru.txt"),RU_DISPLAY)] {
-            let original=data.strip_suffix(added).expect("exact main-only appended labels");
+        const PL_TRAY:&str=concat!(
+            "Windows blocked this tray action. Open the app directly. = Windows zablokował tę akcję w zasobniku. Otwórz aplikację bezpośrednio.\n",
+            "The tray app did not accept the complete click. = Aplikacja w zasobniku nie przyjęła całego kliknięcia.\n",
+            "Could not verify this tray icon. Open the app directly. = Nie można zweryfikować tej ikony w zasobniku. Otwórz aplikację bezpośrednio.\n");
+        const RU_TRAY:&str=concat!(
+            "Windows blocked this tray action. Open the app directly. = Windows заблокировала действие со значком в трее. Откройте приложение напрямую.\n",
+            "The tray app did not accept the complete click. = Приложение в трее не приняло нажатие полностью.\n",
+            "Could not verify this tray icon. Open the app directly. = Не удалось проверить значок в трее. Откройте приложение напрямую.\n");
+        for (lang, original_size, data, display, tray) in [(Lang::Pl,757,include_str!("pl.txt"),PL_DISPLAY,PL_TRAY),(Lang::Ru,1017,include_str!("ru.txt"),RU_DISPLAY,RU_TRAY)] {
+            let original=data.strip_suffix(tray).expect("exact tray diagnostics").strip_suffix(display).expect("exact main-only appended labels");
             let old:HashMap<_,_>=original.lines().filter_map(|l|l.split_once(" = ")).filter(|(k,v)|!k.is_empty()&&!v.is_empty()).collect();
             assert_eq!(old.len(),original_size);
             let legacy = legacy_table(lang).unwrap();
-            assert_eq!(legacy.len(), original_size+added.lines().count());
+            assert_eq!(legacy.len(), original_size+display.lines().count()+tray.lines().count());
             set_language(lang);
             for (key,value) in old {
                 assert_eq!(tr(key),value,"{lang:?}: original {key}");
                 assert!(known(lang,key));
             }
-            for (key,value) in added.lines().map(|l|l.split_once(" = ").unwrap()) {
-                assert_eq!(tr(key),value,"{lang:?}: main display label {key}");
+            for (key,value) in display.lines().chain(tray.lines()).map(|l|l.split_once(" = ").unwrap()) {
+                assert_eq!(tr(key),value,"{lang:?}: appended display/tray label {key}");
                 assert!(known(lang,key));
             }
             let locale = current();

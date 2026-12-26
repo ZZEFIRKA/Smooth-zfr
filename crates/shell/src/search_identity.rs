@@ -342,7 +342,7 @@ impl std::fmt::Debug for SpotifyCommandKey{
 #[derive(Clone,PartialEq)]
 enum TrayCommand {
     Surface, Passive, SwitchLayout, Open(What), Toggle(What),
-    Icon {hwnd:isize,uid:u32,pid:u32,callback:smooth_platform::tray::CallbackIdentity,key:Option<String>,menu:bool},
+    Icon {hwnd:isize,uid:u32,pid:u32,registration:u64,callback:smooth_platform::tray::CallbackIdentity,key:Option<String>,menu:bool},
 }
 #[derive(Clone,PartialEq)]
 struct TrayAccess {
@@ -375,7 +375,7 @@ pub fn tray_access(st:&State,monitor:isize,group:u16,action:Option<&Act>,control
 fn native_tray_command(st: &State, index: usize, menu: bool) -> Option<TrayCommand> {
     let icon = st.tray.get(index)?;
     Some(TrayCommand::Icon { hwnd: icon.hwnd, uid: icon.uid, pid: smooth_platform::tray::owner_pid(icon),
-        callback: icon.callback_identity(), key: st.tray_keys.get(index).cloned(), menu })
+        registration:(icon.registration_id()!=0).then_some(icon.registration_id())?, callback: icon.callback_identity(), key: st.tray_keys.get(index).cloned(), menu })
 }
 /// Only the resting legacy headset marker is special. An inline Quick tray
 /// occupies the same Status slot but uses native icon keys (or no key).
@@ -397,7 +397,10 @@ pub fn status_tray_access(st:&State,monitor:isize,spot:&crate::ui::Spot)->Option
         membership: vec![], control: spot.drag.clone(), command: native_tray_command(st, index, false)? })))
 }
 pub fn tray_runtime_scope(key:Option<&ActivationKey>)->Option<(isize,u64)> {
-    match key.map(|k|&k.0){Some(Activation::TrayGroup(access))=>Some((access.monitor,access.generation)),_=>None}
+    match key.map(|k|&k.0){
+        Some(Activation::TrayGroup(access))=>Some((access.monitor,access.generation)),
+        Some(Activation::RawTray{monitor,proof,..})=>Some((*monitor,proof.generation())),_=>None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -415,6 +418,7 @@ enum Activation {
     Calendar(smooth_core::calendar_sync::CalendarTarget),
     TrayGroup(TrayAccess),
     DisplayProfile(smooth_core::display_profiles::Edit),
+    RawTray {monitor:isize,slot:crate::overlay::Slot,proof:crate::app::tray_popup::RenderedTray,menu:bool},
 }
 #[derive(Clone, Debug, PartialEq)]
 enum TaskbarCommand {
@@ -482,7 +486,13 @@ pub fn press_key(act: &Act, alt: &Act, guard: Option<&MenuGuard>) -> Option<Pres
     (primary.is_some() || alternate.is_some()).then_some(PressKey { primary, alternate })
 }
 /// Detached keyboard focus shares its group lease, without changing pointer hit/drag policy.
+pub(crate) fn raw_tray_access(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crate::ui::Spot,menu:bool)->Option<ActivationKey>{
+    let Act::Tray(n)=spot.act else{return None;};
+    if !spot.native_tray_snapshot_current(st) || menu && !matches!(spot.alt,Act::TrayMenu(i) if i==n){return None;}
+    Some(ActivationKey(Activation::RawTray {monitor,slot,proof:spot.native_tray?,menu}))
+}
 pub fn keyboard_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crate::ui::Spot,guard:Option<&MenuGuard>)->Option<PressKey>{
+    if !spot.native_tray_snapshot_current(st){return None;}
     if let crate::overlay::Slot::Bar(smooth_core::config::Island::TrayGroup(id))=slot{
         let primary=tray_access(st,monitor,id,Some(&spot.act),spot.drag.as_deref());
         let alternate=tray_access(st,monitor,id,Some(&spot.alt),spot.drag.as_deref());
@@ -490,13 +500,14 @@ pub fn keyboard_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crat
         Some(PressKey{primary,alternate})
     }else if status_headset_spot(slot,spot) {
         Some(PressKey { primary: Some(status_tray_access(st,monitor,spot)?), alternate: activation_key(&spot.alt,guard) })
+    }else if matches!(spot.act,Act::Tray(_)) {
+        Some(PressKey {primary:Some(raw_tray_access(st,monitor,slot,spot,false)?),alternate:raw_tray_access(st,monitor,slot,spot,true)})
     }else{press_key(&spot.act,&spot.alt,guard)}
 }
-/// A detached native tray icon needs its exact group epoch and window/key
+/// A native tray icon needs its exact render epoch and registration
 /// for pointer release too. Keep other controls' existing drag/click policy.
 pub fn pointer_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crate::ui::Spot,guard:Option<&MenuGuard>)->Option<PressKey>{
-    if matches!(slot,crate::overlay::Slot::Bar(smooth_core::config::Island::TrayGroup(_))) && matches!(spot.act,Act::Tray(_))
-        || status_headset_spot(slot,spot) {
+    if matches!(spot.act,Act::Tray(_)) {
         keyboard_key(st,monitor,slot,spot,guard)
     } else { press_key(&spot.act,&spot.alt,guard) }
 }
@@ -825,7 +836,7 @@ fn spotify_volume_activation_cannot_retarget_same_position_or_provider() {
 fn tray_access_callback_encoding_is_part_of_the_exact_command() {
     use smooth_platform::tray::CallbackIdentity;
     let build = |message, version| TrayCommand::Icon {
-        hwnd: 3, uid: 5, pid: 7, callback: CallbackIdentity { message, version },
+        hwnd: 3, uid: 5, pid: 7, registration:11, callback: CallbackIdentity { message, version },
         key: Some("guid:fixture".into()), menu: false,
     };
     assert!(build(1234, 3) == build(1234, 3));

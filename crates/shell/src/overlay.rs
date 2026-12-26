@@ -78,7 +78,17 @@ fn explicit_click_policy(act: &Act) -> win::ClickPolicy {
         _ => Passive,
     }
 }
-fn click_policy(st: &State, act: &Act) -> win::ClickPolicy {
+fn click_policy(st: &State, what:&What, slot:Slot, spot:&crate::ui::Spot) -> win::ClickPolicy {
+    if let Act::Tray(n)=spot.act {
+        use win::ClickPolicy::*;
+        if !spot.native_tray_snapshot_current(st) {return Passive;}
+        let quick=*what==What::Quick(crate::state::Quick::Tray) && matches!(slot,Slot::Pop|Slot::Bar(Island::Status));
+        let bar=match slot {Slot::Bar(i) if *what==What::Island(i)=>crate::views::bar::tray_source(st,i,n,spot.drag.as_deref()),_=>None};
+        if (quick || matches!(bar,Some(crate::views::bar::BarTraySource::NativeGroup(_)))) && matches!(spot.alt,Act::TrayMenu(i) if i==n){return NativeTray;}
+        if matches!(bar,Some(crate::views::bar::BarTraySource::Headset(_))){return NativeTrayLeft;}
+        return Passive;
+    }
+    let act=&spot.act;
     if let Act::Result(invocation) = act {
         // Only the immutable intended action is classified here. Its actual
         // authorization is checked at activation, not by a stale index.
@@ -870,7 +880,7 @@ impl Overlay {
             Some(win::ClickLayer {
                 rect: f.rect,
                 edge: matches!(f.what, What::Island(_)).then(|| self.to_the_edge(st, f.rect)),
-                page: f.page.click_page(|act| click_policy(st, act),|act|self.drop_policy(st,act),
+                page: f.page.click_page(|spot| click_policy(st,&f.what,slot,spot),|act|self.drop_policy(st,act),
                     if !self.kept_off && st.cfg.home.stash {
                         use crate::drop_policy::Policy;
                         if f.what==What::Island(Island::Pill) {Some((rect(0.0,0.0,f.rect.w,f.rect.h),Policy::Pill))}

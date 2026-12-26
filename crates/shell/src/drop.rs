@@ -316,7 +316,7 @@ mod tests {
                     rect: rect(p.x as f32, p.y as f32, 60., 30.),
                     edge: None,
                     page: ClickPage {
-                        chrome: vec![ClickSpot { rect: rect(20., 0., 20., 30.), policy: ClickPolicy::App, drop: Policy::Hover }],
+                        chrome: vec![ClickSpot { native_tray:None, rect: rect(20., 0., 20., 30.), policy: ClickPolicy::App, drop: Policy::Hover }],
                         body: None,
                         stash: Some((rect(0., 0., 20., 30.), Policy::Stash)),
                     },

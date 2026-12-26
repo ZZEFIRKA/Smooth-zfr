@@ -764,3 +764,6 @@ Custom = Własne
 Time only = Tylko godzina
 Only open apps on this display = Tylko okna tego ekranu
 Hide Start button = Ukryj przycisk Start
+Windows blocked this tray action. Open the app directly. = Windows zablokował tę akcję w zasobniku. Otwórz aplikację bezpośrednio.
+The tray app did not accept the complete click. = Aplikacja w zasobniku nie przyjęła całego kliknięcia.
+Could not verify this tray icon. Open the app directly. = Nie można zweryfikować tej ikony w zasobniku. Otwórz aplikację bezpośrednio.

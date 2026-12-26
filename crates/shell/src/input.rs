@@ -27,6 +27,8 @@ pub enum Grab {
         place: Place,
         label: String,
         search: Option<crate::search_identity::PressKey>,
+        tray:Option<win::NativeTrayDown>,
+        local_headset_menu:bool,
         button: Button,
         x: f32,
         y: f32,
@@ -78,7 +80,12 @@ impl App {
             Ev::Key(_)|Ev::Char(_)=>self.index(wins::foreground()).is_some(),
             _=>false,
         };
-        if fresh_input{self.abandon_settings_resume_on_input();}
+        if fresh_input{
+            self.abandon_settings_resume_on_input();
+            // A new physical click on the same live tray can be its second
+            // click; press() proves it. Every other new input retires the loan.
+            if !matches!(&e,Ev::Press(..)){self.cancel_tray_loan();}
+        }
         match e {
             Ev::Move(h, x, y) => self.moved(h, x, y),
             Ev::Leave(h) => {
@@ -89,8 +96,8 @@ impl App {
                     }
                 }
             }
-            Ev::Press(h, b, x, y) => self.press(h, b, x, y),
-            Ev::Release(h, b, x, y) => self.release(h, b, x, y),
+            Ev::Press(h,b,x,y,native)=>self.press(h,b,x,y,native),
+            Ev::Release(h,b,x,y,native)=>self.release(h,b,x,y,native),
             // Letting go ourselves also reports this, perhaps after the next press.
             Ev::Lost if !win::captured() => self.let_go(),
             Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
@@ -400,9 +407,10 @@ impl App {
         }
     }
 
-    fn press(&mut self, h: isize, button: Button, x: i32, y: i32) {
+    fn press(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayDown>) {
+        let Some(n)=self.index(h)else{return;};
+        self.before_tray_pointer(h,button,x,y,native);
         if matches!(self.grab,Grab::Scrollbar{..}) {return;}
-        let Some(n) = self.index(h) else { return };
         self.clear_bar_popup();
         if matches!(self.grab, Grab::Window) {
             // Any other button means "never mind".
@@ -474,6 +482,8 @@ impl App {
             return;
         };
         let place = place.unwrap();
+        let local_headset_menu=local_headset_right(slot,&spot,button);
+        let tray=native.filter(|p|p.input==h&&p.button==button&&spot.native_tray==Some(p.rendered)&&spot.native_tray_current(&self.st));
         // A tray right-click hands focus over on release, after the click is confirmed.
         if button != Button::Right || !matches!(spot.alt, Act::TrayMenu(_)) {
             self.resume_tray_input(h);
@@ -506,7 +516,7 @@ impl App {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), search: crate::search_identity::pointer_key(&self.st,self.screens[n].m.id,slot,&spot,self.search_menu_for(slot)), button, x, y, drag: spot.drag.clone(), take: spot.take }
+                Grab::Press { win: h, slot, place, label: spot.label.clone(), search: crate::search_identity::pointer_key(&self.st,self.screens[n].m.id,slot,&spot,self.search_menu_for(slot)), button,x,y,drag:if spot.native_tray_current(&self.st){spot.drag.clone()}else{None},take:spot.take,tray,local_headset_menu }
             }
         };
         self.watch_outside();
@@ -549,13 +559,14 @@ impl App {
         }
     }
 
-    fn release(&mut self, h: isize, button: Button, x: i32, y: i32) {
-        if button!=Button::Left && matches!(self.grab,Grab::Scrollbar{..}) {return;}
-        self.release_inner(h, button, x, y);
+    fn release(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayUp>) {
+        if button!=Button::Left&&matches!(self.grab,Grab::Scrollbar{..}){return;}
+        self.release_inner(h,button,x,y,native);
+        self.clear_tray_release();
         self.finish_click_activation();
     }
 
-    fn release_inner(&mut self, h: isize, button: Button, x: i32, y: i32) {
+    fn release_inner(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayUp>) {
         let Some(n) = self.index(h) else { return };
         if matches!(self.grab, Grab::Window) {
             self.moved(h, x, y);
@@ -565,15 +576,23 @@ impl App {
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press { win, slot, place, label, search, button: b, .. } if win == h && b == button => {
+            Grab::Press {win,slot,place,label,search,button:b,tray,local_headset_menu,..} if win==h&&b==button=>{
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label
-                    || crate::search_identity::pointer_key(&self.st,monitor,slot,&spot,self.search_menu_for(slot)) != search {
-                    return;
+                if hit!=Some((slot,Some(place)))||spot.label!=label{return;}
+                let local=local_headset_menu&&local_headset_right(slot,&spot,button);
+                if !local {
+                    if !spot.native_tray_current(&self.st){
+                        if matches!(spot.act,Act::Tray(_))&&(button==Button::Left||button==Button::Right&&matches!(spot.alt,Act::TrayMenu(_))){
+                            self.say(tr("That did not work"),tr("Could not verify this tray icon. Open the app directly."));
+                        }
+                        return;
+                    }
+                    if crate::search_identity::pointer_key(&self.st,monitor,slot,&spot,self.search_menu_for(slot))!=search{return;}
+                    self.bind_tray_release(tray,native,spot.native_tray);
                 }
                 let at = At { monitor, slot, from, x, y, keyboard: false };
                 match button {
@@ -1329,7 +1348,7 @@ let _=self.to.media.send(cmd);
         let Some((w, slot, p)) = self.focus else { return };
         let Some(n) = self.index(w) else { return };
         let Some((s, r)) = self.screens[n].spot(slot, p).map(|(s, r)| (s.clone(), r)) else { return };
-        if crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,&s,self.search_menu_for(slot)) != self.focus_search {
+        if !s.native_tray_current(&self.st) || crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,&s,self.search_menu_for(slot)) != self.focus_search {
             self.show_focus(None);
             return;
         }
@@ -1398,6 +1417,7 @@ let _=self.to.media.send(cmd);
     // Keys pressed anywhere, from the hook.
 
     pub fn key(&mut self, k: keys::Key) {
+        self.cancel_tray_loan();
         use keys::Key;
         let toggle = |a: &mut App, w: What, any: bool| {
             let here = a.here();
@@ -1713,11 +1733,13 @@ let _=self.to.media.send(cmd);
     }
     /// Asked for by a screen reader.
     pub fn asked(&mut self, h: isize, id: usize, what: Ask) {
+        self.cancel_tray_loan();
         let Some((slot, place)) = crate::uia::decode(id) else { return };
         let Some(n) = self.index(h) else { return };
         if !self.screens[n].profile_inputs_ready() || matches!(slot,Slot::Bar(i) if !self.screens[n].side.shows(i)||!self.st.bar_shows(self.screens[n].m.id,i)){return;}
         let Some((s,r))=self.screens[n].spot(slot,place).map(|(s,r)|(s.clone(),r)) else{return;};
         let actual=crate::uia::spot_key(&self.st,self.screens[n].m.id,slot,&s,self.search_menu_for(slot));
+        if !s.native_tray_current(&self.st){return;}
         let role=s.navigation_role(&self.st);
         let bound_tray = matches!(slot,Slot::Bar(Island::TrayGroup(_)))
             || crate::search_identity::status_headset_spot(slot,&s);
@@ -1726,7 +1748,8 @@ let _=self.to.media.send(cmd);
         match (what,&s.act) {
             (Ask::Focus(_,_),_) if role.focusable()=>self.focus_on(n,slot,place),
             (Ask::Press(_,_),_) if role.pressable()=>{
-                self.act(s.act,At{monitor:self.screens[n].m.id,slot,from:r,x:r.x,y:r.bottom(),keyboard:true});
+                let (x,y)=if matches!(s.act,Act::Tray(_)|Act::TrayMenu(_)){r.center_point()}else{(r.x,r.bottom())};
+                self.act(s.act,At{monitor:self.screens[n].m.id,slot,from:r,x,y,keyboard:true});
             }
             (Ask::Value(_,v),Act::Slide(x)) if v.is_finite()=>{
                 self.slide_to(x,v);self.slide_end(x);
@@ -1757,6 +1780,25 @@ let _=self.to.media.send(cmd);
         self.shown.picker = Some(Panel { what: What::Tip(text), monitor: id, from: rect(ux + side - 20.0, uy + 10.0, 40.0, 20.0) });
         self.dirty |= topic::VIEW;
     }
+}
+
+fn local_headset_right(slot:Slot,spot:&crate::ui::Spot,button:Button)->bool {
+    button==Button::Right&&matches!(slot,Slot::Bar(Island::Status|Island::TrayGroup(_)))&&
+        matches!(spot.act,Act::Tray(_))&&spot.drag.as_deref()==Some("control:headset")&&matches!(spot.alt,Act::Open(What::Menu(Menu::Bar)))
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_headset_local_menu_does_not_require_a_native_callback(){
+    let spot=crate::ui::Spot{native_tray:None,r:Rect::default(),act:Act::Tray(1),alt:Act::Open(What::Menu(Menu::Bar)),
+        label:"fixture".into(),detail:String::new(),role:Role::Button,glow:None,value:0.,tip:None,
+        drag:Some("control:headset".into()),take:None,pic:None};
+    assert!(local_headset_right(Slot::Bar(Island::Status),&spot,Button::Right));
+    assert!(local_headset_right(Slot::Bar(Island::TrayGroup(3)),&spot,Button::Right));
+    assert!(!local_headset_right(Slot::Pop,&spot,Button::Right));
+    assert!(!local_headset_right(Slot::Bar(Island::Status),&spot,Button::Left));
+    let mut other=spot.clone();other.alt=Act::TrayMenu(1);
+    assert!(!local_headset_right(Slot::Bar(Island::Status),&other,Button::Right));
 }
 
 /// A global panel shortcut is local to the pointer monitor. Bare Win may

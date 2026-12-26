@@ -22,6 +22,10 @@ use windows::Win32::UI::Shell::PropertiesSystem::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[path="wins_tray_focus.rs"]
+mod tray_focus;
+pub use tray_focus::{TrayWindow,TrayReturn,sole_tray_window};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Win {
     pub hwnd: isize,
