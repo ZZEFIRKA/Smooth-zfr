@@ -166,6 +166,9 @@ pub struct Overlay {
     carriers: Vec<(Island, Carrier)>,
     pop: Option<Surface>,
     sheet: Option<Surface>,
+    /// A failed Settings resume may have advanced logical scroll without
+    /// painting/attaching every strip. Do not trust that body on retry.
+    retry_settings_sheet: bool,
     menu: Option<Surface>,
     /// A context menu anywhere makes a click outside it dismiss-only.
     click_menu_open: bool,
@@ -262,6 +265,7 @@ impl Overlay {
             carriers: vec![],
             pop: None,
             sheet: None,
+            retry_settings_sheet:false,
             menu: None,
             click_menu_open: false,
             tip: None,
@@ -389,8 +393,20 @@ impl Overlay {
         self.strip = None;
     }
 
+    pub(crate) fn retry_settings_sheet(&mut self){self.retry_settings_sheet=true;}
+
     /// Bring everything on this screen in line with the state.
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
+        if self.retry_settings_sheet{
+            // Remove only the failed Settings visual. Keep the marker on
+            // failure so a later refresh cannot use a logically advanced,
+            // partially composed body as a successful scroll restoration.
+            if let Some(s)=self.sheet.as_ref().filter(|s|matches!(s.what,What::Settings(_))){
+                self.panels.Children()?.Remove(&s.glass.root)?;
+                self.sheet=None;
+            }
+            self.retry_settings_sheet=false;
+        }
         self.click_menu_open = shown.menu.is_some();
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
@@ -519,8 +535,13 @@ impl Overlay {
                     } else {
                         motion.popover()
                     };
-                    s.glass.pop_in((at.0 * self.scale, at.1 * self.scale), time)?;
-                    *slot = Some(s);
+                    if let Err(err)=s.glass.pop_in((at.0*self.scale,at.1*self.scale),time){
+                        // It was already inserted. Retain a failed Settings
+                        // visual so its scoped retry can remove it exactly.
+                        if matches!(p.what,What::Settings(_)){*slot=Some(s);}
+                        return Err(err);
+                    }
+                    *slot=Some(s);
                 }
                 (Some(_), None) => {
                     let s = slot.take().unwrap();

@@ -1161,6 +1161,7 @@ mod tests {
     #[test]
     #[ignore = "requires Windows native offscreen text rendering; run alone"]
     fn ui_polish_settings_all_pages_reachable_and_layout_measure_matches_paint() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::ui_polish_settings_all_pages_reachable_and_layout_measure_matches_paint")) { return Ok(()); }
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
         let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
         let gfx = Gfx::new()?;
@@ -1215,6 +1216,7 @@ mod tests {
     #[test]
     #[ignore = "Windows native offscreen rendering; run alone"]
     fn private_headsetcontrol_settings_requires_explicit_consent_in_every_locale() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::private_headsetcontrol_settings_requires_explicit_consent_in_every_locale")) { return Ok(()); }
         use crate::headsetcontrol::Status;
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
         let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
@@ -1260,6 +1262,7 @@ mod tests {
     #[test]
     #[ignore = "requires Windows desktop graphics; renders off-screen only"]
     fn settings_search_timing() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::settings_search_timing")) { return Ok(()); }
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
         let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
         let gfx=Gfx::new()?;
@@ -1288,6 +1291,7 @@ mod tests {
     #[test]
     #[ignore = "requires Windows desktop graphics; renders off-screen only"]
     fn private_settings_controls_render_in_both_themes() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::private_settings_controls_render_in_both_themes")) { return Ok(()); }
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
         let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
         let gfx = Gfx::new()?;
@@ -1330,6 +1334,7 @@ mod tests {
     #[test]
     #[ignore = "Windows native offscreen text rendering; run alone"]
     fn private_russian_language_selector_and_glyphs() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::private_russian_language_selector_and_glyphs")) { return Ok(()); }
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
         let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
         let gfx = Gfx::new()?;

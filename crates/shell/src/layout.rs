@@ -162,6 +162,35 @@ mod tests {
         assert_eq!(settings(ctx, size, Some((123, 1.0, 1.0))), middle(ctx, size));
     }
     #[test]
+    fn resumed_settings_remap_and_clamp_at_fractional_display_scales() {
+        use smooth_core::settings_display::{self,Display,Session,Saved};
+        use crate::{state::{Page,Field,What},views};
+        let (_,st)=screen(1920.,1080.);
+        let sh=shared();
+        let saved=Session{page:Page::Feeds,placement:Saved{display:Display{id:2,name:"DISPLAY2".into(),primary:false},
+            anchor:Some((0.95,0.92)),scroll:518.0},field:Some(Field::Github),had_keyboard:true,previous_foreground:33,previous_pid:7};
+        for (scale,physical_w,physical_h) in [(1.25,1920.,1080.),(1.5,1600.,900.),(1.75,1440.,900.),(2.0,1366.,768.)]{
+            let display=Display{id:7,name:"DISPLAY2".into(),primary:false};
+            let ready=settings_display::finish(&saved,&[display],33,7,false,true).unwrap();
+            let ctx=Ctx{apps:0,monitor:ready.placement.monitor,w:physical_w/scale,h:physical_h/scale};
+            let size=views::size(&st,&sh,ctx,&What::Settings(ready.page));
+            let at=ready.placement.anchor.map(|(x,y)|(ready.placement.monitor,x,y));
+            let r=settings(ctx,size,at);
+            assert!(r.x>=MARGIN-0.01 && r.y>=MARGIN-0.01);
+            assert!(r.right()<=ctx.w-MARGIN+0.01 && r.bottom()<=ctx.h-MARGIN+0.01);
+            assert_eq!(ready.placement.scroll,518.0);
+            assert_eq!(ready.field,Some(Field::Github));
+            assert_eq!(ready.page,Page::Feeds);
+        }
+        let ready=settings_display::finish(&saved,&[Display{id:1,name:"DISPLAY1".into(),primary:true}],99,9,false,true).unwrap();
+        let ctx=Ctx{apps:0,monitor:1,w:800.,h:480.};
+        let size=views::size(&st,&sh,ctx,&What::Settings(ready.page));
+        assert_eq!(ready.placement.anchor,None);
+        assert_eq!(settings(ctx,size,None),middle(ctx,size));
+        assert_eq!(ready.field,None);
+        assert_eq!(ready.placement.scroll,518.0);
+    }
+    #[test]
     fn private_popovers_leave_toggle_targets_exposed() {
         use crate::{overlay::grows_from, state::What, views};
         let sh = shared();

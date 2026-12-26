@@ -72,3 +72,21 @@ process. Additional headset models and mouse/keyboard protocols require explicit
 upstream review and real opt-in hardware validation. This is not universal device
 coverage. Actual radio-path hardware compatibility must still be verified with
 owners of the listed supported receivers.
+
+### Standard HID battery read recovery
+
+The standard Feature GET caller still waits at most 300 ms. Formerly one timeout
+permanently blocked standard HID battery reads for every receiver, even if the driver
+completed immediately afterwards. A single shared permit now covers both waiting caller
+and actual in-flight driver operation. The timed-out caller gets no result; a late
+reply cannot update its snapshot. If the native operation truly stalls, the permit
+remains held and no additional generic Feature GET worker is started. Once it finishes,
+other collections can proceed. The slow collection is suppressed for 60 seconds after
+timeout/late completion; its in-memory hashed collection key is not logged, and the
+cooldown ledger is pruned and bounded to 512 entries. No additional report type, HID
+write, provider CLI operation or inferred percentage is introduced. Windows battery
+properties and the separate reviewed HID++/HeadsetControl paths remain independent.
+
+Four portable fixtures exercise a blocked fake driver returning late, a held worker
+permit (no second operation), normal completion/other collection and bounded cooldown
+expiry. No live hardware or vendor executable was queried in this review.

@@ -7,4 +7,6 @@
 
 ### Windows desktop checks
 
-Run `./scripts/Test-Desktop.ps1` from PowerShell on a Windows desktop. It runs each selected graphics, calendar and input fixture in its own test process. Running multiple WinRT graphics fixtures inside one test binary can cause an access violation even with one test thread. Add `-MeasureInstalledApps` to benchmark search against the installed app catalogue. Timings cover computation and offscreen drawing only.
+Run `./scripts/Test-Desktop.ps1` from PowerShell on a Windows desktop. The native graphics fixtures isolate their WinRT dispatchers in child processes even when run as a group. Add `-MeasureInstalledApps` to benchmark search against the installed app catalogue. Timings cover computation and offscreen drawing only.
+
+For the interrupted-swap test, set `SMOOTH_QA_PREVIOUS_FILE` and `SMOOTH_QA_VERSION_FILE` to trusted previous and current release binaries. Run `cargo test --locked --profile fast -p smooth-shell interrupted_swap_restores_real_binaries -- --ignored`. It checks version output, simulates a failed startup and restores the previous executable in a disposable directory. Use the same `SMOOTH_HOME` when starting and quitting a separate trial.

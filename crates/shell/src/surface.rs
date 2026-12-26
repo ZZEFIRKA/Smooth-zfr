@@ -840,6 +840,7 @@ impl Page {
         }
     }
 
+    pub fn has_scroll_body(&self)->bool{self.body.is_some()}
     pub fn offset_y(&self)->f32{self.body.as_ref().map_or(0.,|b|b.scroll)}
 pub fn restore_y(&mut self,cx:&Cx,w:&What,y:f32)->Result<()>{if let Some(b)=self.body.as_mut(){b.go(cx,w,y,None)?;}Ok(())}
     fn leave(&self, time: Duration) -> Result<()> {
@@ -992,6 +993,7 @@ mod hover_tests {
     #[test]
     #[ignore = "Windows native offscreen compositor; synthetic focus/scroll only"]
     fn keyboard_settings_field_reveal_and_confirmation_keep_real_controls()->Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(), "::keyboard_settings_field_reveal_and_confirmation_keep_real_controls")) { return Ok(()); }
         use crate::state::{Menu,Page as SettingPage};
         use smooth_core::config::{Config,Lang};
         use smooth_platform::util::SystemLook;
@@ -1037,6 +1039,7 @@ mod hover_tests {
     #[test]
     #[ignore = "requires Windows offscreen compositor; no desktop window or user input"]
     fn start_scrollbar_drags_real_page_without_overlapping_tile_actions() -> Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::start_scrollbar_drags_real_page_without_overlapping_tile_actions")) { return Ok(()); }
         use smooth_core::config::{Config,Lang};
         use smooth_platform::util::SystemLook;
         use windows::Win32::System::WinRT::*;
@@ -1104,6 +1107,7 @@ mod hover_tests {
     #[test]
     #[ignore = "Windows offscreen graphics; synthetic empty Stash and Todo only, no drag or user data"]
     fn explicit_empty_stash_has_a_drop_zone_but_todo_and_disabled_stash_do_not() -> Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::explicit_empty_stash_has_a_drop_zone_but_todo_and_disabled_stash_do_not")) { return Ok(()); }
         use crate::state::Tab;
         use smooth_core::config::{Config,Lang};
         use smooth_platform::util::SystemLook;

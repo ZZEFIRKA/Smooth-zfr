@@ -19,6 +19,8 @@ use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::IO::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
+#[path = "radio_feature_gate.rs"]
+mod feature_gate;
 #[path = "radio_battery_headsetcontrol.rs"]
 mod headsetcontrol;
 pub use headsetcontrol::ApprovedHeadsetControl;
@@ -223,13 +225,16 @@ fn standard_percent(raw: u32, min: i32, max: i32) -> Option<u8> {
     let range = (max-min) as u32;
     Some((((raw - min as u32) * 100 + range/2) / range) as u8)
 }
-static FEATURE_STALLED: AtomicBool = AtomicBool::new(false);
+static FEATURE_GATE:feature_gate::Gate=feature_gate::Gate::new();
 fn feature_get(c: &Collection) -> Option<u8> {
-    let f = c.feature?;
-    if FEATURE_STALLED.load(Relaxed) { return None; }
-    let path = c.path.clone();
-    // HidD_GetFeature is a standard synchronous GET. Keep the shell worker bounded even
-    // on a faulty USB driver; at most one timed-out helper thread per process, no retries.
+    let f=c.feature?;
+    // In-memory hashed collection identity, never a product name or logged path.
+    let key=stable(&format!("feature:{}:{}",c.physical_id.to_ascii_lowercase(),String::from_utf16_lossy(&c.path).to_ascii_lowercase()))?;
+    let (wait,work)=FEATURE_GATE.begin(key,Instant::now())?;
+    let path=c.path.clone();
+    // Keep the caller bounded; the permit remains owned by the actual driver
+    // worker after timeout. Only a completed worker frees it; late data is
+    // discarded and the slow collection cools down before another attempt.
     let (tx,rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new().name("battery feature read".into()).spawn(move || {
         let value = (|| {
@@ -246,12 +251,13 @@ fn feature_get(c: &Collection) -> Option<u8> {
                 standard_percent(raw, f.min,f.max)
             }
         })();
-        let _ = tx.send(value);
+        work.finish(Instant::now());
+        let _=tx.try_send(value);
     }).ok()?;
     match rx.recv_timeout(Duration::from_millis(300)) {
-        Ok(value) => value,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => { FEATURE_STALLED.store(true,Relaxed); None }
-        _ => None,
+        Ok(value)=>value,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)=>{wait.timeout(Instant::now());None}
+        _=>None,
     }
 }
 fn display_name(c:&Collection) -> String {

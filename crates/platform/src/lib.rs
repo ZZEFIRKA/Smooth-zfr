@@ -25,6 +25,7 @@ pub mod util;
 pub mod wallpaper;
 pub mod web;
 pub mod wins;
+mod window_cache;
 
 use std::sync::Arc;
 

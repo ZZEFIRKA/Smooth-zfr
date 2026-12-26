@@ -507,6 +507,7 @@ fn compact_search_changes_only_small_or_short_logical_desktops() {
 #[test]
 #[ignore = "Windows native offscreen rendering; run alone"]
 fn ui_polish_search_compact_keeps_launch_preview_and_complete_context_actions() -> windows::core::Result<()> {
+    if crate::isolated_graphics_test(concat!(module_path!(), "::ui_polish_search_compact_keeps_launch_preview_and_complete_context_actions")) { return Ok(()); }
     use smooth_core::config::{Config, Lang};
     use smooth_core::removal::Remove;
     use smooth_platform::util::SystemLook;
@@ -620,6 +621,7 @@ fn narrow_start_adapts_tile_and_recent_columns() {
 #[test]
 #[ignore = "requires Windows native offscreen rendering; run alone"]
 fn ui_polish_start_responsive_tiles_and_footer_stay_reachable() -> windows::core::Result<()> {
+    if crate::isolated_graphics_test(concat!(module_path!(), "::ui_polish_start_responsive_tiles_and_footer_stay_reachable")) { return Ok(()); }
     use smooth_core::config::{Config, Lang};
     use smooth_platform::util::SystemLook;
     use windows::Win32::System::WinRT::*;

@@ -577,6 +577,36 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
+    #[test]
+    #[ignore = "requires two explicit, trusted release binaries; only disposable copies are renamed"]
+    fn interrupted_swap_restores_real_binaries() {
+        let read = |key| std::fs::read(std::env::var_os(key).expect("supply a verified build")).unwrap();
+        let previous = read("SMOOTH_QA_PREVIOUS_FILE");
+        let candidate = read("SMOOTH_QA_VERSION_FILE");
+        assert_ne!(sha256(&previous), sha256(&candidate));
+        let dir = std::env::temp_dir().join(format!("smooth-real-rollback-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let installed = dir.join("smooth.exe");
+        let backup = old(&installed);
+        let stage = new(&installed);
+        let first = write_stage(&installed, &previous).unwrap();
+        let second = write_stage(&stage, &candidate).unwrap();
+        let record = fixture_record(&installed, &installed, &stage);
+        let before = says(&installed).expect("previous version");
+        let after = says(&stage).expect("new version");
+        assert_ne!(before, after);
+        move_owned(&installed, &backup, &first).unwrap();
+        move_owned(&stage, &installed, &second).unwrap();
+        // Simulate failed startup at the point where both renames have completed.
+        assert!(restore_previous(&installed, &backup, &record));
+        assert!(artifact_matches(&installed, &first));
+        assert!(artifact_matches(&stage, &second));
+        assert_eq!(says(&installed), Some(before));
+        assert!(delete_owned(&installed, &first));
+        assert!(delete_owned(&stage, &second));
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     fn fixture_record(path: &Path, previous: &Path, candidate: &Path) -> UpdateArtifacts {
         UpdateArtifacts { executable: path_key(path), previous_version: "1.1.3".into(),
             candidate_version: release::Version::own().to_string(),

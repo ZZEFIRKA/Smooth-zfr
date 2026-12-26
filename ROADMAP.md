@@ -1,6 +1,6 @@
 # Smooth-zfr roadmap
 
-The first milestone is implemented in the 1.3.0 candidate. Later milestones describe planned work. Their order can change with bug reports.
+The first milestone shipped in 1.3.0. Later milestones describe planned work. Their order can change with bug reports.
 
 ## 1.3 · Panel profiles and faster navigation
 
@@ -10,7 +10,8 @@ The first milestone is implemented in the 1.3.0 candidate. Later milestones desc
 - [x] Group settings results by page. Add per-service search shortcuts and a clear button.
 - [x] Share six colours and theme mode by code. Preview and undo imports.
 - [x] Integrate the pending Windows work on Spotify session volume, calendar refresh, device changes, drag and drop, Alt+Tab, notification access and updater recovery.
-- [ ] Verify playback on local and remote Spotify devices, monitor hot-plug during a brightness drag, and recovery after an interrupted update on a disposable installation.
+- [x] Check Spotify session, library and queue reads. Test file recovery after an interrupted update on disposable copies of both releases.
+- [ ] Verify remote playback control and physical monitor hot-plug during a brightness drag.
 
 ## Next · Per-monitor controls
 

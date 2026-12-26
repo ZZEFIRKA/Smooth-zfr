@@ -464,6 +464,35 @@ mod tests {
         assert!([at, "App settings"].iter().all(|t| what(&st, "Notion_x!App").contains(t)));
         assert!(what(&st, r"D:\tool.exe").contains(&at));
     }
+    fn source_translation_keys(s: &str) -> impl Iterator<Item = String> + '_ {
+        s.match_indices("tr(\"").filter_map(|(start, marker)| {
+            // A translator call has its own identifier. Methods such as
+            // write_str are not translation calls, even if their suffix matches.
+            if s[..start].chars().next_back().is_some_and(|c| c == '_' || c.is_alphanumeric()) {
+                return None;
+            }
+            let t = &s[start + marker.len()..];
+            Some(t[..t.find("\")")?].to_string())
+        })
+    }
+
+    #[test]
+    fn translation_scan_keeps_real_calls_but_not_identifier_suffixes() {
+        // Generate the synthetic source, rather than injecting fake direct
+        // calls into the source tree scanned by the next test.
+        let source = [
+            ("", "Settings"),
+            ("smooth_core::i18n::", "Clipboard"),
+            ("f.write_s", "TextValue(<redacted>)"),
+            ("debug_", "synthetic internal message"),
+            ("", "synthetic missing UI translation"),
+        ].into_iter().map(|(prefix, key)| format!("{prefix}tr({key:?})")).collect::<Vec<_>>().join("\n");
+        let keys: Vec<_> = source_translation_keys(&source).collect();
+        assert_eq!(keys, ["Settings", "Clipboard", "synthetic missing UI translation"]);
+        assert!(smooth_core::i18n::known(smooth_core::config::Lang::Ru, &keys[0]));
+        assert!(!smooth_core::i18n::known(smooth_core::config::Lang::Ru, &keys[2]));
+    }
+
     /// Reads the sources, so that no text of the interface is forgotten.
     #[test]
     fn everything_has_a_translation() {
@@ -473,13 +502,7 @@ mod tests {
                     walk(&f.path(), out);
                 } else if f.path().extension().is_some_and(|e| e == "rs") {
                     let s = std::fs::read_to_string(f.path()).unwrap();
-                    // Match function calls, not write_str("...") or another suffix.
-                    for (at, prefix) in s.match_indices("tr(\"") {
-                        if s[..at].chars().next_back().is_some_and(|c| c == '_' || c.is_alphanumeric()) { continue; }
-                        if let Some((key, _)) = s[at + prefix.len()..].split_once("\")") {
-                            out.push(key.to_owned());
-                        }
-                    }
+                    out.extend(source_translation_keys(&s));
                 }
             }
         }

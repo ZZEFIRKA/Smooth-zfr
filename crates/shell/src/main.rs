@@ -1,5 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod acts;
+// A WinRT dispatcher can outlive a test thread. Give native graphics
+// fixtures separate processes even when cargo runs a whole test group.
+#[cfg(test)]
+fn isolated_graphics_test(key: &str) -> bool {
+    const CHILD: &str = "SMOOTH_GRAPHICS_FIXTURE";
+    if std::env::var(CHILD).as_deref() == Ok(key) { return false; }
+    let test = key.split_once("::").unwrap().1;
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(CHILD, key)
+        .args(["--exact", test, "--ignored", "--nocapture", "--test-threads=1"])
+        .output().expect("start isolated graphics test");
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(result.status.success() && output.contains("1 passed;"),
+        "{test} failed ({})\n{output}\n{}", result.status, String::from_utf8_lossy(&result.stderr));
+    for line in output.lines().filter(|l| l.contains("settings frames")) { println!("{line}"); }
+    true
+}
+
 mod app;
 mod clips;
 mod drop;
@@ -7,6 +25,7 @@ mod drop_policy;
 mod guard;
 mod icons;
 mod input;
+mod input_policy;
 mod install;
 mod jobs;
 mod headsetcontrol;

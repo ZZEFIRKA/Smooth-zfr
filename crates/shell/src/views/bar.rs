@@ -103,7 +103,9 @@ fn detail(st: &State, i: Island) -> String {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
         Island::Disk => s.disks.first().map_or(String::new(), |d| format!("{}: {} {}", d.letter, bytes(d.free), tr("free"))),
-        Island::Network => format!("{} {}, {} {}", tr("Download"), speed(s.down), tr("Upload"), speed(s.up)),
+        Island::Network => if let (Some(down),Some(up))=(s.down,s.up) {
+            format!("{} {}, {} {}",tr("Download"),speed(down),tr("Upload"),speed(up))
+        }else{tr("Awaiting refresh").into()},
         Island::Ai => {
             let all: Vec<_> = on_bar(st).map(|(p, w)| format!("{} {}", p.name,
                 w.measured(utc(st)).map(|used| percent(st.cfg.ai.shown(used / 100.0)))
@@ -309,7 +311,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             for (glyph, v) in [('↓', st.stats.down), ('↑', st.stats.up)] {
                 f.text(&glyph.to_string(), 13.0, 600, c.accent);
                 f.gap(4.0);
-                f.sized(&speed(v), &speed(88.8 * 1024.0 * 1024.0), 12.5, 400, c.text);
+                f.sized(&v.map(speed).unwrap_or_else(||"—".into()), &speed(88.8 * 1024.0 * 1024.0), 12.5, 400, c.text);
                 f.gap(if glyph == '↓' { 8.0 } else { 0.0 });
             }
         }
@@ -928,6 +930,7 @@ mod tests {
     #[test]
     #[ignore = "Windows native offscreen rendering; run alone"]
     fn seconds_clock_status_detached_and_setting_fit_every_locale_and_dpi() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::seconds_clock_status_detached_and_setting_fit_every_locale_and_dpi")) { return Ok(()); }
         use smooth_core::config::{Clock, Lang};
         use windows::Win32::System::WinRT::*;
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
