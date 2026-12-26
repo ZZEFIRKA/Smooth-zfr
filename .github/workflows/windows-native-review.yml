@@ -4,7 +4,7 @@ name: Windows native review gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/windows-native-ci-reliability
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci-reliability' && github.event.created }}
     runs-on: windows-2022
     timeout-minutes: 25
     env:
@@ -49,3 +49,11 @@ jobs:
         run: |
           $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
           cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+
+      # One independently audited in-memory renderer fixture. It uses only
+      # synthetic provider state and never executes any rendered action.
+      - name: Run isolated adaptive player geometry fixture
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci-player'
+          cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --bin smooth --locked --jobs 2 views::home::adaptive_player_real_spots_preserve_exact_volume_and_transport_sources -- --exact --ignored --test-threads=1
