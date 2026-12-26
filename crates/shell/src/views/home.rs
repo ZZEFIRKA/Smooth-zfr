@@ -181,7 +181,7 @@ fn media(ui: &mut Ui, r: Rect) {
         ui.p.fill(rect(bar.x, bar.y, (bar.w * v).max(4.0), 4.0), 2.0, tint);
         if t.can_seek {
             ui.p.circle(bar.x + bar.w * v, bar.cy(), 5.0, tint.mix(c.text, 0.3));
-            let s = ui.spot(line, tr("Position"), 0.0, Act::Slide(Slide::Seek));
+            let s = ui.spot(line, tr("Position"), 0.0, Act::Slide(Slide::Seek(st.media_source)));
             s.role = Role::Slider;
             s.glow = None;
             s.value = v;
@@ -191,7 +191,8 @@ fn media(ui: &mut Ui, r: Rect) {
         ui.right(&countdown(t.duration as i64), keys.cut_right(w), 11.5, 400, c.dim);
     }
     use smooth_platform::media::Cmd;
-    transport_keys(ui, keys, t.playing, t.can_prev.then_some(Cmd::Prev), Some(Cmd::Toggle), t.can_next.then_some(Cmd::Next));
+    let source=st.media_source;
+    transport_keys(ui, keys, t.playing, t.can_prev.then_some(Cmd::Prev.bind(source)), Some(Cmd::Toggle.bind(source)), t.can_next.then_some(Cmd::Next.bind(source)));
 }
 
 pub(super) fn transport_keys(
@@ -594,7 +595,7 @@ pub fn music(ui: &mut Ui) {
     ui.text(t.map_or(tr("Not playing"), |s| &s.artist), title, 11.0, 400, c.dim);
     let playback=crate::spotify::playback(t.map(|s|s.playing),q.web,q.playing);
     let playing=playback.playing();
-    let transport=|cmd|if matches!(playback,crate::spotify::Playback::Web(_)){command(Transport(cmd))}else{Act::Media(cmd)};
+    let transport=|cmd|if matches!(playback,crate::spotify::Playback::Web(_)){command(Transport(cmd))}else{Act::Media(cmd.bind(st.media_source))};
     for ((gl,label,act,on),k) in [
         ('\u{E8B1}', tr("Shuffle"), command(Shuffle), q.shuffle),
         (g::PREV, tr("Previous"), transport(Cmd::Prev), false),
@@ -628,7 +629,7 @@ pub fn music(ui: &mut Ui) {
         let (now,seek,end)=footer.progress_parts();
         ui.center(&countdown(t.now() as i64),now,10.5,400,c.dim);
         ui.center(&countdown(t.duration as i64),end,10.5,400,c.dim);
-        player_line(ui,seek,(t.now()/t.duration) as f32,Slide::Seek,tr("Seek"));
+        player_line(ui,seek,(t.now()/t.duration) as f32,Slide::Seek(st.media_source),tr("Seek"));
     }
     use crate::spotify_volume::Display;
     if let Display::Adjustable(source, actual) = crate::spotify_volume::display(st.spotify_control(), q.read_only_volume) {
@@ -704,6 +705,7 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
         st.spotify.library_label="Save track".into();
         for (mode,native_track) in [(Mode::Web,true),(Mode::Web,false),(Mode::Windows,true),(Mode::Off,true)]{
             st.track=native_track.then(||track.clone());
+            st.media_source=if native_track{42}else{0};
             let epoch=spotify::control_mode(mode,true);
             let provider=ProviderKey{web:mode==Mode::Web,view:42,revision:7};
             st.spotify.web=mode==Mode::Web;st.spotify.provider=Some(provider);
@@ -755,14 +757,14 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
                     for wanted in [Cmd::Prev,Cmd::Toggle,Cmd::Next] {
                         assert!(spots.iter().any(|s|if mode==Mode::Web&&!native_track{
                             matches!(&s.act,Act::Spotify(Command::Transport(cmd),Some(key)) if *cmd==wanted&&*key==provider)
-                        }else{matches!(&s.act,Act::Media(cmd) if *cmd==wanted)}));
+                        }else{matches!(&s.act,Act::Media(cmd) if *cmd==wanted.bind(st.media_source))}));
                     }
                     assert!(spots.iter().any(|s|matches!(&s.act,Act::Spotify(Command::Select(2,0,id),Some(key)) if id=="synthetic:queue:0"&&*key==provider)));
                     // The real renderer's clickable rectangles must stay
                     // visible and mutually exclusive across the dense footer.
                     let targets:Vec<_>=spots.iter().filter(|s|matches!(&s.act,
                         Act::Spotify(Command::Like|Command::Shuffle|Command::Repeat|Command::Transport(_),_)|
-                        Act::Media(Cmd::Prev|Cmd::Toggle|Cmd::Next)|Act::Slide(Slide::Seek|Slide::SpotifyVolume(_))|Act::SpotifyVolume(_,_)
+                        Act::Media(Cmd::Bound(_, _))|Act::Slide(Slide::Seek(_)|Slide::SpotifyVolume(_))|Act::SpotifyVolume(_,_)
                     )).collect();
                     for (i,a) in targets.iter().enumerate(){
                         let r=a.r;

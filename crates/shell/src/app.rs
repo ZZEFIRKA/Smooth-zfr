@@ -46,6 +46,7 @@ pub enum Tick {DragRestore,
     ClockSecond,
     Spotify,
     SpotifyLocalVolume,
+    MediaRefresh,
     LostTrack,
     CacheArtwork,
     Inbox,
@@ -468,6 +469,7 @@ fn launched_window_matches(id: &str, known: &[isize], flashed: Option<isize>, ha
 pub struct Services {
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
+    media_refresh: media::RefreshGate,
     pub net: Sender<net::Cmd>,
     pub radio_devices: crate::headsetcontrol::Worker,
     pub notes: Option<notify::Worker>,
@@ -895,9 +897,11 @@ impl App {
         let claude_access=jobs::ClaudeAccess::new(st.cfg.ai.claude&&!run.hands_off);
         st.claude_ready = st.cfg.ai.claude && !run.hands_off && crate::install::claude_ready();
         st.autostart = crate::install::autostart();
+        let media_refresh=media::RefreshGate::default();
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
-            media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
+            media: media::start_with_refresh(link.post(Msg::Track), link.post(Msg::Players), media_refresh.clone()),
+            media_refresh,
             net: net::start(link.post(Msg::Net)),
             radio_devices: crate::headsetcontrol::Worker::start(&link),
             notes: None,
@@ -1116,6 +1120,7 @@ impl App {
 
     /// Repaint what changed and find out when something happens next.
     fn settle(&mut self) -> Option<Instant> {
+        self.sync_media_refresh(false);
         self.sync_power_scope(false);
         self.sync_notification_demand();
         if self.dirty != 0 {
@@ -1364,11 +1369,57 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         true
     }
 
+    /// The closed pill can show a song even when it currently has no title.
+    /// Use the actual composed surface, current profile and native visibility;
+    /// temporary full-screen alert pills need no supplemental media polling.
+    fn media_refresh_target(&self) -> Option<media::RefreshTarget> {
+        if !self.visible || self.run.trial || self.run.hands_off || self.quit
+            || self.waiting(Tick::Display) || !win::display_inputs_current() || self.st.display_profiles.pending() { return None; }
+        let visible=|h|unsafe{IsWindowVisible(util::hwnd(h)).as_bool() && !IsIconic(util::hwnd(h)).as_bool()};
+        self.screens.iter().find_map(|s| {
+            if s.side==Side::Gone || !s.profile_inputs_ready() {return None;}
+            let shows=self.st.bar_shows(s.m.id,Island::Pill) && s.side.shows(Island::Pill);
+            let owner=s.surface(Slot::Bar(Island::Pill));
+            let pill=shows && s.side==Side::Here && owner.is_some_and(|p|p.what==What::Island(Island::Pill));
+            let panel=self.shown.panel.as_ref().filter(|p|p.monitor==s.m.id);
+            let pop=s.surface(Slot::Pop);
+            let home=panel.is_some_and(|p|p.what==What::Home && self.st.cfg.home.media);
+            let grows=crate::overlay::grows_from(&self.st,&What::Home)==Some(Island::Pill);
+            let home_attached=home && grows && shows && owner.is_some_and(|p|p.what==What::Home);
+            // Home can fall back to a floating Pop when its owner isn't present.
+            let home_pop=home && (!grows || !shows || owner.is_none()) && pop.is_some_and(|p|p.what==What::Home);
+            let music_pop=panel.is_some_and(|p|p.what==What::Music) && pop.is_some_and(|p|p.what==What::Music);
+            if !(pill||home_attached||home_pop||music_pop) {return None;}
+            let consumer=media::visible_consumer(true,visible(s.show)&&visible(s.input),pill,home_attached,home_pop,music_pop)?;
+            Some(media::RefreshTarget{display_epoch:win::display_epoch(),monitor:s.m.id,input:s.input,show:s.show,
+                consumer,spotify_only:self.st.cfg.bar.spotify_only})
+        })
+    }
+    fn sync_media_refresh(&mut self, composed:bool) {
+        let target=self.media_refresh_target();
+        let changed=self.to.media_refresh.revise(target,composed);
+        if !self.to.media_refresh.active(){self.cancel(Tick::MediaRefresh);}
+        else if composed && (changed || !self.waiting(Tick::MediaRefresh)){self.later(Tick::MediaRefresh,0);}
+    }
+    fn clear_media_refresh(&mut self) {
+        self.to.media_refresh.revise(None,false);
+        self.cancel(Tick::MediaRefresh);
+    }
+    fn refresh_media(&mut self) {
+        self.sync_media_refresh(false);
+        if !self.to.media_refresh.active(){return;}
+        if let Some(lease)=self.to.media_refresh.request() {
+            if self.to.media.send(media::Cmd::Refresh(lease)).is_err(){self.to.media_refresh.finish(lease);}
+        }
+        // A slow native call has one slot; another tick never queues behind it.
+        self.after(Tick::MediaRefresh,4000);
+    }
+
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self, composed: bool) {
         self.sync_notification_demand();
-        if composed { self.sync_stats_scope(true); self.sync_power_scope(true); }
-        else { self.clear_stats_scope(); self.clear_power_scope(); }
+        if composed { self.sync_stats_scope(true); self.sync_power_scope(true); self.sync_media_refresh(true); }
+        else { self.clear_stats_scope(); self.clear_power_scope(); self.clear_media_refresh(); }
         match idle_poll::layout_timer(self.keyboard_layout_visible(), self.waiting(Tick::KeyboardLayout)) {
             TimerDemand::Cancel => self.cancel(Tick::KeyboardLayout),
             TimerDemand::Keep => {},
@@ -1458,6 +1509,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     crate::spotify::request(&self.link, crate::spotify::Command::Read);
                 }
             }
+            Tick::MediaRefresh => self.refresh_media(),
             Tick::LostTrack => {
                 self.st.track = None;
                 self.st.cover = None;
@@ -1808,6 +1860,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Ev::Visible(on) => {
                 self.screen_time();
                 self.visible = on;
+                self.sync_media_refresh(false);
                 self.sync_power_scope(false);
                 self.sync_discrete_shortcuts();
                 self.sync_stats_scope(false);
@@ -2293,13 +2346,71 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.used.0 = self.st.owner.get(&h).cloned().unwrap_or_default();
     }
 
-    pub fn message(&mut self, m: Msg) {
-        if let Msg::Track(t) = &m {
-            if t.as_ref().is_none_or(|t| t.title.trim().is_empty()) && self.st.track.is_some() {
-                self.after(Tick::LostTrack, 2200);
-                return;
+    fn media_event(&mut self, event:media::MediaEvent) {
+        let (probe,update)=match event {
+            media::MediaEvent::Observed(update)=>(false,update),
+            media::MediaEvent::Refreshed(lease,update)=>{
+                // A composition can retire while a native read is in flight.
+                self.sync_media_refresh(false);
+                if !self.to.media_refresh.current(lease) || lease.spotify_only()!=self.st.cfg.bar.spotify_only {return;}
+                (true,update)
             }
-            self.cancel(Tick::LostTrack);
+        };
+        let media::Update{source,track,transient}=update;
+        if source<self.st.media_source{return;}
+        let track=track.filter(|t|!t.title.trim().is_empty());
+        if self.st.cfg.bar.spotify_only && track.as_ref().is_some_and(|t|!media::spotify_source(&t.app)){return;}
+        let same=media::transient_previous(self.st.media_source,source,transient);
+        let source_changed=self.st.media_source!=source;
+        self.st.media_source=source;
+        if source_changed {
+            // Even identical text can represent another session. Render
+            // fresh action identities and retire an old seek without commit.
+            self.dirty|=topic::MEDIA;
+            if matches!(&self.grab,crate::input::Grab::Slide(Slide::Seek(_),..)){
+                self.grab=crate::input::Grab::None;win::capture(None);
+            }
+        }
+        if track.is_none() && same && self.st.track.is_some() {
+            // Keep at most the existing short grace period for the exact
+            // same session. Repeated absence cannot postpone retirement.
+            if !self.waiting(Tick::LostTrack){self.after(Tick::LostTrack,2200);}
+            return;
+        }
+        self.cancel(Tick::LostTrack);
+        // Keep a stable pill cheap. Normal event-driven refreshes retain
+        // their existing provider/library behavior, but a supplemental native
+        // metadata sample must not start a Spotify Web or local library read.
+        if self.st.track==track{return;}
+        let music_open=self.panel()==Some(&What::Music);
+        let st=&mut self.st;
+        if !probe && music_open && track.as_ref().is_none_or(|t|media::spotify_source(&t.app))
+            && st.track.as_ref().map(|t|&t.title)!=track.as_ref().map(|t|&t.title) {
+            crate::spotify::request(&self.link,crate::spotify::Command::Read);
+        }
+        let new=track.as_ref().and_then(|t|t.cover.clone());
+        match new {
+            Some(p)=>{
+                if !st.cover.as_ref().is_some_and(|c|std::sync::Arc::ptr_eq(&c.0,&p)){
+                    let tint=smooth_core::color::accent(&p.rgba());
+                    st.cover=Some((p.clone(),Bitmap::new(p.w,p.h,p.bgra.clone()),tint));
+                }
+            }
+            None=>st.cover=None,
+        }
+        let was_external=st.external_media();
+        st.track=track;
+        if was_external!=st.external_media(){
+            self.reset_spotify_control();
+            if !probe && music_open && !self.st.external_media(){crate::spotify::request(&self.link,crate::spotify::Command::Read);}
+        }
+        self.dirty|=topic::MEDIA;
+    }
+
+    pub fn message(&mut self, m: Msg) {
+        if let Msg::Track(event)=m {
+            self.media_event(event);
+            return;
         }
         if matches!(&m, Msg::Stats(..)) { self.sync_stats_scope(false); }
         if matches!(&m, Msg::PowerSchemes(..)) { self.sync_power_scope(false); }
@@ -2386,31 +2497,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 st.players = players;
                 self.dirty |= topic::PLAYERS;
             }
-            Msg::Track(t) => {
-                if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Music)
-                    && t.as_ref().is_none_or(|s| media::spotify_source(&s.app))
-                    && st.track.as_ref().map(|t| &t.title) != t.as_ref().map(|t| &t.title)
-                {
-                    crate::spotify::request(&self.link, crate::spotify::Command::Read);
-                }
-                let new = t.as_ref().and_then(|t| t.cover.clone());
-                match new {
-                    Some(p) => {
-                        if !st.cover.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(&c.0, &p)) {
-                            let tint = smooth_core::color::accent(&p.rgba());
-                            st.cover = Some((p.clone(), Bitmap::new(p.w, p.h, p.bgra.clone()), tint));
-                        }
-                    }
-                    None => st.cover = None,
-                }
-                let was_external=st.external_media();
-                st.track = t;
-                if was_external!=st.external_media(){
-                    self.reset_spotify_control();
-                    if music_open && !self.st.external_media(){crate::spotify::request(&self.link,crate::spotify::Command::Read);}
-                }
-                self.dirty |= topic::MEDIA;
-            }
+            Msg::Track(_)=>unreachable!("media messages handled before shared state dispatch"),
             Msg::Levels(generation, captured, v) => {
                 let wanted = self.visible && !self.game && !self.motion.reduced
                     && st.track.as_ref().is_some_and(|t| t.playing) && self.screens.iter().any(|s|s.has_wave(st));
@@ -2916,6 +3003,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
+        self.clear_media_refresh();
         self.clear_power_scope();
         self.st.display_profiles.invalidate();
         self.cancel_focus_for_new_switch();self.click_activation=None;self.cancel_tray_loan();
@@ -3126,6 +3214,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     pub fn start_over(&mut self) {
+        self.clear_media_refresh();
         self.clear_power_scope();
         self.cancel(Tick::StripCheck);
         self.cancel_file_search();
@@ -3615,6 +3704,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // to acquire a fresh lease. This uses the existing coverage check,
         // not another timer or a background power poll.
         if self.power_scope.needs_grant(self.power_target()){self.dirty|=topic::POWER;}
+        if !self.to.media_refresh.active() && self.media_refresh_target().is_some(){self.dirty|=topic::MEDIA;}
     }
     /// Show as much of the bar on each screen as is wanted there.
     pub fn aside(&mut self) {
@@ -3675,6 +3765,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.after(Tick::Look, 400);
             }
         }
+        self.sync_media_refresh(false);
     }
     /// Has the pill something to say that is worth coming out for? Over a video only the volume is.
     fn news(&self, full: bool) -> bool {
@@ -3845,6 +3936,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.st.settings_choice = None;
         }
         let was = std::mem::take(&mut self.soft);
+        if matches!(what,What::Home|What::Music) || matches!(self.panel(),Some(What::Home|What::Music)){
+            self.clear_media_refresh();
+        }
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
         self.sync_power_scope(false);
         self.sync_stats_scope(false);
@@ -3881,6 +3975,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.return_keyboard();
         if self.panel()==Some(&What::Music)||what==What::Music{self.reset_spotify_control();}
         if self.panel() == Some(&What::Start) { self.cancel_file_search(); }
+        if matches!(what,What::Home|What::Music) || matches!(self.panel(),Some(What::Home|What::Music)){
+            self.clear_media_refresh();
+        }
         self.shown.panel = Some(Panel { what, monitor, from });
         self.sync_power_scope(false);
         self.sync_stats_scope(false);
@@ -4143,6 +4240,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             return;
         };
         if matches!(p.what,What::Settings(_)){self.st.display_profiles.retire_edits();}
+        if matches!(p.what,What::Home|What::Music){self.clear_media_refresh();}
         self.sync_power_scope(false);
         self.sync_stats_scope(false);
         self.sync_notification_demand();
@@ -4805,6 +4903,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.st.claude_ready=claude&&crate::install::claude_ready();
             self.dirty|=topic::LIMITS|topic::VIEW;
         }
+        self.sync_media_refresh(false);
         self.sync_power_scope(false);
         self.sync_stats_scope(false);
         self.sync_notification_demand();
@@ -4847,6 +4946,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.reset_spotify_control();
             if self.panel()==Some(&What::Music)&&!self.st.external_media(){crate::spotify::request(&self.link,crate::spotify::Command::Read);}
             media::SPOTIFY_ONLY.store(now.bar.spotify_only, std::sync::atomic::Ordering::Relaxed);
+            if now.bar.spotify_only && self.st.track.as_ref().is_some_and(|t|!media::spotify_source(&t.app)){
+                self.st.track=None;self.st.cover=None;self.cancel(Tick::LostTrack);self.dirty|=topic::MEDIA;
+            }
             let _ = self.to.media.send(media::Cmd::Sessions);
         }
         // Tint is just a sprite property. Rebuilding the entire settings window
@@ -5036,9 +5138,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn quit(&mut self) {
         self.claude_access.set_enabled(false);
         self.quit = true;
+        self.clear_media_refresh();
         self.clear_power_scope();
     }
     fn leave(&mut self) {
+        self.clear_media_refresh();
         self.clear_power_scope();
         self.claude_access.set_enabled(false);
         self.sync_discrete_shortcuts();

@@ -335,6 +335,19 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     let _ = self.to.media.send(c);
                     return;
                 }
+                if let media::Cmd::Bound(source,action)=c {
+                    if !media::transport_source(source,self.st.media_source,true){return;}
+                    if action==media::TransportAction::Toggle {
+                        if let Some(t)=&mut self.st.track {
+                            (t.position,t.at,t.playing)=(t.now(),Instant::now(),!t.playing);
+                            self.dirty|=topic::MEDIA;
+                        }
+                    }
+                    // Native rendered commands stay native and exact; never
+                    // reroute a stale control into the Web provider.
+                    let _=self.to.media.send(c);
+                    return;
+                }
                 let playback = crate::spotify::playback(self.st.track.as_ref().map(|t| t.playing), self.st.spotify.web, self.st.spotify.playing);
                 if self.panel() == Some(&What::Music)
                     && matches!(playback, crate::spotify::Playback::Web(_))
@@ -342,14 +355,9 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                 {
                     return self.act(Act::Spotify(crate::spotify::Command::Transport(c),self.st.spotify.provider), at);
                 }
-                if c == media::Cmd::Toggle {
-                    // Do not wait for the player to answer.
-                    if let Some(t) = &mut self.st.track {
-                        (t.position, t.at, t.playing) = (t.now(), Instant::now(), !t.playing);
-                        self.dirty |= topic::MEDIA;
-                    }
-                }
-                let _ = self.to.media.send(c);
+                // Native Home/Music controls now always carry a rendered
+                // source. Other selection remains the original action.
+                if c==media::Cmd::Other{let _=self.to.media.send(c);}
             }
             Act::Timer(s) => self.timer(s, false),
             Act::Focus => self.timer(self.st.cfg.home.focus_minutes * 60, true),

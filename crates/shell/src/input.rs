@@ -763,7 +763,8 @@ impl App {
                     self.dirty|=topic::SOUND;
                 }
             }
-            Slide::Seek => {
+            Slide::Seek(source) => {
+                if !smooth_platform::media::transport_source(*source,self.st.media_source,true){return;}
                 if let Some(t) = &mut self.st.track {
                     (t.position, t.at) = (t.duration * v as f64, Instant::now());
                     self.dirty |= topic::MEDIA;
@@ -804,9 +805,11 @@ impl App {
             }
         }
         // A song is moved once, when the finger lifts.
-        if let (Slide::Seek, Some(t)) = (s, &self.st.track) {
-            let cmd=smooth_platform::media::Cmd::Seek(t.position);
-let _=self.to.media.send(cmd);
+        if let (Slide::Seek(source), Some(t)) = (s, &self.st.track) {
+            if smooth_platform::media::transport_source(*source,self.st.media_source,true){
+                let cmd=smooth_platform::media::Cmd::Seek(t.position).bind(*source);
+                let _=self.to.media.send(cmd);
+            }
         }
     }
 

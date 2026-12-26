@@ -32,7 +32,7 @@ pub enum Msg {
     Key(os::keys::Key),
     ElevatedInput(u64, os::elevated_input::Event),
     Launched(u64, bool),
-    Track(Option<os::media::Track>),
+    Track(os::media::MediaEvent),
     Levels(u64, Instant, [f32; os::audio::BANDS]),
     Players(Vec<os::media::Player>),
     Sound(os::audio::Sound),

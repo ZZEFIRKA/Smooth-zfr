@@ -12,6 +12,29 @@ use windows::Storage::Streams::*;
 type Session = GlobalSystemMediaTransportControlsSession;
 type Manager = GlobalSystemMediaTransportControlsSessionManager;
 
+#[path = "media_refresh.rs"]
+mod refresh;
+pub use refresh::{Consumer, RefreshGate, RefreshLease, RefreshTarget, transient_previous, transport_source, visible_consumer};
+
+/// The selected session serial is independent from the display demand lease.
+/// It allows the UI to distinguish a same-session transient from replacement.
+#[derive(Clone, Debug)]
+pub struct Update {
+    pub source: u64,
+    pub track: Option<Track>,
+    pub transient: bool,
+}
+impl Update {
+    fn missing(source: u64, transient: bool) -> Self {
+        Self { source, track: None, transient }
+    }
+}
+#[derive(Clone, Debug)]
+pub enum MediaEvent {
+    Observed(Update),
+    Refreshed(RefreshLease, Update),
+}
+
 #[derive(Clone, Debug)]
 pub struct Track {
     pub app: String,
@@ -68,6 +91,23 @@ pub enum Cmd {
     Other,
     Players,
     Preview(u64, Button),
+    /// Supplemental metadata only, for the current composed consumer.
+    Refresh(RefreshLease),
+    /// Existing transport, bound at render time to one selected session.
+    Bound(u64, TransportAction),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TransportAction { Toggle, Next, Prev, Seek(f64) }
+impl Cmd {
+    pub fn bind(self, source:u64)->Self {
+        match self {
+            Self::Toggle=>Self::Bound(source,TransportAction::Toggle),
+            Self::Next=>Self::Bound(source,TransportAction::Next),
+            Self::Prev=>Self::Bound(source,TransportAction::Prev),
+            Self::Seek(t)=>Self::Bound(source,TransportAction::Seek(t)),
+            cmd=>cmd,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -154,25 +194,35 @@ impl Drop for Transport {
 
 const TICKS: f64 = 1e7;
 
-fn cover(r: &IRandomAccessStreamReference) -> Option<Pixels> {
+fn cover(r: &IRandomAccessStreamReference, live: impl Fn()->bool) -> Option<Pixels> {
+    if !live(){return None;}
     let s = r.OpenReadAsync().ok()?.join().ok()?;
+    if !live(){return None;}
     let n = s.Size().ok()?;
     if n == 0 || n > 20_000_000 {
         return None;
     }
     let rd = DataReader::CreateDataReader(&s.GetInputStreamAt(0).ok()?).ok()?;
+    if !live(){return None;}
     rd.LoadAsync(n as u32).ok()?.join().ok()?;
+    if !live(){return None;}
     let mut b = vec![0u8; n as usize];
     rd.ReadBytes(&mut b).ok()?;
+    if !live(){return None;}
     image::decode(&b, 400).ok()
 }
 
 struct Watch {
     session: Session,
-    tokens: [i64; 3],
+    tokens: [Option<i64>; 3],
 }
 impl Watch {
-    fn new(session: Session, tx: &Sender<Cmd>) -> Result<Watch> {
+    fn new(session: Session) -> Self {
+        Self { session, tokens: [None; 3] }
+    }
+    // A provider can expose metadata even when one event registration fails.
+    // Retry only missing callbacks, never duplicate a successful token.
+    fn subscribe(&mut self, tx: &Sender<Cmd>, live: impl Fn() -> bool) {
         let send = |c: Cmd| {
             let tx = tx.clone();
             move || {
@@ -180,35 +230,103 @@ impl Watch {
                 Ok(())
             }
         };
-        let (a, b, c) = (send(Cmd::Song), send(Cmd::Changed), send(Cmd::Changed));
-        let tokens = [
-            session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| a()))?,
-            session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| b()))?,
-            session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| c()))?,
-        ];
-        Ok(Watch { session, tokens })
+        if self.tokens[0].is_none() && live() {
+            let a = send(Cmd::Song);
+            self.tokens[0] = self.session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| a())).ok();
+        }
+        if self.tokens[1].is_none() && live() {
+            let b = send(Cmd::Changed);
+            self.tokens[1] = self.session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| b())).ok();
+        }
+        if self.tokens[2].is_none() && live() {
+            let c = send(Cmd::Changed);
+            self.tokens[2] = self.session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| c())).ok();
+        }
     }
 }
 impl Drop for Watch {
     fn drop(&mut self) {
-        let _ = self.session.RemoveMediaPropertiesChanged(self.tokens[0]);
-        let _ = self.session.RemovePlaybackInfoChanged(self.tokens[1]);
-        let _ = self.session.RemoveTimelinePropertiesChanged(self.tokens[2]);
+        if let Some(t) = self.tokens[0] { let _ = self.session.RemoveMediaPropertiesChanged(t); }
+        if let Some(t) = self.tokens[1] { let _ = self.session.RemovePlaybackInfoChanged(t); }
+        if let Some(t) = self.tokens[2] { let _ = self.session.RemoveTimelinePropertiesChanged(t); }
     }
 }
 
-fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usize) -> Result<Track> {
+fn name(s: &Session) -> String {
+    s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default()
+}
+fn eligible(live: Vec<Session>, spotify_only: bool) -> Vec<Session> {
+    live.into_iter().filter(|s| !spotify_only || spotify_source(&name(s))).collect()
+}
+fn selected(m: &Manager, all: &[Session], picked: Option<&str>, spotify_only: bool) -> Option<Session> {
+    picked.filter(|_| !spotify_only)
+        .and_then(|p| all.iter().find(|s| name(s) == p).cloned())
+        .or_else(|| m.GetCurrentSession().ok().filter(|s| all.iter().any(|a| a == s)))
+        .or_else(|| all.first().cloned())
+}
+fn same_session(watch: &Option<Watch>, chosen: &Option<Session>) -> bool {
+    match (watch, chosen) {
+        (None,None) => true,
+        (Some(w),Some(c)) => w.session == *c,
+        _ => false,
+    }
+}
+type Song = (String, String, Option<Arc<Pixels>>);
+
+// Ordinary Song events still recheck artwork. Supplemental polling reads it
+// only after a title/artist change, so stable tracks don't repeatedly decode.
+fn sample_song(s: &Session, song: &mut Song, artwork: bool, live: impl Fn() -> bool) -> bool {
+    if !live() { return false; }
+    let Ok(p)=s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) else { return false; };
+    if !live() { return false; }
+    let title=p.Title().map(|t|t.to_string()).unwrap_or_default();
+    let artist=p.Artist().map(|t|t.to_string()).unwrap_or_default();
+    if title.trim().is_empty() || !live() { return false; }
+    let same=song.0==title && song.1==artist;
+    if same && !artwork { return true; }
+    let new=p.Thumbnail().ok().and_then(|t| if live() { cover(&t,&live) } else { None });
+    if !live() { return false; }
+    if !same || song.2.as_deref()!=new.as_ref() {
+        *song=(title,artist,new.map(Arc::new));
+    }
+    true
+}
+
+fn subscribe_manager(m:&Manager, tokens:&mut [Option<i64>;2], own:&Sender<Cmd>, live:impl Fn()->bool) {
+    if tokens[0].is_none() && live() {
+        let send=own.clone();
+        tokens[0]=m.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+            let _=send.send(Cmd::Sessions); Ok(())
+        })).ok();
+    }
+    if tokens[1].is_none() && live() {
+        let send=own.clone();
+        tokens[1]=m.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+            let _=send.send(Cmd::Sessions); Ok(())
+        })).ok();
+    }
+}
+
+fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usize, live:impl Fn()->bool) -> Result<Track> {
+    let require=||if live(){Ok(())}else{Err(Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED))};
+    require()?;
     let i = s.GetPlaybackInfo()?;
+    require()?;
     let c = i.Controls()?;
+    require()?;
     let t = s.GetTimelineProperties()?;
+    require()?;
     let playing = i.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
     let end = t.EndTime()?.Duration as f64 / TICKS - t.StartTime()?.Duration as f64 / TICKS;
     // The position is as old as its timestamp says.
     let stamp = t.LastUpdatedTime()?.UniversalTime as f64 / TICKS - 11_644_473_600.0;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     let age = if playing && stamp > 1e9 { (now - stamp).clamp(0.0, 6.0 * 3600.0) } else { 0.0 };
+    require()?;
+    let app=s.SourceAppUserModelId()?.to_string();
+    require()?;
     Ok(Track {
-        app: s.SourceAppUserModelId()?.to_string(),
+        app,
         title: song.0.clone(),
         artist: song.1.clone(),
         cover: song.2.clone(),
@@ -234,31 +352,140 @@ fn only_desktop_spotify() {
     assert!(!spotify_source("Chrome") && !spotify_source("YouTube") && !spotify_source("Microsoft.MicrosoftEdge"));
 }
 pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Sender<Cmd> {
+    // The standalone probe retains its original event-only interface.
+    start_with_refresh(Arc::new(move |e| match e {
+        MediaEvent::Observed(update) => post(update.track),
+        MediaEvent::Refreshed(..) => {},
+    }), post_players, RefreshGate::default())
+}
+
+pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>>, gate: RefreshGate) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
     crate::util::thread("media", move || {
-        let Ok(m) = Manager::RequestAsync().and_then(|a| a.join()) else { return };
-        let send = own.clone();
-        let _ = m.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = send.send(Cmd::Sessions);
-            Ok(())
-        }));
-        let send = own.clone();
-        let _ = m.SessionsChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = send.send(Cmd::Sessions);
-            Ok(())
-        }));
+        let mut manager:Option<Manager>=None;
+        let mut manager_tokens=[None;2];
+        let mut attempted=false;
         let mut watch: Option<Watch> = None;
         let mut picked: Option<String> = None;
-        let mut song = (String::new(), String::new(), None);
+        let mut song:Song=Default::default();
+        // A metadata cache filled only by a supplemental read retains its
+        // lease. An ordinary Changed event cannot launder a revoked sample.
+        let mut song_lease:Option<RefreshLease>=None;
         let mut last: Option<Track> = None;
-        let mut cmd = Cmd::Sessions;
+        let mut source=0u64;
+        let mut first=Some(Cmd::Sessions);
         let mut transports = Vec::new();
         let mut players = Vec::new();
         let mut sequence = 0;
         loop {
-            // Query on user commands too: a manager can remove a session
-            // before Windows delivers the notification to this worker.
+            let Some(mut cmd)=first.take().or_else(||rx.recv().ok()) else {break;};
+            // Players announce every change several times over.
+            while cmd==Cmd::Changed {
+                match rx.try_recv() { Ok(c)=>cmd=c, Err(_)=>break }
+            }
+            let valid=|l:RefreshLease| gate.current(l) && SPOTIFY_ONLY.load(Ordering::Relaxed)==l.spotify_only();
+            if song_lease.is_some_and(|l|!valid(l)) {
+                song=Default::default(); song_lease=None; last=None;
+            }
+            let lease=match cmd {Cmd::Refresh(l)=>Some(l),_=>None};
+            let current=|| lease.is_none_or(&valid);
+            if !current() {
+                if let Some(l)=lease {gate.finish(l);}
+                continue;
+            }
+            // Initial failure used to kill the worker forever. An actual
+            // composed consumer may retry; no new retry timer runs hidden.
+            if manager.is_none() && (!attempted || lease.is_some()) && current() {
+                attempted=true;
+                manager=Manager::RequestAsync().and_then(|a|a.join()).ok();
+                if let Some(m)=&manager {
+                    if lease.is_none(){subscribe_manager(m,&mut manager_tokens,&own,&current);}
+                    else if current(){
+                        // Restore the original preview/session event baseline
+                        // once after the previously failed manager recovers.
+                        let _=own.send(Cmd::Sessions);
+                    }
+                }
+            }
+            let Some(m)=&manager else {
+                if let Some(l)=lease {if current(){post(MediaEvent::Refreshed(l,Update::missing(source,false)));} gate.finish(l);}
+                continue;
+            };
+            // Supplemental reads have a distinct, read-only path. Never
+            // enter preview/transport handling or schedule a Web/provider read.
+            if let Some(l)=lease {
+                if current() {
+                    subscribe_manager(m,&mut manager_tokens,&own,&current);
+                    let result=(|| {
+                        if !current(){return None;}
+                        let live:Vec<Session>=match m.GetSessions() {
+                            Ok(v)=>v.into_iter().collect(),
+                            Err(_)=>{
+                                if !current(){return None;}
+                                song=Default::default(); song_lease=None; last=None;
+                                return Some(Update::missing(source,false));
+                            }
+                        };
+                        if !current(){return None;}
+                        let all=eligible(live,l.spotify_only());
+                        if !current(){return None;}
+                        let chosen=selected(m,&all,picked.as_deref(),l.spotify_only());
+                        if !current(){return None;}
+                        let replaced=!same_session(&watch,&chosen);
+                        if replaced {
+                            source=source.checked_add(1)?;
+                            song=Default::default(); song_lease=None; last=None;
+                            watch=chosen.map(Watch::new);
+                            // Retire the earlier selection before an expensive
+                            // metadata call, even if the new one has no title.
+                            if current(){post(MediaEvent::Refreshed(l,Update::missing(source,false)));}
+                        }
+                        let Some(w)=&mut watch else {return Some(Update::missing(source,false));};
+                        w.subscribe(&own,&current);
+                        if !current(){return None;}
+                        // Prepare locally. Do not write a revoked/unproved
+                        // read into the ordinary event worker's metadata cache.
+                        let mut sampled_song=song.clone();
+                        let sampled=sample_song(&w.session,&mut sampled_song,false,&current);
+                        if !current(){return None;}
+                        let track=if sampled {read(&w.session,&sampled_song,all.len(),&current).ok()} else {None};
+                        if !current(){return None;}
+                        // Re-prove exact selected object (not merely the app
+                        // name) after blocking reads. Disappearance/another
+                        // current session cannot retain the previous title.
+                        let again:Vec<Session>=match m.GetSessions() {
+                            Ok(v)=>v.into_iter().collect(),
+                            Err(_)=>{song=Default::default(); song_lease=None; last=None;return Some(Update::missing(source,false));}
+                        };
+                        if !current(){return None;}
+                        let all=eligible(again,l.spotify_only());
+                        let exact=selected(m,&all,picked.as_deref(),l.spotify_only());
+                        if !current(){return None;}
+                        if exact.as_ref()!=Some(&w.session) {
+                            song=Default::default(); song_lease=None; last=None;
+                            return Some(Update::missing(source,false));
+                        }
+                        let track=track.filter(|t|!t.title.trim().is_empty() && (!l.spotify_only()||spotify_source(&t.app)));
+                        let transient=track.is_none() && !replaced;
+                        if track.is_some() {
+                            song=sampled_song;
+                            song_lease=Some(l);
+                        } else {
+                            song=Default::default(); song_lease=None; last=None;
+                        }
+                        Some(Update{source,track,transient})
+                    })();
+                    if let Some(update)=result.filter(|_|current()){post(MediaEvent::Refreshed(l,update));}
+                }
+                gate.finish(l);
+                continue;
+            }
+            if let Cmd::Bound(expected,_)=cmd {
+                if !transport_source(expected,source,watch.is_some()){continue;}
+            }
+            // Preserve event-based playback and previews. Query on user
+            // commands too: a session may retire before its notification.
             let live: Vec<Session> = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
             if cmd == Cmd::Sessions {
                 transports = live
@@ -291,29 +518,40 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     post_players(players.clone());
                 }
             }
-            let name = |s: &Session| s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-            let all: Vec<_> = live.into_iter().filter(|s| !SPOTIFY_ONLY.load(Ordering::Relaxed) || spotify_source(&name(s))).collect();
+            let spotify_only=SPOTIFY_ONLY.load(Ordering::Relaxed);
+            let all=eligible(live,spotify_only);
             if cmd == Cmd::Other && all.len() > 1 {
                 let at = watch.as_ref().and_then(|w| all.iter().position(|s| name(s) == name(&w.session))).unwrap_or(0);
                 picked = Some(name(&all[(at + 1) % all.len()]));
             }
-            if matches!(cmd, Cmd::Sessions | Cmd::Other) || watch.is_none() {
-                if SPOTIFY_ONLY.load(std::sync::atomic::Ordering::Relaxed) || picked.as_ref().is_some_and(|id| !all.iter().any(|s| name(s) == *id)) {
+            if matches!(cmd, Cmd::Sessions | Cmd::Other) || watch.as_ref().is_none_or(|w| !all.iter().any(|s|s==&w.session)) {
+                if spotify_only || picked.as_ref().is_some_and(|id| !all.iter().any(|s| name(s) == *id)) {
                     picked = None;
                 }
-                let chosen = picked
-                    .as_ref()
-                    .and_then(|p| all.iter().find(|s| name(s) == *p).cloned())
-                    .or_else(|| m.GetCurrentSession().ok().filter(|s| all.iter().any(|a| a == s)))
-                    .or_else(|| all.first().cloned());
-                let same = matches!((&watch, &chosen), (Some(w), Some(c)) if w.session == *c);
-                if !same {
-                    watch = chosen.and_then(|c| Watch::new(c, &own).ok());
-                    cmd = Cmd::Song;
+                let chosen=selected(m,&all,picked.as_deref(),spotify_only);
+                if !same_session(&watch,&chosen) {
+                    let Some(next)=source.checked_add(1) else {break;};
+                    source=next;
+                    song=Default::default(); song_lease=None; last=None;
+                    watch=chosen.map(Watch::new);
+                    post(MediaEvent::Observed(Update::missing(source,false)));
+                    if let Some(w)=&mut watch {w.subscribe(&own,||true);}
+                    // Never redirect a queued transport action to a newly
+                    // selected replacement merely because the old one retired.
+                    cmd=Cmd::Song;
                 }
             }
             if let Some(w) = &watch {
                 let s = &w.session;
+                // Bound controls may have waited behind a native refresh.
+                // Recheck the exact selected object is still eligible now.
+                let cmd=match cmd {
+                    Cmd::Bound(expected,action) if transport_source(expected,source,all.iter().any(|a|a==s))
+                        && SPOTIFY_ONLY.load(Ordering::Relaxed)==spotify_only =>
+                        match action {TransportAction::Toggle=>Cmd::Toggle,TransportAction::Next=>Cmd::Next,
+                            TransportAction::Prev=>Cmd::Prev,TransportAction::Seek(t)=>Cmd::Seek(t)},
+                    other=>other,
+                };
                 let _ = match cmd {
                     Cmd::Toggle => s.TryTogglePlayPauseAsync().and_then(|a|a.join()).map(|_| ()),
                     Cmd::Next => s.TrySkipNextAsync().and_then(|a|a.join()).map(|_| ()),
@@ -322,34 +560,20 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
                     _ => Ok(()),
                 };
                 if cmd == Cmd::Song {
-                    if let Ok(p) = s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) {
-                        let title = p.Title().map(|t| t.to_string()).unwrap_or_default();
-                        let artist = p.Artist().map(|t| t.to_string()).unwrap_or_default();
-                        let new = p.Thumbnail().ok().and_then(|t| cover(&t));
-                        // Keep the same picture object when nothing changed, so nothing is redrawn.
-                        let keep = song.0 == title && song.1 == artist && song.2.as_deref() == new.as_ref();
-                        if !keep {
-                            song = (title, artist, new.map(Arc::new));
-                        }
-                    }
+                    song_lease=None;
+                    if !sample_song(s,&mut song,true,||true) {song=Default::default();}
                 }
             } else {
-                song = Default::default();
+                song=Default::default(); song_lease=None;
             }
-            let now = watch.as_ref().and_then(|w| read(&w.session, &song, all.len()).ok()).filter(|t| !t.title.is_empty());
-            if now != last {
-                last = now.clone();
-                post(now);
-            }
-            cmd = match rx.recv() {
-                Ok(c) => c,
-                Err(_) => break,
-            };
-            // Players announce every change several times over.
-            while cmd == Cmd::Changed {
-                match rx.try_recv() {
-                    Ok(c) => cmd = c,
-                    Err(_) => break,
+            let now=watch.as_ref().and_then(|w|read(&w.session,&song,all.len(),||true).ok()).filter(|t|!t.title.trim().is_empty());
+            if now!=last {
+                last=now.clone();
+                let update=Update {source,transient:now.is_none() && watch.is_some(),track:now};
+                if let Some(l)=song_lease {
+                    if valid(l){post(MediaEvent::Refreshed(l,update));}
+                } else {
+                    post(MediaEvent::Observed(update));
                 }
             }
         }

@@ -414,6 +414,8 @@ enum Activation {
     SpotifyVolume(crate::spotify_volume::Source,Option<u8>),
     SpotifyCommand(SpotifyCommandKey),
     MediaPreview(u64, smooth_platform::media::Button),
+    MediaTrack(u64, smooth_platform::media::TransportAction),
+    MediaSeek(u64),
     Taskbar(TaskbarCommand),
     Calendar(smooth_core::calendar_sync::CalendarTarget),
     TrayGroup(TrayAccess),
@@ -456,6 +458,10 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::Wifi(command)))
     } else if let Act::Media(smooth_platform::media::Cmd::Preview(session, button))=act {
         Some(ActivationKey(Activation::MediaPreview(*session, *button)))
+    } else if let Act::Media(smooth_platform::media::Cmd::Bound(source,action))=act {
+        Some(ActivationKey(Activation::MediaTrack(*source,*action)))
+    } else if let Act::Slide(Slide::Seek(source))=act {
+        Some(ActivationKey(Activation::MediaSeek(*source)))
     } else if let Act::Spotify(cmd,provider)=act {
         Some(ActivationKey(Activation::SpotifyCommand(SpotifyCommandKey(cmd.clone(),*provider))))
     } else if let Act::Slide(Slide::SpotifyVolume(source))=act {
@@ -570,6 +576,26 @@ mod tests {
             assert_ne!(press_key(&old, &Act::None, None), press_key(other, &Act::None, None));
             assert!(!queued.matches(&activation_key(other, None), crate::ui::Role::Button));
         }
+    }
+
+    #[test]
+    fn native_track_press_uia_and_seek_retain_rendered_source() {
+        use smooth_platform::media::{Cmd,transport_source};
+        let old=Act::Media(Cmd::Toggle.bind(7));
+        let same=Act::Media(Cmd::Toggle.bind(7));
+        let new=Act::Media(Cmd::Toggle.bind(8));
+        let op=Act::Media(Cmd::Next.bind(7));
+        assert_eq!(press_key(&old,&Act::None,None),press_key(&same,&Act::None,None));
+        for other in [&new,&op] {
+            assert_ne!(press_key(&old,&Act::None,None),press_key(other,&Act::None,None));
+            let queued=crate::uia::Ask::Press(activation_key(&old,None),crate::ui::Role::Button);
+            assert!(!queued.matches(&activation_key(other,None),crate::ui::Role::Button));
+        }
+        let seek=Act::Slide(Slide::Seek(7));
+        let replacement=Act::Slide(Slide::Seek(8));
+        assert_ne!(activation_key(&seek,None),activation_key(&replacement,None));
+        assert!(!transport_source(7,8,true));
+        assert_ne!(Cmd::Seek(12.0).bind(7),Cmd::Seek(12.0).bind(8));
     }
 
     fn state() -> State {
