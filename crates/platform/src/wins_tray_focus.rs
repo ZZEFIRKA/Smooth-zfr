@@ -148,6 +148,50 @@ impl TrayWindow {
     fn owner_matches(&self,icon:&Icon,owner:&PopupOwner)->bool {
         owner.pid()==self.owner()&&owner.process_created()==self.birth.process_created&&tray::popup_owner(icon).as_ref()==Some(owner)
     }
+    /// Confirm only a normal, currently focused taskbar root of this live
+    /// tray registration. A hidden callback HWND is never a window target.
+    pub fn from_tray_foreground(icon:&Icon,owner:&PopupOwner)->Option<Self>{
+        if owner.pid()==0||is_shell(owner.pid())||owner.pid()==unsafe{GetCurrentProcessId()}
+            ||tray::popup_owner(icon).as_ref()!=Some(owner){return None;}
+        let front=foreground();
+        let target=Self::capture(root_owner(front),owner.pid(),owner.process_created())?;
+        (target.focused()&&target.visible_front(front)&&foreground()==front&&target.owner_matches(icon,owner)).then_some(target)
+    }
+    fn same_toggle_window(&self,other:&Self)->bool{self.birth==other.birth&&self.class==other.class}
+    fn visible_front(&self,front:isize)->bool{
+        if !self.live(){return false;}
+        // A tray callback and its app's visible root may use different GUI
+        // threads. Do not minimize a native menu on either thread.
+        let Some((_,thread))=raw_owner(hwnd(front)) else{return false;};
+        let mut info=GUITHREADINFO{cbSize:size_of::<GUITHREADINFO>()as u32,..Default::default()};
+        if unsafe{GetGUIThreadInfo(thread,&mut info)}.is_err()||
+            (info.flags.contains(GUI_INMENUMODE)||info.flags.contains(GUI_POPUPMENUMODE)||info.flags.contains(GUI_SYSTEMMENUMODE))||!info.hwndMenuOwner.is_invalid(){return false;}
+        let Some(target)=self.target() else{return false;};
+        let w=hwnd(self.handle());let f=hwnd(front);
+        unsafe{ (f==w||f==hwnd(target.handle))&&pid(f)==self.owner()
+            &&visible_target(w)&&visible_target(f)&&!IsIconic(w).as_bool()&&!IsIconic(f).as_bool()
+            &&self.birth.live()&&target.live() }
+    }
+    /// Title changes are ordinary app behavior. Retake a current taskbar
+    /// proof, but never accept another HWND/class/process/thread birth.
+    pub fn reprove_toggle(&self,icon:&Icon,owner:&PopupOwner,stamp:u32,borrow:Option<(isize,TrayReturn)>)->Option<Self>{
+        use smooth_core::tray_menu::PopupSample;
+        let fresh=Self::capture(self.handle(),self.owner(),self.birth.process_created)?;
+        if !fresh.same_toggle_window(self)||!fresh.owner_matches(icon,owner)
+            ||input_stamp()!=Some(stamp)||tray::popup_sample(icon,owner)!=PopupSample::Idle{return None;}
+        let actual=foreground();
+        let proved=fresh.visible_front(actual)||borrow.is_some_and(|(holder,prior)|
+            holder!=0&&holder==actual&&pid(hwnd(holder))==unsafe{GetCurrentProcessId()}
+            &&prior.current()&&fresh.visible_front(prior.hwnd()));
+        (proved&&foreground()==actual&&input_stamp()==Some(stamp)&&fresh.owner_matches(icon,owner)).then_some(fresh)
+    }
+    /// One fixed ordinary minimize command, giving the app its own
+    /// WM_SYSCOMMAND handling. No SW_HIDE, close, kill or elevated relay.
+    pub fn minimize_tray_toggle(&self,icon:&Icon,owner:&PopupOwner,stamp:u32,borrow:Option<(isize,TrayReturn)>)->bool{
+        let Some(target)=self.reprove_toggle(icon,owner,stamp,borrow) else{return false;};
+        if target.reprove_toggle(icon,owner,stamp,borrow).as_ref()!=Some(&target){return false;}
+        unsafe{PostMessageW(Some(hwnd(target.handle())),WM_SYSCOMMAND,WPARAM(SC_MINIMIZE as usize),LPARAM(0)).is_ok()}
+    }
     fn authorized(&self,holder:isize,stamp:u32,icon:&Icon,owner:&PopupOwner,monitor:Option<isize>)->bool {
         holder!=0&&self.still_sole()&&self.owner_matches(icon,owner)&&monitor.is_none_or(|m|on_monitor(self.handle(),m))
             &&foreground()==holder&&input_stamp()==Some(stamp)
@@ -204,6 +248,18 @@ pub fn sole_tray_window(owner:u32,created:u64)->Option<TrayWindow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeat_toggle_target_keeps_dynamic_title_but_not_recycled_identity(){
+        let old=TrayWindow{birth:WindowBirth{handle:10,pid:20,thread:30,process_created:40,thread_created:50},
+            class:"Application".into(),title:"Old title".into()};
+        let mut title=old.clone();title.title="New title".into();
+        assert!(old.same_toggle_window(&title));
+        let mut changed=old.clone();changed.birth.thread_created+=1;assert!(!old.same_toggle_window(&changed));
+        changed=old.clone();changed.birth.process_created+=1;assert!(!old.same_toggle_window(&changed));
+        changed=old.clone();changed.birth.handle+=1;assert!(!old.same_toggle_window(&changed));
+        changed=old.clone();changed.birth.pid+=1;assert!(!old.same_toggle_window(&changed));
+        changed=old.clone();changed.class="Other".into();assert!(!old.same_toggle_window(&changed));
+    }
     #[test]
     fn a_denied_tray_click_never_chooses_between_eligible_windows() {
         assert_eq!(exactly_one([].into_iter()),None::<u32>);

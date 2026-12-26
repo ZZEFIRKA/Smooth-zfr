@@ -531,7 +531,7 @@ mod tests {
         // All 757 original PL and 1017 original RU values (including the
         // 158 differing RU translations) still win. The released main adds
         // exactly eight Polish and seven Russian display-profile labels;
-        // the tray bugfix appends exactly three diagnostics to each.
+        // the tray bugfix appends three diagnostics and this player review one label to each.
         const PL_DISPLAY:&str=concat!(
             "Panels by display = Panele według ekranu\n",
             "Main display = Ekran główny\n",
@@ -557,19 +557,21 @@ mod tests {
             "Windows blocked this tray action. Open the app directly. = Windows заблокировала действие со значком в трее. Откройте приложение напрямую.\n",
             "The tray app did not accept the complete click. = Приложение в трее не приняло нажатие полностью.\n",
             "Could not verify this tray icon. Open the app directly. = Не удалось проверить значок в трее. Откройте приложение напрямую.\n");
-        for (lang, original_size, data, display, tray) in [(Lang::Pl,757,include_str!("pl.txt"),PL_DISPLAY,PL_TRAY),(Lang::Ru,1017,include_str!("ru.txt"),RU_DISPLAY,RU_TRAY)] {
-            let original=data.strip_suffix(tray).expect("exact tray diagnostics").strip_suffix(display).expect("exact main-only appended labels");
+        const PL_VOLUME:&str="Local Windows app volume = Głośność Spotify w Windows\n";
+        const RU_VOLUME:&str="Local Windows app volume = Громкость Spotify в Windows\n";
+        for (lang, original_size, data, display, tray, volume) in [(Lang::Pl,757,include_str!("pl.txt"),PL_DISPLAY,PL_TRAY,PL_VOLUME),(Lang::Ru,1017,include_str!("ru.txt"),RU_DISPLAY,RU_TRAY,RU_VOLUME)] {
+            let original=data.strip_suffix(volume).expect("exact Spotify volume label").strip_suffix(tray).expect("exact tray diagnostics").strip_suffix(display).expect("exact main-only appended labels");
             let old:HashMap<_,_>=original.lines().filter_map(|l|l.split_once(" = ")).filter(|(k,v)|!k.is_empty()&&!v.is_empty()).collect();
             assert_eq!(old.len(),original_size);
             let legacy = legacy_table(lang).unwrap();
-            assert_eq!(legacy.len(), original_size+display.lines().count()+tray.lines().count());
+            assert_eq!(legacy.len(), original_size+display.lines().count()+tray.lines().count()+volume.lines().count());
             set_language(lang);
             for (key,value) in old {
                 assert_eq!(tr(key),value,"{lang:?}: original {key}");
                 assert!(known(lang,key));
             }
-            for (key,value) in display.lines().chain(tray.lines()).map(|l|l.split_once(" = ").unwrap()) {
-                assert_eq!(tr(key),value,"{lang:?}: appended display/tray label {key}");
+            for (key,value) in display.lines().chain(tray.lines()).chain(volume.lines()).map(|l|l.split_once(" = ").unwrap()) {
+                assert_eq!(tr(key),value,"{lang:?}: appended display/tray/volume label {key}");
                 assert!(known(lang,key));
             }
             let locale = current();

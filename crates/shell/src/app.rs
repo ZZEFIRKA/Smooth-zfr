@@ -46,6 +46,8 @@ pub enum Tick {DragRestore,
     ClockSecond,
     Spotify,
     SpotifyLocalVolume,
+    SpotifyVolumeExpiry,
+    SpotifyVolumeDrag,
     MediaRefresh,
     LostTrack,
     CacheArtwork,
@@ -106,6 +108,7 @@ pub enum Tick {DragRestore,
     Trim,
     /// The second click of a double click on a tray icon did not come.
     TrayClick,
+    TrayToggle,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
     TrayPopup,
@@ -597,7 +600,7 @@ pub struct App {
     messenger_hint_serial: i64,
     /// How many times in a row the screens could not be set up.
     failed: u32,
-    pub last_tray_open:Option<(String,u32,Instant,Option<isize>)>,
+    pub(crate) last_tray_open:Option<tray_popup::TrayToggle>,
     pub(crate) tray_click: Option<(tray_popup::ClickKey, Instant)>,
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
@@ -1528,6 +1531,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Tick::MediaRefresh => self.refresh_media(),
             Tick::LostTrack => {
                 let prior=self.st.spotify.connect_selected(self.st.track.is_some()).is_some();
+                let local=self.st.spotify_local_fallback();
                 let external=self.st.external_media();
                 self.st.track = None;
                 self.st.cover = None;
@@ -1535,6 +1539,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     // Old remote/native controls (including queued writes) cannot
                     // survive a source transition. Periodic refresh obtains new proof.
                     self.reset_spotify_control();
+                }else if self.panel()==Some(&What::Music)&&local!=self.st.spotify_local_fallback(){
+                    self.sync_spotify_control();
                 }
                 self.dirty |= topic::MEDIA;
             }
@@ -1544,10 +1550,22 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     }self.after(Tick::Spotify, 12000);
                 }
             }
+            Tick::SpotifyVolumeExpiry=>{
+                if self.panel()==Some(&What::Music)&&self.st.spotify.transient_player{
+                    if let Some(deadline)=self.st.spotify.transient_deadline().filter(|t|*t>Instant::now()){
+                        self.at(Tick::SpotifyVolumeExpiry,deadline);
+                    }else{
+                        self.st.spotify.volume=None;self.st.spotify.volume_observed_at=None;
+                        self.st.spotify.read_only_volume=None;self.st.spotify.local_volume_allowed=false;
+                        self.sync_spotify_control();self.dirty|=topic::MEDIA;
+                    }
+                }
+            }
+            Tick::SpotifyVolumeDrag => self.tick_spotify_volume_drag(),
             Tick::SpotifyLocalVolume => {
                 if self.panel()==Some(&What::Music){
-                    if !self.st.external_media(){crate::spotify::request_local(&self.link);}
-                    self.after(Tick::SpotifyLocalVolume,1500);
+                    if self.st.spotify_local_fallback()&&!self.run.hands_off&&!self.run.trial{crate::spotify::request_local(&self.link);}
+                    self.after(Tick::SpotifyLocalVolume,1000);
                 }
             }
             Tick::KeyboardLayout => {
@@ -1799,6 +1817,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Tick::TrayClick => self.tray_click = None,
+            Tick::TrayToggle => self.tick_tray_toggle(),
             Tick::TrayMenu => self.tray_foreground(true),
             Tick::TrayPopup => { self.tray_popup_input(); }
             Tick::TrayHandoff => { self.tray_handoff_input(); }
@@ -1810,6 +1829,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn event(&mut self, e: Ev) {
         match e {
             Ev::ClickActivation(input,previous,intent,proof)=>{
+                self.cancel_pending_tray_toggle();
                 self.cancel_tray_loan();
                 if intent==win::ClickIntent::Tray && !proof.is_some_and(|p|p.previous.hwnd()==previous&&p.down.input==input){return;}
                 if win::display_inputs_current()&&!self.run.hands_off&&previous!=0&&wins::exists(previous)&&
@@ -1983,6 +2003,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Something is about to be started: its window is to have the keyboard.
     pub fn expect(&mut self) {
+        self.cancel_pending_tray_toggle();
         self.cancel_tray_loan();
         self.focus_request = None;
         let known = self.st.wins.iter().filter(|w| !w.minimized).map(|w| w.hwnd).collect();
@@ -2060,6 +2081,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     fn begin_focus_request(&mut self, target: FocusTarget, lifetime: Duration) -> u64 {
+        self.cancel_pending_tray_toggle();
         let holder = wins::root_owner(wins::foreground());
         let previous = if self.has_keyboard() { wins::root_owner(self.before) } else { holder };
         self.passing = None;
@@ -2209,6 +2231,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.cancel_switch_for_action();
         let handle=window.handle();let pid=window.owner();
         self.begin_focus_request(FocusTarget::Window{handle,pid,catalog:Some(catalog)},Duration::from_millis(900));
+        self.begin_denied_tray_open(key,*owner,stamp,&window);
         // Only this scoped lease owns the exact former-window proof now.
         // Generic activation/cancellation must never restore the old game.
         self.before=0;
@@ -2228,6 +2251,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             id==lease.app_id&&exe.eq_ignore_ascii_case(&lease.executable))
     }
     fn tray_focus_failed(&mut self,lease:&TrayFocusLease) {
+        self.take_denied_tray_open(&lease.key,&lease.owner,lease.stamp,&lease.window);
         if self.display_focus_current()&&win::last_input_stamp()==Some(lease.stamp)&&wins::foreground()==lease.holder {
             if let Some(previous)=lease.previous {let _=previous.return_if_owned(lease.key.input(),lease.stamp);self.active=self.has_keyboard();}
             if win::last_input_stamp()==Some(lease.stamp){self.say(tr("That did not work"),tr("Windows blocked this tray action. Open the app directly."));}
@@ -2236,11 +2260,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn tray_focus_succeeded(&mut self,lease:&TrayFocusLease) {
         if !self.display_focus_current()||win::last_input_stamp()!=Some(lease.stamp)||!lease.window.focused()
             ||!self.tray_focus_live(lease)||!lease.window.focused()||win::last_input_stamp()!=Some(lease.stamp){return;}
+        let confirmed_open=self.take_denied_tray_open(&lease.key,&lease.owner,lease.stamp,&lease.window);
         // Only the Quick surface that initiated the request is closed. A
         // later user-opened panel cancels this focus request through open().
         if self.shown.panel.as_ref().is_some_and(|p|p.what==What::Quick(Quick::Tray)&&p.monitor==lease.key.monitor()) {
             self.close(false);
         }
+        // Reprove the actual exact success *after* the intended close.
+        // Never reconstruct a receipt from an unconfirmed pending request.
+        if confirmed_open{self.confirm_denied_tray_open(&lease.key,&lease.owner,lease.stamp,&lease.window);}
     }
     fn try_tray_focus_request(&mut self,mut request:FocusRequest,initial:bool) {
         let Some(lease)=request.tray.as_ref() else{return;};
@@ -2520,11 +2548,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         let was_external=st.external_media();
         let was_connect=st.spotify.connect_selected(st.track.is_some()).is_some();
+        let was_local=st.spotify_local_fallback();
         st.track=track;
         let switched_connect=was_connect!=st.spotify.connect_selected(st.track.is_some()).is_some();
+        let switched_local=was_local!=st.spotify_local_fallback();
         if was_external!=st.external_media() || music_open && switched_connect{
             self.reset_spotify_control();
             if !probe && music_open && !self.st.external_media(){crate::spotify::request(&self.link,crate::spotify::Command::Read);}
+        }else if music_open&&switched_local{
+            self.sync_spotify_control();
         }
         self.dirty|=topic::MEDIA;
     }
@@ -2567,27 +2599,44 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     Err(e)=>self.say(tr("Spotify login"),&e),
                 }
             }
-            Msg::SpotifyVolume(id, source, requested, result) => {
+            Msg::SpotifyVolume(id, source, requested, result, observed) => {
                 let latest=st.spotify_volume.finished(id);
                 let current=st.spotify_control().is_some_and(|(s,_)|*s==source);
-                if current {
-                    let title=tr(if source.is_windows(){"Windows app volume"}else{"Spotify volume"});
-                    match result {
-                        Ok(value)=>{
+                let cached=if source.is_windows(){st.spotify_local_volume.as_ref()}else{st.spotify.volume.as_ref()};
+                let same_cached=cached.is_some_and(|(s,_)|*s==source);
+                let title=tr(if source.is_windows(){"Local Windows app volume"}else{"Spotify volume"});
+                match result{
+                    Ok(value) if current=>{
+                        let newer=source.is_windows()||st.spotify.volume_observed_at.is_none_or(|t|observed>=t);
+                        if newer{
                             let reading=if source.is_windows(){&mut st.spotify_local_volume}else{&mut st.spotify.volume};
                             if let Some((_,level))=reading{*level=value;}
-                            if latest && value!=requested{
-                                self.say(title,&tr("Device reports {value}% (requested {requested}%)").replace("{value}",&value.to_string()).replace("{requested}",&requested.to_string()));
-                            }
+                            if !source.is_windows(){st.spotify.volume_observed_at=Some(observed);}
                         }
-                        Err(error) if latest=>self.say(title,&error),
-                        Err(_)=>{}
+                        if latest && newer && !st.spotify_volume.previewing(&source) && value!=requested{
+                            self.say(title,&tr("Device reports {value}% (requested {requested}%)").replace("{value}",&value.to_string()).replace("{requested}",&requested.to_string()));
+                        }
                     }
+                    Err(error) if same_cached=>{
+                        // The worker has already revoked this exact lease.
+                        // Retire pending gesture state instead of replaying it
+                        // through a different provider or the next session.
+                        if source.is_windows(){st.spotify_local_volume=None;st.spotify_local_muted=false;}
+                        else{st.spotify.volume=None;st.spotify.local_volume_allowed=false;}
+                        st.spotify_volume.retain_source(None);
+                        self.cancel_spotify_volume_drag_for(&source);
+                        self.say(title,&error);
+                        if music_open{
+                            if source.is_windows(){self.sync_spotify_control();}
+                            else{crate::spotify::request(&self.link,crate::spotify::Command::Read);}
+                        }
+                    }
+                    _=>{}
                 }
                 self.dirty|=topic::MEDIA;
             }
             Msg::SpotifyLocalVolume(epoch,reading)=>{
-                if music_open && !st.external_media() && st.spotify.local_volume_allowed && crate::spotify::local_epoch()==Some(epoch){
+                if music_open && st.spotify_local_fallback() && crate::spotify::local_epoch()==Some(epoch){
                     let muted=reading.is_some_and(|r|r.muted);
                     let next=reading.map(|r|(crate::spotify_volume::Source::Windows{epoch,ticket:r.ticket},r.percent));
                     if next!=st.spotify_local_volume || muted!=st.spotify_local_muted{
@@ -2604,16 +2653,24 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.dirty|=topic::MEDIA;
                 }
             }
+            Msg::SpotifyEarly(epoch,mut snapshot)=>{
+                if music_open && !st.external_media() && epoch==crate::spotify::view_epoch()
+                    && snapshot.auth==crate::spotify_web::connection()&&snapshot.provider.is_some_and(|p|p.view==epoch){
+                    if !crate::spotify::current_volume_proof(&snapshot){
+                        snapshot.volume=None;snapshot.volume_observed_at=None;snapshot.read_only_volume=None;snapshot.local_volume_allowed=false;
+                    }
+                    st.spotify.apply_player(snapshot);
+                    st.spotify.status=tr("Working…").into();
+                    self.sync_spotify_control();
+                    self.dirty|=topic::MEDIA;
+                }
+            }
             Msg::Spotify(epoch,mut snapshot)=>{
                 if music_open && !st.external_media() && epoch==crate::spotify::view_epoch() && snapshot.auth==crate::spotify_web::connection(){
-                    // A refresh of the same Web device preserves the gesture key.
-                    // Switching devices/providers, even back to a previously seen ID,
-                    // generates a new key and invalidates queued UI actions.
-                    if let Some((crate::spotify_volume::Source::Web(device,next),_))=&mut snapshot.volume{
-                        if let Some((crate::spotify_volume::Source::Web(old,previous),_))=&st.spotify.volume{
-                            if old==device{*next=*previous;}
-                        }
+                    if !crate::spotify::current_volume_proof(&snapshot){
+                        snapshot.volume=None;snapshot.volume_observed_at=None;snapshot.read_only_volume=None;snapshot.local_volume_allowed=false;
                     }
+                    snapshot.preserve_measured_volume(&st.spotify);
                     if st.spotify.heading!=snapshot.heading{st.music_offset[1]=0;}
                     let changed=st.spotify!=snapshot;
                     st.diagnostics.spotify = Some(Instant::now());
@@ -3177,6 +3234,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
+        self.clear_tray_toggle();
         self.clear_media_refresh();
         self.clear_power_scope();
         self.st.display_profiles.invalidate();
@@ -3191,6 +3249,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // pending playback seek). Preserve the Settings draft and keyboard.
         self.grab=crate::input::Grab::None;
         self.st.pin_drag=None;self.shown.held=None;self.shown.cargo=None;
+        self.cancel(Tick::SpotifyVolumeDrag);
         let _=self.st.spotify_volume.take();self.st.settings_scale=None;
         win::capture(None);
         self.clear_stats_scope();self.sync_notification_demand();
@@ -3388,7 +3447,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     pub fn start_over(&mut self) {
+        self.clear_tray_toggle();
         self.clear_media_refresh();
+        // Recreated compositor/input windows are not the old player
+        // gesture or worker view, even on the same display.
+        self.reset_spotify_control();
+        self.cancel(Tick::SpotifyLocalVolume);
         self.clear_power_scope();
         self.cancel(Tick::StripCheck);
         self.cancel_file_search();
@@ -3788,10 +3852,6 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
         }
-        if let Some((_,pid,when,window))=&mut self.last_tray_open {
-            let front=wins::foreground();
-            if window.is_none() && when.elapsed().as_secs()<4 && list.iter().any(|w|w.pid==*pid && w.hwnd==front && !w.minimized) {*window=Some(front);}
-        }
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
         if self.switch_session.active() {
             let live = st.wins.iter().filter_map(|w| {
@@ -4032,24 +4092,34 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// Revoke both provider and window-generation leases on panel/source
     /// changes before any queued interaction can reach the worker.
     pub(crate) fn reset_spotify_control(&mut self){
+        self.cancel_spotify_volume_drag();
         crate::spotify::reset_view();
+        self.cancel(Tick::SpotifyVolumeExpiry);
         self.st.spotify.volume=None;self.st.spotify.read_only_volume=None;
         self.st.spotify.local_volume_allowed=false;self.st.spotify.provider=None;
-        self.st.spotify.connect=None;
+        self.st.spotify.connect=None;self.st.spotify.transient_player=false;
+        self.st.spotify.player_observed_at=None;self.st.spotify.volume_observed_at=None;
+        self.st.spotify.volume_failure_serial=0;self.st.spotify.control_view=0;
         self.st.spotify_local_volume=None;self.st.spotify_local_muted=false;
         self.st.spotify_volume.retain_source(None);
         self.dirty|=topic::MEDIA;
     }
     fn sync_spotify_control(&mut self){
         use crate::spotify_volume::{Mode,Source};
-        if self.panel()!=Some(&What::Music)||self.st.external_media()||self.run.hands_off{self.reset_spotify_control();return;}
+        if self.panel()!=Some(&What::Music)||self.st.external_media()||self.run.hands_off||self.run.trial{self.reset_spotify_control();return;}
+        self.cancel(Tick::SpotifyVolumeExpiry);
+        if let Some(deadline)=self.st.spotify.transient_deadline().filter(|t|*t>Instant::now()){
+            self.at(Tick::SpotifyVolumeExpiry,deadline);
+        }
         let st=&mut self.st;
-        let selected=st.spotify.connect_selected(st.track.is_some()).is_some_and(|d|
+        st.spotify.control_view=crate::spotify::view_epoch();
+        let local=st.spotify_local_fallback();
+        let selected=crate::spotify::current_volume_proof(&st.spotify)&&st.spotify.connect_selected(st.track.is_some()).is_some_and(|d|
             matches!(&st.spotify.volume,Some((Source::Web(id,_),_)) if id==&d.id));
         if let Some((Source::Web(_,epoch),_))=st.spotify.volume.as_mut().filter(|_|selected){
             *epoch=crate::spotify::control_mode(Mode::Web,*epoch==0);
             st.spotify_local_volume=None;st.spotify_local_muted=false;
-        }else if st.spotify.local_volume_allowed{
+        }else if local{
             let epoch=crate::spotify::control_mode(Mode::Windows,false);
             if st.spotify_local_volume.as_ref().is_some_and(|(source,_)|source.epoch()!=epoch){st.spotify_local_volume=None;st.spotify_local_muted=false;}
             crate::spotify::request_local(&self.link);
@@ -4094,6 +4164,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// keyboard later; this avoids wallpaper engines seeing our monitor-sized input HWND as
     /// a foreground fullscreen application just because a volume slider or a menu opened.
     pub fn open_with_keyboard(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, keyboard: bool) {
+        self.cancel_pending_tray_toggle();
         self.cancel_tray_loan();
         if matches!(what,What::Settings(_)) || matches!(self.panel(),Some(What::Settings(_))) {
             self.st.display_profiles.retire_edits();
@@ -4140,6 +4211,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         let fresh = self.panel() != Some(&what);
         if fresh && (what==What::Music || self.panel()==Some(&What::Music)){self.reset_spotify_control();}
+        else if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Music && p.monitor != monitor) {
+            // Moving the same player between monitors retires the old grip.
+            self.cancel_spotify_volume_drag();
+        }
         if fresh {
             self.st.settings_choice = None;
         }
@@ -4174,6 +4249,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        self.cancel_pending_tray_toggle();
         self.cancel_tray_loan();
         if matches!(what,What::Settings(_)) || matches!(self.panel(),Some(What::Settings(_))) {
             self.st.display_profiles.retire_edits();
@@ -4211,6 +4287,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Save who actually had focus even when a passive popup only takes the keyboard later.
     pub fn take_keyboard(&mut self, h: isize) {
+        self.cancel_pending_tray_toggle();
         self.cancel_tray_loan();
         self.soft = false;
         self.cancel(Tick::Unhover);
@@ -4352,11 +4429,17 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.st.spotify.status=tr("Working…").into();
                 self.st.drafts.remove(&Field::MusicFilter);
                 self.st.music_offset = [0; 3];
-                if !self.st.external_media() {
+                if !self.st.external_media() && !self.run.hands_off && !self.run.trial {
+                    // Start the no-OAuth local Windows probe independently
+                    // of the slow desktop accessibility/library read.
+                    if crate::spotify_web::connection().is_none()&&!crate::spotify_web::login_pending(){
+                        self.st.spotify.auth=None;self.st.spotify.local_volume_allowed=true;
+                        self.sync_spotify_control();
+                    }
                     crate::spotify::request(&self.link, crate::spotify::Command::Queue);
                 }
                 self.after(Tick::Spotify, 12000);
-                self.after(Tick::SpotifyLocalVolume,1500);
+                self.after(Tick::SpotifyLocalVolume,1000);
             }
             What::Home | What::Calendar => {
                 self.later(Tick::Calendars, 0);
@@ -4437,6 +4520,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn close(&mut self, back: bool) { self.close_inner(back, true); }
     pub(crate) fn close_after_switch(&mut self) { self.close_inner(false, false); }
     fn close_inner(&mut self, back: bool, cancel_switch: bool) {
+        self.cancel_pending_tray_toggle();
         self.clear_tray_menu();
         self.abandon_settings_resume();
         self.clear_menu();
@@ -4511,6 +4595,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.open_menu_with_keyboard(what, monitor, x, y, false);
     }
     pub fn open_menu_with_keyboard(&mut self, what: What, monitor: isize, x: f32, y: f32, keyboard: bool) {
+        self.cancel_pending_tray_toggle();
         self.cancel_tray_loan();
         self.search_menu_guard = None;
         self.focus_request = None;
@@ -4787,7 +4872,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     // A queued grant cannot outlive this actual registration.
                     self.tray_handoff_input();
                     self.tray_click = None;
-                    self.last_tray_open = None;
+                    self.clear_tray_toggle();
                 }
                 self.dirty |= topic::TRAY;
             }
@@ -5114,6 +5199,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        if was.bar.tray_toggle!=self.st.cfg.bar.tray_toggle{self.clear_tray_toggle();}
         if was.bar.displays!=self.st.cfg.bar.displays || was.bar.apps_on!=self.st.cfg.bar.apps_on || was.bar.all_screens!=self.st.cfg.bar.all_screens {
             self.clear_power_scope();
             // A previous mirrored task's activation lease cannot outlive a

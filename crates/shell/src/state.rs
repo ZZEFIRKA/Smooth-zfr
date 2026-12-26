@@ -1410,11 +1410,18 @@ impl State {
         };
         self.taskbar_pins = source.resolved(&apps).into_iter().map(|(id, _)| id).collect();
     }
+    /// A Web result may only permit looking for a distinctly local Windows
+    /// session. With a configured account, require a current native Spotify
+    /// player as well; the session worker still proves audible exact identity.
+    pub fn spotify_local_fallback(&self)->bool{
+        !self.external_media()&&self.spotify.local_volume_allowed&&crate::spotify::current_volume_proof(&self.spotify)&&
+            (self.spotify.auth.is_none()||self.track.as_ref().is_some_and(|t|os::media::spotify_source(&t.app)))
+    }
     pub fn spotify_control(&self)->Option<&(crate::spotify_volume::Source,u8)>{
-        if self.external_media(){return None;}
+        if self.external_media()||self.spotify.control_view!=crate::spotify::view_epoch()||!crate::spotify::current_volume_proof(&self.spotify){return None;}
         let web=self.spotify.connect_selected(self.track.is_some());
         self.spotify.volume.as_ref().filter(|(source,_)|matches!(source,crate::spotify_volume::Source::Web(id,_) if web.is_some_and(|d|d.id==*id)))
-            .or_else(||self.spotify.local_volume_allowed.then_some(self.spotify_local_volume.as_ref()).flatten())
+            .or_else(||self.spotify_local_fallback().then_some(self.spotify_local_volume.as_ref()).flatten())
             .filter(|(source,_)|crate::spotify::accepts(source))
     }
     pub fn external_media(&self) -> bool {

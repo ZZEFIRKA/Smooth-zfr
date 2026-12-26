@@ -1,64 +1,41 @@
-//! Pure lease for a unique, actually observed local render session. An active state alone
-//! is not proof of audible local playback (Spotify Connect may keep silent streams).
+//! Acquire only from verified audible Spotify. Retain the same local Windows
+//! scalar through pause/mute/silence only while exact session observations remain
+//! continuous. Never infer a new session or an active remote player from silence.
 use std::time::{Duration, Instant};
-
-const QUIET_GRACE: Duration = Duration::from_secs(3);
-// A successful explicit zero write may silence the session's own meter. Keep
-// permission only through continuously revalidated, exactly-zero observations;
-// a missing observation, changed identity, or provider reset destroys it.
-const ZERO_OBSERVATION_GAP: Duration = Duration::from_secs(4);
-struct Bound<K> {
-    key:K,
-    ticket:u64,
-    heard:Instant,
-    confirmed_zero_seen:Option<Instant>,
-}
-pub(super) struct Lease<K> {
-    bound:Option<Bound<K>>,
-    next:u64,
-}
-impl<K> Default for Lease<K> {
-    fn default()->Self { Self{bound:None,next:0} }
-}
-impl<K:Eq+Clone> Lease<K> {
+const OBSERVATION_GAP:Duration=Duration::from_secs(4);
+struct Bound<K>{key:K,ticket:u64,seen:Instant}
+pub(super) struct Lease<K>{bound:Option<Bound<K>>,next:u64}
+impl<K> Default for Lease<K>{fn default()->Self{Self{bound:None,next:0}}}
+impl<K:Eq+Clone> Lease<K>{
     pub fn clear(&mut self){self.bound=None;}
+    pub fn matches_key(&self,key:&K)->bool{self.bound.as_ref().is_some_and(|b|&b.key==key)}
+    pub fn bound_key(&self,now:Instant)->Option<&K>{self.bound.as_ref().filter(|b|now.saturating_duration_since(b.seen)<=OBSERVATION_GAP).map(|b|&b.key)}
+    pub fn ticket(&self)->Option<u64>{self.bound.as_ref().map(|b|b.ticket)}
     pub fn observe(&mut self,candidates:&[(K,bool,bool)],now:Instant)->Option<u64>{
-        let [(key,audible,exact_zero)]=candidates else{self.clear();return None;};
-        if let Some(bound)=&mut self.bound{
-            if &bound.key==key{
-                if *audible{bound.heard=now;}
-                if *exact_zero && bound.confirmed_zero_seen.is_some_and(|last|now.saturating_duration_since(last)<=ZERO_OBSERVATION_GAP){
-                    bound.confirmed_zero_seen=Some(now);
-                    return Some(bound.ticket);
-                }
-                bound.confirmed_zero_seen=None;
-                if now.saturating_duration_since(bound.heard)<=QUIET_GRACE{return Some(bound.ticket);}
+        let [(key,audible,_)]=candidates else{self.clear();return None;};
+        if let Some(b)=&mut self.bound{
+            if &b.key==key&&now.saturating_duration_since(b.seen)<=OBSERVATION_GAP{
+                b.seen=now;return Some(b.ticket);
             }
         }
         self.clear();
+        // Fresh inactive, muted, or silent sessions are not proof of local
+        // playback; a recently proved, continuously observed session is.
         if !*audible{return None;}
         self.next=self.next.checked_add(1)?;
-        self.bound=Some(Bound{key:key.clone(),ticket:self.next,heard:now,confirmed_zero_seen:None});
+        self.bound=Some(Bound{key:key.clone(),ticket:self.next,seen:now});
         Some(self.next)
     }
     pub fn authorize(&mut self,ticket:u64,candidates:&[(K,bool,bool)],now:Instant)->bool{
-        // Never acquire new permission as a side effect of a stale slider write.
-        let expected=self.bound.as_ref().is_some_and(|b|b.ticket==ticket&&matches!(candidates,[(candidate,_,_)] if &b.key==candidate));
+        let expected=self.bound.as_ref().is_some_and(|b|b.ticket==ticket&&matches!(candidates,[(candidate,_,_)] if &b.key==candidate)&&now.saturating_duration_since(b.seen)<=OBSERVATION_GAP);
         if !expected{
-            // An old ticket alone cannot disturb a newer lease; the matching
-            // ticket losing its actual identity revokes it, not rebinds it.
             if self.bound.as_ref().is_some_and(|b|b.ticket==ticket){self.clear();}
             return false;
         }
         self.observe(candidates,now)==Some(ticket)
     }
-    /// Only a successful explicit scalar write *and* exact raw zero readback
-    /// can arm recovery. Observing zero (or merely rounding to 0%) cannot.
-    pub fn confirmed_write(&mut self,ticket:u64,requested:u8,exact_zero:bool,now:Instant){
-        if let Some(bound)=self.bound.as_mut().filter(|b|b.ticket==ticket){
-            if requested==0&&exact_zero{bound.confirmed_zero_seen=Some(now);}
-            else if !exact_zero{bound.confirmed_zero_seen=None;}
-        }
+    pub fn confirmed_write(&mut self,ticket:u64,now:Instant){
+        if let Some(b)=self.bound.as_mut().filter(|b|b.ticket==ticket){b.seen=now;}
     }
 }
 pub(super) fn scalar_percent(value: f32) -> Option<u8> {
@@ -88,12 +65,17 @@ mod tests {
         assert_eq!(l.observe(&[(k.clone(),false,false)],t),None);
         assert_ne!(l.observe(&[(k,true,false)],t),Some(id));
     }
-    #[test] fn exact_identity_survives_short_quiet_only() {
-        let t=Instant::now(); let mut l=Lease::default(); let k=key();
+    #[test] fn exact_identity_survives_continuous_pause_and_mute_but_not_gap() {
+        let t=Instant::now();let mut l=Lease::default();let k=key();
         let id=l.observe(&[(k.clone(),true,false)],t).unwrap();
-        assert!(l.authorize(id,&[(k.clone(),false,false)],t+Duration::from_secs(2)));
-        assert!(!l.authorize(id,&[(k.clone(),false,false)],t+Duration::from_secs(4)));
-        assert_ne!(l.observe(&[(k,true,false)],t+Duration::from_secs(5)),Some(id));
+        for sec in [2,4,6,8,10] {
+            assert_eq!(l.observe(&[(k.clone(),false,false)],t+Duration::from_secs(sec)),Some(id));
+        }
+        assert!(l.authorize(id,&[(k.clone(),false,true)],t+Duration::from_secs(12)));
+        assert_eq!(l.bound_key(t+Duration::from_secs(16)),Some(&k));
+        assert_eq!(l.bound_key(t+Duration::from_secs(17)),None);
+        assert!(!l.authorize(id,&[(k.clone(),false,false)],t+Duration::from_secs(17)));
+        assert_ne!(l.observe(&[(k,true,false)],t+Duration::from_secs(18)),Some(id));
     }
     #[test] fn pid_reuse_endpoint_instance_and_exit_do_not_retarget() {
         let t=Instant::now();
@@ -113,48 +95,36 @@ mod tests {
         assert!(!l.authorize(id,&[(key(),true,false)],t));
         assert_ne!(l.observe(&[(key(),true,false)],t),Some(id));
     }
-    #[test] fn explicit_confirmed_zero_can_be_raised_after_quiet_grace(){
+    #[test] fn measured_zero_can_be_raised_on_exact_continuous_session() {
         let t=Instant::now();let mut l=Lease::default();let k=key();
+        assert_eq!(l.observe(&[(k.clone(),false,true)],t),None);
         let id=l.observe(&[(k.clone(),true,false)],t).unwrap();
         assert!(l.authorize(id,&[(k.clone(),true,false)],t));
-        let reading=write(0,||true,|level|level==0.0,||Some(0.0f32)).unwrap();
-        l.confirmed_write(id,0,reading==0.0,t);
-        // The regular 1.5s poll remains alive while the panel is open.
-        for sec in [2,4,6,8,10]{
-            assert_eq!(l.observe(&[(k.clone(),false,true)],t+Duration::from_secs(sec)),Some(id));
-        }
+        assert_eq!(write(0,||true,|level|level==0.0,||Some(0.0f32)).unwrap(),0.0);
+        l.confirmed_write(id,t);
+        for sec in [2,4,6,8,10]{assert_eq!(l.observe(&[(k.clone(),false,true)],t+Duration::from_secs(sec)),Some(id));}
         assert!(l.authorize(id,&[(k.clone(),false,true)],t+Duration::from_secs(11)));
         let readback=write(45,||true,|v|v==0.45,||Some(0.43f32)).unwrap();
         assert_eq!(scalar_percent(readback),Some(43));
-        l.confirmed_write(id,45,readback==0.0,t+Duration::from_secs(11));
-        assert!(!l.authorize(id,&[(k,false,true)],t+Duration::from_secs(12)));
+        l.confirmed_write(id,t+Duration::from_secs(11));
+        assert!(l.authorize(id,&[(k,false,false)],t+Duration::from_secs(12)));
     }
-    #[test] fn silent_unknown_external_zero_or_failed_write_never_arms_recovery(){
+    #[test] fn continuously_observed_session_revokes_on_ambiguity_absence_or_expiry(){
         let t=Instant::now();let k=key();
-        let mut l=Lease::default();assert_eq!(l.observe(&[(k.clone(),false,true)],t),None);
-        for outcome in [Err(WriteError::Rejected),Err(WriteError::Readback),Ok(0.001f32)]{
-            let mut l=Lease::default();let id=l.observe(&[(k.clone(),true,false)],t).unwrap();
-            if let Ok(v)=outcome{l.confirmed_write(id,0,v==0.0,t);}
-            assert!(l.authorize(id,&[(k.clone(),false,true)],t+Duration::from_secs(2)));
-            assert_eq!(l.observe(&[(k.clone(),false,true)],t+Duration::from_secs(4)),None);
-        }
-    }
-    #[test] fn zero_permission_revoked_by_gap_loss_ambiguity_target_or_provider_change(){
-        let t=Instant::now();let k=key();
-        let armed=||{let mut l=Lease::default();let id=l.observe(&[(k.clone(),true,false)],t).unwrap();l.confirmed_write(id,0,true,t);(l,id)};
+        let armed=||{let mut l=Lease::default();let id=l.observe(&[(k.clone(),true,false)],t).unwrap();(l,id)};
         for candidates in [
-            vec![],vec![(k.clone(),false,true),(Key(43,100,"headphones","B"),false,true)],
+            vec![],vec![(k.clone(),false,true),(Key(43,100,"speaker","B"),false,true)],
             vec![(Key(42,101,"headphones","session-instance-A"),false,true)],
             vec![(Key(42,100,"speaker","session-instance-A"),false,true)],
-            vec![(Key(42,100,"headphones","session-instance-B"),false,true)],
-            vec![(k.clone(),false,false)]
+            vec![(Key(42,100,"headphones","session-instance-B"),false,true)]
         ]{
-            let (mut l,id)=armed();
-            assert!(!l.authorize(id,&candidates,t+Duration::from_secs(4)));
-            assert!(!l.authorize(id,&[(k.clone(),false,true)],t+Duration::from_secs(5)));
+            let(mut l,id)=armed();
+            assert!(!l.authorize(id,&candidates,t+Duration::from_secs(2)));
+            assert!(!l.authorize(id,&[(k.clone(),false,true)],t+Duration::from_secs(3)));
         }
-        let (mut l,id)=armed();assert!(!l.authorize(id,&[(k.clone(),false,true)],t+Duration::from_secs(5)));
-        let (mut l,id)=armed();l.clear();assert!(!l.authorize(id,&[(k,false,true)],t+Duration::from_secs(2)));
+        let(mut l,id)=armed();
+        assert!(!l.authorize(id,&[(k.clone(),true,false)],t+Duration::from_secs(5)));
+        let(mut l,id)=armed();l.clear();assert!(!l.authorize(id,&[(k,false,true)],t+Duration::from_secs(2)));
     }
     #[test] fn setter_only_after_permission_and_returns_actual_readback() {
         use std::cell::Cell;

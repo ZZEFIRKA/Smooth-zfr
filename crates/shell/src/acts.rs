@@ -27,7 +27,7 @@ pub struct At {
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum TrayDispatch {Queued, Fallback, Failed}
+enum TrayDispatch {Queued, Fallback, ToggleDenied, Failed}
 
 /// Convert the menu action to the exact config transaction consumed by App::set.
 /// Kept separate so the production commit path can be regression-tested without a live shell.
@@ -79,6 +79,7 @@ impl App {
             if i==smooth_core::config::Island::Apps && self.st.hide_start(at.monitor) &&
                 matches!(&a,Act::Toggle(What::Start)|Act::Open(What::Start)|Act::Open(What::Menu(Menu::Power))) {return;}
         }
+        if !matches!(&a,Act::Tray(_)){self.cancel_pending_tray_toggle();}
         // Closing a search-origin menu must not lose its exact target guard
         // before dispatch or before entering its uninstall confirmation.
         let inherited = if at.slot == Slot::Menu {
@@ -649,45 +650,28 @@ impl App {
                     self.say(tr("That did not work"),tr("Could not verify this tray icon. Open the app directly."));return;
                 }
                 let again = self.tray_click.take().is_some_and(|(k, t)| click_key.as_ref() == Some(&k) && t.elapsed() < tray::double_click_time());
-                if let Some((key,pid))=self.st.tray_keys.get(i).cloned().zip(self.st.tray.get(i).map(tray::owner_pid)) {
-                    if !again && self.st.cfg.bar.tray_toggle && pid!=0 {
-                        if let Some((old,owner,time,target))=self.last_tray_open.take() {
-                            let foreground=wins::foreground();
-                            let root=wins::root_owner(foreground);
-                            let candidate=target.or_else(||(time.elapsed().as_secs()<4).then_some(root));
-                            if key==old && owner==pid {
-                                if let Some(win)=self.st.wins.iter().find(|w|Some(w.hwnd)==candidate && w.pid==pid &&
-                                    crate::app::tray_popup::can_toggle_minimize(w.hwnd,pid,root,wins::pid(util::hwnd(foreground)),
-                                        wins::pid(util::hwnd(w.hwnd)),!w.minimized&&wins::exists(w.hwnd))){
-                                    // Native foreground and registration can change while enumerating
-                                    // cached windows. A failed recheck is an ordinary open click.
-                                    if wins::foreground()==foreground && wins::activation_status(win.hwnd)==wins::Activation::Focused &&
-                                        click_key.as_ref().and_then(|k|k.current_icon(&self.st)).is_some(){
-                                        wins::minimize(win.hwnd);
-                                        if self.panel()==Some(&What::Quick(Quick::Tray)){self.close(false);}
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    self.last_tray_open=Some((key,pid,Instant::now(),None));
+                let toggle=click_key.as_ref().and_then(|key|self.tray_toggle_intent(key,at));
+                let repeated=toggle.as_ref().is_some_and(|t|t.repeated());
+                let began=Instant::now();
+                let click=crate::app::tray_popup::native_repeat_click(again,repeated);
+                let sent=self.tray_icon(i,at,click,click_key.as_ref(),repeated);
+                // A proved repeat is its own native left/toggle gesture;
+                // do not make a subsequent third click part of a double.
+                if sent==TrayDispatch::Queued&&!again&&!repeated{
+                    self.tray_click=click_key.map(|key|(key,began));
+                    self.later(Tick::TrayClick,tray::double_click_time().as_millis()as u64);
                 }
-                let began = Instant::now();
-                let sent = self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left }, click_key.as_ref());
-                if sent!=TrayDispatch::Queued {
-                    // A callback that could not be queued is not the first
-                    // half of a double click, nor a successful tray toggle.
-                    self.last_tray_open = None;
-                } else if !again {
-                    self.tray_click = click_key.map(|key| (key, began));
-                    self.later(Tick::TrayClick, tray::double_click_time().as_millis() as u64);
-                }
-                if sent==TrayDispatch::Queued && self.panel() == Some(&What::Quick(Quick::Tray)) {
+                if matches!(sent,TrayDispatch::Queued|TrayDispatch::ToggleDenied)&&self.panel()==Some(&What::Quick(Quick::Tray)){
                     self.close(false);
                 }
+                // Only this intentional close is exempt: form the new
+                // deferred operation after it, not before.
+                // Denied first-open fallback tracks its own exact focus
+                // completion (possibly already synchronous), never polls an
+                // arbitrary same-process foreground window.
+                if sent!=TrayDispatch::Fallback{self.finish_tray_toggle(toggle,sent!=TrayDispatch::Failed);}
             }
-            Act::TrayMenu(i) => { self.tray_icon(i, at, tray::Click::Right, None); }
+            Act::TrayMenu(i) => { self.clear_tray_toggle();self.tray_icon(i, at, tray::Click::Right, None,false); }
             Act::SwitchLayout=>{util::cycle_layout();self.after(Tick::KeyboardLayout,60);}
             Act::ClearSettingsSearch => {
                 self.st.drafts.insert(Field::SettingsSearch, TextBox::default());
@@ -927,7 +911,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         if self.st.toast.as_ref().is_some_and(|t| t.native_lease == lease && t.note.key() == key) { self.st.toast = None; }
         self.dirty |= topic::NOTES;
     }
-    fn tray_icon(&mut self,i:usize,at:At,c:tray::Click,expected:Option<&crate::app::tray_popup::ClickKey>)->TrayDispatch {
+    fn tray_icon(&mut self,i:usize,at:At,c:tray::Click,expected:Option<&crate::app::tray_popup::ClickKey>,repeated:bool)->TrayDispatch {
         use TrayDispatch::*;
         if self.run.hands_off{return Failed;}
         // Keyboard users can have their pointer on an entirely different monitor.
@@ -959,6 +943,9 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         // window and never forwards arbitrary messages across integrity.
         if c==tray::Click::Right{self.clear_tray_menu();}
         if result.denied_without_delivery(){
+            // The confirmed second click is a minimize intent. Do not
+            // launch the original denied-open focus fallback and race it.
+            if crate::app::tray_popup::repeated_denied_action(repeated,c,true){return ToggleDenied;}
             if self.tray_denied_fallback(i,at,c,result.delivery,&key,&owner,stamp,callback_front){return Fallback;}
             self.say(tr("That did not work"),tr("Windows blocked this tray action. Open the app directly."));
         }else if matches!(result.delivery,tray::Delivery::Partial{..}|tray::Delivery::Failed){

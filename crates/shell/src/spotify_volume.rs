@@ -34,6 +34,15 @@ impl Scope {
         }).ok();
         self.current()
     }
+    /// Failure only retires the exact still-current rendered source. A late
+    /// rejected operation cannot turn off a newer provider or local session.
+    pub fn revoke(&self,source:&Source)->bool{
+        use std::sync::atomic::Ordering::SeqCst;
+        let old=source.epoch();
+        if old&3!=(if source.is_windows(){Mode::Windows as u64}else{Mode::Web as u64}){return false;}
+        let next=(old&!3).checked_add(4).unwrap_or(u64::MAX&!3);
+        self.0.compare_exchange(old,next,SeqCst,SeqCst).is_ok()
+    }
     pub fn current(&self)->u64 { self.0.load(std::sync::atomic::Ordering::SeqCst) }
     pub fn accepts(&self,source:&Source)->bool {
         let current=self.current();
@@ -75,6 +84,47 @@ pub fn percent(min: f64, max: f64, value: f64) -> Option<u8> {
     value.is_finite().then(|| (((value - min) / (max - min)).clamp(0.0, 1.0) * 100.0).round() as u8)
 }
 
+/// One physical absolute-volume gesture. It has at most one not-yet-sent
+/// target; intermediate pointer events replace it rather than queueing writes.
+/// Actual provider/renderer/capture proof is required by the input owner on
+/// every send. This model never changes its source.
+pub struct Drag {
+    source: Source,
+    desired: Option<u8>,
+    sent: Option<(std::time::Instant, u8)>,
+}
+impl Drag {
+    pub fn new(source: Source) -> Self {
+        Self { source, desired: None, sent: None }
+    }
+    pub fn source(&self) -> &Source { &self.source }
+    pub fn sample(&mut self, fraction: f32) -> Option<u8> {
+        let value = percent(0.0, 1.0, f64::from(fraction))?;
+        self.desired = Some(value);
+        Some(value)
+    }
+    fn interval(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(if self.source.is_windows() { 100 } else { 180 })
+    }
+    /// First press sends immediately; unchanged values never repeat, and a
+    /// deliberate release can flush a newer absolute value before its deadline.
+    pub fn take_due(&mut self, now: std::time::Instant, release: bool) -> Option<u8> {
+        let value = self.desired?;
+        if let Some((at, previous)) = self.sent {
+            if previous == value || (!release && now.saturating_duration_since(at) < self.interval()) {
+                return None;
+            }
+        }
+        self.sent = Some((now, value));
+        Some(value)
+    }
+    pub fn next_due(&self) -> Option<std::time::Instant> {
+        let (at, previous) = self.sent?;
+        (self.desired? != previous).then(|| at + self.interval())
+    }
+    pub fn desired(&self) -> Option<u8> { self.desired }
+}
+
 #[derive(Default)]
 pub struct Edit {
     draft: Option<(Source, u8)>,
@@ -101,8 +151,15 @@ impl Edit {
     pub fn take(&mut self) -> Option<(Source, u8)> {
         self.draft.take()
     }
+    pub fn previewing(&self, source: &Source) -> bool {
+        self.draft.as_ref().is_some_and(|(s, _)| s == source)
+    }
     pub fn sent(&mut self, id: u64, source: Source, percent: u8, actual: u8) {
-        let remember = if percent > 0 { percent } else { self.shown(&source, actual) };
+        // A held slider's zero preview must not erase the last positive
+        // actual/pending volume (including a first press directly at zero).
+        let remember = if percent > 0 { percent } else {
+            self.pending.as_ref().filter(|(_, s, _)| s == &source).map_or(actual, |(_, _, v)| *v)
+        };
         if remember > 0 {
             self.last_nonzero = Some((source.clone(), remember));
         }
@@ -135,6 +192,9 @@ mod tests {
         assert_eq!(scope.set(Mode::Windows,false),local.epoch());
         scope.set(Mode::Off,true); assert!(!scope.accepts(&local));
         assert_ne!(scope.set(Mode::Web,false),web.epoch());
+        assert!(!scope.revoke(&web));
+        let current=Source::Web("exact".into(),scope.current());
+        assert!(scope.revoke(&current));assert!(!scope.accepts(&current));
         assert!(read_failed_fallback(true,true,false));
         assert!(!read_failed_fallback(false,true,false)); assert!(!read_failed_fallback(true,false,false));
         assert!(!read_failed_fallback(true,true,true));
@@ -170,6 +230,54 @@ mod tests {
         assert_eq!(display(None, None), Display::Unavailable);
         let web = (Source::Web("speaker".into(),5), 30);
         assert_eq!(display(Some(&web), Some(20)), Display::Adjustable(&web.0, 30));
+    }
+
+    #[test]
+    fn held_drag_sends_immediately_and_coalesces_to_latest_at_provider_cadence() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        for (source, ms) in [(Source::Windows { epoch: 6, ticket: 1 }, 100),
+                             (Source::Web("speaker".into(), 5), 180)] {
+            let at = |n| now + Duration::from_millis(n);
+            let mut drag = Drag::new(source.clone());
+            assert_eq!(drag.source(), &source);
+            assert_eq!(drag.sample(0.20), Some(20));
+            assert_eq!(drag.take_due(now, false), Some(20));
+            assert_eq!(drag.next_due(), None);
+            drag.sample(0.30); drag.sample(0.70);
+            assert_eq!(drag.take_due(at(ms - 1), false), None);
+            assert_eq!(drag.next_due(), Some(at(ms)));
+            assert_eq!(drag.take_due(at(ms), false), Some(70));
+            assert_eq!(drag.next_due(), None);
+            drag.sample(0.70);
+            assert_eq!(drag.take_due(at(ms + 1), true), None);
+            drag.sample(0.90);
+            assert_eq!(drag.take_due(at(ms + 2), true), Some(90));
+            assert_eq!(drag.take_due(at(ms + 3), true), None);
+            assert_eq!(drag.sample(f32::NAN), None);
+            assert_eq!(drag.desired(), Some(90));
+        }
+    }
+
+    #[test]
+    fn held_preview_survives_old_acks_until_exact_source_or_release() {
+        let source = Source::Windows { epoch: 6, ticket: 1 };
+        let other = Source::Windows { epoch: 10, ticket: 2 };
+        let mut edit = Edit::default();
+        edit.preview(source.clone(), 0.0);
+        edit.sent(1, source.clone(), 0, 43);
+        assert_eq!(edit.unmute(&source), 43);
+        edit.preview(source.clone(), 0.72);
+        assert!(edit.finished(1));
+        assert!(edit.previewing(&source));
+        assert_eq!(edit.shown(&source, 0), 72);
+        edit.sent(2, source.clone(), 72, 0);
+        edit.preview(source.clone(), 0.80);
+        assert_eq!(edit.shown(&source, 72), 80);
+        edit.retain_source(Some(&other));
+        assert!(!edit.previewing(&source));
+        assert!(!edit.finished(2));
+        assert_eq!(edit.shown(&other, 15), 15);
     }
 
     #[test]

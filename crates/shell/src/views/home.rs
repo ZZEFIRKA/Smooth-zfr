@@ -674,7 +674,7 @@ pub fn music(ui: &mut Ui) {
         player_line(ui,seek,(t.now()/t.duration) as f32,Slide::Seek(st.media_source),tr("Seek"));
     }
     use crate::spotify_volume::Display;
-    let reported=q.read_only_volume.filter(|_|!q.web||selected.is_some());
+    let reported=q.read_only_volume.filter(|_|crate::spotify::current_volume_proof(q)&&(!q.web||selected.is_some()));
     if let Display::Adjustable(source, actual) = crate::spotify_volume::display(st.spotify_control(), reported) {
         let percent = st.spotify_volume.shown(source, actual);
         let v = f32::from(percent) / 100.0;
@@ -683,7 +683,7 @@ pub fn music(ui: &mut Ui) {
             // The Windows scalar is distinct from Spotify's playback/Connect
             // control, and changing it never clears an independent mute.
             ui.p.icon(if st.spotify_local_muted{g::MUTE}else{g::VOLUME[(v*3.0).ceil() as usize]},volume.icon,14.0,c.dim);
-            let text=if st.spotify_local_muted{tr("Windows app muted")}else{tr("Windows app volume")};
+            let text=if st.spotify_local_muted{tr("Windows app muted")}else{tr("Local Windows app volume")};
             ui.right(&format!("{percent}%"),volume.percent,11.0,500,c.dim);
             ui.text(text,volume.name,10.5,400,c.dim);
             player_line(ui,volume.slider,v,Slide::SpotifyVolume(source.clone()),tr("Spotify Windows app volume"));
@@ -754,7 +754,7 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
             st.media_source=if native_track{42}else{0};
             let epoch=spotify::control_mode(mode,true);
             let provider=ProviderKey{web:mode==Mode::Web,view:42,revision:7};
-            st.spotify.web=mode==Mode::Web;st.spotify.provider=Some(provider);
+            st.spotify.web=mode==Mode::Web;st.spotify.provider=Some(provider);st.spotify.control_view=spotify::view_epoch();
             st.spotify.volume=None;st.spotify.local_volume_allowed=false;st.spotify_local_volume=None;
             st.spotify.read_only_volume=None;
             let source=match mode{
