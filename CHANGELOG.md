@@ -10,6 +10,7 @@ For full notes, see the linked releases and [revision handoff](docs/REVISION.md)
 - App only hides sender details, message text, pictures, links and code offers. Off silences the pill for that app. Windows notification settings stay unchanged.
 
 ### Desktop fixes
+- The Spotify panel displays the active Spotify Connect computer and targets its device ID for play, pause and track changes. Reopening the player restores controls for the same account while the library refreshes.
 - Refresh track details when the player changes songs. Improve tray focus after a fullscreen app, repeated Alt+Tab and snapping windows at the auto-hidden edge.
 - Keep the full application strip in the secondary Apps and time layout. Local windows remain optional.
 - Improve notification access handling and stale data cleanup. Restore local Claude Desktop usage history as an opt-in under Claude Code.

@@ -319,6 +319,26 @@ fn transport(control: &smooth_platform::media::Cmd, playing: Option<bool>) -> Re
         _ => Err(tr("Unsupported command").into()),
     }
 }
+// Spotify Connect display names can be changed independently of Windows.
+// Bind to the displayed active computer ID and check it again before writing.
+fn desktop_id(device:&Value)->Option<&str>{
+    if device["is_active"]!=true || device["is_restricted"]!=false || device["type"]!="Computer"
+        || device["name"].as_str()?.trim().is_empty() {return None;}
+    device["id"].as_str().filter(|s|!s.is_empty())
+}
+fn same_desktop(device:&Value, expected:&str)->bool{
+    desktop_id(device)==Some(expected)
+}
+#[test]
+fn desktop_transport_requires_the_rendered_active_unrestricted_pc(){
+    let pc=json!({"name":"Studio","type":"Computer","is_active":true,"is_restricted":false,"id":"test"});
+    assert!(same_desktop(&pc,"test"));
+    assert!(!same_desktop(&pc,"Other"));
+    for (field,value) in [("type",json!("Smartphone")),("id",json!("")),("name",json!("")),("is_active",json!(false)),("is_restricted",json!(true))]{
+        let mut other=pc.clone();other[field]=value;
+        assert_eq!(desktop_id(&other),None);
+    }
+}
 fn reported_volume(device: &Value) -> Option<u8> {
     device["volume_percent"].as_u64().filter(|value| *value <= 100).map(|value| value as u8)
 }
@@ -405,12 +425,21 @@ impl Library {
             *player_proof=Some(player.clone());
             Some(player)
         }else{None};
-        if let Command::Transport(control) = cmd {
+        if let Command::Transport(control) | Command::Device(control,_) = cmd {
             return accepted_then_refresh(
                 self,
                 |lib| {
-                    let current = if *control == smooth_platform::media::Cmd::Toggle { api.get("me/player")?["is_playing"].as_bool() } else { None };
-                    let (verb, endpoint) = transport(control, current)?;
+                    let player=api.get("me/player")?;
+                    let current = if *control == smooth_platform::media::Cmd::Toggle { player["is_playing"].as_bool() } else { None };
+                    let (verb, mut endpoint) = transport(control, current)?;
+                    if let Command::Device(_,id)=cmd {
+                        if !same_desktop(&player["device"],id){
+                            return Err(tr("Playback moved to another device. Try again.").into());
+                        }
+                        endpoint.push(if endpoint.contains('?'){'&'}else{'?'});
+                        endpoint.push_str("device_id=");
+                        endpoint.push_str(&encode(id));
+                    }
                     api.send(&format!("me/player/{endpoint}"), verb, "")?;
                     if let Some(playing) = current {
                         lib.player["is_playing"] = json!(!playing);
@@ -554,7 +583,8 @@ if current["currently_playing"]["uri"].is_string(){player["item"]=current["curre
         let local_volume_allowed=crate::spotify_volume::read_failed_fallback(matches!(cmd,Command::Read|Command::Queue|Command::History),outcome.is_err(),player_proof.is_some());
         let status=self.outcome_status(cmd,outcome,util::now());
         let device=player_proof.as_ref().or_else(||fresh.then_some(&self.player)).map(|player|&player["device"]);
-        let mut q = Snapshot {web:true,playing:self.player["is_playing"]==true,
+        let mut q = Snapshot {web:true,desktop_device:device.and_then(desktop_id).map(str::to_owned),
+            desktop_name:device.and_then(|d|d["name"].as_str()).unwrap_or_default().into(),playing:self.player["is_playing"]==true,
             heading: self.lists.get(self.selected).map(|l| if self.selected == 0 && l.uri.is_empty() { tr("Liked Songs").into() } else { l.label.clone() }).unwrap_or_default(),
             liked: self.liked,
             ready: true,
@@ -660,6 +690,8 @@ fn connected() {
     let ticket=connection().expect("a current authorized Spotify session");
     let api=Api::new(ticket).unwrap();
 let state=api.get("me/player").unwrap();
+let d=&state["device"];
+println!("Desktop eligible {}",desktop_id(d).is_some());
 println!("Spotify session present {} restricted {} playing {} active {} shuffle {} repeat {}",!state.is_null(),state["device"]["is_restricted"],state["is_playing"],state["device"]["is_active"],state["shuffle_state"],state["repeat_state"]);
 let mut lib = Library::default();
     let q = lib.snapshot(ticket,&Command::Read);
