@@ -74,6 +74,9 @@ pub enum Tick {DragRestore,
     /// What is being dragged hangs straight again.
     Level,
     Reveal,
+    /// Recheck a currently proved native move/size; no window enumeration.
+    MoveSizeCheck,
+    MoveSizeProbe,
     /// Is the window on the pointer still wanted there?
     Haul,
     /// Icons of what is being started hop again.
@@ -580,6 +583,8 @@ pub struct App {
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
+    native_move_size: bool,
+    move_size_probes:u8,
     pub game: bool,
     visible: bool,
     stats_scope: crate::stats_scope::Visibility,
@@ -968,6 +973,8 @@ impl App {
             covered: vec![],
             reached: vec![],
             revealed: None,
+            native_move_size: false,
+            move_size_probes:0,
             game: false,
             visible: true,
             stats_scope: crate::stats_scope::Visibility::default(),
@@ -1647,7 +1654,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.close(false);
                 }
             }
+            Tick::MoveSizeCheck => {if self.observe_native_move_size(){self.aside();}}
+            Tick::MoveSizeProbe => {
+                if self.move_size_probes==0{return;}
+                self.move_size_probes-=1;
+                if self.observe_native_move_size(){self.aside();}
+                if self.move_size_probes>0&&!self.native_move_size&&self.native_move_enabled(){
+                    self.after(Tick::MoveSizeProbe,40);
+                }
+            }
             Tick::Reveal => {
+                if self.observe_native_move_size(){self.aside();}
+                if self.native_move_size{return;}
                 if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
                     self.revealed = Some(s.m.id);
                     self.look_around();
@@ -2720,6 +2738,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             // Keep the existing foreground List event because it drives Win+D and per-monitor coverage.
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
+            Msg::Windows(wins::Change::MoveSize(start))=>{
+                self.move_size_probes=0;self.cancel(Tick::MoveSizeProbe);
+                if self.observe_native_move_size(){self.aside();}
+                // START may precede the GUI loop itself. Two short bounded
+                // read-only rechecks, never a guessed suppression. END retires
+                // them, but still samples the actual current loop above.
+                if start&&!self.native_move_size&&self.native_move_enabled(){
+                    self.move_size_probes=2;self.after(Tick::MoveSizeProbe,25);
+                }
+                // Keep the existing covered-mode move-end coverage refresh.
+                if self.st.cfg.bar.hide==Hide::Covered{self.after(Tick::Look,60);}
+            }
             Msg::Stats(mut s, top, scope) => {
                 let current = self.stats_scope.current();
                 if !current.capacity_accepts(scope) {
@@ -3489,6 +3519,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn reserve(&mut self) {
         let c = &self.st.cfg;
         wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
+        wins::WATCH_MOVE_SIZE.store(c.bar.hide!=Hide::Never&&!self.run.hands_off,Relaxed);
         let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
         for s in &mut self.screens {
             s.reserve(&self.st, on);
@@ -3719,8 +3750,31 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
     }
 
+    /// Observe external move/size only with auto-hide enabled.
+    /// WinEvents are only a wake; always sample the actual current native
+    /// GUI loop. A cheap short check while proved protects against a missed
+    /// move-end event without another window list or permanent polling.
+    fn native_move_enabled(&self)->bool{
+        self.visible&&!self.run.hands_off&&self.st.cfg.bar.hide!=Hide::Never
+    }
+    pub(crate) fn observe_native_move_size(&mut self)->bool{
+        let enabled=self.native_move_enabled();
+        let on=enabled&&wins::external_move_size();
+        let changed=std::mem::replace(&mut self.native_move_size,on)!=on;
+        if on||!enabled{
+            self.move_size_probes=0;self.cancel(Tick::MoveSizeProbe);
+        }
+        if on{
+            self.cancel(Tick::Reveal);
+            self.revealed=None;
+            if !self.waiting(Tick::MoveSizeCheck){self.after(Tick::MoveSizeCheck,200);}
+        }else{self.cancel(Tick::MoveSizeCheck);}
+        changed
+    }
+    pub(crate) fn native_move_size(&self)->bool{self.native_move_size}
     /// Step aside on screens where something covers everything; let go of the keys during games.
     pub fn look_around(&mut self) {
+        self.observe_native_move_size();
         let front = wins::foreground();
         // A medium hook can receive no events at all in a high-integrity app. Do not wait for
         // a failed SendInput that never happens. Ask once, only while an actually elevated app
@@ -3799,12 +3853,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         for n in 0..self.screens.len() {
             let id = self.screens[n].m.id;
             let full = self.covered.contains(&id);
-            let reclaimed = self.screens[n].keep_off(&self.st, full);
+            let holding=handoff==Some(self.screens[n].input)||tray_hold==Some(self.screens[n].input);
+            let restored_edge=self.screens[n].yield_native_edge(&self.st,self.native_move_size&&!holding);
+            let reclaimed = self.screens[n].keep_off(&self.st, full)||restored_edge;
             let was = self.screens[n].side;
             let s = &self.screens[n];
             let away = full || self.st.cfg.bar.hide == Hide::Always || self.reached.contains(&id);
             // It does not leave from under the pointer, except for something that is full screen.
-            if away && !full && s.side == Side::Here && self.revealed.is_none() && self.near(s) {
+            if away && !full && !self.native_move_size && s.side == Side::Here && self.revealed.is_none() && self.near(s) {
                 self.revealed = Some(id);
                 self.after(Tick::Look, 400);
             }
@@ -3819,7 +3875,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             let pointed = pill_here && s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
             let side = Side::of(Scene {
                 away,
-                revealed: !full && self.revealed == Some(id),
+                revealed: !full && !self.native_move_size && self.revealed == Some(id),
                 used: panel == Some(false) && !shot || panel.is_none() && menu,
                 middle: panel == Some(true) || cargo || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
                 news: shot || pill_here && (pointed || self.news(full)),
@@ -3831,7 +3887,6 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             // Closing Start must not hide the HWND that is lending focus to a launch or an
             // asynchronous restore. It stays input-empty on the covered monitor; no dock appears.
-            let holding = handoff == Some(self.screens[n].input) || tray_hold==Some(self.screens[n].input);
             self.screens[n].vanish(game_input_hidden(self.game, full, panel.is_some() || holding, menu, cargo));
             if self.visible {
                 self.screens[n].reconcile_visibility();
@@ -4107,6 +4162,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // Make the requested input HWND visible without activating it, *then* claim the keyboard.
         // The panel/menu is already recorded, so aside() will keep it visible until dismissal.
         self.screens[i].vanish(false);
+        self.screens[i].wake_explicit_input();
         if wins::foreground() != h {
             win::focus(h);
             if wins::foreground() != h {

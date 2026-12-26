@@ -204,6 +204,54 @@ impl Lister {
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
 }
+/// A real external native window move/size is the only reason to yield
+/// an auto-hidden edge. Mouse-down alone also describes OLE, selection,
+/// and our own drags, none of which should disable the wake strip.
+fn move_size_proven(in_loop:bool, foreground:(u32,u32), moved:(u32,u32), own:u32, top_level:bool, stable:bool)->bool {
+    in_loop&&foreground.0!=0&&foreground.1!=0&&foreground.0!=own
+        && foreground==moved&&top_level&&stable
+}
+pub fn external_move_size()->bool {
+    unsafe{
+        let front=GetForegroundWindow();
+        let mut front_pid=0;
+        let thread=GetWindowThreadProcessId(front,Some(&mut front_pid));
+        if thread==0||front_pid==0||front_pid==GetCurrentProcessId(){return false;}
+        let root=GetAncestor(front,GA_ROOTOWNER);
+        if root.is_invalid(){return false;}
+        let mut info=GUITHREADINFO{cbSize:std::mem::size_of::<GUITHREADINFO>() as u32,..Default::default()};
+        if GetGUIThreadInfo(thread,&mut info).is_err()||!info.flags.contains(GUI_INMOVESIZE){return false;}
+        let moved=info.hwndMoveSize;
+        let mut moved_pid=0;
+        let moved_thread=GetWindowThreadProcessId(moved,Some(&mut moved_pid));
+        let top_level=!moved.is_invalid()&&IsWindow(Some(moved)).as_bool()&&GetAncestor(moved,GA_ROOT)==moved
+            &&GetAncestor(moved,GA_ROOTOWNER)==root;
+        if !top_level||(front_pid,thread)!=(moved_pid,moved_thread){return false;}
+        // Positive proof is sampled again after identity checks: a delayed
+        // move-end or an unrelated foreground is not authority to hide.
+        let mut again=GUITHREADINFO{cbSize:std::mem::size_of::<GUITHREADINFO>() as u32,..Default::default()};
+        if GetGUIThreadInfo(thread,&mut again).is_err()||again.hwndMoveSize!=moved||!again.flags.contains(GUI_INMOVESIZE){return false;}
+        let mut current_pid=0;
+        let mut current_moved_pid=0;
+        let stable=GetForegroundWindow()==front&&GetWindowThreadProcessId(front,Some(&mut current_pid))==thread
+            &&current_pid==front_pid&&GetAncestor(front,GA_ROOTOWNER)==root
+            &&GetWindowThreadProcessId(moved,Some(&mut current_moved_pid))==moved_thread&&current_moved_pid==moved_pid
+            &&GetAncestor(moved,GA_ROOT)==moved&&GetAncestor(moved,GA_ROOTOWNER)==root&&GetForegroundWindow()==front;
+        move_size_proven(true,(front_pid,thread),(moved_pid,moved_thread),GetCurrentProcessId(),top_level,stable)
+    }
+}
+#[test]
+fn external_native_move_requires_current_live_foreground_thread(){
+    let owner=(7,8);
+    assert!(move_size_proven(true,owner,owner,1,true,true));
+    assert!(!move_size_proven(false,owner,owner,1,true,true)); // OLE or ordinary pointer
+    assert!(!move_size_proven(true,owner,owner,7,true,true)); // our own window
+    assert!(!move_size_proven(true,owner,(7,9),1,true,true)); // unrelated same-process thread
+    assert!(!move_size_proven(true,owner,(0,0),1,true,true)); // invalid HWND
+    assert!(!move_size_proven(true,owner,owner,1,false,true)); // child/subcontrol
+    assert!(!move_size_proven(true,owner,owner,1,true,false)); // changed foreground
+}
+
 /// The window itself, or the main one if it is a dialog of it.
 pub fn root_owner(h: isize) -> isize {
     unsafe { id(GetAncestor(hwnd(h), GA_ROOTOWNER)) }
@@ -743,10 +791,14 @@ pub enum Change {
     List,
     /// The window in front moved or changed size; only with `FOLLOW`.
     Moved,
+    /// A native move/size event only asks the UI to sample current state.
+    MoveSize(bool),
 }
 
 /// Report `Change::Moved` as well.
 pub static FOLLOW: AtomicBool = AtomicBool::new(false);
+/// Enable the additional native move-size wake only for auto-hide.
+pub static WATCH_MOVE_SIZE: AtomicBool = AtomicBool::new(false);
 /// While a window is dragged it moves with every step of the mouse; this often is enough.
 const MOVES: Duration = Duration::from_millis(50);
 
@@ -772,6 +824,8 @@ pub fn watch(post: Post<Change>) {
                 // Win+D can raise the desktop over an app with no minimize event.
                 Change::List
             }
+            EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND if WATCH_MOVE_SIZE.load(Relaxed) => Change::MoveSize(ev==EVENT_SYSTEM_MOVESIZESTART),
+            EVENT_SYSTEM_MOVESIZESTART => return,
             EVENT_SYSTEM_MOVESIZEEND if !FOLLOW.load(Relaxed) => return,
             EVENT_SYSTEM_MOVESIZEEND => Change::Moved,
             EVENT_OBJECT_LOCATIONCHANGE => {
@@ -811,7 +865,7 @@ pub fn watch(post: Post<Change>) {
         for (a, b) in [
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
         ] {

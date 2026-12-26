@@ -238,6 +238,8 @@ pub struct Overlay {
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
     game_input_hidden: bool,
+    /// Temporarily leave the hidden wake edge to an actual native move/size.
+    native_move_edge: bool,
     hide_at: Option<Instant>,
 }
 
@@ -250,8 +252,11 @@ fn preview_step(elapsed: Duration, from: (f32, f32), scale: f32) -> (f32, f32, b
 
 /// The paint surface can finish an exit animation (or a brief hidden-edge
 /// touch effect) while the input region has already changed.
-fn desired_visibility(side: Side, hiding_later: bool, game_input_hidden: bool) -> (bool, bool) {
-    (side != Side::Gone || hiding_later, !game_input_hidden)
+fn desired_visibility(side: Side, hiding_later: bool, game_input_hidden: bool, native_move_edge:bool) -> (bool, bool) {
+    (side != Side::Gone || hiding_later, !game_input_hidden && !(side==Side::Gone&&native_move_edge))
+}
+fn hidden_wake_edge(side:Side,kept_off:bool,native_move_edge:bool)->bool{
+    side!=Side::Here&&!kept_off&&!native_move_edge
 }
 
 /// Fullscreen coverage may end while auto-hide still wants a Gone scene.
@@ -338,6 +343,7 @@ impl Overlay {
             warm_until:Instant::now()+Duration::from_millis(850),
             kept_off: false,
             game_input_hidden: false,
+            native_move_edge: false,
             hide_at: None,
         };
         win::visible(show, true);
@@ -837,7 +843,7 @@ impl Overlay {
                 v.push(mask_rect(layout::island_grip(st, s.rect)));
             }
         }
-        if self.side != Side::Here && !self.kept_off {
+        if hidden_wake_edge(self.side,self.kept_off,self.native_move_edge) {
             // A thread at the edge brings the bar back.
             let strip = (2.0 * k).round().max(2.0) as i32;
             let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h - strip } else { 0 };
@@ -845,6 +851,9 @@ impl Overlay {
         }
         let resting: Vec<Rect> = self.bar.iter().filter(|b| self.side.shows(b.0) && st.bar_shows(self.m.id,b.0) && matches!(b.1.what, What::Island(_))).map(|b| b.1.rect).collect();
         for r in resting {
+            // The actually visible alert pill remains interactive, but its
+            // invisible extension must not compete with a native snap edge.
+            if self.native_move_edge&&self.side!=Side::Here{continue;}
             let r = px(self.to_the_edge(st, r), k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, 0));
         }
@@ -1074,7 +1083,7 @@ impl Overlay {
         if side == Side::Gone {
             // Gone from the screen altogether, so the system can hand it to the video or the game.
             self.hide_at = Some(Instant::now() + time + Duration::from_millis(60));
-            if !self.kept_off {
+            if !self.kept_off&&!self.native_move_edge {
                 win::raise(self.input);
             }
         } else if was == Side::Gone {
@@ -1097,17 +1106,30 @@ impl Overlay {
         }
         was && !on
     }
+    /// This does not touch any foreign window. A Gone scene has no actual
+    /// control to receive input; remove its wake region and let reconcile
+    /// hide the full-monitor input HWND, not merely its two-pixel region.
+    pub fn yield_native_edge(&mut self,st:&State,on:bool)->bool{
+        let was=std::mem::replace(&mut self.native_move_edge,on);
+        if was!=on{self.mask(st);}
+        was&&!on
+    }
+    /// A deliberate keyboard-opened panel precedes its next scene paint.
+    /// Restore only the requested input HWND, not idle edges on other screens.
+    pub fn wake_explicit_input(&self){
+        if self.native_move_edge&&self.side==Side::Gone{win::visible(self.input,true);}
+    }
     /// Reclaim a still-hidden edge after mask and visibility reconciliation;
     /// never raise the paint HWND, disturb a native tray menu or take focus.
     pub fn rearm_hidden_edge(&self, reclaimed: bool, was: Side, native_menu: bool) {
-        if hidden_edge_needs_raise(reclaimed, was, self.side, self.kept_off, self.game_input_hidden, native_menu) {
+        if !self.native_move_edge&&hidden_edge_needs_raise(reclaimed, was, self.side, self.kept_off, self.game_input_hidden, native_menu) {
             win::raise(self.input);
         }
     }
     /// The pointer touches the edge where the bar is hidden: answer at once.
     pub fn touched(&mut self, st: &State, motion: Motion, x: f32) {
         let time = motion.bloom();
-        if time.is_zero() || self.side == Side::Here {
+        if time.is_zero() || self.side == Side::Here || self.native_move_edge {
             return;
         }
         if self.side == Side::Gone {
@@ -1193,7 +1215,7 @@ impl Overlay {
     /// A native Show Desktop action does not update our logical Side by itself.
     /// Once coverage is recomputed, keep exactly the HWNDs the scene expects.
     pub fn reconcile_visibility(&self) {
-        let (paint, input) = desired_visibility(self.side, self.hide_at.is_some(), self.game_input_hidden);
+        let (paint, input) = desired_visibility(self.side, self.hide_at.is_some(), self.game_input_hidden,self.native_move_edge);
         win::reconcile_visibility(self.show, paint);
         win::reconcile_visibility(self.input, input);
     }
@@ -1248,7 +1270,7 @@ impl Overlay {
         if self.side != Side::Gone {
             win::raise(self.show);
             win::raise(self.input);
-        } else if !self.kept_off {
+        } else if !self.kept_off&&!self.native_move_edge {
             win::raise(self.input);
         }
     }
@@ -1335,14 +1357,29 @@ mod tests {
 
     #[test]
     fn visibility_repair_respects_the_hidden_bar_and_game_input() {
-        assert_eq!(desired_visibility(Side::Here, false, false), (true, true));
-        assert_eq!(desired_visibility(Side::Gone, false, false), (false, true));
-        assert_eq!(desired_visibility(Side::Gone, false, true), (false, false));
-        assert_eq!(desired_visibility(Side::Gone, true, true), (true, false));
-        assert_eq!(desired_visibility(Side::Panel, false, false), (true, true));
-        assert_eq!(desired_visibility(Side::Pill, false, true), (true, false));
+        assert_eq!(desired_visibility(Side::Here, false, false,false), (true, true));
+        assert_eq!(desired_visibility(Side::Gone, false, false,false), (false, true));
+        assert_eq!(desired_visibility(Side::Gone, false, true,false), (false, false));
+        assert_eq!(desired_visibility(Side::Gone, true, true,false), (true, false));
+        assert_eq!(desired_visibility(Side::Panel, false, false,false), (true, true));
+        assert_eq!(desired_visibility(Side::Pill, false, true,false), (true, false));
     }
 
+    #[test]
+    fn native_move_yields_only_hidden_wake_edges_and_restores_normal_visibility(){
+        for side in [Side::Gone,Side::Pill,Side::Panel]{
+            assert!(hidden_wake_edge(side,false,false));
+            assert!(!hidden_wake_edge(side,false,true));
+            assert!(!hidden_wake_edge(side,true,false));
+        }
+        assert_eq!(desired_visibility(Side::Gone,false,false,true),(false,false));
+        assert_eq!(desired_visibility(Side::Gone,true,false,true),(true,false));
+        assert_eq!(desired_visibility(Side::Gone,false,false,false),(false,true));
+        for side in [Side::Here,Side::Pill,Side::Panel]{
+            assert_eq!(desired_visibility(side,false,false,true),(true,true));
+        }
+        assert_eq!(desired_visibility(Side::Gone,false,true,false),(false,false));
+    }
     #[test]
     fn the_bar_leaves_only_when_nobody_needs_it() {
         let away = Scene { away: true, ..Default::default() };
