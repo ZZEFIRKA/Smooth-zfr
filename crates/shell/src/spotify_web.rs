@@ -14,7 +14,65 @@ use windows::Win32::{
     Foundation::{LocalFree, HLOCAL},
     Security::Cryptography::*,
 };
+#[path="spotify_auth_lifecycle.rs"] mod lifecycle;
+pub use lifecycle::Ticket;
+use std::sync::{Mutex,MutexGuard};
+static AUTH:Mutex<lifecycle::State>=Mutex::new(lifecycle::State::new());
 const SESSION: &str = "spotify-session.dat";
+const REVOKED:&str="spotify-auth.revoked";
+const MAX_SESSION:u64=256*1024;
+fn authority()->MutexGuard<'static,lifecycle::State>{AUTH.lock().unwrap_or_else(|e|e.into_inner())}
+fn changed()->String{tr("Spotify connection changed. Try again.").into()}
+fn ensure(ticket:Ticket)->Result<()>{
+    if authority().permits(ticket){Ok(())}else{Err(changed())}
+}
+fn marker_absent()->bool{lifecycle::marker_absent(file(REVOKED).try_exists().ok())}
+pub fn connection()->Option<Ticket>{
+    let a=authority();a.ready_saved(marker_absent(),file(SESSION).is_file())
+}
+pub fn saved_or_pending()->bool{
+    let a=authority();
+    // If storage inspection itself failed, keep Disconnect available for retry.
+    a.pending()||!matches!(file(SESSION).try_exists(),Ok(false))||!matches!(file(SESSION).with_extension("tmp").try_exists(),Ok(false))
+}
+pub fn login_current(ticket:Ticket)->bool{authority().same_generation(ticket)}
+pub fn login_pending()->bool{authority().pending()}
+pub fn standalone_login()->Result<()>{
+    lifecycle::standalone(crate::guard::alone,||login(begin_login(None)?),||tr("Smooth is already running. Connect Spotify from its settings.").into())
+}
+/// Begin on the UI thread, before the browser/worker can outlive the old auth.
+pub fn begin_login(new_client:Option<&str>)->Result<Ticket>{
+    let mut a=authority();
+    if let Some(id)=new_client{
+        if id.len()!=32||!id.bytes().all(|b|b.is_ascii_hexdigit()){return Err(tr("Enter a 32-character Spotify client ID").into());}
+        smooth_core::store::write_atomic(&file("spotify-client.txt"),id.as_bytes()).map_err(|_|tr("Cannot save Spotify client ID"))?;
+    }else{client()?;}
+    a.begin_login().ok_or_else(changed)
+}
+pub fn disconnect()->Result<()>{
+    let mut a=authority();a.revoke();
+    // Serialize against all local session commits. An old HTTP result cannot
+    // recreate either the saved session or its app-owned staging file.
+    // A separate nonsecret tombstone has a different temp filename from the
+    // encrypted session. If the data file cannot be deleted, a successful
+    // tombstone blocks it after restart; a fresh explicit login clears it.
+    let _=smooth_core::store::write_atomic(&file(REVOKED),b"revoked");
+    let mut failed=false;
+    for path in [file(SESSION),file(SESSION).with_extension("tmp")]{
+        if let Err(e)=std::fs::remove_file(path){if e.kind()!=std::io::ErrorKind::NotFound{failed=true;}}
+    }
+    match lifecycle::removal(!failed,file(REVOKED).try_exists().ok()){
+        lifecycle::Removal::Complete=>Ok(()),
+        lifecycle::Removal::RetainedBlocked=>Err(tr("Spotify access stopped, but saved session files could not all be removed. Retry Disconnect.").into()),
+        lifecycle::Removal::CurrentRunOnly=>Err(tr("Spotify access stopped for this run only. Saved session files could not all be removed and may reconnect after restart. Retry Disconnect.").into()),
+    }
+}
+fn read_session()->Result<Vec<u8>>{
+    let mut raw=Vec::new();
+    std::fs::File::open(file(SESSION)).map_err(|_|tr("Sign in to Spotify"))?.take(MAX_SESSION+1).read_to_end(&mut raw).map_err(|_|tr("Reconnect Spotify"))?;
+    if raw.is_empty()||raw.len()as u64>MAX_SESSION{return Err(tr("Reconnect Spotify").into());}
+    Ok(raw)
+}
 pub const REDIRECT: &str = "http://127.0.0.1:43827/callback";
 type Result<T> = std::result::Result<T, String>;
 fn random() -> Result<String> {
@@ -44,7 +102,10 @@ fn client() -> Result<String> {
     }
     Ok(id)
 }
-fn exchange(id: &str, params: &str, previous: &str) -> Result<Value> {
+fn exchange(ticket:Ticket,id:&str,params:&str,previous:&str,expected:Option<&[u8]>)->Result<Value>{
+    ensure(ticket)?;
+    // A refresh cannot act as a login, or vice versa.
+    if ticket.is_login()==expected.is_some(){return Err(changed());}
     let data = web::request("https://accounts.spotify.com/api/token", 65536, |_| {}, "POST", "Content-Type: application/x-www-form-urlencoded\r\n", &format!("client_id={id}&{params}"))
         .map_err(|_| tr("Reconnect Spotify"))?;
     let mut t: Value = serde_json::from_slice(&data).map_err(|_| tr("Bad token response"))?;
@@ -56,7 +117,30 @@ fn exchange(id: &str, params: &str, previous: &str) -> Result<Value> {
     }
     t["expires"] = json!(util::now() + t["expires_in"].as_i64().unwrap_or(3600) - 90);
     t["client"] = json!(id);
-    smooth_core::store::write_atomic(&file(SESSION), &seal(t.to_string().into_bytes(), true)?).map_err(|_| tr("Cannot save Spotify session"))?;
+    ensure(ticket)?;
+    let encrypted=seal(t.to_string().into_bytes(),true)?;
+    // Only short local checks/write under the auth lock, never the token HTTP
+    // request or DPAPI work. Refresh additionally requires the exact encrypted
+    // session snapshot it read, not a changed/deleted file.
+    let mut a=authority();
+    a.commit(ticket,||{
+        if client()?!=id{return Err(changed());}
+        if let Some(raw)=expected{
+            if !marker_absent()||!lifecycle::same_saved(raw,Some(read_session()?.as_slice())){return Err(changed());}
+        }
+        smooth_core::store::write_atomic(&file(SESSION),&encrypted).map_err(|_|tr("Cannot save Spotify session"))?;
+        if ticket.is_login()&&!marker_absent(){
+            // A prior disconnect remains in force unless the newly committed
+            // encrypted blob reads back exactly and the marker is gone.
+            let marker_error=||tr("Cannot clear Spotify disconnect marker. Retry sign in.").to_owned();
+            if read_session().map_or(true,|raw|raw!=encrypted){return Err(marker_error());}
+            if let Err(e)=std::fs::remove_file(file(REVOKED)){
+                if e.kind()!=std::io::ErrorKind::NotFound{return Err(marker_error());}
+            }
+            if !marker_absent(){return Err(marker_error());}
+        }
+        Ok(())
+    }).ok_or_else(changed)??;
     Ok(t)
 }
 fn callback(line: &str, state: &str) -> Option<String> {
@@ -67,22 +151,41 @@ fn callback(line: &str, state: &str) -> Option<String> {
     }
     Some(get("code").unwrap_or_default().to_string())
 }
-pub fn login() -> Result<()> {
-    let id = client()?;
+pub fn login(ticket:Ticket)->Result<()>{
+    let result=login_inner(ticket);
+    if result.is_err(){authority().fail_login(ticket);}
+    result
+}
+fn login_inner(ticket:Ticket)->Result<()>{
+    let id={
+        let a=authority();if !a.pending()||!a.permits(ticket){return Err(changed());}client()?
+    };
     let state = random()?;
     let verifier = random()?;
     let mut digest = [0; 32];
     unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, verifier.as_bytes(), &mut digest) }.ok().map_err(|_| tr("Cannot start login"))?;
     let scope = encode("user-library-read user-library-modify playlist-read-private playlist-read-collaborative user-read-playback-state user-modify-playback-state user-read-recently-played");
     let redirect = encode(REDIRECT);
-    let listener = TcpListener::bind("127.0.0.1:43827").map_err(|_| tr("Spotify port in use"))?;
+    // A superseded login may still be leaving its listener. Allow its
+    // bounded callback read to finish; do not touch an unrelated port owner.
+    let bind_until=Instant::now()+Duration::from_secs(3);
+    let listener=loop{
+        ensure(ticket)?;
+        match TcpListener::bind("127.0.0.1:43827"){
+            Ok(listener)=>break listener,
+            Err(e) if e.kind()==std::io::ErrorKind::AddrInUse&&Instant::now()<bind_until=>std::thread::sleep(Duration::from_millis(80)),
+            Err(_)=>return Err(tr("Spotify port in use").into()),
+        }
+    };
     listener.set_nonblocking(true).map_err(|_| tr("Cannot start login"))?;
+    ensure(ticket)?;
     util::open(&format!(
         "https://accounts.spotify.com/authorize?response_type=code&client_id={id}&redirect_uri={redirect}&scope={scope}&state={state}&code_challenge_method=S256&code_challenge={}",
         B64.encode(digest)
     ));
     let until = Instant::now() + Duration::from_secs(300);
     while Instant::now() < until {
+        ensure(ticket)?;
         let Ok((mut stream, _)) = listener.accept() else {
             std::thread::sleep(Duration::from_millis(80));
             continue;
@@ -98,8 +201,9 @@ pub fn login() -> Result<()> {
         let result = if code.is_empty() {
             Err(tr("Access denied").into())
         } else {
-            exchange(&id, &format!("grant_type=authorization_code&code={code}&code_verifier={verifier}&redirect_uri={redirect}"), "").map(|_| ())
+            exchange(ticket,&id,&format!("grant_type=authorization_code&code={code}&code_verifier={verifier}&redirect_uri={redirect}"),"",None).map(|_|())
         };
+        let result=if login_current(ticket){result}else{Err(changed())};
         let message = if result.is_ok() { tr("Spotify connected. You can return to Smooth-zfr.") } else { tr("Could not connect. Please retry from Smooth-zfr.") };
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{message}");
         return result;
@@ -112,17 +216,20 @@ fn callback_checks_state() {
     assert_eq!(callback("GET /callback?code=a&state=b HTTP/1.1", "x"), None);
 }
 use crate::spotify::{Command, Snapshot};
-fn token() -> Result<String> {
-    let id = client()?;
-    let raw = std::fs::read(file(SESSION)).map_err(|_| tr("Sign in to Spotify"))?;
-    let mut t: Value = serde_json::from_slice(&seal(raw, false)?).map_err(|_| tr("Reconnect Spotify"))?;
+fn token(ticket:Ticket)->Result<String>{
+    let (id,raw)={
+        let a=authority();if a.ready_saved(marker_absent(),file(SESSION).is_file())!=Some(ticket){return Err(changed());}
+        (client()?,read_session()?)
+    };
+    let mut t:Value=serde_json::from_slice(&seal(raw.clone(),false)?).map_err(|_|tr("Reconnect Spotify"))?;
     if t["client"] != id {
         return Err(tr("Reconnect Spotify").into());
     }
     if t["expires"].as_i64().unwrap_or(0) <= util::now() {
         let rt = t["refresh_token"].as_str().ok_or(tr("Reconnect Spotify"))?;
-        t = exchange(&id, &format!("grant_type=refresh_token&refresh_token={}", encode(rt)), rt)?;
+        t=exchange(ticket,&id,&format!("grant_type=refresh_token&refresh_token={}",encode(rt)),rt,Some(&raw))?;
     }
+    ensure(ticket)?;
     Ok(t["access_token"].as_str().ok_or(tr("Reconnect Spotify"))?.into())
 }
 fn decode_success(method: &str, bytes: &[u8]) -> Result<Value> {
@@ -132,12 +239,17 @@ fn decode_success(method: &str, bytes: &[u8]) -> Result<Value> {
     }
     serde_json::from_slice(bytes).map_err(|_| tr("Spotify response error").into())
 }
-struct Api(String);
+struct Api(String,Ticket);
 impl Api {
+    fn new(ticket:Ticket)->Result<Self>{Ok(Self(token(ticket)?,ticket))}
     fn send(&self, path: &str, method: &str, body: &str) -> Result<Value> {
+        // Reject an old bearer before starting any follow-on read or mutation.
+        // An already-started HTTP request cannot be undone on disconnect.
+        if connection()!=Some(self.1){return Err(changed());}
         let bytes = web::request(&format!("https://api.spotify.com/v1/{path}"), 8 << 20, |_| {}, method, &format!("Authorization: Bearer {}\r\nContent-Type: application/json\r\n", self.0), body)
-            .map_err(|e| format!("Spotify: {}", e.message()))?;
-        decode_success(method, &bytes)
+            .map_err(|e| format!("Spotify: {}", e.message()));
+        if connection()!=Some(self.1){return Err(changed());}
+        decode_success(method,&bytes?)
     }
     fn get(&self, path: &str) -> Result<Value> {
         self.send(path, "GET", "")
@@ -248,12 +360,12 @@ fn accepted_then_refresh<T: Clone>(
 }
 
 impl Library {
-    pub fn set_volume(&mut self, expected_device: &str, percent: u8, allowed:impl Fn()->bool) -> Result<u8> {
+    pub fn set_volume(&mut self,ticket:Ticket,expected_device:&str,percent:u8,allowed:impl Fn()->bool)->Result<u8> {
         if self.backoff > util::now() {
             return Err(tr("Spotify rate limit. Retry later.").into());
         }
         let result: Result<u8> = (|| {
-            let api = Api(token()?);
+            let api=Api::new(ticket)?;
             let player = api.get("me/player")?;
             let (device, _) = volume_device(&player["device"]).ok_or(tr("Start playback on a Spotify device that supports remote volume."))?;
             if device != expected_device {
@@ -283,8 +395,8 @@ impl Library {
         result
     }
 
-    fn run(&mut self, cmd: &Command, player_proof:&mut Option<Value>) -> Result<RunOutcome> {
-        let api=Api(token()?);
+    fn run(&mut self,ticket:Ticket,cmd:&Command,player_proof:&mut Option<Value>)->Result<RunOutcome> {
+        let api=Api::new(ticket)?;
         // Obtain the player/device before unrelated playlist/queue reads. An
         // error in a library endpoint cannot erase an authoritative remote
         // device result and accidentally enable native fallback.
@@ -435,9 +547,9 @@ if current["currently_playing"]["uri"].is_string(){player["item"]=current["curre
         }
     }
 
-    pub fn snapshot(&mut self, cmd: &Command) -> Snapshot {
+    pub fn snapshot(&mut self,ticket:Ticket,cmd:&Command)->Snapshot {
         let mut player_proof=None;
-        let outcome=if self.backoff>util::now(){Err(tr("Spotify rate limit. Retry later.").into())}else{self.run(cmd,&mut player_proof)};
+        let outcome=if self.backoff>util::now(){Err(tr("Spotify rate limit. Retry later.").into())}else{self.run(ticket,cmd,&mut player_proof)};
         let fresh=matches!(&outcome,Ok(RunOutcome::Fresh));
         let local_volume_allowed=crate::spotify_volume::read_failed_fallback(matches!(cmd,Command::Read|Command::Queue|Command::History),outcome.is_err(),player_proof.is_some());
         let status=self.outcome_status(cmd,outcome,util::now());
@@ -545,11 +657,12 @@ fn web_volume_requires_a_supported_unrestricted_device() {
 #[test]
 #[ignore = "personal read-only Spotify check"]
 fn connected() {
-    let api=Api(token().unwrap());
+    let ticket=connection().expect("a current authorized Spotify session");
+    let api=Api::new(ticket).unwrap();
 let state=api.get("me/player").unwrap();
 println!("Spotify session present {} restricted {} playing {} active {} shuffle {} repeat {}",!state.is_null(),state["device"]["is_restricted"],state["is_playing"],state["device"]["is_active"],state["shuffle_state"],state["repeat_state"]);
 let mut lib = Library::default();
-    let q = lib.snapshot(&Command::Read);
+    let q = lib.snapshot(ticket,&Command::Read);
     println!("Library {} Tracks {} Queue {} Covers {} Status {}", q.library.len(), q.tracks.len(), q.items.len(), q.art.len(), q.status);
     assert!(!q.tracks.is_empty() && !q.art.is_empty());
     unsafe {
@@ -557,7 +670,7 @@ let mut lib = Library::default();
     }
     assert!(crate::icons::load(&q.art[&(1, 0)]).is_some());
     let list = q.library[1].0.clone();
-    let q = lib.snapshot(&Command::Browse(list));
+    let q = lib.snapshot(ticket,&Command::Browse(list));
     println!("Playlist tracks {} status {}", q.tracks.len(), q.status);
     assert!(!q.tracks.is_empty());
 }

@@ -416,7 +416,7 @@ mod tests {
         std::fs::create_dir(&scratch).unwrap();
         let config = scratch.join("config.toml");
         st.cfg.save(&config).unwrap();
-        st.cfg = Config::load(&config);
+        st.cfg = Config::load(&config).unwrap();
         std::fs::remove_file(config).unwrap();
         std::fs::remove_dir(scratch).unwrap();
         assert_eq!(st.cfg.bar.headset_battery_id.as_deref(), Some("receiver:two"));

@@ -18,6 +18,7 @@ pub mod idle_poll;
 pub mod ics;
 pub mod layout;
 pub mod notification_access;
+pub mod owned_data;
 pub mod pins;
 pub mod quickadd;
 pub mod release;

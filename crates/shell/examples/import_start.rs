@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(cfg.bar.folders, folders);
     assert!(pins.iter().all(|s| !s.is_empty()));
     cfg.save(&dest)?;
-    assert_eq!(cfg, Config::load(&dest));
+    assert_eq!(cfg, Config::load(&dest)?);
     println!("{} pins in {} folders and at top level", pins.len(), folders.len());
     Ok(())
 }

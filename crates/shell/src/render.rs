@@ -121,7 +121,7 @@ pub fn run(args: &[String]) -> Result<()> {
             return layers(&gfx, staged, icons, &dir, &names, scale);
         }
         if has("private") {
-            st.cfg = Config::load(&crate::app::file("config.toml"));
+            st.cfg = Config::load(&crate::app::file("config.toml")).map_err(|_| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, tr("Smooth could not safely read or preserve settings. Your existing settings were not changed. Check file access and free space, then try again.")))?;
             st.apps = os::apps::installed();
             st.user = os::util::user_name();
             st.recent.clear();

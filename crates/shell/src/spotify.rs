@@ -53,6 +53,7 @@ pub web:bool,pub playing:bool,pub ids:std::collections::HashMap<(usize,usize),St
     pub read_only_volume: Option<u8>,
     pub local_volume_allowed:bool,
     pub provider:Option<ProviderKey>,
+    pub auth:Option<crate::spotify_web::Ticket>,
 }
 fn window() -> Option<HWND> {
     unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
@@ -380,13 +381,14 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<Option<(u64,Option<ProviderK
         let(tx,rx)=channel();let link=link.clone();
         util::thread("spotify",move||{
             let mut web=crate::spotify_web::Library::default();
-            let mut last_provider=None;let mut revision=0u64;
+            let mut last_connection=None;let mut revision=0u64;
             for job in rx {
                 let Some((epoch,expected,cmd))=job else{
                     let req=VOLUME.lock().unwrap().take();
                     if let Some((id,source,percent))=req {
-                        let result=match &source{
-                            Source::Web(device,_) if accepts(&source)=>web.set_volume(device,percent,||accepts(&source)),
+                        let result=match (&source,last_connection.flatten()){
+                            (Source::Web(device,_),Some(ticket)) if accepts(&source)&&crate::spotify_web::connection()==Some(ticket)=>
+                                web.set_volume(ticket,device,percent,||accepts(&source)&&crate::spotify_web::connection()==Some(ticket)),
                             _=>Err(tr("Playback moved to another device. Try again.").into()),
                         };
                         link.send(crate::jobs::Msg::SpotifyVolume(id,source,percent,result));
@@ -395,27 +397,31 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<Option<(u64,Option<ProviderK
                 };
                 if matches!(cmd,Command::Read){READING.store(false,SeqCst);}
                 if view_epoch()!=epoch {continue;}
-                let connected=crate::app::file("spotify-session.dat").exists();
-                if last_provider!=Some(connected){
-                    revision=revision.saturating_add(1);last_provider=Some(connected);
+                let connection=crate::spotify_web::connection();
+                if last_connection!=Some(connection){
+                    revision=revision.saturating_add(1);last_connection=Some(connection);
+                    // Cleared account-specific cached lists/queue/player, even
+                    // when both the old and new providers are Web.
+                    web=Default::default();
                     CONTROL.set(Mode::Off,true);
                 }
-                let provider=ProviderKey{web:connected,view:epoch,revision};
+                let provider=ProviderKey{web:connection.is_some(),view:epoch,revision};
                 // A queued command belongs to the provider actually rendered at
                 // the user's click, never a provider selected later by a file.
                 let moved=crate::spotify_volume::provider_moved(expected,provider);
                 let cmd=if moved{Command::Read}else{cmd};
-                let mut snap=if connected{
+                let mut snap=if let Some(ticket)=connection{
                     if matches!(cmd,Command::Page(..)){continue;}
-                    web.snapshot(&cmd)
+                    web.snapshot(ticket,&cmd)
                 }else{
                     web=Default::default();
                     let mut native=read(&cmd).unwrap_or_else(|_|Snapshot {status:tr("Spotify did not respond. Refresh to retry.").into(),..Default::default()});
-                    native.local_volume_allowed=true;
+                    native.local_volume_allowed=!crate::spotify_web::login_pending();
                     native
                 };
-                if view_epoch()!=epoch{continue;}
+                if view_epoch()!=epoch||crate::spotify_web::connection()!=connection{continue;}
                 snap.provider=Some(provider);
+                snap.auth=connection;
                 if moved{snap.status=tr("Playback moved to another device. Try again.").into();}
                 // A verified Web result, including a remote device without adjustable
                 // volume, revokes the local lease before its UI message arrives.
@@ -426,7 +432,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<Option<(u64,Option<ProviderK
                 if snap.local_volume_allowed && snap.read_only_volume.is_none() {
                     snap.read_only_volume=desktop_range().as_ref().and_then(volume_value);
                 }
-                link.send(crate::jobs::Msg::Spotify(epoch,snap));
+                if view_epoch()==epoch&&crate::spotify_web::connection()==connection{link.send(crate::jobs::Msg::Spotify(epoch,snap));}
             }
         });
         tx
