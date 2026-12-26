@@ -3,6 +3,8 @@ use std::time::Instant;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
+use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp,NET_LUID_LH};
+#[path="stats_traffic.rs"] mod traffic_model;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::ProcessStatus::*;
@@ -23,9 +25,9 @@ pub struct Stats {
     pub mem_used: u64,
     pub mem_total: u64,
     pub disks: Vec<Disk>,
-    /// Bytes per second.
-    pub down: f64,
-    pub up: f64,
+    /// Bytes per second. None is unavailable, not a measured idle connection.
+    pub down: Option<f64>,
+    pub up: Option<f64>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Process {
@@ -37,7 +39,7 @@ pub struct Process {
 #[derive(Default)]
 pub struct Sampler {
     cpu: (u64, u64),
-    net: Option<(u64, u64, Instant)>,
+    net: traffic_model::Counter,
     per_process: std::collections::HashMap<u32, u64>,
     process_total: u64,
 }
@@ -64,14 +66,8 @@ impl Sampler {
         unsafe {
             let _ = GlobalMemoryStatusEx(&mut m);
         }
-        let (rx, tx) = traffic();
-        let now = Instant::now();
-        let (mut down, mut up) = (0.0, 0.0);
-        if let Some((r0, t0, at)) = self.net {
-            let s = (now - at).as_secs_f64().max(0.001);
-            (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
-        }
-        self.net = Some((rx, tx, now));
+        let rate=self.net.observe(traffic(),Instant::now());
+        let (down,up)=rate.map_or((None,None),|(rx,tx)|(Some(rx),Some(tx)));
         Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: disks(), down, up }
     }
 
@@ -124,18 +120,27 @@ impl Sampler {
     }
 }
 
-fn traffic() -> (u64, u64) {
-    unsafe {
-        // Only the interface that leads to the internet; virtual ones would count twice.
-        let mut i = 0u32;
-        if GetBestInterface(u32::from_le_bytes([1, 1, 1, 1]), &mut i) != 0 {
-            return (0, 0);
-        }
-        let mut row = MIB_IF_ROW2 { InterfaceIndex: i, ..Default::default() };
-        if GetIfEntry2(&mut row).is_err() {
-            return (0, 0);
-        }
-        (row.InOctets, row.OutOctets)
+/// Route lookup and counters are local IP Helper reads, not an internet
+/// request. Use LUID as the primary lookup key and verify route/index again
+/// before accepting the sample; never sum stacked Wi-Fi/VPN interfaces.
+fn traffic()->Option<traffic_model::Sample>{
+    unsafe{
+        let mut index=0;
+        if GetBestInterface(u32::from_le_bytes([1,1,1,1]),&mut index)!=0||index==0{return None;}
+        let mut luid=NET_LUID_LH::default();
+        ConvertInterfaceIndexToLuid(index,&mut luid).ok().ok()?;
+        let value=luid.Value;
+        if value==0{return None;}
+        let mut row=MIB_IF_ROW2{InterfaceLuid:luid,..Default::default()};
+        GetIfEntry2(&mut row).ok().ok()?;
+        let guid=row.InterfaceGuid.to_u128();
+        if row.InterfaceIndex!=index||row.InterfaceLuid.Value!=value||guid==0||row.OperStatus!=IfOperStatusUp{return None;}
+        let mut current=0;
+        if GetBestInterface(u32::from_le_bytes([1,1,1,1]),&mut current)!=0||current!=index{return None;}
+        let mut again=NET_LUID_LH::default();
+        ConvertInterfaceIndexToLuid(current,&mut again).ok().ok()?;
+        if again.Value!=value{return None;}
+        Some(traffic_model::Sample{interface:traffic_model::Interface{luid:value,guid},rx:row.InOctets,tx:row.OutOctets})
     }
 }
 

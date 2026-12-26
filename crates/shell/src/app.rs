@@ -1,6 +1,7 @@
 //! The program: one thread that waits, hears what happened, changes the state and repaints
 //! what the change touched. Between events it sleeps.
 use crate::icons::FACE;
+use crate::input_policy::HookPolicy;
 use crate::jobs::{self, Link, Loader, Msg};
 use crate::overlay::{in_the_middle, Overlay, Panel, Scene, Shown, Side, Slot};
 use crate::state::*;
@@ -241,6 +242,56 @@ fn new_outside_press(previous: u8, down: u8, inside: bool, dragging: bool) -> bo
     down & !previous != 0 && !inside && !dragging
 }
 
+/// Settings is an intentional long-lived sheet, not a transient popup.
+/// Preserve its session through overlay recreation without going through the
+/// normal open/prepare path (which resets drafts and may commit the old caret).
+type SettingsResume = smooth_core::settings_display::Session<Page,Field>;
+
+/// Suspension is not a completed slider gesture or an edit blur. Keep the
+/// exact text/caret/selection in drafts without modifying persisted Config.
+fn suspend_settings_edit(st:&mut State) {
+    st.settings_scale=None;
+    st.field=None;
+    st.settings_choice=None;
+}
+fn apply_settings_resume(st:&mut State, ready:&smooth_core::settings_display::Restored<Page,Field>) {
+    st.monitor=ready.placement.monitor;
+    st.settings_at=ready.placement.anchor.map(|(x,y)|(ready.placement.monitor,x,y));
+    st.field=ready.field;
+}
+
+#[test]
+fn settings_rebuild_keeps_uncommitted_draft_caret_and_cancels_provisional_scale() {
+    use smooth_core::settings_display::{self,Display,Saved,Session};
+    let mut st=State::new(Config::default(),util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});
+    st.cfg.general.name="Saved".into();
+    let draft=TextBox{text:"Uncommitted name".into(),caret:3,anchor:9};
+    st.drafts.insert(Field::Name,draft.clone());
+    st.field=Some(Field::Name);
+    st.settings_scale=Some(137);
+    let cfg=st.cfg.clone();
+    let session=Session{page:Page::General,placement:Saved{display:Display{id:2,name:"DISPLAY2".into(),primary:false},
+        anchor:Some((0.85,0.75)),scroll:179.0},field:st.field,had_keyboard:true,previous_foreground:44,previous_pid:7};
+    suspend_settings_edit(&mut st);
+    assert_eq!(st.settings_scale,None);
+    assert_eq!(st.field,None);
+    assert_eq!(st.cfg,cfg);
+    assert_eq!(st.drafts.get(&Field::Name),Some(&draft));
+    let new_displays=[Display{id:7,name:"DISPLAY2".into(),primary:false}];
+    let ready=settings_display::finish(&session,&new_displays,44,7,false,true).unwrap();
+    apply_settings_resume(&mut st,&ready);
+    assert_eq!(st.monitor,7);
+    assert_eq!(st.settings_at,Some((7,0.85,0.75)));
+    assert_eq!(st.field,Some(Field::Name));
+    assert_eq!(st.drafts.get(&Field::Name),Some(&draft));
+    assert_eq!(st.cfg,cfg);
+    let passive=settings_display::finish(&session,&new_displays,91,9,false,true).unwrap();
+    apply_settings_resume(&mut st,&passive);
+    assert_eq!(st.field,None);
+    assert_eq!(st.drafts.get(&Field::Name),Some(&draft));
+    assert_eq!(st.cfg,cfg);
+}
+
 /// What must be written to disk.
 #[derive(Default)]
 pub struct Unsaved {
@@ -321,6 +372,8 @@ impl Run {
     /// A trial or hands-off diagnostic copy must not replace executables,
     /// consume the normal update memory, or launch a background update check.
     fn updates_allowed(self) -> bool { crate::update::runtime_updates_allowed(self.trial, self.hands_off) }
+    /// Both a trial and a hands-off diagnostic must never install a keyboard hook.
+    fn hook_keys_allowed(self) -> bool { !self.trial && !self.hands_off }
 }
 
 #[test]
@@ -329,6 +382,7 @@ fn updater_is_disabled_in_trial_and_hands_off_modes() {
         (false, true, false), (true, true, false)] {
         let run = Run { trial, hands_off, screens: 0 };
         assert_eq!(run.updates_allowed(), allowed);
+        assert_eq!(run.hook_keys_allowed(), allowed);
     }
 }
 
@@ -382,7 +436,7 @@ pub struct App {
     elevated_attempted: bool,
     elevated_checked_pid: u32,
     elevated_owns_win: bool,
-    elevated_dispatch: bool,
+    elevated_dispatch: Option<keys::Key>,
     // The world outside.
     /// Screens covered by something that is full screen, and those where a window reaches the bar.
     pub covered: Vec<isize>,
@@ -411,6 +465,10 @@ pub struct App {
     pub sketch: Option<u64>,
     /// What is being dragged into another program.
     pub taking: Option<crate::clips::Taking>,pub(crate) drag_hover:crate::drop_policy::HoverGesture,pub settings_y:Option<f32>,
+    settings_resume: Option<SettingsResume>,
+    settings_restore_field: Option<Field>,
+    settings_restoring: bool,
+    settings_restore_keyboard: Option<(isize,u32)>,
     /// Bring what is selected into view after the next painting.
     pub reveal: bool,
     apps_at: Option<Instant>,
@@ -642,7 +700,7 @@ impl App {
             elevated_attempted: false,
             elevated_checked_pid: 0,
             elevated_owns_win: false,
-            elevated_dispatch: false,
+            elevated_dispatch: None,
             explorer_bar: None,
             active: false,
             last_ime:None,
@@ -665,6 +723,7 @@ impl App {
             shot_at: None,
             sketch: None,
             taking: None,drag_hover:Default::default(),settings_y:None,
+            settings_resume: None,settings_restore_field:None,settings_restoring:false,settings_restore_keyboard:None,
             reveal: false,
             apps_at: None,
             radio_expires_at: None,
@@ -808,17 +867,33 @@ impl App {
 
     fn refresh(&mut self, dirty: u32) {
         let mut failed = false;
+        let target=self.settings_restoring.then(||self.shown.panel.as_ref()
+            .filter(|p|matches!(p.what,What::Settings(_))).map(|p|p.monitor)).flatten();
+        let mut settings_composed=false;
         for s in &mut self.screens {
-            failed |= s.refresh(&self.st, self.motion, &self.shown, dirty).is_err();
+            let ok=s.refresh(&self.st,self.motion,&self.shown,dirty).is_ok();
+            if target==Some(s.m.id){settings_composed=ok;}
+            failed|=!ok;
         }
         // The graphics device can be taken away at any time: a driver update, a crash, sleep.
         if failed && self.gfx.recover() {
             self.restyle();
+            settings_composed=false;
             for s in &mut self.screens {
-                let _ = s.refresh(&self.st, self.motion, &self.shown, topic::ALL);
+                let ok=s.refresh(&self.st,self.motion,&self.shown,topic::ALL).is_ok();
+                if target==Some(s.m.id){settings_composed=ok;}
             }
         }
-        if let Some(y)=self.settings_y.take(){for screen in &mut self.screens{let _=screen.with(&self.st,self.motion,Slot::Sheet,|cx,s|{if matches!(s.what,What::Settings(_)){let _=s.page.restore_y(cx,&s.what,y);}});}}
+        if self.settings_restoring {
+            self.restore_settings_scroll(settings_composed);
+        } else if let Some(y)=self.settings_y.take() {
+            // Normal filter/page scroll restoration remains unchanged.
+            for screen in &mut self.screens {
+                let _=screen.with(&self.st,self.motion,Slot::Sheet,|cx,s|{
+                    if matches!(s.what,What::Settings(_)){let _=s.page.restore_y(cx,&s.what,y);}
+                });
+            }
+        }
 let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.take_off();
         if std::mem::take(&mut self.reveal) {
@@ -1614,7 +1689,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let music_open = self.panel() == Some(&What::Music);
         let st = &mut self.st;
         match m {
-            Msg::Key(k) => self.key(k),
+            Msg::Key(k) => {
+                if self.hook_policy().allows_local(k, self.elevated_owns_win) { self.key(k); }
+            }
             Msg::ElevatedInput(serial, event) => self.elevated_input_event(serial, event),
             Msg::Launched(serial, ok) => {
                 if self.focus_request.as_ref().is_some_and(|p| p.serial == serial) {
@@ -1819,7 +1896,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Msg::Windows(wins::Change::Moved) => self.after(Tick::Look, 60),
             Msg::Stats(s, top) => {
                 st.cpu.push_back(s.cpu);
-                st.traffic.push_back((s.down as f32, s.up as f32));
+                if let (Some(down),Some(up))=(s.down,s.up){
+                    st.traffic.push_back((down as f32,up as f32));
+                }else{st.traffic.clear();}
                 while st.cpu.len() > 60 {
                     st.cpu.pop_front();
                 }
@@ -2151,15 +2230,158 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             let now = self.monitors();
             now.len() == self.screens.len() && now.iter().zip(&self.screens).all(|(a, b)| *a == b.m)
         };
-        if same {
+        if same && (self.settings_resume.is_none() || self.failed==0) {
             if self.gfx.recover() {
                 self.restyle();
             }
+            if self.settings_restoring{self.dirty|=topic::VIEW;}
+            self.restore_pending_settings();
             return;
         }
         self.start_over();
     }
+
+    fn remember_settings_for_rebuild(&mut self) {
+        let Some(Panel{what:What::Settings(page),monitor,..})=self.shown.panel.as_ref() else{return;};
+        let (page,monitor)=(*page,*monitor);
+        let old=self.screen(monitor);
+        let display=old.map(|s|smooth_core::settings_display::Display{id:s.m.id,name:s.m.name.clone(),primary:s.m.primary})
+            .unwrap_or(smooth_core::settings_display::Display{id:monitor,name:String::new(),primary:false});
+        let surface=old.and_then(|s|s.surface(Slot::Sheet)).filter(|s|s.what==What::Settings(page));
+        let had_keyboard=self.visible && !self.run.hands_off &&
+            (!self.settings_restoring||self.settings_restore_keyboard.is_some()) &&
+            old.is_some_and(|s|wins::foreground()==s.input);
+        let field=self.st.field.filter(|f|had_keyboard && *f!=Field::WifiPassword &&
+            (surface.is_some_and(|s|s.page.edit(*f).is_some()) || self.settings_restore_field==Some(*f)));
+        let scroll=self.settings_y.or_else(||surface.map(|s|s.page.offset_y())).unwrap_or(0.0);
+        let anchor=self.st.settings_at.filter(|(id,_,_)|*id==monitor).map(|(_,x,y)|(x,y));
+        self.settings_resume=Some(SettingsResume{page,placement:smooth_core::settings_display::Saved{display,anchor,scroll},
+            field,had_keyboard,previous_foreground:self.before,
+            previous_pid:wins::pid(util::hwnd(self.before))});
+        // Neither a display event nor compositor rebuild is a deliberate
+        // edit commit. Cancel the unfinished scale preview and any pointer
+        // capture rather than applying the slider's provisional value.
+        suspend_settings_edit(&mut self.st);
+        self.last_ime=None;
+        self.focus_search=None;
+        self.settings_y=None;
+        self.settings_restore_field=None;
+        self.settings_restore_keyboard=None;
+        self.settings_restoring=false;
+        self.reveal=false;
+        if !matches!(self.grab,crate::input::Grab::None){win::capture(None);}
+    }
+
+    /// New actual input supersedes an old pending display restoration.
+    pub(crate) fn abandon_settings_resume_on_input(&mut self){
+        if self.settings_restoring||self.settings_resume.is_some(){self.abandon_settings_resume();}
+    }
+
+    fn abandon_settings_resume(&mut self) {
+        self.settings_resume=None;
+        self.settings_restore_field=None;
+        self.settings_restore_keyboard=None;
+        if std::mem::take(&mut self.settings_restoring){self.settings_y=None;}
+    }
+
+    /// Consume saved scroll only after the exact requested sheet composes
+    /// and accepts it. Retry a transient failure passively at bounded cadence.
+    fn restore_settings_scroll(&mut self,composed:bool) {
+        let Some(y)=self.settings_y else{self.abandon_settings_resume();return;};
+        let Some(Panel{what:What::Settings(page),monitor,..})=self.shown.panel.as_ref()else{
+            self.abandon_settings_resume();return;
+        };
+        let (page,monitor)=(*page,*monitor);
+        let keyboard=self.screen(monitor).is_some_and(|s|wins::foreground()==s.input) &&
+            self.settings_restore_keyboard.is_some() && self.visible;
+        let field=self.settings_restore_field.filter(|f|keyboard&&self.st.field==Some(*f));
+        if field.is_none() && self.settings_restore_field.is_some(){
+            self.st.field=None;self.settings_restore_field=None;self.last_ime=None;self.dirty|=topic::EDIT;
+        }
+        let restored=if composed {self.screens.iter_mut().find(|s|s.m.id==monitor).and_then(|screen|
+            screen.with(&self.st,self.motion,Slot::Sheet,|cx,s|->Result<Option<bool>>{
+                let what=What::Settings(page);
+                if s.what!=what || !s.page.has_scroll_body(){return Ok(None);}
+                s.page.restore_y(cx,&what,y)?;
+                if let Some(f)=field{
+                    if let Some(place)=s.page.focus_order(cx.st).into_iter().find(|p|
+                        s.page.spot(*p).and_then(|spot|cx.st.field_for_action(&spot.act))==Some(f)){
+                        s.page.reveal_place(cx,&what,place)?;
+                        return Ok(Some(true));
+                    }
+                    return Ok(Some(false));
+                }
+                Ok(Some(true))
+            })).and_then(|r|r.ok()).flatten()}else{None};
+        if let Some(field_found)=smooth_core::settings_display::consume_scroll_after_apply(&mut self.settings_y,composed,restored) {
+            self.settings_restoring=false;self.settings_restore_field=None;self.settings_restore_keyboard=None;
+            if !field_found{self.st.field=None;self.last_ime=None;self.dirty|=topic::EDIT;}
+        } else {
+            // Body::go can advance its logical offset before painting or
+            // inserting a strip fails. Recreate just that Settings sheet
+            // before retrying instead of trusting an equal numeric offset.
+            if let Some(screen)=self.screens.iter_mut().find(|s|s.m.id==monitor){screen.retry_settings_sheet();}
+            // Never keep a foreground claim through a failed composition.
+            if let Some((old,pid))=self.settings_restore_keyboard.take(){
+                if old!=0 && self.before==old && pid!=0 && wins::pid(util::hwnd(old))==pid{self.return_keyboard();}
+                self.before=0;
+            }
+            if self.st.field.take().is_some(){self.last_ime=None;self.dirty|=topic::EDIT;}
+            self.settings_restore_field=None;
+            self.after(Tick::Display,1000);
+        }
+    }
+
+    fn restore_pending_settings(&mut self) {
+        if self.settings_resume.is_none(){return;}
+        if self.shown.panel.is_some() {
+            self.abandon_settings_resume();
+            return;
+        }
+        let Some(saved)=self.settings_resume.as_ref()else{return;};
+        let displays:Vec<_>=self.screens.iter().map(|s|smooth_core::settings_display::Display{
+            id:s.m.id,name:s.m.name.clone(),primary:s.m.primary}).collect();
+        let foreground=wins::foreground();
+        let already_ours=self.screens.iter().any(|s|s.input==foreground);
+        let Some(ready)=smooth_core::settings_display::finish(saved,&displays,foreground,wins::pid(util::hwnd(foreground)),already_ours,self.visible&&!self.run.hands_off)else{
+            // No usable screens yet: keep the view, not a future keyboard claim.
+            if let Some(saved)=&mut self.settings_resume{saved.defer_keyboard();}
+            self.after(Tick::Display,2000);
+            return;
+        };
+        let Some(input)=self.screen(ready.placement.monitor).map(|s|s.input)else{return;};
+        let saved=self.settings_resume.take().unwrap();
+        self.shown.panel=Some(Panel{what:What::Settings(ready.page),monitor:ready.placement.monitor,from:Rect::default()});
+        apply_settings_resume(&mut self.st,&ready);
+        self.settings_y=Some(ready.placement.scroll);
+        self.settings_restore_field=self.st.field;
+        self.settings_restoring=true;
+        self.last_ime=None;
+        self.dirty|=topic::VIEW|topic::EDIT;
+        // Only a sheet that actually owned the keyboard may reclaim it,
+        // and only if the foreground did not change to an unrelated window.
+        if ready.keyboard {
+            if already_ours && saved.previous_foreground!=0 && saved.previous_pid!=0 &&
+                wins::pid(util::hwnd(saved.previous_foreground))==saved.previous_pid {
+                self.before=saved.previous_foreground;
+            }
+            self.take_keyboard(input);
+            if wins::foreground()==input {
+                self.settings_restore_keyboard=Some((saved.previous_foreground,saved.previous_pid));
+            } else {
+                // Windows may refuse foreground activation. Leave a
+                // readable passive sheet and retain the draft, not a stale
+                // active caret or an implicit commit on a later panel.
+                self.st.field=None;
+                self.settings_restore_field=None;
+                self.last_ime=None;
+            }
+        }
+        self.watch_outside();
+    }
+
     pub fn start_over(&mut self) {
+        self.remember_settings_for_rebuild();
         self.st.invalidate_tray_access();
         win::set_drop_access(false,false);
         self.drag_hover.suspend();
@@ -2183,6 +2405,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.take_over();
             } else {self.reserve();}
         } else {
+            if let Some(saved)=&mut self.settings_resume{saved.defer_keyboard();}
             self.after(Tick::Display, 2000);
             self.failed += 1;
             if self.failed == GIVE_BACK && !self.run.trial {
@@ -2195,6 +2418,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         self.wallpaper();
         self.look_around();
+        if self.failed==0 {self.restore_pending_settings();}
     }
 
     fn elevated_input_allowed(&self) -> bool {
@@ -2260,41 +2484,40 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             elevated_input::Event::Key(k) => {
                 os::shell_trace::note("broker.key", [matches!(k, keys::Key::Win) as i64, self.elevated_owns_win as i64, 0, 0, 0]);
-                if self.elevated_owns_win && self.elevated_input_allowed() && self.st.elevated_input_status == ElevatedInputStatus::Ready {
-                    self.elevated_dispatch = true;
+                if self.elevated_input_allowed() && self.hook_policy().allows_elevated(
+                    k, self.elevated_owns_win, self.st.elevated_input_status == ElevatedInputStatus::Ready) {
+                    self.elevated_dispatch = Some(k);
                     self.key(k);
-                    self.elevated_dispatch = false;
+                    self.elevated_dispatch = None;
                 }
             }
         }
         self.dirty |= topic::VIEW;
     }
 
+    fn hook_policy(&self) -> HookPolicy {
+        HookPolicy::current(&self.st.cfg, self.run.hook_keys_allowed() && self.failed < GIVE_BACK, self.game)
+    }
+
     /// The elevated helper owns configured Win gestures only after its authenticated handshake.
     /// Other hooks stay with the medium UI; ordinary app launches stay in that process too.
     fn take_keys(&mut self) {
         if !self.elevated_input_allowed() { self.stop_elevated_input(); }
-        let g = &self.st.cfg.general;
-        let on = !self.run.trial && self.failed < GIVE_BACK;
-        let normal = on && !self.game;
-        let win = on && g.win_key && (!self.game || g.replace_taskbar);
-        let clips = normal && g.clips_key && self.st.cfg.feeds.clipboard;
-        let local_win = win && !self.elevated_owns_win;
-        let local_clips = clips && !self.elevated_owns_win;
-        keys::WIN.store(local_win, Relaxed);
-        keys::WIN_ALONE.store(self.game, Relaxed);
-        let alt_tab = normal && g.alt_tab;
-        keys::ALT_TAB.store(alt_tab, std::sync::atomic::Ordering::SeqCst);
-        keys::VOLUME.store(normal && g.media_keys, Relaxed);
-        keys::CLIPS.store(local_clips, Relaxed);
+        let policy = self.hook_policy();
+        let local = policy.local_menu(self.elevated_owns_win);
+        keys::WIN.store(local.win, Relaxed);
+        keys::WIN_ALONE.store(local.alone, Relaxed);
+        keys::ALT_TAB.store(policy.alt_tab, std::sync::atomic::Ordering::SeqCst);
+        keys::VOLUME.store(policy.volume, Relaxed);
+        keys::CLIPS.store(local.clips, Relaxed);
         if self.elevated_owns_win {
             if let Some(broker) = &self.elevated_broker {
-                broker.policy(elevated_input::Policy { win, alone: self.game, clips });
+                broker.policy(policy.menu);
             }
         }
-        os::shell_trace::note("keys.policy", [local_win as i64, self.elevated_owns_win as i64, self.game as i64, local_clips as i64, on as i64]);
-        let keep_hook = local_win || local_clips || alt_tab || normal && g.media_keys;
-        if !alt_tab { self.cancel_switch_for_action(); }
+        os::shell_trace::note("keys.policy", [local.win as i64, self.elevated_owns_win as i64, self.game as i64, local.clips as i64, (self.run.hook_keys_allowed() && self.failed < GIVE_BACK) as i64]);
+        let keep_hook = local.win || local.clips || policy.alt_tab || policy.volume;
+        if !policy.alt_tab { self.cancel_switch_for_action(); }
         if keep_hook {
             keys::start(self.link.post(Msg::Key));
         } else {
@@ -2732,6 +2955,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// keyboard later; this avoids wallpaper engines seeing our monitor-sized input HWND as
     /// a foreground fullscreen application just because a volume slider or a menu opened.
     pub fn open_with_keyboard(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, keyboard: bool) {
+        // A user opening something else supersedes a pending transient
+        // display handover; never resurrect Settings over their new panel.
+        self.abandon_settings_resume();
         if what != What::Switcher { self.cancel_switch_for_action(); }
         self.clear_menu();
         self.cancel(Tick::Unhover);
@@ -2781,6 +3007,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        self.abandon_settings_resume();
         self.remember_foreground();
         self.return_keyboard();
         if self.panel()==Some(&What::Music)||what==What::Music{self.reset_spotify_control();}
@@ -2825,15 +3052,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.screens[i].vanish(false);
         if wins::foreground() != h {
             win::focus(h);
-            if wins::foreground() != h && self.elevated_dispatch {
-                if let Some(broker) = &self.elevated_broker {
+            if wins::foreground() != h {
+                if let (Some(broker), Some(key)) = (&self.elevated_broker, self.elevated_dispatch) {
                     os::shell_trace::note("broker.focus_own", [h as i64, wins::foreground() as i64, 0, 0, 0]);
-                    broker.focus_own(h);
+                    broker.focus_own(h, key);
                 }
             }
         }
         self.active = self.has_keyboard();
-        os::shell_trace::note("panel.focus", [h as i64, wins::foreground() as i64, self.active as i64, self.elevated_dispatch as i64, monitor as i64]);
+        os::shell_trace::note("panel.focus", [h as i64, wins::foreground() as i64, self.active as i64, self.elevated_dispatch.is_some() as i64, monitor as i64]);
         self.watch_outside();
     }
     fn return_keyboard(&mut self) {
@@ -3017,6 +3244,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn close(&mut self, back: bool) { self.close_inner(back, true); }
     pub(crate) fn close_after_switch(&mut self) { self.close_inner(false, false); }
     fn close_inner(&mut self, back: bool, cancel_switch: bool) {
+        self.abandon_settings_resume();
         self.clear_menu();
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else {
@@ -3543,13 +3771,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.later(Tick::Restyle, 95);
         }
         if was.general.interface_percent() != now.general.interface_percent() || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
-            let open = self.shown.panel.clone();
-            let keyboard = self.has_keyboard();
-self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|s|matches!(s.what,What::Settings(_))).map(|s|s.page.offset_y());
+            // Settings is restored by start_over itself, preserving the
+            // exact draft/caret session rather than re-preparing the page.
+            // Retain the old reopen behavior for all other panels.
+            let open=self.shown.panel.clone().filter(|p|!matches!(p.what,What::Settings(_)));
+            let keyboard=self.has_keyboard();
             self.start_over();
-            // Stay in the settings while trying things out.
-            if let Some(p) = open {
-                self.open_with_keyboard(p.what, Some(p.monitor), None, keyboard);
+            if let Some(p)=open {
+                self.open_with_keyboard(p.what,Some(p.monitor),None,keyboard);
             }
         } else if (was.bar.edge_offset, was.look.compact) != (now.bar.edge_offset, now.look.compact) {
             self.reserve();

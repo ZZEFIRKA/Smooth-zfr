@@ -7,6 +7,7 @@ mod drop_policy;
 mod guard;
 mod icons;
 mod input;
+mod input_policy;
 mod install;
 mod jobs;
 mod headsetcontrol;

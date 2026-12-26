@@ -840,6 +840,7 @@ impl Page {
         }
     }
 
+    pub fn has_scroll_body(&self)->bool{self.body.is_some()}
     pub fn offset_y(&self)->f32{self.body.as_ref().map_or(0.,|b|b.scroll)}
 pub fn restore_y(&mut self,cx:&Cx,w:&What,y:f32)->Result<()>{if let Some(b)=self.body.as_mut(){b.go(cx,w,y,None)?;}Ok(())}
     fn leave(&self, time: Duration) -> Result<()> {

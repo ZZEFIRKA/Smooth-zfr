@@ -68,6 +68,14 @@ impl App {
     }
 
     pub fn input(&mut self, e: Ev) {
+        // Ignore an old destroyed HWND/capture's queued events. Real new
+        // input must win over a delayed Settings viewport restoration.
+        let fresh_input=match &e {
+            Ev::Press(h,..)|Ev::Wheel(h,..)=>self.index(*h).is_some(),
+            Ev::Key(_)|Ev::Char(_)=>self.index(wins::foreground()).is_some(),
+            _=>false,
+        };
+        if fresh_input{self.abandon_settings_resume_on_input();}
         match e {
             Ev::Move(h, x, y) => self.moved(h, x, y),
             Ev::Leave(h) => {
@@ -1665,6 +1673,7 @@ let _=self.to.media.send(cmd);
         let actual=crate::uia::spot_key(&self.st,self.screens[n].m.id,slot,&s,self.search_menu_for(slot));
         let role=s.navigation_role(&self.st);
         if !what.matches(&actual,role)||matches!(slot,Slot::Bar(Island::TrayGroup(_)))&&actual.is_none(){return;}
+        self.abandon_settings_resume_on_input();
         match (what,&s.act) {
             (Ask::Focus(_,_),_) if role.focusable()=>self.focus_on(n,slot,place),
             (Ask::Press(_,_),_) if role.pressable()=>{

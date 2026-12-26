@@ -1,6 +1,7 @@
 //! Open windows: which there are, whose they are, and what can be done with them.
 use crate::util::{file_stem, hwnd, id, process_path, text};
 use crate::Post;
+use crate::window_cache::{Owner, WindowCache};
 use smooth_core::layout::land;
 use smooth_core::{rect, Rect};
 use std::cell::{Cell, RefCell};
@@ -33,18 +34,11 @@ pub struct Win {
     pub monitor: isize,
 }
 
-#[derive(Clone)]
-struct Owner {
-    aumid: String,
-    exe: String,
-    pid: u32,
-}
-
-/// Remembers who owns which window, so listing them is cheap.
+/// Remembers who owns which window, so listing them is cheap. The cached
+/// identity and geometry have the same HWND + current listed PID lifetime.
 #[derive(Default)]
 pub struct Lister {
-    owners: RefCell<HashMap<isize, Owner>>,
-    sizes: RefCell<HashMap<isize, (i32, i32)>>,
+    cache: RefCell<WindowCache>,
 }
 
 pub(crate) fn class(h: HWND) -> String {
@@ -114,9 +108,11 @@ fn listed_pid(h: HWND) -> u32 {
         pid
     }
 }
-fn owner_of(h: HWND) -> Owner {
-    let pid=listed_pid(h);
-    Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid }
+fn owner_of(h: HWND, pid: u32) -> Option<Owner> {
+    let owner = Owner { aumid: window_aumid(h).or_else(|| process_aumid(pid)).unwrap_or_default(), exe: process_path(pid).unwrap_or_default(), pid };
+    // A newly queried HWND may have been replaced during the slower COM or
+    // process metadata lookup; never cache identities assembled across owners.
+    (pid != 0 && listed_pid(h) == pid).then_some(owner)
 }
 /// Recheck the catalog identity before using a taskbar tile that may still
 /// contain a handle reused by another process. Hosted Store apps use the
@@ -136,8 +132,8 @@ impl Lister {
         unsafe {
             let _ = EnumWindows(Some(add), LPARAM(&mut all as *mut _ as isize));
         }
-        let mut owners = self.owners.borrow_mut();
-        let mut sizes = self.sizes.borrow_mut();
+        let mut cache = self.cache.borrow_mut();
+        let now = Instant::now();
         let out: Vec<Win> = all
             .into_iter()
             .filter(|h| on_taskbar(*h))
@@ -146,10 +142,11 @@ impl Lister {
                 if t.is_empty() {
                     return None;
                 }
-                let o = owners.entry(id(h)).or_insert_with(|| owner_of(h)).clone();
+                let pid = listed_pid(h);
+                let entry = cache.observe(id(h), pid, now, || owner_of(h, pid))?;
                 let monitor = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize };
                 let minimized = unsafe { IsIconic(h).as_bool() };
-                if !minimized || !sizes.contains_key(&id(h)) {
+                if !minimized || entry.extent.is_none() {
                     let mut r = RECT::default();
                     unsafe {
                         if minimized {
@@ -168,16 +165,16 @@ impl Lister {
                         }
                     }
                     if r.right > r.left && r.bottom > r.top {
-                        sizes.insert(id(h), (r.right - r.left, r.bottom - r.top));
+                        entry.extent = Some((r.right - r.left, r.bottom - r.top));
                     }
                 }
-                let extent = sizes.get(&id(h)).copied().unwrap_or((16, 9));
-                Some(Win { hwnd: id(h), title: t, aumid: o.aumid, exe: o.exe, pid: o.pid, minimized, extent, monitor })
+                let extent = entry.extent.unwrap_or((16, 9));
+                let o = &entry.owner;
+                Some(Win { hwnd: id(h), title: t, aumid: o.aumid.clone(), exe: o.exe.clone(), pid: o.pid, minimized, extent, monitor })
             })
             .collect();
         let live: std::collections::HashSet<isize> = out.iter().map(|w| w.hwnd).collect();
-        owners.retain(|h, _| live.contains(h));
-        sizes.retain(|h, _| live.contains(h));
+        cache.retain(|h| live.contains(&h));
         out
     }
 }
