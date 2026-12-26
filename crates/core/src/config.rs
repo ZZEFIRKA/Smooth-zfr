@@ -176,6 +176,9 @@ pub struct General {
     pub media_keys: bool,
     /// Win+V opens our list of copied things.
     pub clips_key: bool,
+    /// Explicit opt-ins; existing profiles keep Windows' new shortcuts.
+    pub notifications_key: bool,
+    pub sound_key: bool,
     pub clock: Clock,
     /// Draw real seconds on current-time clocks, independently of agenda times.
     pub clock_seconds: bool,
@@ -413,6 +416,8 @@ impl Default for General {
             alt_tab: true,
             media_keys: true,
             clips_key: true,
+            notifications_key: false,
+            sound_key: false,
             clock: Clock::Auto,
             clock_seconds: false,
             week_starts_monday: true,
@@ -1073,6 +1078,15 @@ mod tests {
         let c = Config::parse("[general]\nelevated_input=false\n");
         assert!(!c.general.elevated_input);
         assert!(!Config::parse(&toml::to_string_pretty(&c).unwrap()).general.elevated_input);
+    }
+    #[test]
+    fn new_system_shortcuts_are_explicit_opt_ins_on_default_and_existing_profiles() {
+        let c=Config::parse("[general]\nwin_key=true\n");
+        assert!(!c.general.notifications_key && !c.general.sound_key);
+        assert!(!Config::default().general.notifications_key && !Config::default().general.sound_key);
+        let c=Config::parse("[general]\nnotifications_key=true\nsound_key=true\n");
+        let c=Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert!(c.general.notifications_key && c.general.sound_key);
     }
     #[test]
     fn seconds_on_current_clock_is_opt_in_and_round_trips_without_changing_hour_format() {

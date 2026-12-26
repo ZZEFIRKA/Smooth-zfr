@@ -10,14 +10,12 @@ use windows::Win32::System::Com::*;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::*;
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Shell::*;
 use windows::core::*;
 
 static NEXT_DRAG: AtomicU64 = AtomicU64::new(0);
 const SOURCE_EFFECTS: u32 = DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0;
-use smooth_core::stash::{file_list_count, MAX_FILE_BYTES, MAX_PATH_UNITS};
 #[cfg(test)]
-use smooth_core::stash::MAX_DROP_FILES;
+use smooth_core::stash::{file_list_count, MAX_DROP_FILES, MAX_PATH_UNITS};
 // The Stash already limits decoded UTF-8 text; bound the HGLOBAL before copying it too.
 const MAX_TEXT_BYTES: usize = 400_016;
 const MAX_TEXT_UTF8: usize = 200_000;
@@ -50,42 +48,7 @@ fn medium<T>(d: &IDataObject, cf: CLIPBOARD_FORMAT, authorized: &impl Fn() -> bo
 }
 
 fn files(d: &IDataObject, authorized: &impl Fn() -> bool) -> Option<Vec<String>> {
-    medium(d, CF_HDROP, authorized, |g| unsafe {
-        let size = GlobalSize(g);
-        if !(22..=MAX_FILE_BYTES).contains(&size) {
-            return None;
-        }
-        let p = GlobalLock(g).cast::<u8>();
-        if p.is_null() {
-            return None;
-        }
-        let count = file_list_count(std::slice::from_raw_parts(p, size));
-        let _ = GlobalUnlock(g);
-        let count = count?;
-        // Ask Shell to perform its native ANSI/Unicode path conversion only
-        // after we have validated the source allocation's bounded path list.
-        let drop = HDROP(g.0);
-        if DragQueryFileW(drop, u32::MAX, None) as usize != count {
-            return None;
-        }
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count as u32 {
-            let n = DragQueryFileW(drop, i, None) as usize;
-            if !(1..=MAX_PATH_UNITS).contains(&n) {
-                return None;
-            }
-            let mut buf = vec![0u16; n + 1];
-            if DragQueryFileW(drop, i, Some(&mut buf)) as usize != n {
-                return None;
-            }
-            let path = smooth_platform::util::text(&buf);
-            if path.is_empty() {
-                return None;
-            }
-            out.push(path);
-        }
-        Some(out)
-    })
+    medium(d, CF_HDROP, authorized, |g| smooth_platform::clipboard::decode_dropfiles_if(g, authorized))
 }
 fn text(d: &IDataObject, authorized: &impl Fn() -> bool) -> Option<String> {
     medium(d, CF_UNICODETEXT, authorized, |g| unsafe {

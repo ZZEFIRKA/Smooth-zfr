@@ -18,13 +18,15 @@ impl HookPolicy {
                 win: on && g.win_key && (!game || g.replace_taskbar),
                 alone: game,
                 clips: normal && g.clips_key && cfg.feeds.clipboard,
+                notifications: normal && g.win_key && g.notifications_key && cfg.home.notifications,
+                sound: normal && g.win_key && g.sound_key,
             },
             alt_tab: normal && g.alt_tab,
             volume: normal && g.media_keys,
         }
     }
     pub fn local_menu(self, elevated_owns: bool) -> Policy {
-        if elevated_owns { Policy { win: false, clips: false, alone: self.menu.alone } }
+        if elevated_owns { Policy { alone: self.menu.alone, ..Policy::default() } }
         else { self.menu }
     }
     pub fn allows_local(self, key: Key, elevated_owns: bool) -> bool {
@@ -117,6 +119,28 @@ mod tests {
         assert!(!policy.allows_local(Key::WinBlocked(12), true));
         assert!(!policy.allows_elevated(Key::WinBlocked(12), true, true));
         assert!(!policy.allows_elevated(Key::App(9, false), true, true));
+    }
+    #[test]
+    fn new_shortcuts_require_current_opt_in_feature_and_owner() {
+        let mut cfg=enabled();
+        for k in [Key::Notifications,Key::Sound] {
+            assert!(!HookPolicy::current(&cfg,true,false).allows_local(k,false));
+            assert!(!HookPolicy::current(&cfg,true,false).allows_elevated(k,true,true));
+        }
+        cfg.general.notifications_key=true; cfg.general.sound_key=true;cfg.home.notifications=true;
+        for k in [Key::Notifications,Key::Sound] {
+            let p=HookPolicy::current(&cfg,true,false);
+            assert!(p.allows_local(k,false));assert!(p.allows_elevated(k,true,true));
+            assert!(!p.allows_local(k,true));assert!(!p.allows_elevated(k,true,false));
+            assert!(!HookPolicy::current(&cfg,true,true).allows_local(k,false));
+            assert!(!HookPolicy::current(&cfg,false,false).allows_elevated(k,true,true));
+        }
+        cfg.home.notifications=false;
+        let p=HookPolicy::current(&cfg,true,false);
+        assert!(!p.allows_local(Key::Notifications,false));assert!(!p.allows_elevated(Key::Notifications,true,true));
+        assert!(p.allows_local(Key::Sound,false));
+        cfg.general.win_key=false;
+        assert!(!HookPolicy::current(&cfg,true,false).allows_local(Key::Sound,false));
     }
     #[test]
     fn inactive_policy_dispatches_no_hook_actions() {

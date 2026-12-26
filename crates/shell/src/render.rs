@@ -39,6 +39,7 @@ pub fn run(args: &[String]) -> Result<()> {
             .unwrap_or(Lang::En).resolve(Lang::En);
         smooth_core::i18n::set_language(language);
         let gfx = Gfx::new()?;
+        gfx.shared.set_locale(smooth_core::i18n::tag());
         let scale: f32 = val("scale").and_then(|s| s.parse().ok()).unwrap_or(1.0);
         let viewport = val("viewport").and_then(|s| s.split_once('x')).and_then(|(w, h)| {
             let (w, h) = (w.parse::<f32>().ok()?, h.parse::<f32>().ok()?);

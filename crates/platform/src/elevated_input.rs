@@ -26,11 +26,13 @@ const DEAD: Duration = Duration::from_secs(5);
 const FOCUS_AGE: Duration = Duration::from_millis(900);
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Policy { pub win: bool, pub alone: bool, pub clips: bool }
+pub struct Policy { pub win: bool, pub alone: bool, pub clips: bool, pub notifications: bool, pub sound: bool }
 impl Policy {
-    fn bits(self) -> u8 { u8::from(self.win) | u8::from(self.alone) << 1 | u8::from(self.clips) << 2 }
+    fn bits(self) -> u8 { u8::from(self.win) | u8::from(self.alone) << 1 | u8::from(self.clips) << 2
+            | u8::from(self.notifications) << 3 | u8::from(self.sound) << 4 }
     fn from_bits(bits: u64) -> Option<Self> {
-        (bits <= 7).then_some(Self { win: bits & 1 != 0, alone: bits & 2 != 0, clips: bits & 4 != 0 })
+        (bits <= 31).then_some(Self { win: bits & 1 != 0, alone: bits & 2 != 0, clips: bits & 4 != 0,
+            notifications: bits & 8 != 0, sound: bits & 16 != 0 })
     }
     /// Match the discrete actions that the configured hook may replace.
     /// The protocol conveys no arbitrary keyboard input.
@@ -41,12 +43,16 @@ impl Policy {
             App(n, _) => self.win && !self.alone && n < 9,
             Quick | Tray | Search => self.win && !self.alone,
             Clips => self.clips,
+            Notifications => self.win && !self.alone && self.notifications,
+            Sound => self.win && !self.alone && self.sound,
             _ => false,
         }
     }
     fn install(self) {
         keys::WIN_ALONE.store(self.alone, SeqCst);
         keys::CLIPS.store(self.clips, SeqCst);
+        keys::NOTIFICATIONS.store(self.notifications, SeqCst);
+        keys::SOUND.store(self.sound, SeqCst);
         keys::WIN.store(self.win, SeqCst);
     }
 }
@@ -91,7 +97,7 @@ impl Frame {
 fn key_code(k: keys::Key) -> Option<u64> {
     use keys::Key::*;
     Some(match k {
-        Win => 1, Quick => 2, Tray => 3, Search => 4, Clips => 5,
+        Win => 1, Quick => 2, Tray => 3, Search => 4, Clips => 5, Notifications => 6, Sound => 7,
         App(n, new) if n < 9 => 16 + n as u64 + if new { 16 } else { 0 },
         _ => return None,
     })
@@ -99,7 +105,7 @@ fn key_code(k: keys::Key) -> Option<u64> {
 fn code_key(n: u64) -> Option<keys::Key> {
     use keys::Key::*;
     Some(match n {
-        1 => Win, 2 => Quick, 3 => Tray, 4 => Search, 5 => Clips,
+        1 => Win, 2 => Quick, 3 => Tray, 4 => Search, 5 => Clips, 6 => Notifications, 7 => Sound,
         16..=24 => App((n - 16) as usize, false), 32..=40 => App((n - 32) as usize, true),
         _ => return None,
     })
@@ -476,7 +482,7 @@ fn parent_session(pipe: &Handle, child: &Handle, image_lock: Handle, s: &Shared,
 
 #[derive(Clone, Copy)]
 struct Physical { key: keys::Key, at: Instant, foreground: isize, pid: u32 }
-fn opens_menu(k: keys::Key) -> bool { matches!(k, keys::Key::Win | keys::Key::Search | keys::Key::Clips | keys::Key::Quick | keys::Key::Tray) }
+fn opens_menu(k: keys::Key) -> bool { matches!(k, keys::Key::Win | keys::Key::Search | keys::Key::Clips | keys::Key::Quick | keys::Key::Tray | keys::Key::Notifications | keys::Key::Sound) }
 #[derive(Default)]
 struct FocusGrant(Option<Physical>);
 impl FocusGrant {
@@ -601,8 +607,9 @@ mod tests {
     #[test]
     fn fixed_protocol_is_canonical_and_rejects_unknown_operations() {
         for f in [Frame::Authorize, Frame::Ready, Frame::Stop, Frame::Heartbeat,
-            Frame::Policy(Policy { win: true, clips: true, alone: false }),
-            Frame::Focus(0x1234), Frame::Key(keys::Key::Win), Frame::Key(keys::Key::App(8,true))] {
+            Frame::Policy(Policy { win: true, clips: true, alone: false, notifications: true, sound: true }),
+            Frame::Focus(0x1234), Frame::Key(keys::Key::Win), Frame::Key(keys::Key::App(8,true)),
+            Frame::Key(keys::Key::Notifications),Frame::Key(keys::Key::Sound)] {
             assert_eq!(Frame::decode(f.encode().unwrap()), Some(f));
         }
         assert!(Frame::Focus(0).encode().is_none());
@@ -616,7 +623,7 @@ mod tests {
         bad[3] = 0xff;
         assert!(Frame::decode(bad).is_none());
         let mut bad = Frame::Policy(Policy::default()).encode().unwrap();
-        bad[4] = 8;
+        bad[4] = 32;
         assert!(Frame::decode(bad).is_none());
         let mut bad = Frame::Key(keys::Key::Win).encode().unwrap(); bad[4] = 0xff;
         assert!(Frame::decode(bad).is_none());
@@ -625,7 +632,7 @@ mod tests {
     fn focus_is_one_shot_recent_and_cannot_follow_unrelated_activation() {
         let at = Instant::now();
         let physical = Physical { key: keys::Key::Win, at, foreground: 42, pid: 10 };
-        let policy = Policy { win: true, clips: true, alone: false };
+        let policy = Policy { win: true, clips: true, alone: false, notifications: true, sound: true };
         let mut grant = FocusGrant::default();
         assert!(!grant.claim(at,42,10,false,true));
         grant.observe(physical, policy);
@@ -647,14 +654,16 @@ mod tests {
     #[test]
     fn revoked_menu_grant_cannot_be_reused_after_reenable() {
         let at = Instant::now();
-        let all = Policy { win: true, clips: true, alone: false };
+        let all = Policy { win: true, clips: true, alone: false, notifications: true, sound: true };
         let win_only = Policy { clips: false, ..all };
         let clips_only = Policy { win: false, ..all };
         let game = Policy { alone: true, clips: false, ..all };
         let physical = |key| Physical { key, at, foreground: 42, pid: 10 };
         let mut grant = FocusGrant::default();
         for (key, revoked) in [(keys::Key::Clips, win_only), (keys::Key::Win, clips_only),
-            (keys::Key::Quick, game), (keys::Key::Search, game), (keys::Key::Tray,game)] {
+            (keys::Key::Quick, game), (keys::Key::Search, game), (keys::Key::Tray,game),
+            (keys::Key::Notifications,Policy{notifications:false,..all}), (keys::Key::Sound,Policy{sound:false,..all}),
+            (keys::Key::Notifications,game),(keys::Key::Sound,game)] {
             grant.observe(physical(key), all);
             grant.revoke_disallowed(revoked);
             grant.revoke_disallowed(all);
@@ -674,7 +683,7 @@ mod tests {
     #[test]
     fn pending_focus_retains_its_exact_menu_capability_and_deadline() {
         let at = Instant::now();
-        let all = Policy { win: true, alone: false, clips: true };
+        let all = Policy { win: true, alone: false, clips: true, notifications: true, sound: true };
         let clips = PendingFocus { hwnd: 23, at, key: keys::Key::Clips };
         let win = PendingFocus { key: keys::Key::Win, ..clips };
         assert!(clips.allowed(at, all));

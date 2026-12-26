@@ -41,6 +41,8 @@ pub struct Shared {
     dwrite: IDWriteFactory,
     formats: RefCell<HashMap<Key, IDWriteTextFormat>>,
     family: RefCell<(HSTRING, HSTRING)>,
+    /// Locale of ordinary text for DirectWrite system font fallback.
+    locale: RefCell<HSTRING>,
     round: ID2D1StrokeStyle,
     /// Figures of equal width, so clocks and percentages do not wobble.
     tabular: IDWriteTypography,
@@ -63,6 +65,7 @@ impl Shared {
                 widths: Default::default(),
                 formats: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
+                locale: Default::default(),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
             })
         }
@@ -72,6 +75,14 @@ impl Shared {
         let sys = name.is_empty() || !self.has_family(name);
         *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
         self.formats.borrow_mut().clear();
+        self.widths.borrow_mut().clear();
+    }
+    /// Choose the locale of normal text (e.g. ja-JP) without changing the
+    /// configured font family or the dedicated icon-font formats.
+    pub fn set_locale(&self, tag: &str) {
+        if *self.locale.borrow() == tag { return; }
+        *self.locale.borrow_mut() = tag.into();
+        self.formats.borrow_mut().retain(|key, _| key.4);
         self.widths.borrow_mut().clear();
     }
     pub fn has_family(&self, name: &str) -> bool {
@@ -95,7 +106,9 @@ impl Shared {
             } else {
                 fam.0.clone()
             };
-            let f = self.dwrite.CreateTextFormat(&name, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""))?;
+            let locale = self.locale.borrow();
+            let tag = if icon || locale.is_empty() { w!("") } else { PCWSTR(locale.as_ptr()) };
+            let f = self.dwrite.CreateTextFormat(&name, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, tag)?;
             f.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -454,5 +467,32 @@ impl Drop for Painter<'_> {
         while !self.clips.is_empty() {
             self.unclip();
         }
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::*;
+
+    #[test]
+    fn changing_locale_invalidates_only_text_formats_and_measurements() {
+        let shared = crate::gfx::Gfx::fonts().unwrap();
+        shared.set_locale("ja-JP");
+        let normal = shared.format(14.0, 400, Align::Left, false, false).unwrap();
+        let icon = shared.format(14.0, 400, Align::Left, false, true).unwrap();
+        assert!(shared.measure("日本語", 14.0, 400, None).0 > 0.0);
+        let widths = shared.widths.borrow().len();
+        let formats = shared.formats.borrow().len();
+        assert!(widths > 0 && formats >= 2);
+        shared.set_locale("ja-JP");
+        assert_eq!(shared.widths.borrow().len(), widths);
+        assert_eq!(shared.formats.borrow().len(), formats);
+        assert_eq!(shared.format(14.0, 400, Align::Left, false, false).unwrap().as_raw(), normal.as_raw());
+        shared.set_locale("zh-TW");
+        assert!(shared.widths.borrow().is_empty());
+        assert!(shared.formats.borrow().keys().all(|key| key.4));
+        assert_eq!(shared.format(14.0, 400, Align::Left, false, true).unwrap().as_raw(), icon.as_raw());
+        assert!(shared.format(14.0, 400, Align::Left, false, false).is_ok());
+        assert!(*shared.locale.borrow() == "zh-TW");
     }
 }

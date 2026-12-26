@@ -19,6 +19,10 @@ pub enum Key {
     /// Win+1…9, counted from 0; with Shift: a new window.
     App(usize, bool),
     Quick,
+    /// Win+N: the enabled Notifications tab.
+    Notifications,
+    /// Win+Ctrl+V: the per-app volume mixer.
+    Sound,
     Tray,
     Search,
     /// Win+V: what was copied.
@@ -40,6 +44,8 @@ pub static WIN_ALONE: AtomicBool = AtomicBool::new(false);
 pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
+pub static NOTIFICATIONS: AtomicBool = AtomicBool::new(false);
+pub static SOUND: AtomicBool = AtomicBool::new(false);
 /// Gesture capture belongs to the specific physical Alt+Tab sequence, not a
 /// mutable UI-visible boolean. Never let delayed UI completion clear a new one.
 static SWITCH_CAPTURE: smooth_core::switch_capture::SwitchCapture = smooth_core::switch_capture::SwitchCapture::new();
@@ -94,11 +100,18 @@ struct Machine {
     down: [bool; 256],
     /// Keys whose press never got to Windows.
     eaten: [bool; 256],
+    /// New opt-in chords own their exact target until its release, even if
+    /// their policy or modifiers change during autorepeat.
+    discrete: [bool; 256],
+    native_discrete: [bool;256],
+    native_discrete_seen: [bool;256],
+    discrete_at: [u32;256],
 }
 impl Default for Machine {
     fn default() -> Self {
         Self { win: false, win_by_hand: false, win_async: false, win_at: 0,
-            win_armed: false, win_modified: false, used: false, kept: false, alt: false, shift: false, ctrl: false, alt_kept: false, down: [false; 256], eaten: [false; 256] }
+            win_armed: false, win_modified: false, used: false, kept: false, alt: false, shift: false, ctrl: false, alt_kept: false, down: [false; 256], eaten: [false; 256], discrete: [false; 256], native_discrete:[false;256],
+            native_discrete_seen:[false;256], discrete_at:[0;256] }
     }
 }
 #[derive(Debug, PartialEq, Default)]
@@ -114,6 +127,8 @@ struct On {
     alt_tab: bool,
     volume: bool,
     clips: bool,
+    notifications: bool,
+    sound: bool,
     switching: u64,
 }
 
@@ -149,7 +164,8 @@ impl Machine {
     }
 
     fn elevated_relevant(&self, vk: u16) -> bool {
-        self.win || self.eaten[vk as usize & 255] || matches!(VIRTUAL_KEY(vk),
+        let i=vk as usize & 255;
+        self.win || self.eaten[i] || self.discrete[i] || self.native_discrete[i] || matches!(VIRTUAL_KEY(vk),
             VK_LWIN | VK_RWIN | VK_MENU | VK_LMENU | VK_RMENU | VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_CONTROL | VK_LCONTROL | VK_RCONTROL)
     }
 
@@ -240,7 +256,27 @@ impl Machine {
         }
         let i = vk as usize & 255;
         let was = std::mem::replace(&mut self.down[i], down);
+        if self.native_discrete[i] {
+            if !down { self.native_discrete[i]=false; self.native_discrete_seen[i]=false; self.eaten[i]=false; }
+            else { self.discrete_at[i]=now; self.used |= self.win; }
+            return Verdict::default();
+        }
+        if self.discrete[i] {
+            if !down { self.discrete[i] = false; self.eaten[i] = false; }
+            else { self.discrete_at[i]=now; }
+            return Verdict { swallow: true, ..Default::default() };
+        }
         let mut out = self.decide(vk, down, was, on);
+        if matches!(out.key, Some(Key::Notifications | Key::Sound)) {
+            self.discrete[i] = true;
+            self.discrete_at[i]=now;
+        } else if down && !was && !out.swallow && self.discrete_chord(vk) {
+            // A disabled or nonmatching new chord was delivered to Windows.
+            // In particular, Ctrl-up must not turn its held V into Clips.
+            self.native_discrete[i]=true;
+            self.native_discrete_seen[i]=false;
+            self.discrete_at[i]=now;
+        }
         if !down {
             out.swallow = std::mem::take(&mut self.eaten[i]);
         } else if !out.swallow {
@@ -253,6 +289,42 @@ impl Machine {
             self.win_async = false;
         }
         out
+    }
+    fn discrete_chord(&self,vk:u16)->bool {
+        self.win && (vk==VK_N.0 || vk==VK_V.0 && self.ctrl)
+    }
+    /// A target kept from Windows has no reliable async-down evidence of
+    /// its own. Never expire it solely on a timer: a held key with slow
+    /// repeat would leak into an unrelated app. If Windows actually sees
+    /// this target down, however, that native press must get its release.
+    /// A native-latched press can be retired after a confirmed down→up
+    /// observation and a bounded gap, even if its up event was missed.
+    fn reconcile_discrete_target(&mut self,vk:u16,now:u32,held:bool) {
+        let i=vk as usize & 255;
+        if self.discrete[i] && held {
+            self.discrete[i]=false;self.eaten[i]=false;
+            self.native_discrete[i]=true;self.native_discrete_seen[i]=true;
+            self.discrete_at[i]=now;
+        } else if self.native_discrete[i] {
+            if held {self.native_discrete_seen[i]=true;}
+            else if self.native_discrete_seen[i] && now.wrapping_sub(self.discrete_at[i])>=DEFERRED_WIN_MS {
+                self.native_discrete[i]=false;self.native_discrete_seen[i]=false;self.down[i]=false;
+            }
+        } else if held && self.discrete_chord(vk) {
+            // Hook installation or a different hook may have missed the
+            // initial native target. Never take that key's autorepeat.
+            self.native_discrete[i]=true;self.native_discrete_seen[i]=true;self.eaten[i]=false;
+            self.discrete_at[i]=now;
+        }
+    }
+    /// If Windows refused the marker, pass this initial target through
+    /// instead of posting a second (Smooth) action. Never replay a key.
+    fn refuse_discrete(&mut self, vk: u16) {
+        let i=vk as usize & 255;
+        self.discrete[i]=false;
+        self.native_discrete[i]=true;self.native_discrete_seen[i]=false;
+        self.eaten[i]=false;
+        self.used=true;
     }
     fn decide(&mut self, vk: u16, down: bool, was: bool, on: &On) -> Verdict {
         let v = VIRTUAL_KEY(vk);
@@ -327,6 +399,21 @@ impl Machine {
             return Verdict { swallow: true, mask: false, key: down.then_some(Key::SwitchKey(on.switching, vk)) };
         }
         if self.win {
+            // No partial chord, repeat takeover, or new shortcut when
+            // game/sole-Win policy owns the gesture. Both Win+N and
+            // Win+Ctrl+V have distinct explicit opt-ins.
+            if down && !was && on.win && self.win_armed && !self.win_modified
+                && !on.win_alone && !self.alt && !self.shift {
+                let key = match (vk, self.ctrl) {
+                    (0x4e, false) if on.notifications => Some(Key::Notifications),
+                    (0x56, true) if on.sound => Some(Key::Sound),
+                    _ => None,
+                };
+                if let Some(key)=key {
+                    self.kept=true;
+                    return Verdict {swallow:true,mask:true,key:Some(key)};
+                }
+            }
             if !self.alt && !self.ctrl {
                 let k = match vk {
                     0x56 if on.clips && !self.shift => Some(Key::Clips),
@@ -361,12 +448,13 @@ thread_local! {
 const OURS: usize = 0x534d_4f4f;
 const NOTHING: VIRTUAL_KEY = VIRTUAL_KEY(0xe8);
 
-fn mask_key() {
+fn mask_key() -> bool {
     unsafe {
         let sent = SendInput(&[press(NOTHING, false), press(NOTHING, true)], size_of::<INPUT>() as i32);
         // Only release our own partially accepted marker, never replay a
         // chord, a physical modifier or another application's input.
         if sent == 1 { let _ = SendInput(&[press(NOTHING, true)], size_of::<INPUT>() as i32); }
+        sent == 2
     }
 }
 
@@ -516,6 +604,8 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     alt_tab: switch_policy_allows(),
                     volume: VOLUME.load(Relaxed),
                     clips: CLIPS.load(Relaxed),
+                    notifications: WANTED.load(SeqCst) && NOTIFICATIONS.load(SeqCst),
+                    sound: WANTED.load(SeqCst) && SOUND.load(SeqCst),
                     switching: active_switch(),
                 };
                 let mut verdict = STATE.with_borrow_mut(|(m, post)| {
@@ -545,6 +635,9 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         }
                         on.switching = 0;
                     }
+                    if down && !injected && matches!(v,VK_N|VK_V) {
+                        m.reconcile_discrete_target(v.0,k.time,held(v));
+                    }
                     m.step_at(v.0, down, &on, k.time, injected)
                 });
                 if verdict.mask {
@@ -566,7 +659,11 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                             if pid != 0 { verdict.key = Some(Key::WinBlocked(pid)); }
                         }
                     } else {
-                        mask_key();
+                        let marked=mask_key();
+                        if !marked && matches!(verdict.key, Some(Key::Notifications | Key::Sound)) {
+                            STATE.with_borrow_mut(|(m,_)|m.refuse_discrete(vk.0));
+                            verdict=Verdict::default();
+                        }
                     }
                 }
                 STATE.with_borrow(|(_, post)| {
@@ -643,6 +740,8 @@ pub fn start_elevated(post: Post<Key>) -> bool {
     PHYSICAL_ONLY.store(true, SeqCst);
     WIN.store(false, Relaxed);
     CLIPS.store(false, Relaxed);
+    NOTIFICATIONS.store(false, SeqCst);
+    SOUND.store(false, SeqCst);
     ALT_TAB.store(false, Relaxed);
     VOLUME.store(false, Relaxed);
     start(post);
@@ -674,7 +773,8 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On = On { win: true, win_alone: false, alt_tab: true, volume: true, clips: true, switching: 0 };
+    const ALL: On = On { win: true, win_alone: false, alt_tab: true, volume: true, clips: true, notifications: false, sound: false, switching: 0 };
+    const EXTRA: On = On { notifications:true, sound:true, ..ALL };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on)).collect()
     }
@@ -683,8 +783,112 @@ mod tests {
     const TAB: u16 = VK_TAB.0;
 
     #[test]
+    fn new_discrete_chords_are_opt_in_and_keep_native_modifier_variants() {
+        let n=VK_N.0; let v=VK_V.0; let c=VK_LCONTROL.0;
+        let note=[(LWIN,true),(n,true),(n,false),(LWIN,false)];
+        let mixer=[(LWIN,true),(c,true),(v,true),(v,false),(c,false),(LWIN,false)];
+        for on in [ALL,On { win:false,..EXTRA },On { win_alone:true,..EXTRA }] {
+            for chord in [&note[..],&mixer[..]] {
+                assert!(run(&mut Machine::default(),&on,chord).iter().all(|v|*v==Verdict::default()));
+            }
+        }
+        let a=run(&mut Machine::default(),&EXTRA,&note);
+        assert_eq!(a[1],Verdict {swallow:true,mask:true,key:Some(Key::Notifications)});
+        assert!(a[2].swallow); assert_eq!(a[3].key,None);
+        let a=run(&mut Machine::default(),&EXTRA,&mixer);
+        assert_eq!(a[2],Verdict {swallow:true,mask:true,key:Some(Key::Sound)});
+        assert!(a[3].swallow); assert_eq!(a[5],Verdict::default());
+        for modifier in [VK_LSHIFT.0,VK_LMENU.0,VK_RWIN.0,c] {
+            let a=run(&mut Machine::default(),&EXTRA,&[(LWIN,true),(modifier,true),(n,true),(n,false)]);
+            assert_eq!(a[2],Verdict::default());
+        }
+        for modifier in [VK_LSHIFT.0,VK_LMENU.0,VK_RWIN.0] {
+            let a=run(&mut Machine::default(),&EXTRA,&[(LWIN,true),(c,true),(modifier,true),(v,true),(v,false)]);
+            assert_eq!(a[3],Verdict::default());
+        }
+        let clip=run(&mut Machine::default(),&EXTRA,&[(LWIN,true),(v,true),(v,false),(LWIN,false)]);
+        assert_eq!(clip[1].key,Some(Key::Clips));
+    }
+    #[test]
+    fn new_discrete_target_is_one_shot_across_optout_and_modifier_release() {
+        let n=VK_N.0; let v=VK_V.0; let c=VK_LCONTROL.0;
+        for (target,modified,key) in [(n,false,Key::Notifications),(v,true,Key::Sound)] {
+            let mut m=Machine::default();
+            m.step(LWIN,true,&EXTRA);
+            if modified {m.step(c,true,&EXTRA);}
+            assert_eq!(m.step(target,true,&EXTRA).key,Some(key));
+            assert_eq!(m.step(target,true,&ALL),Verdict {swallow:true,..Default::default()});
+            if modified {m.step(c,false,&ALL);}
+            m.step(LWIN,false,&ALL);
+            assert!(m.step(target,true,&ALL).swallow);
+            assert!(m.step(target,false,&ALL).swallow);
+            assert_eq!(m.step(target,true,&EXTRA),Verdict::default());
+            assert_eq!(m.step(target,false,&EXTRA),Verdict::default());
+        }
+        let mut m=Machine::default();m.step(LWIN,true,&ALL);
+        assert_eq!(m.step(n,true,&ALL),Verdict::default());
+        assert_eq!(m.step(n,true,&EXTRA),Verdict::default(),"enabling does not take a native repeat");
+        assert_eq!(m.step(n,false,&EXTRA),Verdict::default());
+    }
+    #[test]
+    fn refused_new_marker_releases_only_its_exact_native_target() {
+        let mut m=Machine::default();let n=VK_N.0;
+        m.step(LWIN,true,&EXTRA);
+        assert_eq!(m.step(n,true,&EXTRA).key,Some(Key::Notifications));
+        m.refuse_discrete(n);
+        assert_eq!(m.step(n,true,&EXTRA),Verdict::default());
+        assert_eq!(m.step(n,false,&EXTRA),Verdict::default());
+        assert_eq!(m.step(LWIN,false,&EXTRA),Verdict::default());
+    }
+    #[test]
+    fn native_mixer_target_never_becomes_clips_on_ctrl_release() {
+        let v=VK_V.0;let c=VK_LCONTROL.0;
+        for refused in [false,true] {
+            let mut m=Machine::default();m.step(LWIN,true,&ALL);m.step(c,true,&ALL);
+            let first=m.step(v,true,if refused{&EXTRA}else{&ALL});
+            if refused {assert_eq!(first.key,Some(Key::Sound));m.refuse_discrete(v);}
+            else {assert_eq!(first,Verdict::default());}
+            m.step(c,false,&ALL);
+            assert_eq!(m.step(v,true,&ALL),Verdict::default());
+            assert_eq!(m.step(v,false,&ALL),Verdict::default());
+            assert_eq!(m.step(v,true,&ALL).key,Some(Key::Clips),"a fresh press can still invoke clipboard");
+        }
+    }
+    #[test]
+    fn discrete_reconciliation_requires_real_async_proof_not_just_time() {
+        let n=VK_N.0; let v=VK_V.0;let c=VK_LCONTROL.0;
+        let mut m=Machine::default();
+        m.step_at(LWIN,true,&EXTRA,1,false);m.step_at(n,true,&EXTRA,2,false);m.step_at(LWIN,false,&EXTRA,3,false);
+        m.reconcile_discrete_target(n,20_000,false);
+        assert!(m.step_at(n,true,&EXTRA,20_000,false).swallow,"slow held captured repeat cannot leak");
+        m.reconcile_discrete_target(n,21_000,true);
+        assert_eq!(m.step_at(n,true,&EXTRA,21_000,false),Verdict::default(),"OS has a real native down");
+        assert_eq!(m.step_at(n,false,&EXTRA,21_001,false),Verdict::default());
+        let mut m=Machine::default();m.step_at(LWIN,true,&ALL,1,false);m.step_at(c,true,&ALL,2,false);
+        m.step_at(v,true,&ALL,3,false);m.reconcile_discrete_target(v,5,true);m.step_at(v,true,&ALL,5,false);
+        // Missing native V-up: it was truly async down and now truly up.
+        m.reconcile_discrete_target(v,2500,false);
+        assert_eq!(m.step_at(v,true,&EXTRA,2500,false).key,Some(Key::Sound));
+        let mut m=Machine::default();m.step_at(LWIN,true,&EXTRA,1,false);
+        m.reconcile_discrete_target(n,2,true);
+        assert_eq!(m.step_at(n,true,&EXTRA,2,false),Verdict::default(),"hook missed initial native target");
+        assert_eq!(m.step_at(n,false,&EXTRA,3,false),Verdict::default());
+    }
+    #[test]
+    fn helper_observes_only_the_native_latched_target_until_up() {
+        let v=VK_V.0;let c=VK_LCONTROL.0;let n=VK_N.0;
+        let mut m=Machine::default();m.step(LWIN,true,&ALL);m.step(c,true,&ALL);
+        assert_eq!(m.step(v,true,&ALL),Verdict::default());
+        m.step(c,false,&ALL);m.step(LWIN,false,&ALL);
+        assert!(m.elevated_relevant(v));assert!(!m.elevated_relevant(n));
+        assert_eq!(m.step(v,false,&ALL),Verdict::default());
+        assert!(!m.elevated_relevant(v));
+        m.step(LWIN,true,&EXTRA);m.step(c,true,&EXTRA);
+        assert_eq!(m.step(v,true,&EXTRA).key,Some(Key::Sound));
+    }
+    #[test]
     fn fullscreen_games_keep_combinations_but_bare_win_opens_smooth() {
-        let game = On { win: true, win_alone: true, alt_tab: false, volume: false, clips: false, switching: 0 };
+        let game = On { win: true, win_alone: true, alt_tab: false, volume: false, clips: false, ..ALL };
         let mut m = Machine::default();
         let combination = run(&mut m, &game, &[(LWIN, true), (b'1' as u16, true), (b'1' as u16, false), (LWIN, false)]);
         assert!(combination.iter().all(|v| !v.mask && !v.swallow && v.key.is_none()));
@@ -1040,7 +1244,7 @@ mod tests {
 
     #[test]
     fn everything_off_changes_nothing() {
-        let off = On { win: false, win_alone: false, alt_tab: false, volume: false, clips: false, switching: 0 };
+        let off = On { win: false, win_alone: false, alt_tab: false, volume: false, clips: false, ..ALL };
         let v = run(&mut Machine::default(), &off, &[(LWIN, true), (0x31, true), (0x56, true), (LWIN, false), (ALT, true), (TAB, true), (ALT, false), (VK_VOLUME_UP.0, true)]);
         assert!(v.iter().all(|v| *v == Verdict::default()));
     }

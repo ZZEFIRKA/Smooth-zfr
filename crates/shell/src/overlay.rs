@@ -15,7 +15,7 @@ use smooth_core::{rect, Rect};
 use smooth_motion::Motion;
 use smooth_platform::taskbar::Strip;
 use smooth_platform::util::Monitor;
-use smooth_platform::wins::Landing;
+use smooth_platform::wins::{self, Landing};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::*;
@@ -152,6 +152,25 @@ pub enum Slot {
     Bar(Island),
 }
 
+/// Only thumbnails emitted by the current rendered sheet/pop/cargo may
+/// survive a frame delay. Keep both content and actual HWND-owner identity
+/// (Store windows can use a separate frame PID), and local preview scope.
+#[derive(Clone, Copy)]
+struct ThumbSource {
+    layer: usize,
+    hwnd: isize,
+    listed: u32,
+    raw: u32,
+    monitor: Option<isize>,
+}
+impl ThumbSource {
+    fn live(self) -> bool {
+        self.raw != 0 && wins::matches_listed_pid(self.hwnd, self.listed)
+            && self.monitor.is_none_or(|m| wins::on_monitor(self.hwnd, m))
+            && wins::pid(smooth_platform::util::hwnd(self.hwnd)) == self.raw
+    }
+}
+
 pub struct Overlay {
     pub m: Monitor,
     pub scale: f32,
@@ -171,6 +190,7 @@ pub struct Overlay {
     lens: Lens,
     thumbs: Thumbs,
     thumbs_at: Option<Instant>,
+    thumb_sources: Vec<ThumbSource>,
     // DWM thumbnails live in a separate composition tree. Give both trees the same
     // physical pixel offset each frame instead of starting independent springs.
     slide: Option<(Instant, f32, f32)>,
@@ -282,6 +302,7 @@ impl Overlay {
             lens: Lens::new(gfx)?,
             thumbs: Thumbs::new(show),
             thumbs_at: None,
+            thumb_sources: vec![],
             slide: None,
             strip: None,
             bar: vec![],
@@ -595,6 +616,7 @@ impl Overlay {
         }
         self.haul(st, motion, shown.cargo.as_ref(), dirty)?;
         if self.cargo.is_none() {
+            self.capture_thumb_sources(st);
             self.pictures(motion);
         }
         self.mask(st);
@@ -639,6 +661,7 @@ impl Overlay {
         }
         if self.cargo.is_some() {
             self.thumbs_at = None;
+            self.capture_thumb_sources(st);
             let list = self.wanted_pictures();
             self.thumbs.show(&list, 9.0 * self.scale);
         }
@@ -678,6 +701,38 @@ impl Overlay {
         let r = if st.cfg.bar.edge == Edge::Bottom { rect(r.x, r.y, r.w, self.ctx.h - r.y) } else { rect(r.x, 0.0, r.w, r.bottom()) };
         Some(px(r, self.scale).offset(self.m.x as f32, self.m.y as f32))
     }
+    /// Rebuild only from a new rendered scene; a device/display recovery
+    /// must never replay a retiring surface or an old delayed thumbnail.
+    pub(crate) fn invalidate_thumbs(&mut self) {
+        self.thumbs_at = None;
+        self.thumb_sources.clear();
+        self.thumbs.recover();
+    }
+    pub(crate) fn thumbs_healthy(&self) -> bool { self.thumbs.healthy() }
+    fn capture_thumb_sources(&mut self, st: &State) {
+        let mut sources = vec![];
+        for (layer, surface) in [&self.sheet, &self.pop, &self.cargo].into_iter().enumerate() {
+            let Some(s) = surface.as_ref() else { continue; };
+            let local = matches!(s.what, What::Windows(_)) && st.own_only(self.m.id);
+            for (h, _) in &s.page.out.thumbs {
+                // The live switch session and per-monitor app projection
+                // determine the rendered candidates, not a global HWND scan.
+                let eligible = match &s.what {
+                    What::Switcher => st.switch.contains(h),
+                    What::Windows(id) => st.windows_on(id, self.m.id).iter().any(|w| w.hwnd == *h),
+                    What::Carried(window) => window == h,
+                    _ => false,
+                };
+                if !eligible { continue; }
+                let Some(w) = st.wins.iter().find(|w| w.hwnd == *h) else { continue; };
+                let lease = ThumbSource { layer, hwnd: *h, listed: w.pid, raw: wins::pid(smooth_platform::util::hwnd(*h)),
+                    monitor: local.then_some(self.m.id) };
+                if lease.live() { sources.push(lease); }
+            }
+        }
+        self.thumb_sources = sources;
+    }
+
     /// Live pictures of windows belong to the compositor, not to our glass, so they are placed by hand.
     fn pictures(&mut self, motion: Motion) {
         let list = self.wanted_pictures();
@@ -697,16 +752,19 @@ impl Overlay {
             self.thumbs_at.get_or_insert_with(|| Instant::now() + if self.sheet.is_some() { motion.content_out() / 2 } else { motion.popover() / 2 });
         }
     }
-    fn wanted_pictures(&self) -> Vec<(isize, Rect)> {
+    fn wanted_pictures(&self) -> Vec<(isize, u32, Rect)> {
         self.pictures_with_offset((0.0, 0.0))
     }
-    fn pictures_with_offset(&self, offset: (f32, f32)) -> Vec<(isize, Rect)> {
+    fn pictures_with_offset(&self, offset: (f32, f32)) -> Vec<(isize, u32, Rect)> {
         let k = self.scale;
         let fixed = (0.0, 0.0);
         [(&self.sheet, fixed), (&self.pop, offset), (&self.cargo, fixed)]
-            .into_iter()
-            .filter_map(|(s, by)| Some((s.as_ref()?, by)))
-            .flat_map(|(s, by)| s.page.out.thumbs.iter().map(move |(h, r)| (*h, px(r.offset(s.rect.x, s.rect.y), k).offset(by.0, by.1))))
+            .into_iter().enumerate()
+            .filter_map(|(layer, (s, by))| Some((layer, s.as_ref()?, by)))
+            .flat_map(|(layer, s, by)| s.page.out.thumbs.iter().filter_map(move |(h, r)| {
+                let source = self.thumb_sources.iter().find(|source| source.layer == layer && source.hwnd == *h && source.live())?;
+                Some((*h, source.raw, px(r.offset(s.rect.x, s.rect.y), k).offset(by.0, by.1)))
+            }))
             .collect()
     }
 

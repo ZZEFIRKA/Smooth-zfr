@@ -11,11 +11,11 @@ use crate::ui::Ui;
 use crate::views::{clips, topic};
 use crate::win;
 use smooth_compose::Bitmap;
-use smooth_core::config::Island;
+use smooth_core::config::{Island, Lang};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::rect;
-use smooth_core::stash::{is_shot, Picture, Sort, StashKind};
+use smooth_core::stash::{file_batch_cost, is_shot, Picture, Sort, StashKind};
 use smooth_platform::image::Pixels;
 use smooth_platform::{clipboard, keys, util, wins};
 use std::rc::Rc;
@@ -60,6 +60,34 @@ const SNIPPING: &str = "Microsoft.ScreenSketch_";
 /// How many large pictures stay in memory while the list is open.
 const LARGE: usize = 12;
 
+/// Refuse the whole list; never silently substitute the surviving paths.
+fn valid_file_output(paths: &[String]) -> bool {
+    file_batch_cost(paths).is_some() && paths.iter().all(|p| std::path::Path::new(p).exists())
+}
+
+/// Generic notice; never include private paths. Keep established locale files
+/// byte-identical while providing this new string in all supported languages.
+fn file_batch_notice(lang: Lang) -> &'static str {
+    match lang {
+        Lang::Ru => "Не удалось обработать весь список файлов: проверьте доступность файлов и лимиты.",
+        Lang::Pl => "Nie można przetworzyć całej listy plików: sprawdź dostępność plików i limity.",
+        Lang::Cs => "Celý seznam souborů nelze zpracovat: zkontrolujte dostupnost souborů a limity.",
+        Lang::De => "Die gesamte Dateiliste konnte nicht verarbeitet werden. Prüfe Verfügbarkeit und Limits.",
+        Lang::Es => "No se pudo procesar la lista completa de archivos. Comprueba su disponibilidad y los límites.",
+        Lang::Fr => "Impossible de traiter toute la liste de fichiers. Vérifiez leur disponibilité et les limites.",
+        Lang::It => "Impossibile elaborare l’intero elenco di file. Controlla la disponibilità e i limiti.",
+        Lang::Hu => "A teljes fájllista nem dolgozható fel. Ellenőrizd a fájlok elérhetőségét és a korlátokat.",
+        Lang::Pt => "Não foi possível processar toda a lista de arquivos. Verifique a disponibilidade e os limites.",
+        Lang::Vi => "Không thể xử lý toàn bộ danh sách tệp. Hãy kiểm tra tính khả dụng và giới hạn.",
+        Lang::Tr => "Dosya listesinin tamamı işlenemedi. Dosyaların erişilebilirliğini ve sınırları kontrol edin.",
+        Lang::Ja => "ファイル一覧全体を処理できませんでした。ファイルの有無と上限を確認してください。",
+        Lang::ZhCn => "无法处理完整文件列表。请检查文件是否可用及数量和大小限制。",
+        Lang::ZhTw => "無法處理完整檔案清單。請檢查檔案是否可用及數量和大小限制。",
+        Lang::Ko => "전체 파일 목록을 처리할 수 없습니다. 파일의 사용 가능 여부와 제한을 확인하세요.",
+        Lang::Auto | Lang::En => "Could not process the whole file list. Check file availability and limits.",
+    }
+}
+
 impl App {
     /// Something was copied somewhere.
     pub fn copied(&mut self, capture: Capture) {
@@ -82,7 +110,7 @@ impl App {
                 self.forget_pictures(gone);
             }
         }
-        self.keep_as(c.kind, c.picture);
+        if !self.keep_as(c.kind, c.picture) { return; }
         let Some(id) = self.st.stash.items.first().map(|i| i.id) else { return };
         if editing {
             self.sketch = Some(id);
@@ -143,9 +171,14 @@ impl App {
     pub fn copy_code(&self, digits: &str) -> bool {
         self.st.cfg.alerts.codes && (self.run.hands_off || clipboard::write_private_text(self.link_host(), digits))
     }
-    fn keep_as(&mut self, k: StashKind, p: Option<Picture>) {
-        let gone = self.st.stash.push(k, util::now(), p);
-        self.forget_pictures(gone);
+    fn file_batch_rejected(&mut self) {
+        self.say(tr("That did not work"), file_batch_notice(smooth_core::i18n::language()));
+    }
+    fn keep_as(&mut self, k: StashKind, p: Option<Picture>) -> bool {
+        match self.st.stash.try_push(k, util::now(), p) {
+            Ok(gone) => { self.forget_pictures(gone); true }
+            Err(_) => { self.file_batch_rejected(); false }
+        }
     }
     /// The list has changed, and these pictures are no longer in it.
     pub fn forget_pictures(&mut self, gone: Vec<String>) {
@@ -284,7 +317,15 @@ impl App {
         let clip = match k {
             StashKind::Code { code, .. } => return self.copy_code(code),
             StashKind::Text(t) => Some(clipboard::Clip::Text(t.clone())),
-            StashKind::Files(f) => Some(f.iter().filter(|f| std::path::Path::new(f).exists()).cloned().collect::<Vec<_>>()).filter(|f| !f.is_empty()).map(clipboard::Clip::Files),
+            StashKind::Files(f) => {
+                if !valid_file_output(f) {
+                    self.file_batch_rejected();
+                    return false;
+                }
+                let ok = clipboard::write(self.link_host(), &clipboard::Clip::Files(f.clone()));
+                if !ok { self.file_batch_rejected(); }
+                return ok;
+            }
             StashKind::Image(p) => std::fs::read(p).ok().map(clipboard::Clip::Png),
         };
         match clip {
@@ -318,7 +359,7 @@ impl App {
         }
         // Moving up is for when nobody is looking any more.
         self.close(false);
-        self.keep(k.clone());
+        if !matches!(&k, StashKind::Files(_)) { self.keep(k.clone()); }
         self.pasting = Some(Pasting { what: Some(k), to, since: Instant::now(), there: None });
         self.later(Tick::Paste, 0);
     }
@@ -330,6 +371,7 @@ impl App {
             if !self.put(&k) {
                 return;
             }
+            if matches!(&k, StashKind::Files(_)) { self.keep(k); }
             wins::activate(p.to);
         }
         if p.since.elapsed() > Duration::from_secs(3) || !wins::exists(p.to) {
@@ -438,7 +480,14 @@ impl App {
         let load = match &item.kind {
             StashKind::Code { .. } => return,
             StashKind::Text(t) => Load::Text(t.clone()),
-            StashKind::Files(f) => Load::Files(f.clone()),
+            StashKind::Files(f) => {
+                // Existence checks for a drag belong to its worker, not UI.
+                if !self.run.hands_off && file_batch_cost(f).is_none() {
+                    self.file_batch_rejected();
+                    return;
+                }
+                Load::Files(f.clone())
+            }
             StashKind::Image(p) => Load::Files(vec![p.clone()]),
         };
         // What hangs on the pointer: the picture, or a scrap with the text or the name on it.

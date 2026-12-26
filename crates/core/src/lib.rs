@@ -15,6 +15,7 @@ pub mod edit;
 pub mod feeds;
 pub mod guard_policy;
 pub mod i18n;
+pub mod ime;
 pub mod idle_poll;
 pub mod ics;
 pub mod layout;

@@ -807,6 +807,8 @@ fn page_rows(l: &mut List, p: Page) {
         Page::Keys => {
             l.section(tr("Taken over from Windows"));
             l.toggle(tr("Windows key"), tr("Start, Win+1–9, Win+A, Win+B, Win+S"), cfg.general.win_key, |c| c.general.win_key ^= true);
+            l.toggle("Win+N", tr("Notifications"), cfg.general.notifications_key, |c| c.general.notifications_key ^= true);
+            l.toggle("Win+Ctrl+V", tr("Volume mixer"), cfg.general.sound_key, |c| c.general.sound_key ^= true);
             l.toggle(tr("Administrator app shortcuts"), tr("Ask for Windows permission only when needed; ordinary apps still launch normally"), cfg.general.elevated_input, |c| c.general.elevated_input ^= true);
             if cfg.general.elevated_input {
                 let status = match st.elevated_input_status {

@@ -1042,6 +1042,7 @@ impl App {
         // The graphics device can be taken away at any time: a driver update, a crash, sleep.
         if failed { self.st.diagnostics.graphics_errors += 1; }
         if failed && self.gfx.recover() {
+            for s in &mut self.screens { s.invalidate_thumbs(); }
             self.restyle();
             let mut restored = true;
             settings_composed=false;
@@ -1634,6 +1635,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Ev::Visible(on) => {
                 self.screen_time();
                 self.visible = on;
+                self.sync_discrete_shortcuts();
                 self.sync_stats_scope(false);
                 self.sync_notification_demand();
                 self.update_drop_access();
@@ -2514,6 +2516,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let language = cfg.general.language.resolve(sys.language);
         let language_changed = smooth_core::i18n::language() != language;
         smooth_core::i18n::set_language(language);
+        self.gfx.shared.set_locale(smooth_core::i18n::tag());
         if !self.run.hands_off { smooth_core::i18n::set_typed(&util::typed_languages()); }
         let dark = match cfg.look.theme {
             Theme::Dark => true,
@@ -2618,7 +2621,17 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         };
         if same && (self.settings_resume.is_none() || self.failed==0) {
             if self.gfx.recover() {
+                for s in &mut self.screens { s.invalidate_thumbs(); }
                 self.restyle();
+            } else {
+                // DWM's thumbnail device is separate from the main Gfx.
+                // A same-display recovery may only invalidate those previews.
+                for s in &mut self.screens {
+                    if !s.thumbs_healthy() {
+                        s.invalidate_thumbs();
+                        self.dirty |= topic::ALL;
+                    }
+                }
             }
             if self.settings_restoring{self.dirty|=topic::VIEW;}
             self.restore_pending_settings();
@@ -2843,7 +2856,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn stop_elevated_input(&mut self) {
         if let Some(broker) = self.elevated_broker.take() {
             self.st.elevated_input_status = ElevatedInputStatus::Stopping;
-            broker.policy(elevated_input::Policy { win: false, alone: false, clips: false });
+            broker.policy(elevated_input::Policy::default());
             drop(broker);
             // Keep the medium Win handler disabled until the verified helper has unhooked.
             self.dirty |= topic::VIEW;
@@ -2887,9 +2900,22 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     fn hook_policy(&self) -> HookPolicy {
-        HookPolicy::current(&self.st.cfg, self.run.hook_keys_allowed() && self.failed < GIVE_BACK, self.game)
+        let mut p=HookPolicy::current(&self.st.cfg, self.run.hook_keys_allowed() && self.failed < GIVE_BACK, self.game);
+        if !self.visible || self.quit { p.menu.notifications=false; p.menu.sound=false; }
+        p
     }
 
+    /// Additional opt-ins follow current ownership, visibility and game
+    /// policy. The authenticated helper still owns its existing menu keys.
+    fn sync_discrete_shortcuts(&self) {
+        let policy=self.hook_policy();
+        let local=policy.local_menu(self.elevated_owns_win);
+        keys::NOTIFICATIONS.store(local.notifications, std::sync::atomic::Ordering::SeqCst);
+        keys::SOUND.store(local.sound, std::sync::atomic::Ordering::SeqCst);
+        if self.elevated_owns_win {
+            if let Some(broker)=&self.elevated_broker { broker.policy(policy.menu); }
+        }
+    }
     /// The elevated helper owns configured Win gestures only after its authenticated handshake.
     /// Other hooks stay with the medium UI; ordinary app launches stay in that process too.
     fn take_keys(&mut self) {
@@ -2901,11 +2927,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         keys::ALT_TAB.store(policy.alt_tab, std::sync::atomic::Ordering::SeqCst);
         keys::VOLUME.store(policy.volume, Relaxed);
         keys::CLIPS.store(local.clips, Relaxed);
-        if self.elevated_owns_win {
-            if let Some(broker) = &self.elevated_broker {
-                broker.policy(policy.menu);
-            }
-        }
+        self.sync_discrete_shortcuts();
         os::shell_trace::note("keys.policy", [local.win as i64, self.elevated_owns_win as i64, self.game as i64, local.clips as i64, (self.run.hook_keys_allowed() && self.failed < GIVE_BACK) as i64]);
         let keep_hook = local.win || local.clips || policy.alt_tab || policy.volume;
         if !policy.alt_tab { self.cancel_switch_for_action(); }
@@ -4409,7 +4431,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         let keys = |c: &Config| {
             let g = &c.general;
-            (g.win_key, g.elevated_input, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard)
+            (g.win_key, g.elevated_input, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard,
+                g.notifications_key && c.home.notifications, g.sound_key)
         };
         let strip = |c: &Config| (c.bar.edge_offset, c.look.compact, c.bar.reserve_space, c.bar.hide);
         if was.general.elevated_input != now.general.elevated_input { self.elevated_checked_pid = 0; }
@@ -4554,6 +4577,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.sync_discrete_shortcuts();
         self.to.notes_generation.stop();
         self.to.notes = None;
         self.revoke_notification_contents();

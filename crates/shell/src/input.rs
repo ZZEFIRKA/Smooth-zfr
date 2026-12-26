@@ -1417,6 +1417,18 @@ let _=self.to.media.send(cmd);
             Key::Search => toggle(self, What::Start, false),
             Key::Clips => toggle(self, What::Clips, false),
             Key::Quick => toggle(self, What::Quick(Quick::Main), false),
+            Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
+            Key::Notifications => {
+                if !self.st.cfg.home.notifications { return; }
+                let here=self.here();
+                let current=self.shown.panel.as_ref().filter(|p| !self.soft && p.what==What::Home);
+                let action=notification_shortcut(current.map(|p|p.monitor),self.st.tab==Tab::Notes,here);
+                match action {
+                    ShortcutAnswer::Close => self.close(true),
+                    ShortcutAnswer::Open => { self.set_field(None); self.st.tab=Tab::Notes; self.open(What::Home,Some(here),None); },
+                    ShortcutAnswer::Move => { self.set_field(None); self.st.tab=Tab::Notes; self.move_shortcut_panel(What::Home,here); },
+                }
+            }
             Key::Tray => {
                 self.open(What::Quick(Quick::Tray), Some(self.here()), None);
                 // The icons only have places once Quick settings has been painted.
@@ -1752,6 +1764,14 @@ fn shortcut_answer(open: Option<(&What, isize)>, wanted: &What, here: isize, any
     }
 }
 
+fn notification_shortcut(home: Option<isize>, notes: bool, here: isize) -> ShortcutAnswer {
+    match home {
+        Some(m) if m!=here => ShortcutAnswer::Move,
+        Some(_) if notes => ShortcutAnswer::Close,
+        _ => ShortcutAnswer::Open,
+    }
+}
+
 fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<Place> {
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
@@ -1776,6 +1796,16 @@ mod tests {
         assert_eq!(shortcut_answer(Some((&clips, 1)), &quick, 2, false), Open);
         // A passive hover panel is excluded by the caller and treated as Open.
         assert_eq!(shortcut_answer(None, &clips, 1, false), Open);
+    }
+
+    #[test]
+    fn notification_toggle_only_closes_same_monitor_notes() {
+        use ShortcutAnswer::*;
+        assert_eq!(notification_shortcut(None,false,1),Open);
+        assert_eq!(notification_shortcut(Some(1),false,1),Open);
+        assert_eq!(notification_shortcut(Some(1),true,1),Close);
+        assert_eq!(notification_shortcut(Some(1),false,2),Move);
+        assert_eq!(notification_shortcut(Some(1),true,2),Move);
     }
 
     #[test]

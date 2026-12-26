@@ -112,15 +112,29 @@ unsafe fn drag(load: &Load) -> Result<bool> {
 /// The same object Explorer would drag, so that every program knows what to do with it.
 unsafe fn files(f: &[String]) -> Result<IDataObject> {
     unsafe {
-        // The shell takes no path with slashes the other way round.
-        let id = |p: &String| ILCreateFromPathW(&HSTRING::from(p.replace('/', "\\"))) as *const Common::ITEMIDLIST;
-        let ids: Vec<_> = f.iter().map(id).filter(|p| !p.is_null()).collect();
-        if ids.is_empty() {
+        if smooth_core::stash::file_batch_cost(f).is_none() {
             return Err(E_FAIL.into());
+        }
+        // Every path must resolve. No partial Shell item array may start a drag.
+        let mut ids = Vec::with_capacity(f.len());
+        for p in f {
+            if !std::path::Path::new(p).exists() {
+                ids.iter().for_each(|p| ILFree(Some(*p)));
+                return Err(E_FAIL.into());
+            }
+            // The shell takes no path with slashes the other way round.
+            let id = ILCreateFromPathW(&HSTRING::from(p.replace('/', "\\"))) as *const Common::ITEMIDLIST;
+            if id.is_null() {
+                ids.iter().for_each(|p| ILFree(Some(*p)));
+                return Err(E_FAIL.into());
+            }
+            ids.push(id);
         }
         let all = SHCreateShellItemArrayFromIDLists(&ids);
         ids.iter().for_each(|p| ILFree(Some(*p)));
-        all?.BindToHandler(None, &BHID_DataObject)
+        let all = all?;
+        if all.GetCount()? as usize != f.len() { return Err(E_FAIL.into()); }
+        all.BindToHandler(None, &BHID_DataObject)
     }
 }
 unsafe fn text(t: &str) -> Result<IDataObject> {
