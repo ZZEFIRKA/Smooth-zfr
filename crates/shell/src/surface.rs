@@ -664,6 +664,11 @@ impl Page {
             stash,
         }
     }
+    /// Inspect actual composed controls without building an allocated reading-order list.
+    pub fn has_action(&self, accepts: impl Fn(&Act) -> bool) -> bool {
+        self.out.spots.iter().any(|s| accepts(&s.act)) ||
+            self.body.as_ref().is_some_and(|b| b.out.spots.iter().any(|s| accepts(&s.act)))
+    }
     pub fn spot(&self, p: Place) -> Option<&Spot> {
         match p {
             Place::Chrome(i) => self.out.spots.get(i),
@@ -688,6 +693,10 @@ impl Page {
         let Some(b) = &self.body else { return chrome.collect() };
         let (top, bottom): (Vec<_>, Vec<_>) = chrome.partition(|p| matches!(p, Place::Chrome(i) if self.out.spots[*i].r.y < b.area.y));
         top.into_iter().chain((0..b.out.spots.len()).map(Place::Body)).chain(bottom).collect()
+    }
+    /// Retain context-only spots but exclude informational/drag-only targets.
+    pub fn focus_order(&self, st: &State) -> Vec<Place> {
+        self.order().into_iter().filter(|p|self.spot(*p).is_some_and(|s|s.navigation_role(st).focusable())).collect()
     }
     /// The place of a field's text on the page and the size of its letters.
     pub fn edit(&self, f: Field) -> Option<(Rect, f32)> {
@@ -777,6 +786,16 @@ impl Page {
                 b.show(cx, w, r)
             }
         }
+    }
+
+    /// Reveal an edit row without drawing a duplicate focus ring.
+    pub fn reveal_place(&mut self,cx:&Cx,w:&What,p:Place)->Result<()> {
+        if let Place::Body(_)=p {
+            if let Some(r)=self.spot(p).map(|s|s.r) {
+                if let Some(b)=&mut self.body {b.show(cx,w,r)?;}
+            }
+        }
+        Ok(())
     }
 
     /// Bring what is selected in the scrolled part into view.
@@ -969,6 +988,51 @@ if matches!(self.what,What::Settings(_)){next.restore_y(cx,&self.what,self.page.
 #[cfg(test)]
 mod hover_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Windows native offscreen compositor; synthetic focus/scroll only"]
+    fn keyboard_settings_field_reveal_and_confirmation_keep_real_controls()->Result<()>{
+        use crate::state::{Menu,Page as SettingPage};
+        use smooth_core::config::{Config,Lang};
+        use smooth_platform::util::SystemLook;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;let lens=Lens::new(&gfx)?;
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);
+            let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:lang});
+            st.apps=vec![smooth_platform::apps::App{id:"mock-app".into(),name:"Synthetic".into(),
+                remove:smooth_core::removal::Remove::Package("Mock.Package".into()),..Default::default()}];
+            let ctx=Ctx{apps:0,monitor:42,w:440.,h:380.};
+            for scale in [1.0,1.5]{
+                let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx,scale,lens:&lens};
+                let style=GlassStyle::new(&gfx,smooth_compose::Backdrop::Solid,scale,1.0)?;
+                let what=What::Settings(SettingPage::Feeds);
+                let (w,h)=views::size(&st,&gfx.shared,ctx,&what);
+                let mut s=Surface::new(&cx,&style,(ctx.w*scale,ctx.h*scale),&what,rect(0.,0.,w,h),(0.5,0.5))?;
+                let all=s.page.order();let order=s.page.focus_order(&st);
+                assert!(all.iter().any(|&p|matches!(s.page.spot(p).unwrap().act,Act::SettingsGrip)));
+                assert!(order.iter().all(|&p|!matches!(s.page.spot(p).unwrap().act,Act::SettingsGrip)));
+                let search=order.iter().position(|&p|matches!(s.page.spot(p).unwrap().act,Act::Field(Field::SettingsSearch))).unwrap();
+                let prev=smooth_core::accessibility::step(order.len(),None,Some(search),true).unwrap();
+                assert!(matches!(s.page.spot(order[prev]).unwrap().act,Act::Close));
+                let field=order.iter().copied().find(|&p|matches!(s.page.spot(p).unwrap().act,Act::Field(Field::Github))).unwrap();
+                assert!(matches!(field,Place::Body(_)));
+                assert!(!s.page.in_view(s.page.place(field).unwrap()));
+                s.page.reveal_place(&cx,&what,field)?;
+                let r=s.page.place(field).unwrap();let area=s.page.body.as_ref().unwrap().area;
+                assert!(s.page.offset_y()>0.&&r.y>=area.y-0.1&&r.bottom()<=area.bottom()+0.1);
+                assert!(s.page.in_view(r));assert!(s.page.body.as_ref().unwrap().focus.is_none());
+                let menu=What::Menu(Menu::Uninstall("mock-app".into()));
+                let (mw,mh)=views::size(&st,&gfx.shared,ctx,&menu);
+                let m=Surface::new(&cx,&style,(ctx.w*scale,ctx.h*scale),&menu,rect(0.,0.,mw,mh),(0.,0.))?;
+                let actions:Vec<_>=m.page.focus_order(&st).into_iter().map(|p|&m.page.spot(p).unwrap().act).collect();
+                assert!(matches!(actions.as_slice(),[Act::Uninstall(id),Act::CancelMenu] if id=="mock-app"));
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
+    }
 
     #[test]
     #[ignore = "requires Windows offscreen compositor; no desktop window or user input"]

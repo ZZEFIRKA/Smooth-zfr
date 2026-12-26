@@ -1,0 +1,14 @@
+# Idle observations: review checkpoint
+
+This source-only change removes periodic work whose results currently have no consumer.
+
+- Keyboard layout detects the foreground thread's numeric input-language ID every 250 ms only while an actual composed layout control is displayed (ordinary status or detached group, including a secondary monitor). Hiding/removing the control, fully covered screens, and hands-off mode cancel the timer; revealing it samples immediately. A changed language ID resolves its label; a stable successful label does not repeatedly call the Windows locale formatter. A failed locale lookup retries no more often than every five seconds. The explicit layout switch still requests its short refresh.
+- Native Start and Windows Taskband requests retain independent demand, timing, last complete snapshots, and coalesced forced refreshes. Following either source or opening the native pin comparison keeps the relevant periodic reads. Opening Start/returning from its native editor need not force a Taskband COM read. The native comparison is detected from its actual rendered refresh control (also reachable through global Settings search), and refreshes on open. Fully custom layouts retain one initial Taskband alias read, repair if the catalogue arrived first, and may retry a failed initial read on a later real catalogue refresh. No recurring Taskband read when its following and comparison are both off. Neither write native pins, change saved Start folders/local exclusions, nor modify running-window taskbar policy.
+
+## Verification
+
+A portable policy fixture extracted the previous unconditional timer/decoder/label decisions: six desired-behaviour assertions initially failed. All nine final regression tests pass, including held-open/coalesced requests, disabled/pending stamp reads, and one-shot alias discovery.
+
+A synthetic quiet-hour counter illustrates the cost removed: the prior layout timer could fire 14,400 times while no control was displayed; the new policy schedules none. At a constant visible input language, the formatter is called once rather than 14,400 times. At the normal 10 s pin tick with the 15 s Taskband throttle, the old source policy could request 180 reads in an hour even with custom dock and native comparison closed; the new policy requests none in that case (except a needed initial custom-layout alias read or explicit demand). These are schedule/call-count fixtures, not measured Windows CPU, power, or latency results.
+
+Cloud portable suite: 199 passed (184 core unit + 6 malformed-input + 6 motion + 3 shapes). Windows GNU workspace all-target source/type check is the available cross-platform gate. Native runtime tests, Windows offscreen composition checks, timer/CPU measurements and user desktop acceptance remain deferred until a Windows computer is available. No customer account, live desktop or native pin store was accessed.

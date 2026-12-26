@@ -61,10 +61,39 @@ pub fn unique_urls(urls: &[String]) -> Vec<&str> {
 /// proof, so it is never consulted. A crypto failure disables disk caching
 /// rather than creating a shared empty/invalid filename. The caller supplies
 /// the platform's existing SHA-256 implementation.
-pub fn cache_filename(url: &str, sha256: impl FnOnce(&[u8]) -> String) -> Option<String> {
-    let digest = sha256(url.as_bytes());
-    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
-        .then(|| format!("v2-{}.ics", digest.to_ascii_lowercase()))
+fn url_digest(url:&str,sha256:impl FnOnce(&[u8])->String)->Option<String>{let d=sha256(url.as_bytes());(d.len()==64&&d.bytes().all(|b|b.is_ascii_hexdigit())).then(||d.to_ascii_lowercase())}
+pub fn cache_filename(url:&str,sha256:impl FnOnce(&[u8])->String)->Option<String>{url_digest(url,sha256).map(|id|format!("v2-{id}.ics"))}
+
+/// Host only: never fall back to a malformed full URL or include userinfo,
+/// path, query, fragment or port in a private subscription label.
+pub fn host_label(url:&str)->Option<String>{
+    let(scheme,rest)=url.split_once("://")?;if !scheme.eq_ignore_ascii_case("https"){return None;}
+    let authority=rest.split(['/','?','#']).next()?;let host_port=authority.rsplit('@').next()?;
+    let valid_port=|s:&str|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit())&&s.parse::<u16>().is_ok_and(|n|n>0);
+    let host=if let Some(rest)=host_port.strip_prefix('['){
+        let(address,tail)=rest.split_once(']')?;if !tail.is_empty()&&!tail.strip_prefix(':').is_some_and(valid_port){return None;}
+        let ip=address.parse::<std::net::Ipv6Addr>().ok()?;format!("[{ip}]")
+    }else{
+        let name=if let Some((name,port))=host_port.rsplit_once(':'){if !valid_port(port){return None;}name}else{host_port};
+        let labels=name.strip_suffix('.').unwrap_or(name);
+        if labels.is_empty()||labels.len()>253||!labels.split('.').all(|l|!l.is_empty()&&l.len()<=63&&l.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')&&!l.starts_with('-')&&!l.ends_with('-')){return None;}
+        name.to_owned()
+    };Some(format!("{host}/…"))
+}
+
+/// Opaque digest plus the private exact subscription string. The latter is
+/// needed to verify a current match and fail closed even on a hash collision.
+#[derive(Clone,PartialEq,Eq)]
+pub struct CalendarTarget{digest:String,exact:String}
+impl std::fmt::Debug for CalendarTarget{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_struct("CalendarTarget").field("id",&self.digest).finish_non_exhaustive()}}
+impl CalendarTarget{
+    pub fn bind(url:&str,sha256:impl FnOnce(&[u8])->String)->Option<Self>{Some(Self{digest:url_digest(url,sha256)?,exact:url.to_owned()})}
+    pub fn remove_from(&self,configured:&mut Vec<String>,sha256:impl Fn(&[u8])->String)->bool{
+        if url_digest(&self.exact,&sha256).as_deref()!=Some(self.digest.as_str()){return false;}
+        let mut found=false;
+        for url in configured.iter(){let Some(id)=url_digest(url,&sha256) else{return false};if id==self.digest{if url!=&self.exact{return false;}found=true;}}
+        if found{configured.retain(|url|url!=&self.exact);}found
+    }
 }
 
 /// Memory of the last good events per exact subscription. Failure without a
@@ -210,6 +239,22 @@ mod tests {
         assert!(cache_filename(a,|_|String::new()).is_none());
         assert!(cache_filename(a,|_|"/".repeat(64)).is_none());
         assert!(cache_filename(a,|_|"ab".repeat(8)).is_none());
+    }
+    #[test]
+    fn private_calendar_label_never_displays_secret_parts(){
+        for url in ["https://user:synthetic-secret@example.invalid/private-path?token=synthetic-query#secret","https://example.invalid?private=synthetic","https://example.invalid#synthetic","https://example.invalid:443/private"]{assert_eq!(host_label(url).as_deref(),Some("example.invalid/…"));}
+        assert_eq!(host_label("https://user:secret@[2001:db8::1]:8443/a?x=secret").as_deref(),Some("[2001:db8::1]/…"));
+        for bad in ["not-a-url-secret","https://user:token@?secret","https://private%2ftoken/a","https://example.invalid:secret","https://-not-a-host.invalid/path"]{assert_eq!(host_label(bad),None);}
+    }
+    #[test]
+    fn exact_calendar_removal_rejects_stale_row_hash_collision_and_secret_debug(){
+        let a="https://example.invalid?private=synthetic-a";let b="https://example.invalid?private=synthetic-b";
+        let digest=|bytes:&[u8]|if bytes==a.as_bytes(){"a".repeat(64)}else{"b".repeat(64)};
+        let old=CalendarTarget::bind(a,digest).unwrap();let other=CalendarTarget::bind(b,digest).unwrap();
+        assert_ne!(old,other);assert!(!format!("{old:?}").contains("synthetic-a"));assert!(!format!("{old:?}").contains("example.invalid"));
+        let mut urls=vec![b.to_owned(),a.to_owned(),a.to_owned()];assert!(old.remove_from(&mut urls,digest));assert_eq!(urls,[b]);assert!(!old.remove_from(&mut urls,digest));assert_eq!(urls,[b]);
+        let collision=|_:&[u8]|"c".repeat(64);let old=CalendarTarget::bind(a,collision).unwrap();assert_ne!(old,CalendarTarget::bind(b,collision).unwrap());let mut urls=vec![b.to_owned(),a.to_owned()];
+        assert!(!old.remove_from(&mut urls,collision));assert_eq!(urls,[b,a]);assert!(CalendarTarget::bind(a,|_|String::new()).is_none());
     }
     #[test]
     fn a_missing_disk_copy_keeps_retained_memory_and_removed_source_is_never_revived() {

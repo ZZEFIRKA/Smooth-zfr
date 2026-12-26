@@ -467,6 +467,7 @@ pub fn music(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let green = rgb(0x1ed760);
     let q = &st.spotify;
+    let command=|cmd|Act::Spotify(cmd,q.provider);
     let h = ui.p.area().h;
     let mut a = ui.p.area().inset(12.0, 12.0);
     let mut top = a.cut_top(34.0);
@@ -481,7 +482,7 @@ pub fn music(ui: &mut Ui) {
     ui.p.icon(g::PLAY, rect(brand.x + 4.0, brand.y + 4.0, 26.0, 26.0), 11.0, rgb(0x101010));
     ui.text("Spotify", brand.inset(37.0, 0.0), 16.0, 700, c.text);
     ui.spot(brand, tr("Open Spotify"), 10.0, Act::Url("spotify:".into()));
-    ui.icon_button(top.cut_right(34.0), g::RESTART, tr("Refresh"), Act::Spotify(Read));
+    ui.icon_button(top.cut_right(34.0), g::RESTART, tr("Refresh"), command(Read));
     top.cut_right(8.0);
     ui.field(top, Field::MusicFilter, tr("Filter here or press Enter to search Spotify"), Some(g::SEARCH), 13.0);
     let mut mid = a;
@@ -503,7 +504,7 @@ pub fn music(ui: &mut Ui) {
                 if on {
                     ui.p.fill(rect(tab.x, tab.bottom() - 4.0, w - 18.0, 2.0), 1.0, green);
                 }
-                ui.spot(tab, label, 8.0, Act::Spotify(cmd));
+                ui.spot(tab, label, 8.0, command(cmd));
             }
             let row = list.cut_top(34.0).inset(6.0, 0.0);
             let status=if !q.status.is_empty(){q.status.as_str()}else if q.history{tr("History")}else{tr("Up next")};
@@ -551,7 +552,7 @@ ui.text(status,row,11.5,600,if q.status.is_empty(){c.dim}else{c.warn});
                 1 => Pick(if artist.is_empty() { name.clone() } else { format!("{name} by {artist}") }),
                 _ => Play(i, name.clone()),}
             };
-            ui.spot(row, name, 8.0, Act::Spotify(act)).tip = Some(name.clone());
+            ui.spot(row, name, 8.0, command(act)).tip = Some(name.clone());
             let tile = row.cut_left(38.0).center(29.0, 29.0);
             let cover = if selected && col != 0 { st.cover.as_ref().map(|k| k.1.clone()) } else { None };
             if let Some(image) = cover.or_else(|| q.art.get(&(col, i)).and_then(|key| st.icon(key))) {
@@ -581,19 +582,21 @@ ui.text(status,row,11.5,600,if q.status.is_empty(){c.dim}else{c.warn});
     let like = left.cut_right(34.0).center(34.0, 36.0);
     ui.p.circle(like.cx(), like.cy(), 9.0, if q.liked { green } else { c.track });
     ui.p.icon(if q.liked { g::CHECK } else { g::ADD }, like, 11.0, if q.liked { rgb(0x111111) } else { c.text });
-    ui.spot(like, tr("Save to library"), 14.0, Act::Spotify(Like)).tip = Some(q.library_label.clone());
+    ui.spot(like, tr("Save to library"), 14.0, command(Like)).tip = Some(q.library_label.clone());
     let t = st.track.as_ref();
     let mut title = left.center(left.w, 38.0);
     ui.text(t.map_or("Spotify", |s| &s.title), title.cut_top(20.0), 12.0, 600, c.text);
     ui.text(t.map_or(tr("Not playing"), |s| &s.artist), title, 11.0, 400, c.dim);
-    let playing = crate::spotify::playback(t.map(|s| s.playing), q.web, q.playing).playing();
+    let playback=crate::spotify::playback(t.map(|s|s.playing),q.web,q.playing);
+    let playing=playback.playing();
+    let transport=|cmd|if matches!(playback,crate::spotify::Playback::Web(_)){command(Transport(cmd))}else{Act::Media(cmd)};
 let mut keys = bottom.cut_top(40.0).center(195.0, 40.0);
     for (gl, label, act, on) in [
-        ('\u{E8B1}', tr("Shuffle"), Act::Spotify(Shuffle), q.shuffle),
-        (g::PREV, tr("Previous"), Act::Media(Cmd::Prev), false),
-        (if playing { g::PAUSE } else { g::PLAY }, tr("Play / Pause"), Act::Media(Cmd::Toggle), false),
-        (g::NEXT, tr("Next"), Act::Media(Cmd::Next), false),
-        ('\u{E8EE}', tr("Repeat"), Act::Spotify(Repeat), q.repeat),
+        ('\u{E8B1}', tr("Shuffle"), command(Shuffle), q.shuffle),
+        (g::PREV, tr("Previous"), transport(Cmd::Prev), false),
+        (if playing { g::PAUSE } else { g::PLAY }, tr("Play / Pause"), transport(Cmd::Toggle), false),
+        (g::NEXT, tr("Next"), transport(Cmd::Next), false),
+        ('\u{E8EE}', tr("Repeat"), command(Repeat), q.repeat),
     ] {
         let k = keys.cut_left(39.0);
         let main = gl == g::PLAY || gl == g::PAUSE;
@@ -625,17 +628,28 @@ let mut keys = bottom.cut_top(40.0).center(195.0, 40.0);
     }
     right.cut_left(14.0);
     use crate::spotify_volume::Display;
-    if let Display::Adjustable(source, actual) = crate::spotify_volume::display(q.volume.as_ref(), q.read_only_volume) {
+    if let Display::Adjustable(source, actual) = crate::spotify_volume::display(st.spotify_control(), q.read_only_volume) {
         let percent = st.spotify_volume.shown(source, actual);
         let v = f32::from(percent) / 100.0;
+        if source.is_windows(){
+            // The Windows scalar is distinct from Spotify's playback/Connect
+            // control, and changing it never clears an independent mute.
+            ui.p.icon(if st.spotify_local_muted{g::MUTE}else{g::VOLUME[(v*3.0).ceil() as usize]},right.cut_left(28.0),14.0,c.dim);
+            let text=if st.spotify_local_muted{tr("Windows app muted")}else{tr("Windows app volume")};
+            let mut top=right.cut_top(18.0);
+            ui.right(&format!("{percent}%"),top.cut_right(34.0),11.0,500,c.dim);
+            ui.text(text,top,10.5,400,c.dim);
+            player_line(ui,right.inset(5.0,3.0),v,Slide::SpotifyVolume(source.clone()),tr("Spotify Windows app volume"));
+        }else{
         let (glyph, label, target) =
             if percent == 0 { (g::MUTE, tr("Unmute Spotify"), st.spotify_volume.unmute(source)) } else { (g::VOLUME[(v * 3.0).ceil() as usize], tr("Mute Spotify"), 0) };
         ui.icon_button(right.cut_left(32.0).center(30.0, 30.0), glyph, label, Act::SpotifyVolume(source.clone(), target));
         ui.right(&format!("{percent}%"), right.cut_right(35.0), 11.0, 500, c.dim);
         player_line(ui, right.inset(7.0, 23.0), v, Slide::SpotifyVolume(source.clone()), tr("Spotify player volume"));
+        }
     } else {
         ui.p.icon(g::VOLUME[0], right.cut_left(32.0), 14.0, c.dim);
-        match crate::spotify_volume::display(q.volume.as_ref(), q.read_only_volume) {
+        match crate::spotify_volume::display(st.spotify_control(), q.read_only_volume) {
             Display::ReadOnly(value) => {
                 ui.text(&format!("{value}% · {}", tr("Read-only")), right.cut_top(18.0), 11.5, 500, c.dim);
                 ui.text(tr("Adjust in Spotify"), right.cut_top(18.0), 10.5, 400, c.dim);

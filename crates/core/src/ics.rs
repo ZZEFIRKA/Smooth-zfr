@@ -27,6 +27,8 @@ pub struct Event {
     /// Local seconds.
     pub start: i64,
     pub end: i64,
+    /// Real instant of UTC/TZID events, for elapsed-time countdowns.
+    pub start_utc: Option<i64>,
     pub all_day: bool,
     pub key: Option<EventKey>,
 }
@@ -312,7 +314,7 @@ pub fn subscription_checked(text: &str, source: u64, from: Date, to: Date, to_lo
             let occurrence = r.recurrence_id.and_then(|t| reference(r,t).in_clock(masters.get(r.uid.as_str()).copied().unwrap_or(t.clock)))
                 .or_else(|| if !r.rule.is_empty() || s != start { s.in_clock(start.clock) } else { None });
             let key = (!r.uid.is_empty()).then(|| EventKey { source, uid: r.uid.clone(), occurrence });
-            out.push(Event { title: r.title.clone(), place: r.place.clone(), start: display, end: display_end, all_day, key });
+            out.push(Event { title: r.title.clone(), place: r.place.clone(), start: display, end: display_end, start_utc: s.clock.absolute().then_some(actual), all_day, key });
             true
         };
         if r.recurrence_present || r.rule.is_empty() {

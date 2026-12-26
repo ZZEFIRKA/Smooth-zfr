@@ -317,6 +317,7 @@ impl WifiPrompt {
 pub enum Act {
     SwitchLayout,
     None,
+    CancelMenu,
     Open(What),
     Toggle(What),
     Close,
@@ -334,7 +335,7 @@ pub enum Act {
     Unpin(String),
     SpotifyLogin,
     SpotifyDisconnect,
-    Spotify(crate::spotify::Command),
+    Spotify(crate::spotify::Command,Option<crate::spotify_volume::ProviderKey>),
     SpotifyVolume(crate::spotify_volume::Source, u8),
     StartPin(String, bool),
     Folder(Option<String>),
@@ -380,6 +381,7 @@ pub enum Act {
     EventDelete(usize),
     EventHide(EventKey),
     EventRestore(EventKey),
+    CalendarRemove(smooth_core::calendar_sync::CalendarTarget),
     AgendaPage(usize),
     Field(Field),
     WifiPasswordField(WifiPrompt),
@@ -596,7 +598,7 @@ pub enum Pill {
     Code,
     Timer,
     Media,
-    Next(usize),
+    Next(smooth_core::calendar_entries::Upcoming),
     Idle,
 }
 
@@ -625,6 +627,7 @@ pub struct State {
     pub settings_at: Option<(isize, f32, f32)>,
     /// Local time in seconds.
     pub now: i64,
+    pub now_utc: i64,
     pub user: String,
     /// Only enabled by the real interactive shell, never by demo/off-screen rendering.
     pub current_user_picture: bool,
@@ -656,6 +659,8 @@ pub struct State {
     pub music_offset: [usize; 3],
     pub spotify: crate::spotify::Snapshot,
     pub spotify_volume: crate::spotify_volume::Edit,
+    pub spotify_local_volume:Option<(crate::spotify_volume::Source,u8)>,
+    pub spotify_local_muted:bool,
     pub track: Option<os::media::Track>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
@@ -689,6 +694,7 @@ pub struct State {
     pub tray: Vec<os::tray::Icon>,
     pub tray_paths:Vec<String>,
     pub tray_keys: smooth_core::tray_keys::Keys,
+    pub tray_access_generation: u64,
 
     pub weather: Option<Weather>,
     pub towns: Vec<Town>,
@@ -764,7 +770,8 @@ impl State {
     }
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
-        let now = os::util::local_now();
+        let now_utc=os::util::now();
+        let now=os::util::to_local(now_utc);
         let native_start_view = cached_native_start(&cfg.bar);
         State {
             layout_code:os::util::layout_code(),
@@ -778,6 +785,7 @@ impl State {
             settings_scale: None,
             settings_at: None,
             now,
+            now_utc,
             user: String::new(),
             current_user_picture: false,
             pin_drag: None,
@@ -804,6 +812,7 @@ impl State {
             music_offset: [0; 3],
             spotify: Default::default(),
             spotify_volume: Default::default(),
+            spotify_local_volume:None,spotify_local_muted:false,
             track: None,
             cover: None,
             levels: Default::default(),
@@ -832,6 +841,7 @@ impl State {
             tray: vec![],
             tray_paths:vec![],
             tray_keys: Default::default(),
+            tray_access_generation: 1,
             weather: None,
             towns: vec![],
             events: vec![],
@@ -893,6 +903,7 @@ impl State {
         self.wifi_prompt_serial=serial;self.wifi_ask=Some(prompt.clone());Some(prompt)
     }
     pub fn wifi_prompt_current(&self,prompt:&WifiPrompt)->bool{self.wifi_ask.as_ref()==Some(prompt)&&prompt.matches(&self.net)}
+    pub fn invalidate_tray_access(&mut self) {self.tray_access_generation=self.tray_access_generation.wrapping_add(1);}
     pub fn field_for_action(&self,act:&Act)->Option<Field>{
         match act{
             Act::Field(f) if *f!=Field::WifiPassword=>Some(*f),
@@ -1199,6 +1210,10 @@ impl State {
         };
         self.taskbar_pins = source.resolved(&apps).into_iter().map(|(id, _)| id).collect();
     }
+    pub fn spotify_control(&self)->Option<&(crate::spotify_volume::Source,u8)>{
+        if self.external_media(){return None;}
+        self.spotify.volume.as_ref().or_else(||self.spotify.local_volume_allowed.then_some(self.spotify_local_volume.as_ref()).flatten()).filter(|(source,_)|crate::spotify::accepts(source))
+    }
     pub fn external_media(&self) -> bool {
         !self.cfg.bar.spotify_only && self.track.as_ref().is_some_and(|t| !os::media::spotify_source(&t.app))
     }
@@ -1248,10 +1263,9 @@ impl State {
     fn event_visible(&self, e: &Event) -> bool {
         e.key.as_ref().is_none_or(|key| !self.hidden_events.iter().any(|h| &h.key == key))
     }
-    /// An event starting within the hour.
-    fn next_event(&self) -> Option<usize> {
-        self.events.iter().position(|e| !e.all_day && e.start >= self.now - 300 && e.start <= self.now + 3600 && self.event_visible(e))
-    }
+    /// Retain the absolute and displayed clock from one sample.
+    pub fn set_now(&mut self,utc:i64)->bool { let local=os::util::to_local(utc);let changed=self.now!=local;self.now=local;self.now_utc=utc;changed }
+    fn next_event(&self)->Option<smooth_core::calendar_entries::Upcoming> {smooth_core::calendar_entries::next(&self.events,&self.own,&self.hidden_events,self.now,self.now_utc)}
     /// Visible events touching this day, including events created in Smooth.
     pub fn agenda(&self, day: Date) -> Vec<AgendaEvent<'_>> {
         let (a, b) = (day.at(0), day.add(1).at(0));
@@ -1271,8 +1285,8 @@ impl State {
             .collect();
         v.extend(self.own.iter().enumerate().filter(|(_, e)| e.start >= a && e.start < b).map(|(i, e)| AgendaEvent {
             start: e.start,
-            end: e.start,
-            all_day: e.start == a,
+            end: if e.is_all_day(){b}else{e.start},
+            all_day: e.is_all_day(),
             title: &e.title,
             place: "",
             own: Some(i),
@@ -1325,15 +1339,15 @@ mod tests {
         let d = Date::new(2026, 12, 24);
         st.now = d.at(11 * 60);
         let key = EventKey { source: 1, uid: "a".into(), occurrence: None };
-        st.events = vec![Event { title: "Preview".into(), place: String::new(), start: d.at(690), end: d.at(720), all_day: false, key: Some(key.clone()) }];
-        st.own = vec![OwnEvent { title: "Preview".into(), start: d.at(690) }];
+        st.events = vec![Event { title: "Preview".into(), place: String::new(), start: d.at(690), end: d.at(720), start_utc: None, all_day: false, key: Some(key.clone()) }];
+        st.own = vec![OwnEvent::on_day("Preview".into(),d,Some(690))];
         assert_eq!(st.agenda(d).len(), 2);
-        assert_eq!(st.next_event(), Some(0));
+        assert_eq!(st.next_event(), Some(smooth_core::calendar_entries::Upcoming::Synced(0)));
         st.hidden_events.push(HiddenEvent { key, label: "Preview".into() });
         let v = st.agenda(d);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].own, Some(0));
-        assert_eq!(st.next_event(), None);
+        assert_eq!(st.next_event(), Some(smooth_core::calendar_entries::Upcoming::Own(0)));
         st.hidden_events.clear();
         assert_eq!(st.agenda(d).len(), 2);
     }
@@ -1367,7 +1381,7 @@ mod tests {
     fn a_holiday_lasts_all_day() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
         let d = Date::new(2026, 12, 24);
-        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true, key: None }];
+        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), start_utc: None, all_day: true, key: None }];
         for day in [d, d.add(1)] {
             let v = st.agenda(day);
             assert_eq!((v.len(), v[0].start, v[0].end), (1, day.at(0), day.add(1).at(0)));

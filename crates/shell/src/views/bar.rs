@@ -674,7 +674,7 @@ fn pill(f: &mut Flow, st: &State) {
                 let count = day.days() - first + 1;
                 let total = Date::new(day.y + 1, 1, 1).days() - first;
                 ui.p.ring(ring.cx() - 3.0, ring.cy(), 10.5, 2.5, count as f32 / total as f32, c.accent, c.track);
-                let next = st.agenda(day).into_iter().find(|e| e.start >= st.now);
+                let next=st.agenda(day).into_iter().find(|e| !e.all_day && e.start>=st.now);
                 let (title, sub) =
                     next.map_or_else(
                         || (greeting(st), format!("{}   ·   {}", day.y, tr("Day {count} of {total}").replace("{count}", &count.to_string()).replace("{total}", &total.to_string()))),
@@ -836,13 +836,13 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(16.0);
         }
         Pill::Next(i) => {
-            let e = &st.events[i];
-            let min = (e.start - st.now + 59) / 60;
+            let Some((title,delta))=smooth_core::calendar_entries::summary(i,&st.events,&st.own,st.now,st.now_utc) else{return};
+            let min=(delta+59)/60;
             f.gap(16.0);
             f.icon(g::CALENDAR, 15.0, c.accent);
             f.gap(10.0);
-            let w = f.sh.measure(&e.title, 13.0, 600, None).0.min(148.0).ceil() + 1.0;
-            f.add(w, |ui, r| ui.text(&e.title, r, 13.0, 600, c.text));
+            let w=f.sh.measure(title,13.0,600,None).0.min(148.0).ceil()+1.0;
+            f.add(w,|ui,r|ui.text(title,r,13.0,600,c.text));
             f.gap(8.0);
             f.text(&if min > 0 { tr("in {} min").replace("{}", &min.to_string()) } else { tr("now").to_string() }, 12.5, 400, c.dim);
             f.gap(18.0);

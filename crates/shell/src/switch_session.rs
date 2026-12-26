@@ -6,22 +6,29 @@ pub(crate) struct Target {
 }
 pub(crate) const NO_SELECTION: usize = usize::MAX;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gesture { New, Repeat, Stale }
 #[derive(Default)]
 pub(crate) struct SwitchSession {
-    active: bool,
+    gesture: Option<u64>,
+    latest: u64,
     targets: Vec<Target>,
 }
 impl SwitchSession {
-    pub fn begin(&mut self, targets: Vec<Target>) {
-        self.active = true;
+    pub fn classify(&self, id: u64) -> Gesture {
+        if self.gesture == Some(id) { Gesture::Repeat }
+        else if id == 0 || id <= self.latest { Gesture::Stale }
+        else { Gesture::New }
+    }
+    pub fn begin(&mut self, id: u64, targets: Vec<Target>) {
+        if self.classify(id) != Gesture::New { return; }
+        self.gesture = Some(id);
+        self.latest = id;
         self.targets = targets;
     }
-    pub fn needs_seed(&self) -> bool {
-        !self.active
-    }
-    pub fn active(&self) -> bool {
-        self.active
-    }
+    pub fn current(&self) -> Option<u64> { self.gesture }
+    pub fn owns(&self, id: u64) -> bool { self.gesture == Some(id) }
+    pub fn active(&self) -> bool { self.gesture.is_some() }
     pub fn has_targets(&self) -> bool {
         !self.targets.is_empty()
     }
@@ -37,7 +44,7 @@ impl SwitchSession {
     /// Preserve snapshot order and the selected actual window. If the selected
     /// identity vanishes, leave no selection until the user explicitly chooses.
     pub fn retain_live(&mut self, live: impl IntoIterator<Item = Target>, shown: &mut Vec<isize>, selected: &mut usize) -> bool {
-        if !self.active {
+        if !self.active() {
             return false;
         }
         let live: std::collections::HashSet<_> = live.into_iter().collect();
@@ -49,7 +56,7 @@ impl SwitchSession {
         before != (self.targets.len(), shown.len(), *selected)
     }
     pub fn end(&mut self) {
-        self.active = false;
+        self.gesture = None;
         self.targets.clear();
     }
 }
@@ -81,22 +88,38 @@ mod tests {
     #[test]
     fn empty_filter_or_all_closed_windows_are_not_a_new_gesture() {
         let mut s = SwitchSession::default();
-        assert!(s.needs_seed());
-        s.begin(vec![target(10, 1)]);
-        assert!(!s.needs_seed());
-        assert!(!s.needs_seed(), "filter has no matches, do not clear it or reseed from the desktop");
+        assert_eq!(s.classify(1),Gesture::New);
+        s.begin(1,vec![target(10, 1)]);
+        assert_eq!(s.classify(1),Gesture::Repeat);
+        assert_eq!(s.classify(1),Gesture::Repeat, "filter has no matches, do not clear it or reseed from the desktop");
         let mut shown = vec![10];
         let mut selected = 0;
         s.retain_live([], &mut shown, &mut selected);
         assert!(shown.is_empty());
-        assert!(!s.needs_seed(), "all windows closed while Alt remains down");
+        assert_eq!(s.classify(1),Gesture::Repeat, "all windows closed while Alt remains down");
         s.end();
-        assert!(s.needs_seed());
+        assert_eq!(s.classify(1),Gesture::Stale);
+        assert_eq!(s.classify(2),Gesture::New);
+    }
+    #[test]
+    fn a_stale_queued_gesture_cannot_reseed_or_own_a_later_session() {
+        let mut s=SwitchSession::default();
+        s.begin(4,vec![target(10,1)]);
+        assert!(s.owns(4));
+        s.end();
+        assert_eq!(s.classify(4),Gesture::Stale);
+        s.begin(5,vec![target(20,2)]);
+        assert_eq!(s.classify(4),Gesture::Stale);
+        assert!(!s.owns(4));
+        assert!(s.owns(5));
+        s.begin(4,vec![target(10,1)]); // stale Switch A cannot overwrite B
+        assert!(s.target(10).is_none());
+        assert!(s.target(20).is_some());
     }
     #[test]
     fn vanished_or_reused_identity_cannot_be_selected_from_the_old_snapshot() {
         let mut s = SwitchSession::default();
-        s.begin(vec![target(10, 1), target(20, 2), target(30, 3)]);
+        s.begin(1,vec![target(10, 1), target(20, 2), target(30, 3)]);
         let mut shown = vec![10, 20, 30];
         let mut selected = 1;
         assert!(s.retain_live([target(20, 2), target(30, 3), target(40, 4)], &mut shown, &mut selected));

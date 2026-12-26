@@ -76,7 +76,8 @@ impl App {
             self.dirty |= topic::VIEW;
         }
         match a {
-            Act::None | Act::Slide(_) | Act::SettingsGrip => {}
+            // Menu cancellation already closed the menu at the dispatch boundary.
+            Act::None | Act::CancelMenu | Act::Slide(_) | Act::SettingsGrip => {}
             Act::SettingsChoice(k) => {
                 self.set_field(None);
                 self.st.settings_choice = (self.st.settings_choice != Some(k)).then_some(k);
@@ -247,6 +248,7 @@ impl App {
             }
 
             Act::SpotifyLogin => {
+                self.reset_spotify_control();
                 let link = self.link.clone();
                 util::thread("Spotify login", move || {
                     link.send(jobs::Msg::SpotifyLogin(crate::spotify_web::login()));
@@ -254,13 +256,18 @@ impl App {
             }
             Act::SpotifyDisconnect => {
                 let _ = std::fs::remove_file(crate::app::file("spotify-session.dat"));
+                self.reset_spotify_control();
                 self.st.spotify = Default::default();
                 self.st.spotify_volume = Default::default();
+                if self.panel()==Some(&What::Music){crate::spotify::request(&self.link,crate::spotify::Command::Read);}
                 self.dirty |= topic::MEDIA | topic::VIEW;
             }
             Act::SpotifyVolume(source, percent) => self.set_spotify_volume(source, percent),
-            Act::Spotify(cmd) => {
+            Act::Spotify(cmd,provider) => {
                 use crate::spotify::Command as Sp;
+                if provider!=self.st.spotify.provider || (provider.is_none()&&!matches!(cmd,Sp::Read)){
+                    crate::spotify::request(&self.link,Sp::Read);return;
+                }
 if self.st.spotify.web{
 let q=&mut self.st.spotify;
 q.status=tr("Working…").into();
@@ -274,7 +281,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                 if matches!(cmd, crate::spotify::Command::Queue | crate::spotify::Command::History) {
                     self.st.music_offset[2] = 0;
                 }
-                crate::spotify::request(&self.link, cmd);
+                crate::spotify::request_bound(&self.link,cmd,provider);
             }
             Act::Media(c) => {
                 let playback = crate::spotify::playback(self.st.track.as_ref().map(|t| t.playing), self.st.spotify.web, self.st.spotify.playing);
@@ -282,7 +289,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     && matches!(playback, crate::spotify::Playback::Web(_))
                     && matches!(c, media::Cmd::Toggle | media::Cmd::Prev | media::Cmd::Next | media::Cmd::Seek(_))
                 {
-                    return self.act(Act::Spotify(crate::spotify::Command::Transport(c)), at);
+                    return self.act(Act::Spotify(crate::spotify::Command::Transport(c),self.st.spotify.provider), at);
                 }
                 if c == media::Cmd::Toggle {
                     // Do not wait for the player to answer.
@@ -412,6 +419,10 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
             Act::EventRestore(key) => {
                 let hidden = self.st.hidden_events.iter().filter(|h| h.key != key).cloned().collect();
                 self.save_calendar_visibility(hidden);
+            }
+            Act::CalendarRemove(target)=>{
+                let mut current=self.st.cfg.feeds.calendars.clone();
+                if target.remove_from(&mut current,util::sha256){self.set(move|c|c.feeds.calendars=current);}
             }
             Act::EventDelete(i) => {
                 if i < self.st.own.len() {
@@ -892,14 +903,14 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 let today = self.st.today();
                 let Some(e) = quickadd::parse(&text, today) else { return };
                 // On another day's page a day has to be named only to mean a different one.
-                let day = if f == Field::Agenda && e.day == today { self.st.day } else { e.day };
+                let day=e.day_or(if f==Field::Agenda {self.st.day}else{today});
                 match (f, e.minutes) {
                     (Field::Todo, None) => {
                         self.st.todos.push(Todo { text: e.title, done: false, day });
                         self.todos_changed();
                     }
                     (_, m) => {
-                        self.st.own.push(OwnEvent { title: e.title, start: day.at(m.unwrap_or(0)) });
+                        self.st.own.push(OwnEvent::on_day(e.title,day,m));
                         self.events_changed();
                         if f == Field::Todo {
                             self.st.day = day;

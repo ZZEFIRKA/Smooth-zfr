@@ -14,6 +14,7 @@ use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Agents, Config, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
+use smooth_core::idle_poll::{self, pin_refresh_request, LayoutLabel, PinDemand, TimerDemand};
 use smooth_core::release::{Memory, News, Version};
 use smooth_core::store::{self, KeptTimer};
 use smooth_core::usage::{self, Turn};
@@ -39,6 +40,7 @@ pub enum Tick {DragRestore,
     /// Live wall-clock seconds, separate from timer/music and minute workers.
     ClockSecond,
     Spotify,
+    SpotifyLocalVolume,
     LostTrack,
     CacheArtwork,
     Inbox,
@@ -148,24 +150,16 @@ fn native_editor_finished(seen: &mut bool, elapsed: Duration, native_foreground:
         || elapsed >= Duration::from_secs(180)
 }
 
-/// A click/return while an export is already running requests exactly one more
-/// complete export, even if normal Windows following is turned off.
-fn start_refresh_request(pending: bool, queued: &mut bool, force: bool, due: bool) -> Option<bool> {
-    if force { *queued = true; }
-    if pending || (!*queued && !due) { return None; }
-    Some(std::mem::take(queued))
-}
-
 #[test]
 fn native_edit_followup_refresh_is_coalesced_even_if_native_follow_is_disabled() {
     let mut queued = false;
-    assert_eq!(start_refresh_request(true, &mut queued, true, false), None);
+    assert_eq!(pin_refresh_request(true, &mut queued, true, false), None);
     assert!(queued);
-    assert_eq!(start_refresh_request(true, &mut queued, true, false), None);
-    assert_eq!(start_refresh_request(false, &mut queued, false, false), Some(true));
+    assert_eq!(pin_refresh_request(true, &mut queued, true, false), None);
+    assert_eq!(pin_refresh_request(false, &mut queued, false, false), Some(true));
     assert!(!queued);
-    assert_eq!(start_refresh_request(false, &mut queued, false, false), None);
-    assert_eq!(start_refresh_request(false, &mut queued, false, true), Some(false));
+    assert_eq!(pin_refresh_request(false, &mut queued, false, false), None);
+    assert_eq!(pin_refresh_request(false, &mut queued, false, true), Some(false));
 }
 fn native_start_host(path: &std::path::Path, windows: &std::path::Path) -> bool {
     let Some(parent) = path.parent() else { return false };
@@ -423,7 +417,10 @@ pub struct App {
     radio_expires_at: Option<Instant>,
     headsetcontrol: crate::headsetcontrol::Consent,
     pins_pending: bool,
+    pins_force_queued: bool,
     pins_at: Option<Instant>,
+    pin_comparison: bool,
+    keyboard_label: LayoutLabel,
     start_pending: bool,
     start_force_queued: bool,
     native_editor: Option<NativeEditorWatch>,
@@ -442,26 +439,26 @@ pub fn file(name: &str) -> PathBuf {
     util::data_dir().join(name)
 }
 
-fn import_calendar(dir: &std::path::Path, path: &std::path::Path, own: &mut Vec<smooth_core::store::OwnEvent>) -> bool {
-    let Ok(files) = std::fs::read_dir(dir) else { return false };
-    let mut changed = false;
-    for file in files.flatten().take(128) {
-        let f = file.path();
-        if f.extension().is_none_or(|ext| ext != "json") || file.metadata().is_ok_and(|m| m.len() > 4096) {
-            continue;
-        }
-        let Some(e) = std::fs::read(&f).ok().and_then(|v| serde_json::from_slice::<smooth_core::store::OwnEvent>(&v).ok()) else { continue };
-        if !(0..253402300800).contains(&e.start) || e.title.trim().is_empty() || e.title.chars().count() > 240 || e.title.chars().any(char::is_control) {
-            continue;
-        }
-        if !own.iter().any(|v| v.start == e.start && v.title == e.title) {
-            own.push(e);
-            changed = true;
-        }
-        if store::save(path, own).is_ok() {
-            let _ = std::fs::remove_file(f);
-        }
+fn import_calendar(dir:&std::path::Path,path:&std::path::Path,own:&mut Vec<smooth_core::store::OwnEvent>)->bool {
+    use std::io::Read;
+    let Ok(files)=std::fs::read_dir(dir) else{return false};
+    let mut next=own.clone();let mut accepted=vec![];
+    for file in files.flatten().take(4096) {
+        if accepted.len()>=128 {break;}
+        let f=file.path();
+        if f.extension().is_none_or(|ext|ext!="json") || !file.file_type().is_ok_and(|t|t.is_file()){continue;}
+        let Ok(file)=std::fs::File::open(&f) else{continue};let mut bytes=vec![];
+        if file.take(4097).read_to_end(&mut bytes).is_err() || bytes.len()>4096 {continue;}
+        let Ok(e)=serde_json::from_slice::<smooth_core::store::OwnEvent>(&bytes) else{continue};
+        if !e.valid_inbox(){continue;}
+        if !next.iter().any(|v|v.same_entry(&e)){next.push(e);}
+        accepted.push(f);
     }
+    // No acknowledgement or visible imported change until the entire batch
+    // is saved; a failed write leaves the queue for later retry.
+    if accepted.is_empty() || store::save(path,&next).is_err(){return false;}
+    let changed=next!=*own;*own=next;
+    for f in accepted {let _=std::fs::remove_file(f);}
     changed
 }
 #[test]
@@ -528,7 +525,7 @@ fn calendar_inbox_deduplicates() {
     let path = root.join("events.json");
     let mut own = vec![];
     for i in 0..2 {
-        store::save(&dir.join(format!("{i}.json")), &smooth_core::store::OwnEvent { start: 1800000000, title: "Appointment".into() }).unwrap();
+        store::save(&dir.join(format!("{i}.json")), &smooth_core::store::OwnEvent { start: 1800000000, title: "Appointment".into(), all_day: None }).unwrap();
     }
     assert!(import_calendar(&dir, &path, &mut own));
     assert_eq!(own.len(), 1);
@@ -539,33 +536,34 @@ fn calendar_inbox_deduplicates() {
 }
 
 #[test]
-#[ignore = "requires Windows PowerShell"]
+fn calendar_inbox_distinguishes_midnight_and_does_not_ack_failed_save() {
+    use smooth_core::{date::Date,store::OwnEvent};
+    let root=std::env::temp_dir().join(format!("smooth-calendar-kind-test-{}",std::process::id()));
+    let dir=root.join("calendar-inbox");let path=root.join("events.json");let day=Date::new(2027,6,5);
+    let timed=OwnEvent::on_day("Reset".into(),day,Some(0));let whole=OwnEvent::on_day("Reset".into(),day,None);let mut own=vec![];
+    for(i,e)in[timed.clone(),whole.clone(),timed.clone()].iter().enumerate(){store::save(&dir.join(format!("{i}.json")),e).unwrap();}
+    std::fs::create_dir(&path).unwrap();assert!(!import_calendar(&dir,&path,&mut own));assert!(own.is_empty());assert_eq!(std::fs::read_dir(&dir).unwrap().count(),3);
+    std::fs::remove_dir(&path).unwrap();assert!(import_calendar(&dir,&path,&mut own));assert_eq!(own.len(),2);assert!(own.contains(&timed)&&own.contains(&whole));
+    assert_eq!(store::load::<Vec<OwnEvent>>(&path),own);assert_eq!(std::fs::read_dir(&dir).unwrap().count(),0);
+    std::fs::remove_file(path).unwrap();std::fs::remove_dir(dir).unwrap();std::fs::remove_dir(root).unwrap();
+}
+#[test]
+#[ignore = "requires Windows PowerShell; synthetic isolated bridge profile only"]
 fn local_calendar_command() {
-    let root = std::env::temp_dir().join(format!("smooth-bridge-{}", std::process::id()));
-    let dir = root.join("Smooth-zfr");
-    let path = dir.join("events.json");
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../smooth-calendar/Calendar.ps1");
-    let mut command = std::process::Command::new("powershell.exe")
-        .env("LOCALAPPDATA", &root)
-        .args(["-NoProfile", "-NonInteractive", "-File"])
-        .arg(script)
-        .args(["-When", "2027-06-05 14:30", "-Title", "Check"])
-        .spawn()
-        .unwrap();
-    let mut own = vec![];
-    for _ in 0..100 {
-        if import_calendar(&dir.join("calendar-inbox"), &path, &mut own) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(75));
+    use std::os::windows::process::CommandExt;use std::process::Stdio;
+    let root=std::env::temp_dir().join(format!("smooth-bridge-{}",std::process::id()));let dir=root.join("explicit-profile");let path=dir.join("events.json");
+    let script=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../smooth-calendar/Calendar.ps1");
+    let ps=PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");let mut own=vec![];
+    for(when,title,flag,expected)in[("2027-06-05 14:30","Check","-Timed",false),("2027-06-05 00:00","Reset","-Timed",false),("2027-06-05","Reset","-AllDay",true)]{
+        let cmd=std::process::Command::new(&ps).env("LOCALAPPDATA",root.join("do-not-use")).env("SMOOTH_HOME",&dir)
+            .args(["-NoProfile","-NonInteractive","-File"]).arg(&script).args(["-When",when,"-Title",title,flag]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0).spawn().unwrap();
+        for _ in 0..120{if import_calendar(&dir.join("calendar-inbox"),&path,&mut own){break;}std::thread::sleep(Duration::from_millis(75));}
+        let result=cmd.wait_with_output().unwrap();assert!(result.status.success());assert!(String::from_utf8_lossy(&result.stdout).contains("Saved"));
+        assert_eq!(own.last().unwrap().title,title);assert_eq!(own.last().unwrap().is_all_day(),expected);
     }
-    assert!(command.wait().unwrap().success());
-    assert_eq!(own[0].start, smooth_core::date::Date::new(2027, 6, 5).at(870));
-    assert_eq!(own[0].title, "Check");
-    std::fs::remove_file(path).unwrap();
-    std::fs::remove_dir(dir.join("calendar-inbox")).unwrap();
-    std::fs::remove_dir(dir).unwrap();
-    let _ = std::fs::remove_dir(root);
+    assert_eq!(own.len(),3);assert_eq!(own[0].start,smooth_core::date::Date::new(2027,6,5).at(870));assert_eq!(own[1].start,own[2].start);assert!(!root.join("do-not-use").exists());
+    std::fs::remove_file(path).unwrap();std::fs::remove_dir(dir.join("calendar-inbox")).unwrap();std::fs::remove_dir(dir).unwrap();std::fs::remove_dir(root).unwrap();
 }
 impl App {
     pub fn new(run: Run) -> Result<App> {
@@ -672,7 +670,10 @@ impl App {
             radio_expires_at: None,
             headsetcontrol: Default::default(),
             pins_pending: false,
+            pins_force_queued: false,
             pins_at: None,
+            pin_comparison: false,
+            keyboard_label: LayoutLabel::default(),
             start_pending: false,
             start_force_queued: false,
             native_editor: None,
@@ -704,7 +705,6 @@ impl App {
         for t in [Tick::Inbox, Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
         }
-        a.after(Tick::KeyboardLayout,250);
         a.arrived();
         if !a.st.cfg.general.welcomed && !run.hands_off {
             a.open(What::Welcome(0), None, None);
@@ -858,8 +858,61 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 s.surface(Slot::Bar(island)).is_some_and(|surface| surface.what == What::Island(island))))
     }
 
+    /// The actual rendered control (including a detached tray group) is the
+    /// only consumer of input-language labels. Covered/removed bars need no poll.
+    fn keyboard_layout_visible(&self) -> bool {
+        self.visible && !self.run.hands_off && self.screens.iter().any(|screen|
+            screen.bar.iter().any(|(island, surface)| screen.side.shows(*island)
+                && surface.what == What::Island(*island)
+                && surface.page.has_action(|a| matches!(a, Act::SwitchLayout))))
+    }
+
+    /// The comparison might be open through Settings search on another page.
+    /// Check the actual composed refresh control; an unrelated search cannot
+    /// accidentally start recurring Taskband COM reads.
+    fn pin_comparison_visible(&self) -> bool {
+        if !self.visible || self.run.hands_off { return false; }
+        let Some(panel) = self.shown.panel.as_ref().filter(|p| matches!(p.what, What::Settings(_))) else { return false; };
+        self.screens.iter().find(|s| s.m.id == panel.monitor)
+            .and_then(|s| s.surface(Slot::Sheet)).is_some_and(|s|
+                s.what == panel.what && s.page.has_action(|a| matches!(a, Act::RefreshPinSnapshot)))
+    }
+
+    fn pin_demand(&self) -> PinDemand {
+        if self.run.hands_off { return PinDemand::default(); }
+        let bar = &self.st.cfg.bar;
+        PinDemand {
+            native_start: bar.native_start_pins,
+            native_taskbar: bar.native_taskbar_pins,
+            comparison: self.pin_comparison_visible(),
+            // One initial alias read for fully custom layouts. It is not a
+            // reason to keep polling an otherwise unused Windows taskbar.
+            initial_alias: !bar.native_start_pins && !bar.native_taskbar_pins && self.pins_at.is_none(),
+        }
+    }
+
+    fn demand_pins(&mut self) {
+        let demand = self.pin_demand();
+        let opened = demand.comparison && !self.pin_comparison;
+        self.pin_comparison = demand.comparison;
+        if opened {
+            self.refresh_pin_snapshot();
+        }
+        if demand.interval(self.panel() == Some(&What::Start)).is_some() || demand.initial_alias {
+            if !self.waiting(Tick::Pins) { self.after(Tick::Pins, 0); }
+        } else {
+            self.cancel(Tick::Pins);
+        }
+    }
+
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self) {
+        match idle_poll::layout_timer(self.keyboard_layout_visible(), self.waiting(Tick::KeyboardLayout)) {
+            TimerDemand::Cancel => self.cancel(Tick::KeyboardLayout),
+            TimerDemand::Keep => {},
+            TimerDemand::Now => self.after(Tick::KeyboardLayout, 0),
+        }
+        self.demand_pins();
         if self.clock_seconds_visible() {
             if !self.waiting(Tick::ClockSecond) {
                 // Refresh immediately after enabling or revealing a clock.
@@ -950,18 +1003,27 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     }self.after(Tick::Spotify, 12000);
                 }
             }
-            Tick::KeyboardLayout => {
-                if !self.st.cfg.bar.hidden_controls.iter().any(|s|s=="control:layout") {
-                    let code=util::layout_code();
-                    if self.st.layout_code!=code {
-                        self.st.layout_code=code;
-                        self.dirty|=topic::CLOCK;
-                    }
+            Tick::SpotifyLocalVolume => {
+                if self.panel()==Some(&What::Music){
+                    if !self.st.external_media(){crate::spotify::request_local(&self.link);}
+                    self.after(Tick::SpotifyLocalVolume,1500);
                 }
-                self.after(Tick::KeyboardLayout,250);
+            }
+            Tick::KeyboardLayout => {
+                if self.keyboard_layout_visible() {
+                    let lang = util::keyboard_language();
+                    if let Some(label) = self.keyboard_label.sample(lang, Instant::now(), util::layout_label) {
+                        let code = label.unwrap_or_else(|| "—".into());
+                        if self.st.layout_code != code {
+                            self.st.layout_code = code;
+                            self.dirty |= topic::CLOCK;
+                        }
+                    }
+                    self.after(Tick::KeyboardLayout, 250);
+                }
             }
             Tick::Minute => {
-                self.st.now = util::local_now();
+                self.st.set_now(util::now());
                 self.dirty |= topic::CLOCK | topic::AGENDA;
                 self.power();
                 self.screen_time();
@@ -977,9 +1039,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     let sampled = Instant::now();
                     let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default();
-                    let latest = util::to_local(wall.as_secs() as i64);
-                    if self.st.now != latest {
-                        self.st.now = latest;
+                    if self.st.set_now(wall.as_secs() as i64) {
                         self.dirty |= topic::CLOCK_SECONDS;
                     }
                     if let Some(ms) = smooth_core::date::wall_clock_delay(self.st.cfg.general.clock_seconds, true, wall.subsec_millis()) {
@@ -1089,8 +1149,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Tick::Pins => {
-                self.poll_pin_snapshot(false);
-                self.after(Tick::Pins, if self.panel() == Some(&What::Start) { 5_000 } else { 10_000 });
+                self.poll_pin_snapshot(false, false);
+                if let Some(ms) = self.pin_demand().interval(self.panel() == Some(&What::Start)) {
+                    self.after(Tick::Pins, ms);
+                }
             }
             Tick::RadioBattery => {
                 // Never keep a disconnected or stalled receiver's last charge indefinitely.
@@ -1343,6 +1405,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         still
     }
 
+    pub(crate) fn cancel_focus_for_new_switch(&mut self) {
+        self.passing = None;
+        self.focus_request = None;
+        self.cancel(Tick::Passing);
+        self.cancel(Tick::FocusRequest);
+    }
+
     fn begin_focus_request(&mut self, target: FocusTarget, lifetime: Duration) -> u64 {
         let holder = wins::root_owner(wins::foreground());
         let previous = if self.has_keyboard() { wins::root_owner(self.before) } else { holder };
@@ -1360,10 +1429,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.select_window_for_pid(handle, monitor, None);
     }
     pub(crate) fn select_window_for_pid(&mut self, handle: isize, monitor: isize, expected: Option<u32>) {
+        self.select_window_inner(handle, monitor, expected, true);
+    }
+    pub(crate) fn select_completed_switch_window(&mut self, handle: isize, monitor: isize, pid: u32) {
+        // The exact gesture has just been completed locally. Activating its
+        // chosen HWND is not an unrelated click that should cancel a later Alt.
+        self.select_window_inner(handle, monitor, Some(pid), false);
+    }
+    fn select_window_inner(&mut self, handle: isize, monitor: isize, expected: Option<u32>, cancel_switch: bool) {
         if self.run.hands_off { return; }
         let pid = wins::pid(util::hwnd(handle));
         if handle == 0 || pid == 0 || expected.is_some_and(|p| p != pid) { return; }
-        self.cancel_switch_for_action();
+        if cancel_switch { self.cancel_switch_for_action(); }
         self.accept_click_activation();
         os::shell_trace::note("choose.window", [handle as i64, pid as i64, monitor as i64, wins::foreground() as i64, 0]);
         let serial = self.begin_focus_request(FocusTarget::Window { handle, pid }, Duration::from_millis(900));
@@ -1534,6 +1611,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.cancel(Tick::LostTrack);
         }
         let search_open = self.panel() == Some(&What::Start);
+        let music_open = self.panel() == Some(&What::Music);
         let st = &mut self.st;
         match m {
             Msg::Key(k) => self.key(k),
@@ -1553,35 +1631,59 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Msg::SpotifyLogin(result) => {
                 self.dirty |= topic::VIEW;
                 match result {
-                    Ok(()) => self.say(tr("Spotify connected"), tr("Open the player to browse your library.")),
+                    Ok(()) => {
+                        self.reset_spotify_control();
+                        if music_open{crate::spotify::request(&self.link,crate::spotify::Command::Read);}
+                        self.say(tr("Spotify connected"), tr("Open the player to browse your library."));
+                    },
                     Err(e) => self.say(tr("Spotify login"), &e),
                 }
             }
             Msg::SpotifyVolume(id, source, requested, result) => {
-                let latest = st.spotify_volume.finished(id);
-                match result {
-                    Ok(value) => {
-                        if let Some((current, level)) = &mut st.spotify.volume {
-                            if *current == source {
-                                *level = value;
+                let latest=st.spotify_volume.finished(id);
+                let current=st.spotify_control().is_some_and(|(s,_)|*s==source);
+                if current {
+                    let title=tr(if source.is_windows(){"Windows app volume"}else{"Spotify volume"});
+                    match result {
+                        Ok(value)=>{
+                            let reading=if source.is_windows(){&mut st.spotify_local_volume}else{&mut st.spotify.volume};
+                            if let Some((_,level))=reading{*level=value;}
+                            if latest && value!=requested{
+                                self.say(title,&tr("Device reports {value}% (requested {requested}%)").replace("{value}",&value.to_string()).replace("{requested}",&requested.to_string()));
                             }
                         }
-                        if latest && value != requested {
-                            self.say(tr("Spotify volume"), &tr("Device reports {value}% (requested {requested}%)").replace("{value}", &value.to_string()).replace("{requested}", &requested.to_string()));
+                        Err(error) if latest=>self.say(title,&error),
+                        Err(_)=>{}
+                    }
+                }
+                self.dirty|=topic::MEDIA;
+            }
+            Msg::SpotifyLocalVolume(epoch,reading)=>{
+                if music_open && !st.external_media() && st.spotify.local_volume_allowed && crate::spotify::local_epoch()==Some(epoch){
+                    let muted=reading.is_some_and(|r|r.muted);
+                    let next=reading.map(|r|(crate::spotify_volume::Source::Windows{epoch,ticket:r.ticket},r.percent));
+                    if next!=st.spotify_local_volume || muted!=st.spotify_local_muted{
+                        st.spotify_local_volume=next;st.spotify_local_muted=muted;
+                        let source=st.spotify_control().map(|(s,_)|s.clone());st.spotify_volume.retain_source(source.as_ref());
+                        self.dirty|=topic::MEDIA;
+                    }
+                }
+            }
+            Msg::Spotify(epoch,mut snapshot)=>{
+                if music_open && !st.external_media() && epoch==crate::spotify::view_epoch(){
+                    // A refresh of the same Web device preserves the gesture key.
+                    // Switching devices/providers, even back to a previously seen ID,
+                    // generates a new key and invalidates queued UI actions.
+                    if let Some((crate::spotify_volume::Source::Web(device,next),_))=&mut snapshot.volume{
+                        if let Some((crate::spotify_volume::Source::Web(old,previous),_))=&st.spotify.volume{
+                            if old==device{*next=*previous;}
                         }
                     }
-                    Err(error) if latest => self.say(tr("Spotify volume"), &error),
-                    Err(_) => {}
-                }
-                self.dirty |= topic::MEDIA;
-            }
-            Msg::Spotify(snapshot) => {
-                if st.spotify != snapshot {
-                    if st.spotify.heading != snapshot.heading {
-                        st.music_offset[1] = 0;
-                    }
-                    st.spotify = snapshot;
-                    self.dirty |= topic::MEDIA;
+                    if st.spotify.heading!=snapshot.heading{st.music_offset[1]=0;}
+                    let changed=st.spotify!=snapshot;
+                    st.spotify=snapshot;
+                    self.sync_spotify_control();
+                    if changed{self.dirty|=topic::MEDIA;}
                 }
             }
             Msg::Track(t) => {
@@ -1601,7 +1703,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     }
                     None => st.cover = None,
                 }
+                let was_external=st.external_media();
                 st.track = t;
+                if was_external!=st.external_media(){
+                    self.reset_spotify_control();
+                    if music_open && !self.st.external_media(){crate::spotify::request(&self.link,crate::spotify::Command::Read);}
+                }
                 self.dirty |= topic::MEDIA;
             }
             Msg::Levels(generation, captured, v) => {
@@ -1762,8 +1869,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.windows();
                 self.close_stale_search_menu();
                 self.dirty |= topic::APPS | topic::SEARCH;
-                if self.panel() == Some(&What::Settings(Page::Bar)) {
+                if self.pin_comparison_visible() || self.panel() == Some(&What::Settings(Page::Bar)) {
                     self.dirty |= topic::VIEW;
+                }
+                // If that initial custom-layout alias read failed, the next
+                // real catalogue refresh may retry; never turn this into idle polling.
+                if !self.st.cfg.bar.native_start_pins && !self.st.cfg.bar.native_taskbar_pins
+                    && !self.st.native_taskbar_loaded && !self.pins_pending
+                    && self.pins_at.is_some_and(|t| t.elapsed().as_secs() >= 15) {
+                    self.poll_pin_snapshot(false, true);
                 }
             }
             Msg::Uninstalled(_, name, Err(e)) => self.say(&format!("{}: {name}", tr("That did not work")), &e),
@@ -1786,19 +1900,28 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let had_pins = st.taskbar_pins.clone();
                 let had_effective = st.effective_pins();
                 let task_status = st.native_pin_status;
+                let first_complete = !st.native_taskbar_loaded && status == smooth_core::pins::ReadStatus::Read;
                 st.accept_native_taskbar(v, status);
-                let changed = had_pins != st.taskbar_pins || had_effective != st.effective_pins();
-                if changed {
+                let source_changed = had_pins != st.taskbar_pins;
+                let effective_changed = had_effective != st.effective_pins();
+                let status_changed = task_status != st.native_pin_status;
+                // The initial one-shot alias snapshot can arrive after the
+                // first catalogue. Give fully custom saved pins the same repair
+                // even then; native following never rewrites that fallback.
+                if first_complete { self.mend_pins(); }
+                if effective_changed {
                     self.windows();
                     self.dirty |= topic::APPS | topic::SEARCH;
                 }
-                if self.panel() == Some(&What::Settings(Page::Bar)) && (changed || task_status != self.st.native_pin_status) {
+                if self.pin_comparison_visible() && (source_changed || effective_changed || status_changed) {
                     self.dirty |= topic::VIEW;
                 }
+                if self.pins_force_queued { self.poll_pin_snapshot(false, false); }
             }
             Msg::NativeStart(snapshot, status) => {
                 self.start_pending = false;
                 let had_start = st.start_layout();
+                let had_count = st.native_start_view.as_ref().map(|layout| layout.pins.len());
                 let start_status = st.native_start_status;
                 st.accept_native_start(snapshot, status);
                 if status == smooth_core::pins::ReadStatus::Read {
@@ -1812,13 +1935,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                         self.refresh_apps();
                     }
                 }
-                if (changed || start_status != self.st.native_start_status)
-                    && matches!(self.panel(), Some(What::Settings(Page::Bar | Page::Search) | What::Start)) {
+                let comparison = self.pin_comparison_visible();
+                let count_changed = had_count != self.st.native_start_view.as_ref().map(|layout| layout.pins.len());
+                if ((changed || start_status != self.st.native_start_status)
+                    && (comparison || matches!(self.panel(), Some(What::Settings(Page::Bar | Page::Search) | What::Start))))
+                    || (comparison && count_changed) {
                     self.dirty |= topic::VIEW;
                 }
                 // A user-driven refresh that arrived during an earlier export
                 // must see the later native edits. Coalesce it to one new read.
-                if self.start_force_queued { self.poll_pin_snapshot(false); }
+                if self.start_force_queued { self.poll_pin_snapshot(false, false); }
             }
             Msg::Name(exe, name) => {
                 st.names.insert(exe, name);
@@ -2034,6 +2160,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.start_over();
     }
     pub fn start_over(&mut self) {
+        self.st.invalidate_tray_access();
         win::set_drop_access(false,false);
         self.drag_hover.suspend();
         self.cancel(Tick::DragRestore);
@@ -2156,7 +2283,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let local_clips = clips && !self.elevated_owns_win;
         keys::WIN.store(local_win, Relaxed);
         keys::WIN_ALONE.store(self.game, Relaxed);
-        keys::ALT_TAB.store(normal && g.alt_tab, Relaxed);
+        let alt_tab = normal && g.alt_tab;
+        keys::ALT_TAB.store(alt_tab, std::sync::atomic::Ordering::SeqCst);
         keys::VOLUME.store(normal && g.media_keys, Relaxed);
         keys::CLIPS.store(local_clips, Relaxed);
         if self.elevated_owns_win {
@@ -2165,8 +2293,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
         }
         os::shell_trace::note("keys.policy", [local_win as i64, self.elevated_owns_win as i64, self.game as i64, local_clips as i64, on as i64]);
-        if self.game { keys::SWITCHING.store(false, Relaxed); }
-        if local_win || local_clips || normal && (g.alt_tab || g.media_keys) {
+        let keep_hook = local_win || local_clips || alt_tab || normal && g.media_keys;
+        if !alt_tab { self.cancel_switch_for_action(); }
+        if keep_hook {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -2187,6 +2316,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         } else if on {
             tray::stop();
             taskbar::give_back(Duration::ZERO);
+            self.st.invalidate_tray_access();
             self.st.tray.clear();
             self.st.tray_keys = Default::default();
         }
@@ -2203,7 +2333,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     pub fn refresh_pin_snapshot(&mut self) {
-        self.poll_pin_snapshot(true);
+        self.poll_pin_snapshot(true, true);
     }
 
     pub fn edit_windows_start(&mut self) {
@@ -2221,7 +2351,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn finish_native_start_editor(&mut self) {
         self.native_editor = None;
         self.cancel(Tick::NativeStartEditor);
-        self.refresh_pin_snapshot();
+        self.poll_pin_snapshot(true, false);
     }
 
     fn watch_native_start_editor(&mut self) {
@@ -2242,33 +2372,40 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.set(|c| *c = updated);
         }
     }
-    fn poll_pin_snapshot(&mut self, force: bool) {
+    fn poll_pin_snapshot(&mut self, force_start: bool, force_taskband: bool) {
         use smooth_core::pins::ReadStatus;
         if self.run.hands_off { return; }
-        let stamp = os::apps::start_pin_stamp();
-        let changed = self.start_stamp != stamp;
+        let demand = self.pin_demand();
+        // Do not even stat the native Start files when unused, or while a
+        // request is already running. Explicit refresh remains independent.
+        let stamp = demand.start_stamp(self.start_pending, force_start, self.start_force_queued)
+            .then(os::apps::start_pin_stamp);
+        let changed = stamp.as_ref().is_some_and(|stamp| self.start_stamp != *stamp);
         let retry = self.st.native_start_status != ReadStatus::Read
             && self.start_read_at.is_none_or(|t| t.elapsed().as_secs() >= 15);
-        let due = self.st.cfg.bar.native_start_pins && (
+        let due = demand.start() && (
             self.start_read_at.is_none_or(|t| t.elapsed().as_secs() >= 45) || changed || retry);
-        if let Some(force_start) = start_refresh_request(self.start_pending, &mut self.start_force_queued, force, due) {
-            self.start_stamp = stamp;
+        if let Some(forced) = pin_refresh_request(self.start_pending, &mut self.start_force_queued, force_start, due) {
+            self.start_stamp = stamp.unwrap_or_else(os::apps::start_pin_stamp);
             self.start_read_at = Some(Instant::now());
-            if force_start || self.st.native_start_status == ReadStatus::Unread {
+            if forced || self.st.native_start_status == ReadStatus::Unread {
                 self.st.native_start_status = ReadStatus::Reading;
             }
             self.start_pending = true;
             jobs::refresh_start_snapshot(&self.link);
         }
-        // Independent, less frequent comparison: Taskband can be slow and is
-        // never needed in order to accept the native Start list.
-        if !self.pins_pending && (force || self.pins_at.is_none_or(|t| t.elapsed().as_secs() >= 15)) {
-            if force || self.st.native_pin_status == ReadStatus::Unread { self.st.native_pin_status = ReadStatus::Reading; }
+
+        // Taskband can be slow. In the default custom-dock mode there is no
+        // need to deserialize and resolve its shell items every few seconds.
+        let age = self.pins_at.map(|t| t.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        if let Some(forced) = pin_refresh_request(self.pins_pending, &mut self.pins_force_queued,
+            force_taskband, demand.taskband_due(age)) {
+            if forced || self.st.native_pin_status == ReadStatus::Unread { self.st.native_pin_status = ReadStatus::Reading; }
             self.pins_at = Some(Instant::now());
             self.pins_pending = true;
             jobs::refresh_pin_snapshot(&self.link);
         }
-        if force { self.dirty |= topic::VIEW; }
+        if force_start || force_taskband { self.dirty |= topic::VIEW; }
     }
 
     pub fn refresh_apps(&mut self) {
@@ -2542,6 +2679,34 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     // Panels.
 
+    /// Revoke both provider and window-generation leases on panel/source
+    /// changes before any queued interaction can reach the worker.
+    pub(crate) fn reset_spotify_control(&mut self){
+        crate::spotify::reset_view();
+        self.st.spotify.volume=None;self.st.spotify.read_only_volume=None;
+        self.st.spotify.local_volume_allowed=false;self.st.spotify.provider=None;
+        self.st.spotify_local_volume=None;self.st.spotify_local_muted=false;
+        self.st.spotify_volume.retain_source(None);
+        self.dirty|=topic::MEDIA;
+    }
+    fn sync_spotify_control(&mut self){
+        use crate::spotify_volume::{Mode,Source};
+        if self.panel()!=Some(&What::Music)||self.st.external_media()||self.run.hands_off{self.reset_spotify_control();return;}
+        let st=&mut self.st;
+        if let Some((Source::Web(_,epoch),_))=&mut st.spotify.volume{
+            *epoch=crate::spotify::control_mode(Mode::Web,*epoch==0);
+            st.spotify_local_volume=None;st.spotify_local_muted=false;
+        }else if st.spotify.local_volume_allowed{
+            let epoch=crate::spotify::control_mode(Mode::Windows,false);
+            if st.spotify_local_volume.as_ref().is_some_and(|(source,_)|source.epoch()!=epoch){st.spotify_local_volume=None;st.spotify_local_muted=false;}
+            crate::spotify::request_local(&self.link);
+        }else{
+            crate::spotify::control_mode(Mode::Off,false);
+            st.spotify_local_volume=None;st.spotify_local_muted=false;
+        }
+        let source=st.spotify_control().map(|(s,_)|s.clone());
+        st.spotify_volume.retain_source(source.as_ref());
+    }
     pub fn panel(&self) -> Option<&What> {
         self.shown.panel.as_ref().map(|p| &p.what)
     }
@@ -2567,9 +2732,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// keyboard later; this avoids wallpaper engines seeing our monitor-sized input HWND as
     /// a foreground fullscreen application just because a volume slider or a menu opened.
     pub fn open_with_keyboard(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, keyboard: bool) {
-        if what != What::Switcher && (self.switch_session.active() || self.panel() == Some(&What::Switcher)) {
-            self.end_switch();
-        }
+        if what != What::Switcher { self.cancel_switch_for_action(); }
         self.clear_menu();
         self.cancel(Tick::Unhover);
         // A screen that has just lost its bar cannot show anything.
@@ -2589,6 +2752,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             s.island(island).or_else(|| s.island(Island::Pill))
         });
         let fresh = self.panel() != Some(&what);
+        if fresh && (what==What::Music || self.panel()==Some(&What::Music)){self.reset_spotify_control();}
         if fresh {
             self.st.settings_choice = None;
         }
@@ -2619,6 +2783,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
         self.remember_foreground();
         self.return_keyboard();
+        if self.panel()==Some(&What::Music)||what==What::Music{self.reset_spotify_control();}
         self.shown.panel = Some(Panel { what, monitor, from });
         self.shown.tip = None;
         self.soft = true;
@@ -2757,7 +2922,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.refresh_apps();
                 let stale = self.st.cfg.bar.native_start_pins && self.start_read_at.is_none_or(|t| t.elapsed().as_secs() >= 3);
                 if self.native_editor.is_some() { self.finish_native_start_editor(); }
-                else { self.poll_pin_snapshot(stale); }
+                else { self.poll_pin_snapshot(stale, false); }
                 if self.st.cfg.search.recent {
                     jobs::recent(&self.link);
                 }
@@ -2770,13 +2935,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     crate::spotify::request(&self.link, crate::spotify::Command::Queue);
                 }
                 self.after(Tick::Spotify, 12000);
+                self.after(Tick::SpotifyLocalVolume,1500);
             }
             What::Home | What::Calendar => {
                 self.later(Tick::Calendars, 0);
-                self.st.month = true;
-                self.st.day = self.st.today();
-                self.st.agenda_page = 0;
-                self.st.now = util::local_now();
+                self.st.month=true;
+                self.st.set_now(util::now());
+                self.st.day=self.st.today(); self.st.agenda_page=0;
             }
             What::Quick(q) => {
                 self.st.app_output_menu = None;
@@ -2849,7 +3014,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     /// Close what is open. `back`: return the keyboard to whoever had it.
-    pub fn close(&mut self, back: bool) {
+    pub fn close(&mut self, back: bool) { self.close_inner(back, true); }
+    pub(crate) fn close_after_switch(&mut self) { self.close_inner(false, false); }
+    fn close_inner(&mut self, back: bool, cancel_switch: bool) {
         self.clear_menu();
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else {
@@ -2860,9 +3027,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.watch_outside();
             return;
         };
+        if p.what==What::Music{self.reset_spotify_control();self.cancel(Tick::SpotifyLocalVolume);}
         // Dismissal of Alt+Tab is final; the later physical Alt-up cannot choose a
         // window from a switcher that the user has already closed.
-        if p.what == What::Switcher { self.end_switch(); }
+        if p.what == What::Switcher && cancel_switch { self.end_switch(); }
         self.st.settings_choice = None;
         self.commit_field();
         self.set_field(None);
@@ -3016,6 +3184,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn tray(&mut self, e: tray::Event) {
         match e {
             tray::Event::Icons(v) => {
+                let targets=|st:&State|st.tray.iter().enumerate().map(|(n,icon)|
+                    (icon.hwnd,icon.uid,st.tray_keys.get(n).cloned())).collect::<Vec<_>>();
+                let previous_targets=targets(&self.st);
                 let mut icons = self.st.icons.borrow_mut();
                 icons.retain(|k, _| !k.starts_with("tray:"));
                 for (i, t) in v.iter().enumerate() {
@@ -3033,6 +3204,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     i.group_identity((!path.is_empty()).then_some(path.as_str()))
                 }), &self.st.cfg.bar);
                 self.st.tray = v;
+                if targets(&self.st)!=previous_targets {self.st.invalidate_tray_access();}
                 self.dirty |= topic::TRAY;
             }
             tray::Event::Balloon { hwnd, title, body } => {
@@ -3322,9 +3494,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if was.bar.tray_groups!=now.bar.tray_groups || was.bar.hidden_controls!=now.bar.hidden_controls ||
+            was.bar.order!=now.bar.order {self.st.invalidate_tray_access();}
         if was.alerts.codes && !now.alerts.codes { self.clear_code_offers(); }
         if was.general.clock_seconds != now.general.clock_seconds {
-            self.st.now = util::local_now();
+            self.st.set_now(util::now());
             self.cancel(Tick::ClockSecond);
         }
         if was.bar.headsetcontrol != now.bar.headsetcontrol {
@@ -3339,6 +3513,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
         }
         if was.bar.spotify_only != now.bar.spotify_only {
+            self.reset_spotify_control();
+            if self.panel()==Some(&What::Music)&&!self.st.external_media(){crate::spotify::request(&self.link,crate::spotify::Command::Read);}
             media::SPOTIFY_ONLY.store(now.bar.spotify_only, std::sync::atomic::Ordering::Relaxed);
             let _ = self.to.media.send(media::Cmd::Sessions);
         }
@@ -3428,7 +3604,13 @@ self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|
             let pins = self.st.effective_pins();
             smooth_core::tasks::pins_first(&mut self.st.order, &pins);
         }
-        if source_changed && (self.st.cfg.bar.native_start_pins || self.st.cfg.bar.native_taskbar_pins) { self.refresh_pin_snapshot(); }
+        if source_changed {
+            let start = !was.bar.native_start_pins && now.bar.native_start_pins;
+            let taskband = !was.bar.native_taskbar_pins && now.bar.native_taskbar_pins;
+            // Re-enable only the selected source. Going fully custom may
+            // need one alias read if Taskband has never been loaded.
+            self.poll_pin_snapshot(start, taskband);
+        }
         if pins_changed || was.bar.dock_unpinned != now.bar.dock_unpinned { self.windows(); }
         if pins_changed { self.dirty |= topic::VIEW | topic::SEARCH; }
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify {

@@ -14,7 +14,6 @@ use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_index, move_item};
 use smooth_core::{rect, Rect};
 use smooth_platform::{audio, clipboard, keys, util, wins};
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -709,7 +708,9 @@ impl App {
                 self.dirty |= topic::SOUND;
             }
             Slide::SpotifyVolume(source) => {
-                self.st.spotify_volume.preview(source.clone(), v);
+                if self.st.spotify_control().is_some_and(|(current,_)|current==source){
+                    self.st.spotify_volume.preview(source.clone(), v);
+                }
                 self.dirty |= topic::MEDIA;
             }
             Slide::Brightness(target) => {
@@ -751,8 +752,8 @@ impl App {
             let _=self.to.light.send(smooth_platform::power::Cmd::Refresh);
         }
         // An absolute volume write is sent on commit, not on each pointer move.
-        if matches!(s, Slide::SpotifyVolume(_)) {
-            if let Some((source, percent)) = self.st.spotify_volume.take() {
+        if let Slide::SpotifyVolume(expected)=&s {
+            if let Some((source, percent)) = self.st.spotify_volume.take().filter(|(source,_)|source==expected) {
                 self.set_spotify_volume(source, percent);
             }
         }
@@ -770,13 +771,13 @@ let _=self.to.media.send(cmd);
 
     pub fn set_spotify_volume(&mut self, source: crate::spotify_volume::Source, percent: u8) {
         self.dirty |= topic::MEDIA;
-        let Some((current, actual)) = &self.st.spotify.volume else { return };
-        if *current != source {
+        let Some((current, actual)) = self.st.spotify_control().cloned() else { return };
+        if current != source {
             self.say(tr("Spotify volume"), tr("Playback moved to another device. Try again."));
             return;
         }
         let id = crate::spotify::request_volume(&self.link, source.clone(), percent);
-        self.st.spotify_volume.sent(id, source, percent, *actual);
+        self.st.spotify_volume.sent(id, source, percent, actual);
     }
 
     fn drag_app(&mut self, n: usize, x: f32) {
@@ -953,7 +954,7 @@ let _=self.to.media.send(cmd);
             let off = &mut self.st.music_offset[col];
             let next = off.saturating_add_signed(-2 * delta.signum() as isize).min(total.saturating_sub(cap));
             if next == *off && col < 2 && total >= cap && self.st.draft(Field::MusicFilter).is_empty() {
-                crate::spotify::request(&self.link, crate::spotify::Command::Page(col, delta < 0));
+                crate::spotify::request_bound(&self.link,crate::spotify::Command::Page(col,delta < 0),self.st.spotify.provider);
             }
             self.st.music_offset[col] = next;
             self.dirty |= topic::MEDIA;
@@ -1218,28 +1219,21 @@ let _=self.to.media.send(cmd);
     fn step(&mut self, by: isize) {
         let Some((n, slot)) = self.front() else { return };
         let Some(s) = self.screens[n].surface(slot) else { return };
-        let all = s.page.order();
-        if all.is_empty() {
-            return;
+        let all = s.page.focus_order(&self.st);
+        let now=self.focus.filter(|f|f.0==self.screens[n].input && f.1==slot)
+            .and_then(|f|all.iter().position(|p|*p==f.2));
+        let field=self.st.field.and_then(|f|all.iter().position(|p|
+            s.page.spot(*p).and_then(|s|self.st.field_for_action(&s.act))==Some(f)));
+        if let Some(next)=smooth_core::accessibility::step(all.len(),now,field,by<0){
+            self.focus_on(n,slot,all[next]);
         }
-        let now = self.focus.filter(|f| f.1 == slot).and_then(|f| all.iter().position(|p| *p == f.2));
-        let next = match now {
-            Some(i) => (i as isize + by).rem_euclid(all.len() as isize) as usize,
-            None if by < 0 => all.len() - 1,
-            // From a field to what comes after it.
-            None => {
-                let field=self.st.field.and_then(|f|all.iter().position(|p|s.page.spot(*p).and_then(|s|self.st.field_for_action(&s.act))==Some(f)));
-                field.map_or(0, |i| (i + 1) % all.len())
-            }
-        };
-        self.focus_on(n, slot, all[next]);
     }
     /// Move the focus to the nearest place in a direction.
     fn go(&mut self, dx: f32, dy: f32) {
         let Some((n, slot)) = self.front() else { return };
         let Some(s) = self.screens[n].surface(slot) else { return };
-        let all: Vec<(Place, Rect)> = s.page.order().into_iter().filter_map(|p| Some((p, s.page.place(p)?))).collect();
-        let here = match self.focus.filter(|f| f.1 == slot).and_then(|f| s.page.place(f.2)) {
+        let all: Vec<(Place, Rect)> = s.page.focus_order(&self.st).into_iter().filter_map(|p|Some((p,s.page.place(p)?))).collect();
+        let here = match self.focus.filter(|f|f.0==self.screens[n].input && f.1==slot).and_then(|f|s.page.place(f.2)) {
             Some(r) => r,
             None => match self.st.field.and_then(|f| s.page.edit(f)) {
                 Some((r, _)) => r,
@@ -1260,12 +1254,24 @@ let _=self.to.media.send(cmd);
         }
     }
     fn focus_on(&mut self, n: usize, slot: Slot, p: Place) {
-        let act = self.screens[n].spot(slot, p).map(|s| s.0.act.clone());
-        if let Some(f)=act.as_ref().and_then(|act|self.st.field_for_action(act)){
-            // A field shows its own caret.
-            self.show_focus(None);self.set_field(Some(f));return;
+        let win=self.screens[n].input;
+        let Some((spot,_))=self.screens[n].spot(slot,p) else{return;};
+        if !spot.navigation_role(&self.st).focusable() ||
+            matches!(slot,Slot::Bar(Island::TrayGroup(_))) &&
+            crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,spot,self.search_menu_for(slot)).is_none(){return;}
+        let act=spot.act.clone();
+        if let Some(f)=self.st.field_for_action(&act) {
+            self.show_focus(None);self.set_field(Some(f));self.reveal=false;
+            if let Some(n)=self.index(win).filter(|&n|self.screens[n].spot(slot,p)
+                .is_some_and(|(s,_)|self.st.field_for_action(&s.act)==Some(f))) {
+                let _=self.screens[n].with(&self.st,self.motion,slot,|cx,s|{
+                    let what=s.what.clone();s.page.reveal_place(cx,&what,p)
+                });
+                crate::uia::focused_place(self,win,slot,p);
+            }
+            return;
         }
-        if matches!(act,Some(Act::WifiPasswordField(_))){return;}
+        if matches!(act,Act::WifiPasswordField(_)){return;}
         if self.st.field.is_some() && self.st.field != self.home_field() {
             self.set_field(None);
         }
@@ -1281,7 +1287,7 @@ let _=self.to.media.send(cmd);
         self.focus_search = f.and_then(|(w, slot, p)| {
             let n = self.index(w)?;
             let (spot, _) = self.screens[n].spot(slot, p)?;
-            crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot))
+            crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,spot,self.search_menu_for(slot))
         });
         if let Some((w, slot, _)) = self.focus.filter(|o| f.is_none_or(|n| (n.0, n.1) != (o.0, o.1))) {
             if let Some(n) = self.index(w) {
@@ -1300,12 +1306,13 @@ let _=self.to.media.send(cmd);
         let Some((w, slot, p)) = self.focus else { return };
         let Some(n) = self.index(w) else { return };
         let Some((s, r)) = self.screens[n].spot(slot, p).map(|(s, r)| (s.clone(), r)) else { return };
-        if crate::search_identity::press_key(&s.act, &s.alt, self.search_menu_for(slot)) != self.focus_search {
+        if crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,&s,self.search_menu_for(slot)) != self.focus_search {
             self.show_focus(None);
             return;
         }
         // Shift+F10 opens the normal menu, never the Shift+right click action (End task).
         let act = if menu { s.alt } else { s.act };
+        if !crate::ui::action_available(&self.st,&act){return;}
         let (x, y) = if matches!(act, Act::Tray(_) | Act::TrayMenu(_)) { r.center_point() } else { (r.x, r.bottom()) };
         self.act(act, At { monitor: self.screens[n].m.id, slot, from: r, x, y, keyboard: true });
     }
@@ -1314,7 +1321,7 @@ let _=self.to.media.send(cmd);
         let Some((w, slot, p)) = self.focus else { return false };
         let Some(n) = self.index(w) else { return false };
         let Some((spot,_))=self.screens[n].spot(slot,p) else{return false;};
-        if crate::search_identity::press_key(&spot.act,&spot.alt,self.search_menu_for(slot))!=self.focus_search{self.show_focus(None);return false;}
+        if crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,spot,self.search_menu_for(slot))!=self.focus_search{self.show_focus(None);return false;}
         let (Act::Slide(s),v)=(spot.act.clone(),spot.value) else{return false;};
         self.slide_to(&s,(v+by).clamp(0.0,1.0));
         self.slide_end(&s);
@@ -1330,8 +1337,9 @@ let _=self.to.media.send(cmd);
                 }
             }
         } else if let Some((w, slot, p)) = self.focus {
-            let there = self.index(w).and_then(|n| self.screens[n].spot(slot, p))
-                .is_some_and(|(spot, _)| crate::search_identity::press_key(&spot.act, &spot.alt, self.search_menu_for(slot)) == self.focus_search);
+            let there=self.index(w).is_some_and(|n|self.screens[n].spot(slot,p)
+                .is_some_and(|(spot,_)|spot.navigation_role(&self.st).focusable() &&
+                    crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,spot,self.search_menu_for(slot))==self.focus_search));
             // A Tab-focused search control that has been replaced is no
             // longer a safe keyboard activation target.
             self.show_focus(there.then_some((w, slot, p)));
@@ -1409,40 +1417,53 @@ let _=self.to.media.send(cmd);
                 self.st.sound.muted ^= true;
                 self.volume_shown();
             }
-            Key::Switch(back) => {
-                if self.switch_session.needs_seed() {
-                    let foreground = wins::foreground();
-                    let owner = wins::root_owner(foreground);
-                    let fallback = self.screens.iter().any(|s| s.input == foreground || s.input == owner)
-                        .then_some(self.st.active);
-                    self.windows();
-                    let targets: Vec<_> = self.st.wins.iter().filter_map(|w| {
-                        let pid = wins::pid(util::hwnd(w.hwnd));
-                        (pid != 0).then_some(crate::switch_session::Target { hwnd: w.hwnd, pid })
-                    }).collect();
-                    let (order, selected) = crate::views::switcher::seed_switch(
-                        targets.iter().map(|w| w.hwnd).collect(), foreground, owner, fallback, back);
-                    self.switch_session.begin(order.iter().filter_map(|h| targets.iter().find(|t| t.hwnd == *h).copied()).collect());
-                    self.st.switch = order;
-                    self.st.switch_selected = selected;
-                    self.st.drafts.remove(&Field::Filter);
-                    self.dirty |= topic::VIEW;
-                    // A quick press switches at once, without showing anything.
-                    self.after(Tick::Switcher, 90);
-                } else {
-                    self.choose(if back { -1 } else { 1 });
+            Key::Switch(id, back) => {
+                use crate::switch_session::Gesture;
+                if !keys::switch_allowed(id) { return; }
+                match self.switch_session.classify(id) {
+                    Gesture::Stale => return,
+                    Gesture::Repeat => self.choose(if back { -1 } else { 1 }),
+                    Gesture::New => {
+                        // A newer physical gesture is a different session, not
+                        // a cycle of an old filtered/queued view.
+                        if self.switch_session.active() || self.panel() == Some(&What::Switcher) { self.clear_switch_ui(); }
+                        self.cancel_focus_for_new_switch();
+                        let foreground = wins::foreground();
+                        let owner = wins::root_owner(foreground);
+                        let fallback = self.screens.iter().any(|s| s.input == foreground || s.input == owner)
+                            .then_some(self.st.active);
+                        self.windows();
+                        // Window enumeration can change fullscreen/hook policy.
+                        if !keys::switch_allowed(id) { return; }
+                        let targets: Vec<_> = self.st.wins.iter().filter_map(|w| {
+                            let pid = wins::pid(util::hwnd(w.hwnd));
+                            (pid != 0).then_some(crate::switch_session::Target { hwnd: w.hwnd, pid })
+                        }).collect();
+                        let (order, selected) = crate::views::switcher::seed_switch(
+                            targets.iter().map(|w| w.hwnd).collect(), foreground, owner, fallback, back);
+                        self.switch_session.begin(id, order.iter().filter_map(|h| targets.iter().find(|t| t.hwnd == *h).copied()).collect());
+                        self.st.switch = order;
+                        self.st.switch_selected = selected;
+                        self.st.drafts.remove(&Field::Filter);
+                        self.dirty |= topic::VIEW;
+                        // A quick gesture switches without showing anything.
+                        self.after(Tick::Switcher, 90);
+                    }
                 }
             }
-            Key::SwitchKey(k) => self.switch_key(VIRTUAL_KEY(k)),
-            Key::SwitchDone => {
+            Key::SwitchKey(id,k) => {
+                if self.switch_session.owns(id) && keys::switch_allowed(id) { self.switch_key(id,VIRTUAL_KEY(k)); }
+            }
+            Key::SwitchDone(id) => {
+                if !self.switch_session.owns(id) || !keys::switch_allowed(id) { return; }
                 // Capture the actual chosen identity before refreshing, so a
                 // disappearing selection cannot become a different target.
                 let to = self.st.switch.get(self.st.switch_selected).copied().and_then(|h| self.live_switch_target(h));
                 let monitor = self.shown.panel.as_ref().filter(|p| p.what == What::Switcher)
                     .map(|p| p.monitor).unwrap_or_else(|| self.here());
-                self.end_switch();
+                self.finish_switch(id);
                 if let Some(target) = to {
-                    self.select_window_for_pid(target.hwnd, monitor, Some(target.pid));
+                    self.select_completed_switch_window(target.hwnd, monitor, target.pid);
                 }
             }
         }
@@ -1452,18 +1473,29 @@ let _=self.to.media.send(cmd);
         if next != self.st.switch_selected { self.st.switch_selected = next; self.dirty |= topic::VIEW; }
     }
     pub fn open_switcher(&mut self) {
-        if keys::SWITCHING.load(Relaxed) && self.switch_session.has_targets() {
+        if self.switch_session.current().is_some_and(|id| keys::active_switch()==id && keys::switch_allowed(id)) && self.switch_session.has_targets() {
             self.open(What::Switcher, Some(self.here()), None);
         }
     }
+    /// A completion/escape from this exact old gesture never cancels a later
+    /// physical capture, even if it arrived before this UI event was drained.
+    fn finish_switch(&mut self, id: u64) {
+        if self.switch_session.owns(id) {
+            keys::finish_switch(id);
+            self.clear_switch_ui();
+        }
+    }
     pub fn end_switch(&mut self) {
+        keys::cancel_switching();
+        self.clear_switch_ui();
+    }
+    fn clear_switch_ui(&mut self) {
         self.cancel(Tick::Switcher);
-        keys::SWITCHING.store(false, Relaxed);
         self.st.switch.clear();
         self.st.switch_selected = crate::switch_session::NO_SELECTION;
         self.switch_session.end();
         if self.panel() == Some(&What::Switcher) {
-            self.close(false);
+            self.close_after_switch();
         }
     }
     pub fn remove_switch_window(&mut self, h: isize) {
@@ -1490,15 +1522,16 @@ let _=self.to.media.send(cmd);
     }
     /// An explicit app action wins over a still-held Alt or a queued switcher popup.
     pub fn cancel_switch_for_action(&mut self) {
-        if keys::SWITCHING.load(Relaxed) || self.switch_session.active() || self.panel() == Some(&What::Switcher) {
-            self.end_switch();
-        }
+        // Also invalidate a quick physical gesture whose Switch/Done messages
+        // have not reached the UI yet (active capture may already be zero).
+        if self.switch_session.active() || self.panel() == Some(&What::Switcher) { self.end_switch(); }
+        else { keys::cancel_switching(); }
     }
-    fn switch_key(&mut self, k: VIRTUAL_KEY) {
-        if !self.switch_session.active() { return; }
+    fn switch_key(&mut self, id: u64, k: VIRTUAL_KEY) {
+        if !self.switch_session.owns(id) || !keys::switch_allowed(id) { return; }
         let filter = !self.st.draft(Field::Filter).is_empty();
         match k {
-            VK_ESCAPE => return self.end_switch(),
+            VK_ESCAPE => return self.finish_switch(id),
             VK_LEFT => return self.choose(-1),
             VK_RIGHT => return self.choose(1),
             VK_UP | VK_DOWN => return self.go_switcher(if k == VK_UP { -1.0 } else { 1.0 }),
@@ -1508,12 +1541,12 @@ let _=self.to.media.send(cmd);
                 }
                 return;
             }
-            VK_RETURN => return self.key(keys::Key::SwitchDone),
+            VK_RETURN => return self.key(keys::Key::SwitchDone(id)),
             VIRTUAL_KEY(0x31..=0x39) if !filter => {
                 let i = (k.0 - VK_1.0) as usize;
                 if i < self.st.switch.len() {
                     self.st.switch_selected = i;
-                    self.key(keys::Key::SwitchDone);
+                    self.key(keys::Key::SwitchDone(id));
                 }
                 return;
             }
@@ -1627,12 +1660,14 @@ let _=self.to.media.send(cmd);
     pub fn asked(&mut self, h: isize, id: usize, what: Ask) {
         let Some((slot, place)) = crate::uia::decode(id) else { return };
         let Some(n) = self.index(h) else { return };
-        let Some((s, r)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
-        let actual=crate::search_identity::activation_key(&s.act,self.search_menu_for(slot));
-        if !what.matches(&actual){return;}
+        if matches!(slot,Slot::Bar(i) if !self.screens[n].side.shows(i)){return;}
+        let Some((s,r))=self.screens[n].spot(slot,place).map(|(s,r)|(s.clone(),r)) else{return;};
+        let actual=crate::uia::spot_key(&self.st,self.screens[n].m.id,slot,&s,self.search_menu_for(slot));
+        let role=s.navigation_role(&self.st);
+        if !what.matches(&actual,role)||matches!(slot,Slot::Bar(Island::TrayGroup(_)))&&actual.is_none(){return;}
         match (what,&s.act) {
-            (Ask::Focus(_),_)=>self.focus_on(n,slot,place),
-            (Ask::Press(_),_)=>{
+            (Ask::Focus(_,_),_) if role.focusable()=>self.focus_on(n,slot,place),
+            (Ask::Press(_,_),_) if role.pressable()=>{
                 self.act(s.act,At{monitor:self.screens[n].m.id,slot,from:r,x:r.x,y:r.bottom(),keyboard:true});
             }
             (Ask::Value(_,v),Act::Slide(x)) if v.is_finite()=>{

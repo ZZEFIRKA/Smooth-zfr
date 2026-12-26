@@ -14,6 +14,8 @@ use windows::Win32::System::Com::*;
 
 #[path = "audio_route.rs"]
 mod route;
+#[path = "audio_spotify_session.rs"] mod spotify_session;
+pub use spotify_session::{SpotifySessionMixer,SpotifySessionReading,SpotifySessionError};
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Device {

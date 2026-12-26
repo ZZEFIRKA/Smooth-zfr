@@ -95,6 +95,22 @@ pub enum Role {
     Radio(bool),
     Slider,
     Field,
+    /// Descriptive, pointer-only or otherwise non-invokable content.
+    Label,
+    /// No primary activation; keyboard context menu remains available.
+    Context,
+}
+impl Role {
+    pub fn focusable(self) -> bool { self != Self::Label }
+    pub fn invokes(self) -> bool { matches!(self, Self::Button | Self::Radio(_)) }
+    pub fn pressable(self) -> bool { self.invokes() || matches!(self, Self::Toggle(_)) }
+}
+pub fn action_available(st: &State, act: &Act) -> bool {
+    match act {
+        Act::None | Act::SettingsGrip => false,
+        Act::Field(_) | Act::WifiPasswordField(_) => st.field_for_action(act).is_some(),
+        _ => true,
+    }
 }
 
 #[derive(Clone)]
@@ -120,6 +136,13 @@ pub struct Spot {
     pub take: Option<u64>,
     /// The sprite that gives way when this is pressed.
     pub pic: Option<String>,
+}
+impl Spot {
+    pub fn navigation_role(&self, st: &State) -> Role {
+        if action_available(st,&self.act) { self.role }
+        else if action_available(st,&self.alt) { Role::Context }
+        else { Role::Label }
+    }
 }
 
 /// A picture that keeps its identity between redraws, so it can glide to its new place.

@@ -8,7 +8,7 @@ enum ActionKey {
     Launch(String), Admin(String), Url(String), Copy(String), Reveal(String),
     Timer(i64), Focus, ColorPicker, Open(What), Session(Session), Window(isize),
     Pin(String), Unpin(String), StartPin(String, bool), Uninstall(String),
-    NameFolder(String, bool), MoveTo(String, Option<String>), Noop, Unsupported,
+    NameFolder(String, bool), MoveTo(String, Option<String>), Noop, CancelMenu, Unsupported,
 }
 impl ActionKey {
     fn of(act: &Act) -> Option<Self> {
@@ -31,6 +31,7 @@ impl ActionKey {
             Act::NameFolder(v, rename) => Self::NameFolder(v.clone(), *rename),
             Act::MoveTo(v, folder) => Self::MoveTo(v.clone(), folder.clone()),
             Act::None => Self::Noop,
+            Act::CancelMenu => Self::CancelMenu,
             // Unknown actions cannot accidentally become implicitly authorized
             // search callbacks when another feature adds a new Act variant.
             _ => return None,
@@ -227,7 +228,7 @@ impl MenuGuard {
         let Some((i, _)) = resolve(st, &self.origin) else { return false; };
         let h = &st.results[i];
         let Some(key) = ActionKey::of(action) else { return false; };
-        if key == ActionKey::Noop { return true; }
+        if matches!(key,ActionKey::Noop|ActionKey::CancelMenu) {return true;}
         let offered = || crate::search::actions(st, h).iter().any(|(_, _, a)| ActionKey::of(a).as_ref() == Some(&key));
         match (&self.menu, &self.origin.binding.key.primary) {
             (Menu::StartApp(id), ActionKey::Launch(target)) if id == target => {
@@ -316,6 +317,49 @@ impl NoteCommand {
         })
     }
 }
+#[derive(Clone,PartialEq)]
+struct SpotifyCommandKey(crate::spotify::Command,Option<crate::spotify_volume::ProviderKey>);
+impl std::fmt::Debug for SpotifyCommandKey{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_tuple("SpotifyCommand").field(&self.1).finish()}
+}
+/// Exact detached panel generation, monitor, membership and command.
+#[derive(Clone,PartialEq)]
+enum TrayCommand {
+    Surface, Passive, SwitchLayout, Open(What), Toggle(What),
+    Icon {hwnd:isize,uid:u32,key:Option<String>,menu:bool},
+}
+#[derive(Clone,PartialEq)]
+struct TrayAccess {
+    monitor:isize, group:u16, generation:u64, membership:Vec<String>, control:Option<String>, command:TrayCommand,
+}
+impl std::fmt::Debug for TrayAccess {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        // Saved tray keys can contain executable paths; never print them.
+        f.debug_struct("TrayAccess").field("monitor",&self.monitor).field("group",&self.group)
+            .field("generation",&self.generation).finish_non_exhaustive()
+    }
+}
+pub fn tray_access(st:&State,monitor:isize,group:u16,action:Option<&Act>,control:Option<&str>)->Option<ActivationKey>{
+    let saved=st.cfg.bar.tray_group(group)?;
+    let command=match action {
+        None=>TrayCommand::Surface,
+        Some(Act::None)=>TrayCommand::Passive,
+        Some(Act::SwitchLayout)=>TrayCommand::SwitchLayout,
+        Some(Act::Open(w))=>TrayCommand::Open(w.clone()),
+        Some(Act::Toggle(w))=>TrayCommand::Toggle(w.clone()),
+        Some(Act::Tray(n)|Act::TrayMenu(n))=>{
+            let icon=st.tray.get(*n)?;
+            TrayCommand::Icon{hwnd:icon.hwnd,uid:icon.uid,key:st.tray_keys.get(*n).cloned(),menu:matches!(action,Some(Act::TrayMenu(_)))}
+        }
+        _=>return None,
+    };
+    Some(ActivationKey(Activation::TrayGroup(TrayAccess{monitor,group,generation:st.tray_access_generation,
+        membership:saved.icons.clone(),control:control.map(str::to_owned),command})))
+}
+pub fn tray_runtime_scope(key:Option<&ActivationKey>)->Option<(isize,u64)> {
+    match key.map(|k|&k.0){Some(Activation::TrayGroup(access))=>Some((access.monitor,access.generation)),_=>None}
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Activation {
     Search(Invocation),
@@ -324,6 +368,10 @@ enum Activation {
     Notification(NoteCommand),
     Wifi(WifiCommand),
     Brightness(smooth_platform::power::Target),
+    SpotifyVolume(crate::spotify_volume::Source,Option<u8>),
+    SpotifyCommand(SpotifyCommandKey),
+    Calendar(smooth_core::calendar_sync::CalendarTarget),
+    TrayGroup(TrayAccess),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActivationKey(Activation);
@@ -340,6 +388,14 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::Notification(command)))
     } else if let Some(command)=WifiCommand::of(act) {
         Some(ActivationKey(Activation::Wifi(command)))
+    } else if let Act::Spotify(cmd,provider)=act {
+        Some(ActivationKey(Activation::SpotifyCommand(SpotifyCommandKey(cmd.clone(),*provider))))
+    } else if let Act::Slide(Slide::SpotifyVolume(source))=act {
+        Some(ActivationKey(Activation::SpotifyVolume(source.clone(),None)))
+    } else if let Act::SpotifyVolume(source,percent)=act {
+        Some(ActivationKey(Activation::SpotifyVolume(source.clone(),Some(*percent))))
+    } else if let Act::CalendarRemove(target)=act {
+        Some(ActivationKey(Activation::Calendar(target.clone())))
     } else if let Act::Slide(Slide::Brightness(target))=act {
         Some(ActivationKey(Activation::Brightness(*target)))
     } else {
@@ -359,6 +415,15 @@ pub fn press_key(act: &Act, alt: &Act, guard: Option<&MenuGuard>) -> Option<Pres
     let alternate = activation_key(alt, guard);
     (primary.is_some() || alternate.is_some()).then_some(PressKey { primary, alternate })
 }
+/// Detached keyboard focus shares its group lease, without changing pointer hit/drag policy.
+pub fn keyboard_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crate::ui::Spot,guard:Option<&MenuGuard>)->Option<PressKey>{
+    if let crate::overlay::Slot::Bar(smooth_core::config::Island::TrayGroup(id))=slot{
+        let primary=tray_access(st,monitor,id,Some(&spot.act),spot.drag.as_deref());
+        let alternate=tray_access(st,monitor,id,Some(&spot.alt),spot.drag.as_deref());
+        if primary.is_none(){return None;}
+        Some(PressKey{primary,alternate})
+    }else{press_key(&spot.act,&spot.alt,guard)}
+}
 pub fn selected_target(st: &State) -> Option<Target> {
     st.results.get(st.selected).and_then(target).cloned()
 }
@@ -376,6 +441,17 @@ mod tests {
     use super::*;
     use smooth_core::config::{Config, Lang};
     use smooth_platform::{apps::App, util::SystemLook};
+
+    #[test]
+    fn calendar_settings_remove_activation_binds_exact_private_source_not_host_or_row(){
+        let a="https://example.invalid/path?private=synthetic-a";let b="https://example.invalid/path?private=synthetic-b";
+        let target=|url:&str|smooth_core::calendar_sync::CalendarTarget::bind(url,smooth_platform::util::sha256).unwrap();
+        let left=Act::CalendarRemove(target(a));let right=Act::CalendarRemove(target(b));let key=activation_key(&left,None).unwrap();
+        assert_ne!(Some(key.clone()),activation_key(&right,None));assert_eq!(Some(key.clone()),activation_key(&Act::CalendarRemove(target(a)),None));
+        assert!(!format!("{key:?}").contains("synthetic-a"));assert!(!format!("{key:?}").contains("example.invalid"));
+        assert_ne!(press_key(&left,&Act::None,None),press_key(&right,&Act::None,None));
+        let queued=crate::uia::Ask::Press(Some(key),crate::ui::Role::Button);assert!(!queued.matches(&activation_key(&right,None),crate::ui::Role::Button));
+    }
 
     fn state() -> State {
         let mut cfg = Config::default();
@@ -598,4 +674,20 @@ mod tests {
         assert_ne!(activation_key(&Act::NoteDismiss(7, Some(1)), None), activation_key(&Act::NoteDismiss(7, None), None));
     }
 
+}
+
+
+#[test]
+fn spotify_volume_activation_cannot_retarget_same_position_or_provider() {
+    use crate::spotify_volume::Source;
+    let a=Source::Windows{epoch:6,ticket:1};
+    let b=Source::Windows{epoch:6,ticket:2};
+    let c=Source::Windows{epoch:10,ticket:1};
+    let web=Source::Web("synthetic-device".into(),5);
+    let slider=|source:Source|Act::Slide(Slide::SpotifyVolume(source));
+    let key=activation_key(&slider(a.clone()),None).unwrap();
+    for other in [b,c,web] {assert_ne!(Some(key.clone()),activation_key(&slider(other),None));}
+    let pressed=press_key(&slider(a.clone()),&Act::None,None).unwrap();
+    assert_eq!(Some(pressed),press_key(&slider(a.clone()),&Act::None,None));
+    assert_ne!(Some(key),activation_key(&Act::SpotifyVolume(a,0),None));
 }

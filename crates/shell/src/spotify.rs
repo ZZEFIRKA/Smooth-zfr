@@ -1,7 +1,7 @@
 //! Local Spotify Desktop integration. Only inspect the player controls and the queue.
 //! UI Automation objects stay on the background MTA thread.
 use smooth_core::i18n::tr;
-use crate::spotify_volume::Source;
+use crate::spotify_volume::{Source,Mode,Scope,ProviderKey};
 use smooth_platform::{util, wins};
 use std::time::Duration;
 use windows::{
@@ -51,6 +51,8 @@ pub web:bool,pub playing:bool,pub ids:std::collections::HashMap<(usize,usize),St
     /// Native UI Automation reports volume but current Spotify Desktop can ignore RangeValue writes
     /// despite advertising a writable range. Do not present that readback as an editable control.
     pub read_only_volume: Option<u8>,
+    pub local_volume_allowed:bool,
+    pub provider:Option<ProviderKey>,
 }
 fn window() -> Option<HWND> {
     unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
@@ -357,65 +359,144 @@ fn read(cmd: &Command) -> Result<Snapshot> {
     Ok(snap)
 }
 type VolumeRequest = (u64, Source, u8);
-static VOLUME: std::sync::Mutex<Option<VolumeRequest>> = std::sync::Mutex::new(None);
-static READING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn worker(link: &crate::jobs::Link) -> &'static std::sync::mpsc::Sender<Option<Command>> {
-    use std::sync::atomic::Ordering::Relaxed;
-    use std::sync::mpsc::{channel, Sender};
-    use std::sync::OnceLock;
-    static TX: OnceLock<Sender<Option<Command>>> = OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = channel();
-        let link = link.clone();
-        util::thread("spotify", move || {
-            let mut web = crate::spotify_web::Library::default();
+use std::sync::{Mutex,OnceLock,mpsc::{Sender,channel},atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}};
+use smooth_platform::audio::{SpotifySessionMixer,SpotifySessionError};
+static CONTROL:Scope=Scope::new();
+static VIEW:AtomicU64=AtomicU64::new(1);
+static VOLUME:Mutex<Option<VolumeRequest>>=Mutex::new(None);
+static READING:AtomicBool=AtomicBool::new(false);
+pub fn view_epoch()->u64 {VIEW.load(SeqCst)}
+pub fn reset_view() {
+    VIEW.fetch_add(1,SeqCst); CONTROL.set(Mode::Off,true); READING.store(false,SeqCst);
+}
+pub fn control_mode(mode:Mode,reset:bool)->u64 {CONTROL.set(mode,reset)}
+pub fn accepts(source:&Source)->bool {CONTROL.accepts(source)}
+pub fn local_epoch()->Option<u64>{
+    let epoch=CONTROL.current(); (epoch&3==Mode::Windows as u64).then_some(epoch)
+}
+fn worker(link:&crate::jobs::Link)->&'static Sender<Option<(u64,Option<ProviderKey>,Command)>> {
+    static TX:OnceLock<Sender<Option<(u64,Option<ProviderKey>,Command)>>>=OnceLock::new();
+    TX.get_or_init(||{
+        let(tx,rx)=channel();let link=link.clone();
+        util::thread("spotify",move||{
+            let mut web=crate::spotify_web::Library::default();
+            let mut last_provider=None;let mut revision=0u64;
             for job in rx {
-                let Some(cmd) = job else {
-                    let volume = VOLUME.lock().unwrap().take();
-                    if let Some((id, source, percent)) = volume {
-                        let result = match &source {
-                            Source::Web(device) => web.set_volume(device, percent),
+                let Some((epoch,expected,cmd))=job else{
+                    let req=VOLUME.lock().unwrap().take();
+                    if let Some((id,source,percent))=req {
+                        let result=match &source{
+                            Source::Web(device,_) if accepts(&source)=>web.set_volume(device,percent,||accepts(&source)),
+                            _=>Err(tr("Playback moved to another device. Try again.").into()),
                         };
-                        link.send(crate::jobs::Msg::SpotifyVolume(id, source, percent, result));
+                        link.send(crate::jobs::Msg::SpotifyVolume(id,source,percent,result));
                     }
                     continue;
                 };
-                if matches!(cmd, Command::Read) {
-                    READING.store(false, Relaxed);
+                if matches!(cmd,Command::Read){READING.store(false,SeqCst);}
+                if view_epoch()!=epoch {continue;}
+                let connected=crate::app::file("spotify-session.dat").exists();
+                if last_provider!=Some(connected){
+                    revision=revision.saturating_add(1);last_provider=Some(connected);
+                    CONTROL.set(Mode::Off,true);
                 }
-                if crate::app::file("spotify-session.dat").exists() {
-                    if !matches!(cmd, Command::Page(..)) {
-                        let mut snap = web.snapshot(&cmd);
-                        if snap.volume.is_none() && snap.read_only_volume.is_none() {
-                            snap.read_only_volume = desktop_range().as_ref().and_then(volume_value);
-                        }
-                        link.send(crate::jobs::Msg::Spotify(snap));
-                    }
-                } else {
-                    web = Default::default();
-                    let result = read(&cmd).unwrap_or_else(|_| Snapshot { status: tr("Spotify did not respond. Refresh to retry.").into(), ..Snapshot::default() });
-                    link.send(crate::jobs::Msg::Spotify(result));
+                let provider=ProviderKey{web:connected,view:epoch,revision};
+                // A queued command belongs to the provider actually rendered at
+                // the user's click, never a provider selected later by a file.
+                let moved=crate::spotify_volume::provider_moved(expected,provider);
+                let cmd=if moved{Command::Read}else{cmd};
+                let mut snap=if connected{
+                    if matches!(cmd,Command::Page(..)){continue;}
+                    web.snapshot(&cmd)
+                }else{
+                    web=Default::default();
+                    let mut native=read(&cmd).unwrap_or_else(|_|Snapshot {status:tr("Spotify did not respond. Refresh to retry.").into(),..Default::default()});
+                    native.local_volume_allowed=true;
+                    native
+                };
+                if view_epoch()!=epoch{continue;}
+                snap.provider=Some(provider);
+                if moved{snap.status=tr("Playback moved to another device. Try again.").into();}
+                // A verified Web result, including a remote device without adjustable
+                // volume, revokes the local lease before its UI message arrives.
+                if (!snap.local_volume_allowed && local_epoch().is_some()) ||
+                    (snap.volume.is_none() && CONTROL.current()&3==Mode::Web as u64){
+                    CONTROL.set(Mode::Off,true);
                 }
+                if snap.local_volume_allowed && snap.read_only_volume.is_none() {
+                    snap.read_only_volume=desktop_range().as_ref().and_then(volume_value);
+                }
+                link.send(crate::jobs::Msg::Spotify(epoch,snap));
             }
         });
         tx
     })
 }
-pub fn request(link: &crate::jobs::Link, cmd: Command) {
-    if matches!(cmd, Command::Read) && READING.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    let _ = worker(link).send(Some(cmd));
+enum LocalJob {Probe,Write}
+static LOCAL_READING:AtomicBool=AtomicBool::new(false);
+static LOCAL_VOLUME:Mutex<Option<VolumeRequest>>=Mutex::new(None);
+fn local_worker(link:&crate::jobs::Link)->&'static Sender<LocalJob> {
+    static TX:OnceLock<Sender<LocalJob>>=OnceLock::new();
+    TX.get_or_init(||{
+        let(tx,rx)=channel();let link=link.clone();
+        util::thread("spotify local session volume",move||{
+            let mut mixer=SpotifySessionMixer::default(); let mut last=None;
+            for job in rx {
+                let epoch=local_epoch();
+                if epoch!=last {mixer.clear();last=epoch;}
+                if matches!(job,LocalJob::Probe){LOCAL_READING.store(false,SeqCst);}
+                if matches!(job,LocalJob::Write) {
+                    let req=LOCAL_VOLUME.lock().unwrap().take();
+                    if let Some((id,source,percent))=req {
+                        let result=match &source{
+                            Source::Windows{epoch:expected,ticket} if epoch==Some(*expected) && accepts(&source)=>{
+                                mixer.set(*ticket,percent,||accepts(&source)).map(|r|r.percent).map_err(|e|tr(match e{
+                                    SpotifySessionError::Unavailable=>"Local Spotify audio session changed or is unavailable.",
+                                    SpotifySessionError::Rejected=>"Windows rejected app volume adjustment.",
+                                    SpotifySessionError::Readback=>"Windows accepted app volume but readback failed.",
+                                }).into())
+                            }
+                            _=>Err(tr("Playback moved to another device. Try again.").into()),
+                        };
+                        link.send(crate::jobs::Msg::SpotifyVolume(id,source,percent,result));
+                    }
+                }
+                if let Some(epoch)=epoch {
+                    if local_epoch()==Some(epoch){
+                        let reading=mixer.read();
+                        if local_epoch()==Some(epoch){link.send(crate::jobs::Msg::SpotifyLocalVolume(epoch,reading));}
+                    }
+                }
+            }
+        });tx
+    })
 }
-pub fn request_volume(link: &crate::jobs::Link, source: Source, percent: u8) -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let id = NEXT.fetch_add(1, Relaxed);
-    // Repeated keyboard actions coalesce to the newest absolute value while a write is in flight.
-    let wake = VOLUME.lock().unwrap().replace((id, source, percent.min(100))).is_none();
-    if wake {
-        let _ = worker(link).send(None);
+pub fn request_local(link:&crate::jobs::Link) {
+    if local_epoch().is_none() || LOCAL_READING.swap(true,SeqCst){return;}
+    if local_worker(link).send(LocalJob::Probe).is_err(){LOCAL_READING.store(false,SeqCst);}
+}
+fn request_from(link:&crate::jobs::Link,cmd:Command,expected:Option<ProviderKey>){
+    if matches!(cmd,Command::Read) && READING.swap(true,SeqCst){return;}
+    if worker(link).send(Some((view_epoch(),expected,cmd))).is_err(){READING.store(false,SeqCst);}
+}
+/// Only background refresh/navigation may auto-select the currently connected
+/// provider. User commands have the exact rendered provider at enqueue.
+pub fn request(link:&crate::jobs::Link,cmd:Command){
+    debug_assert!(matches!(cmd,Command::Read|Command::Queue));
+    request_from(link,cmd,None);
+}
+pub fn request_bound(link:&crate::jobs::Link,cmd:Command,provider:Option<ProviderKey>){
+    if provider.is_none()&&!matches!(cmd,Command::Read){return;}
+    request_from(link,cmd,provider);
+}
+pub fn request_volume(link:&crate::jobs::Link,source:Source,percent:u8)->u64 {
+    static NEXT:AtomicU64=AtomicU64::new(1);let id=NEXT.fetch_add(1,SeqCst);
+    if source.is_windows(){
+        let wake=LOCAL_VOLUME.lock().unwrap().replace((id,source,percent.min(100))).is_none();
+        if wake{let _=local_worker(link).send(LocalJob::Write);}
+    }else{
+        let wake=VOLUME.lock().unwrap().replace((id,source,percent.min(100))).is_none();
+        if wake{let _=worker(link).send(None);}
     }
     id
 }

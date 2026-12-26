@@ -197,7 +197,7 @@ impl App {
     }
     pub fn open_clips(&mut self) {
         self.st.drafts.insert(Field::Clips, TextBox::default());
-        self.st.now = util::local_now();
+        self.st.set_now(util::now());
         self.sort_clips(Sort::All);
         self.set_field(Some(Field::Clips));
     }

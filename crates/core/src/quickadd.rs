@@ -5,9 +5,11 @@ use crate::date::Date;
 pub struct Entry {
     pub title: String,
     pub day: Date,
+    pub explicit_day: bool,
     /// Minutes after midnight. `None` means a thing to do, not an appointment.
     pub minutes: Option<i64>,
 }
+impl Entry { pub fn day_or(&self, default: Date)->Date {if self.explicit_day {self.day}else{default}} }
 
 const DAYS: [&[&str]; 7] = [
     &["monday", "mon", "poniedziałek", "poniedzialek", "pon", "понедельник"],
@@ -67,6 +69,7 @@ fn clock_context(low: &str, previous: Option<&str>, next: Option<&str>, today: D
 
 pub fn parse(text: &str, today: Date) -> Option<Entry> {
     let mut day = today;
+    let mut explicit_day=false;
     let mut minutes = None;
     let mut words: Vec<&str> = Vec::new();
     let toks: Vec<&str> = text.split_whitespace().collect();
@@ -95,10 +98,11 @@ pub fn parse(text: &str, today: Date) -> Option<Entry> {
                 }
             }
         }
-        if day == today {
+        if !explicit_day {
             let hit = day_word(&low, today);
             if let Some(d) = hit {
                 day = d;
+                explicit_day=true;
                 drop_joiner(&mut words);
                 continue;
             }
@@ -106,7 +110,7 @@ pub fn parse(text: &str, today: Date) -> Option<Entry> {
         words.push(raw);
     }
     let title = words.join(" ").trim_matches([',', ' ']).to_string();
-    (!title.is_empty()).then_some(Entry { title, day, minutes })
+    (!title.is_empty()).then_some(Entry { title, day, explicit_day, minutes })
 }
 
 fn drop_joiner(words: &mut Vec<&str>) {
@@ -204,6 +208,16 @@ mod tests {
         assert_eq!(time("23:59"), Some(1439));
         assert_eq!(time("12am"), Some(0));
         assert_eq!(time("12pm"), Some(720));
+    }
+    #[test]
+    fn selected_agenda_day_only_supplies_an_implicit_date_in_each_language() {
+        let today=Date::new(2026,12,24); let selected=today.add(4);
+        for text in ["Reset today 00:00","Сброс сегодня 00:00","Reset dzisiaj 00:00"] {
+            let e=parse(text,today).unwrap(); assert!(e.explicit_day); assert_eq!(e.day_or(selected),today); assert_eq!(e.minutes,Some(0));
+        }
+        for text in ["Reset tomorrow 00:00","Сброс завтра 00:00","Reset jutro 00:00"] {assert_eq!(parse(text,today).unwrap().day_or(selected),today.add(1));}
+        let e=parse("Reset 00:00",today).unwrap();assert!(!e.explicit_day);assert_eq!(e.day_or(selected),selected);
+        assert_eq!(parse("Release",today).unwrap().minutes,None);
     }
     #[test]
     fn durations() {

@@ -847,17 +847,10 @@ fn page_rows(l: &mut List, p: Page) {
             l.section(tr("Calendars"));
             l.button("Google Calendar", tr("Sync events every five minutes"), tr("Connect"), Act::Url("https://calendar.google.com/calendar/u/0/r/settings".into()));
             l.note(tr("Select your calendar, then Integrate calendar. Copy the secret iCal address, paste it below and press Enter. Keep this address private. You can hide a synced event in Smooth, but only the source calendar can delete it."));
-            for (i, u) in cfg.feeds.calendars.iter().enumerate() {
-                l.button(
-                    &short_url(u),
-                    tr("Refreshes every five minutes"),
-                    tr("Remove"),
-                    Act::Set(Rc::new(move |c| {
-                        if i < c.feeds.calendars.len() {
-                            c.feeds.calendars.remove(i);
-                        }
-                    })),
-                );
+            for u in &cfg.feeds.calendars {
+                let label=smooth_core::calendar_sync::host_label(u).unwrap_or_else(||tr("Calendar").into());
+                let action=smooth_core::calendar_sync::CalendarTarget::bind(u,smooth_platform::util::sha256).map_or(Act::None,Act::CalendarRemove);
+                l.button(&label,tr("Refreshes every five minutes"),tr("Remove"),action);
             }
             l.field(tr("Add a calendar"), tr("Private .ics address from Google, Outlook or Apple"), Field::Calendar, "https://…");
             if !st.hidden_events.is_empty() {
