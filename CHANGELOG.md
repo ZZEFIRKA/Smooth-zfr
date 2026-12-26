@@ -4,7 +4,7 @@ For full notes, see the linked releases and [revision handoff](docs/REVISION.md)
 
 ## [1.4.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.4.0) - 2026-12-26
 
-- Pick a panel set for each display under **Settings → Bar → On every screen → Panels by display**. **Apps and time** shows only local windows and a clock. **Custom** lets you hide individual panels, Start or the rest of the status controls.
+- Pick a panel set for each display under **Settings → Bar → On every screen → Panels by display**. **Apps and time** keeps the full app strip and clock. You can hide Start or limit the strip to local windows. **Custom** lets you hide individual panels, Start or the rest of the status controls.
 - First-time installs start with Windows. Turn this off under **Settings → General**. Updates preserve your choice.
 - Pin project folders in Start. Type `>dir`, `>code` or `>wt` followed by a folder name. About now includes local diagnostics.
 - Set app icon size from 16 to 32 px, change the middle-click action, float panels, follow the Windows accent or display disk activity.

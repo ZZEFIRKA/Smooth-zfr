@@ -204,13 +204,20 @@ mod tests {
         assert_eq!(ready.placement.scroll,518.0);
     }
     #[test]
-    fn compact_display_has_only_time_until_a_local_window_opens() {
+    fn compact_display_mirrors_start_and_pins_unless_explicitly_hidden() {
         let sh=shared();
         let (mut ctx,mut st)=screen(1920.,1080.);
         st.main=1;
         ctx.monitor=2;
         st.displays=vec![(1,"primary".into()),(2,"secondary".into())];
         st.cfg.bar.displays.insert("secondary".into(),smooth_core::config::DisplayPanels::apps_and_time());
+        st.tasks.push(smooth_core::tasks::Task{id:"pinned".into(),pinned:true,windows:vec![]});
+        let mirrored=islands(&st,&sh,&mut ctx,None);
+        assert_eq!(mirrored.len(),2);
+        assert_eq!(mirrored.iter().find(|p|p.0==Island::Apps).unwrap().1.w,bar::SLOT*2.+10.);
+        let profile=st.cfg.bar.displays.get_mut("secondary").unwrap();
+        profile.local_apps=true;
+        profile.hide_start=true;
         let panels=islands(&st,&sh,&mut ctx,None);
         assert_eq!(panels.len(),1);
         assert_eq!(panels[0].0,Island::Status);

@@ -479,7 +479,8 @@ fn display_panels(l:&mut List) {
             (tr("Apps and time"),profile.compact,change(Some(DisplayPanels::apps_and_time()))),
             (tr("Custom"),current.is_some() && !profile.compact,change(Some(if profile.compact{DisplayPanels::default()}else{profile.clone()}))),
         ]);
-        if current.is_none() || profile.compact {continue;}
+        if current.is_none() {continue;}
+        if !profile.compact {
         for &i in &st.cfg.bar.order {
             let on=profile.shows(i);
             let mut next=profile.clone();
@@ -487,7 +488,9 @@ fn display_panels(l:&mut List) {
             let label=match i {Island::TrayGroup(n)=>format!("{} {}",island_name(i),n),_=>island_name(i).into()};
             l.switch(&label,&title,on,Act::Set(change(Some(next))));
         }
+        }
         for (text,on,k) in [(tr("Time only"),profile.time_only,0),(tr("Only open apps on this display"),profile.local_apps,1),(tr("Hide Start button"),profile.hide_start,2)] {
+            if profile.compact && k==0 {continue;}
             let mut next=profile.clone();
             match k {0=>next.time_only^=true,1=>next.local_apps^=true,_=>next.hide_start^=true}
             l.switch(text,&title,on,Act::Set(change(Some(next))));

@@ -1416,6 +1416,9 @@ mod tests {
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "pin0 a2 b1".into()));
         st.displays=vec![(1,"main".into()),(2,"other".into())];
         st.cfg.bar.displays.insert("other".into(),smooth_core::config::DisplayPanels::apps_and_time());
+        assert_eq!(shown(&st,2),shown(&st,1));
+        assert_eq!(windows(&st,"a",2),[10,11]);
+        st.cfg.bar.displays.get_mut("other").unwrap().local_apps=true;
         assert_eq!(shown(&st,2),"a1");
         assert_eq!(shown(&st,1),"pin0 a2 b1");
         assert_eq!(windows(&st,"a",2),[11]);

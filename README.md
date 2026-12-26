@@ -24,7 +24,7 @@ Optional Spotify and Google Calendar connections are explained in the [setup gui
 
 ## Try the new controls
 
-- Pick a panel set for each display under **Settings → Bar → On every screen → Panels by display**. **Apps and time** shows only local windows and a clock. **Custom** lets you hide individual panels, Start or the rest of the status controls. The shared layout supplies the order and available panels. Windows display names identify saved choices.
+- Pick a panel set for each display under **Settings → Bar → On every screen → Panels by display**. **Apps and time** keeps the full app strip and clock. You can hide Start or limit the strip to local windows. **Custom** lets you hide individual panels, Start or the rest of the status controls. The shared layout supplies the order and available panels. Windows display names identify saved choices.
 - First-time installs start with Windows. Turn this off under **Settings → General**. Updates preserve your choice.
 - Pin project folders in Start. Type `>dir`, `>code` or `>wt` followed by a folder name. About now includes local diagnostics.
 
