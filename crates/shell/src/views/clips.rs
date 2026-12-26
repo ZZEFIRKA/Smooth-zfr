@@ -6,6 +6,8 @@ use crate::state::*;
 use crate::ui::*;
 use smooth_compose::{Align, TextStyle};
 use smooth_core::i18n::{plural, tr};
+use smooth_core::config::Lang;
+use std::time::Instant;
 use smooth_core::stash::{Sort, StashItem, StashKind};
 use smooth_core::{rect, Rect};
 
@@ -35,6 +37,17 @@ pub fn draw(ui: &mut Ui) {
     let w: f32 = sorts.iter().map(|s| ui.p.measure(&s.0, 12.5, 600) + 26.0).fold(0.0, f32::max) * sorts.len() as f32;
     ui.segments(top.cut_right(w.min(top.w * 0.55)), &sorts);
     top.cut_right(10.0);
+    // The full unfiltered list is the only place where a clear-all-unpinned
+    // affordance cannot surprise the user by removing a hidden filter result.
+    if top.w >= 144.0 {
+        if let Some(ids)=clear_snapshot(st,Instant::now()){
+            let r=top.cut_left(36.0).center(34.0,34.0);
+            top.cut_left(6.0);
+            let label=clear_label(smooth_core::i18n::language());
+            ui.p.fill(r,12.0,c.well);
+            ui.icon_button(r,g::DELETE,label,Act::StashClearSnapshot(ids)).tip=Some(label.into());
+        }
+    }
     ui.field(top, Field::Clips, tr("Search what you copied"), Some(g::SEARCH), 15.0);
     a.cut_top(12.0);
 
@@ -71,8 +84,43 @@ pub fn draw(ui: &mut Ui) {
     a.cut_right(14.0);
     let pins = pins(st);
     ui.out.body = Some((a, st.clips.len() as f32 * ROW + if pins > 0 { HEAD * if pins < st.clips.len() { 2.0 } else { 1.0 } } else { 0.0 }));
-    if let Some(i) = st.clips.get(st.selected).and_then(|id| st.stash.get(*id)) {
+    if let Some(i) = st.clips.get(st.selected).and_then(|id| st.stash.fresh(*id,Instant::now())) {
         closer(ui, i, side);
+    }
+}
+
+/// All actual live unpinned history, never a filtered subset. The complete
+/// sorted ID snapshot is part of the rendered action and must still match.
+pub(crate) fn clear_snapshot(st:&State,now:Instant)->Option<Vec<u64>> {
+    if st.sort!=Sort::All || !st.draft(Field::Clips).trim().is_empty(){return None;}
+    let mut displayed=st.clips.clone();
+    displayed.sort_unstable();
+    if displayed!=st.stash.live_snapshot(now)?{return None;}
+    if !st.clips.iter().any(|id| st.stash.fresh(*id,now).is_some_and(|i|!i.pinned||!i.can_keep())){
+        return None;
+    }
+    st.stash.clear_snapshot()
+}
+/// Fork-only, explicit label with the same meaning in each supported locale.
+/// Keep the original/upstream catalogs byte-identical.
+fn clear_label(lang:Lang)->&'static str {
+    match lang {
+        Lang::Auto|Lang::En=>"Clear unpinned history",
+        Lang::Ru=>"Очистить незакреплённое",
+        Lang::Pl=>"Wyczyść nieprzypiętą historię",
+        Lang::De=>"Nicht angehefteten Verlauf leeren",
+        Lang::Fr=>"Effacer l’historique non épinglé",
+        Lang::Es=>"Borrar historial no fijado",
+        Lang::It=>"Cancella cronologia non fissata",
+        Lang::Pt=>"Limpar histórico não fixado",
+        Lang::Cs=>"Vymazat nepřipnutou historii",
+        Lang::Hu=>"Nem rögzített előzmények törlése",
+        Lang::Tr=>"Sabitlenmemiş geçmişi temizle",
+        Lang::Vi=>"Xóa lịch sử chưa ghim",
+        Lang::Ja=>"固定していない履歴を消去",
+        Lang::Ko=>"고정하지 않은 기록 지우기",
+        Lang::ZhCn=>"清除未固定的历史记录",
+        Lang::ZhTw=>"清除未釘選的歷程記錄",
     }
 }
 
@@ -92,10 +140,11 @@ fn pins(st: &State) -> usize {
 pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
+    let now=Instant::now();
     if grid(st) {
         for (n, row) in st.clips.chunks(COLS).enumerate() {
             for (k, (id, r)) in row.iter().zip(a.cut_top(CELL).columns(COLS, 10.0)).enumerate() {
-                if let Some(i) = st.stash.get(*id) {
+                if let Some(i) = st.stash.fresh(*id,now) {
                     cell(ui, i, r, n * COLS + k);
                 }
             }
@@ -108,7 +157,7 @@ pub fn body(ui: &mut Ui) {
             ui.text(if n == 0 { tr("Kept") } else { tr("Recent") }, a.cut_top(HEAD).inset(6.0, 0.0), 12.0, 600, c.faint);
         }
         let r = a.cut_top(ROW);
-        if let Some(i) = st.stash.get(*id) {
+        if let Some(i) = st.stash.fresh(*id,now) {
             row(ui, i, r, n);
         }
     }
@@ -126,10 +175,39 @@ fn choice(ui: &mut Ui, i: &StashItem, q: Rect, radius: f32, n: usize) {
     s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
     s.take = i.can_keep().then_some(i.id);
 }
+// Fixed per-row geometry, independent of hover/selection and kept state.
+// The small list keeps its existing detail/context and keyboard controls.
+const ROW_ACTIONS:f32=3.0*32.0;
+fn row_action_strip(q:Rect)->Option<[Rect;3]> {
+    (q.w>=310.0 && q.h>=32.0).then(||{
+        let x=q.right()-5.0-ROW_ACTIONS;
+        std::array::from_fn(|i|rect(x+i as f32*32.0,q.y,32.0,q.h).center(30.0,30.0))
+    })
+}
+fn row_commands(i:&StashItem)->[Option<Act>;3] {
+    [Some(Act::StashCopy(i.id)),i.can_keep().then_some(Act::StashSetPinned(i.id,!i.pinned)),
+        Some(Act::StashDelete(i.id))]
+}
+fn row_actions(ui:&mut Ui,i:&StashItem,areas:[Rect;3],n:usize){
+    let pin=if i.pinned{(g::UNPIN,tr("Unpin"))}else{(g::PIN,tr("Keep"))};
+    let names=[(g::COPY,tr("Only copy")),pin,(g::DELETE,tr("Delete"))];
+    for ((area,name),act) in areas.into_iter().zip(names).zip(row_commands(i)){
+        if let Some(act)=act{
+            let button=ui.icon_button(area,name.0,name.1,act);
+            button.tip=Some(name.1.into());
+            button.detail=format!("#{}",n+1); // accessible row context, never clipboard contents
+        }
+    }
+}
 fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     let (st, c) = (ui.st, ui.c);
     let q = r.inset(2.0, 1.5);
     choice(ui, i, q, 14.0, n);
+    let actions=row_action_strip(q);
+    // Above the primary row hit, but never part of its drag/reveal target.
+    // These are normal distinct UIA buttons; their positions do not move
+    // when the cheap ring-only hover refresh changes selection.
+    if let Some(areas)=actions{row_actions(ui,i,areas,n);}
     if !ui.p.sees(q) {
         return;
     }
@@ -137,7 +215,9 @@ fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     tile(ui, i, r.cut_left(44.0).center(43.0, 43.0), 10.0);
     r.cut_left(12.0);
     r.cut_right(5.0);
-    if i.pinned {
+    if actions.is_some(){
+        r.cut_right(ROW_ACTIONS+2.0);
+    }else if i.pinned {
         ui.p.icon(g::PIN, r.cut_right(18.0), 12.0, c.accent);
     }
     ui.text(&title(i), rect(r.x, r.y + 8.0, r.w, 20.0), 13.0, if matches!(i.kind, StashKind::Text(_)) { 400 } else { 600 }, c.text);
@@ -247,7 +327,7 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
         StashKind::Text(_) => more.extend(i.link().map(|l| (g::GLOBE, tr("Open link"), Act::Url(l.into())))),
         StashKind::Code { .. } => {}
     }
-    if i.can_keep() { more.push(if i.pinned { (g::UNPIN, tr("Unpin"), Act::StashPin(i.id)) } else { (g::PIN, tr("Keep"), Act::StashPin(i.id)) }); }
+    if i.can_keep() { more.push(if i.pinned { (g::UNPIN, tr("Unpin"), Act::StashSetPinned(i.id,false)) } else { (g::PIN, tr("Keep"), Act::StashSetPinned(i.id,true)) }); }
     more.push((g::DELETE, tr("Delete"), Act::StashDelete(i.id)));
     for (glyph, label, act) in more.into_iter().rev() {
         ui.icon_button(row.cut_right(36.0).center(34.0, 34.0), glyph, label, act).tip = Some(label.into());
@@ -369,7 +449,7 @@ pub fn shot(ui: &mut Ui) {
     let keep = if i.pinned { (g::UNPIN, tr("Unpin")) } else { (g::PIN, tr("Keep")) };
     for (glyph, label, act) in [
         (g::DELETE, tr("Delete"), Act::StashDelete(i.id)),
-        (keep.0, keep.1, Act::StashPin(i.id)),
+        (keep.0, keep.1, Act::StashSetPinned(i.id,!i.pinned)),
         (g::FOLDER, tr("Show in folder"), Act::Reveal(p.into())),
         (g::EDIT, tr("Edit a copy"), Act::Edit(p.into())),
     ] {
@@ -379,4 +459,153 @@ pub fn shot(ui: &mut Ui) {
     foot.cut_right(4.0);
     ui.text(tr("Drag it anywhere"), rect(foot.x, foot.y + 3.0, foot.w, 19.0), 13.0, 600, c.text);
     ui.text(&about(i), rect(foot.x, foot.y + 21.0, foot.w, 16.0), 11.5, 400, c.dim);
+}
+
+#[cfg(test)]
+mod row_review_tests {
+    use super::*;
+    use smooth_core::config::Config;
+    use smooth_platform::util::SystemLook;
+    fn state()->State{
+        State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En})
+    }
+    fn item(kind:StashKind,pinned:bool)->StashItem{
+        StashItem{id:19,at:1,pinned,kind,picture:None}
+    }
+
+    #[test]
+    fn stable_strip_has_fixed_nonoverlapping_targets_and_narrow_fallback(){
+        assert!(row_action_strip(rect(0.0,0.0,309.0,50.0)).is_none());
+        assert!(row_action_strip(rect(0.0,0.0,400.0,30.0)).is_none());
+        let q=rect(14.0,20.0,410.0,50.0);
+        let buttons=row_action_strip(q).unwrap();
+        for r in buttons{
+            assert!(r.w==30.0 && r.h==30.0 && r.x>=q.x && r.right()<=q.right() && r.y>=q.y && r.bottom()<=q.bottom());
+        }
+        assert!(buttons[0].right()<=buttons[1].x && buttons[1].right()<=buttons[2].x);
+        for p in [false,true]{
+            let ordinary=item(StashKind::Text("fixture".into()),p);
+            let [copy,pin,delete]=row_commands(&ordinary);
+            assert!(matches!(copy,Some(Act::StashCopy(19))));
+            assert!(matches!(pin,Some(Act::StashSetPinned(19,on)) if on!=p));
+            assert!(matches!(delete,Some(Act::StashDelete(19))));
+        }
+        let otp=item(StashKind::Code{code:"fixture".into(),from:"fixture".into()},true);
+        let [copy,pin,delete]=row_commands(&otp);
+        assert!(matches!(copy,Some(Act::StashCopy(19))));
+        assert!(pin.is_none());
+        assert!(matches!(delete,Some(Act::StashDelete(19))));
+    }
+
+    #[test]
+    fn clear_button_is_only_a_live_complete_unfiltered_history_snapshot(){
+        let mut st=state();
+        let now=Instant::now();
+        st.stash.push(StashKind::Text("kept fixture".into()),1,None);
+        let keep=st.stash.items[0].id;
+        assert!(st.stash.set_pinned(keep,true));
+        st.stash.push(StashKind::Text("recent fixture".into()),2,None);
+        let recent=st.stash.items[0].id;
+        st.clips=st.stash.find("",Sort::All);
+        assert_eq!(clear_snapshot(&st,now),Some(vec![recent]));
+        let complete=st.clips.clone();
+        st.clips.retain(|id|*id!=keep);
+        assert!(clear_snapshot(&st,now).is_none(),"even a hidden kept row invalidates a supposedly complete All view");
+        st.clips=complete.clone();st.clips.push(recent);
+        assert!(clear_snapshot(&st,now).is_none(),"duplicate displayed ID");
+        st.clips=complete;
+        let command=Act::StashClearSnapshot(vec![recent]);
+        assert!(action_available(&st,&command));
+        st.sort=Sort::Texts;
+        assert!(clear_snapshot(&st,now).is_none());
+        assert!(!action_available(&st,&command));
+        st.sort=Sort::All;
+        st.drafts.insert(Field::Clips,smooth_core::edit::TextBox::new("fixture"));
+        assert!(clear_snapshot(&st,now).is_none());
+        st.drafts.remove(&Field::Clips);
+        st.stash.push(StashKind::Text("new fixture".into()),3,None);
+        let added=st.stash.items[0].id;
+        st.clips=st.stash.find("",Sort::All);
+        assert!(!action_available(&st,&command),"a newly copied item invalidates the rendered clear");
+        st.clips.retain(|id|*id!=added);
+        assert!(clear_snapshot(&st,now).is_none(),"a live unpinned item hidden by stale list cannot be swept");
+        st.stash.set_pinned(recent,true);
+        st.stash.set_pinned(added,true);
+        st.clips=st.stash.find("",Sort::All);
+        assert!(clear_snapshot(&st,now).is_none());
+        let (code,_)=st.stash.offer_notification_code("fixture-auth".into(),"fixture".into(),4,4,now,false).unwrap();
+        st.clips=st.stash.find("",Sort::All);
+        assert_eq!(clear_snapshot(&st,now),Some(vec![code]));
+        assert!(clear_snapshot(&st,now+smooth_core::stash::Stash::CODE_TTL).is_none());
+        for &lang in Lang::ALL {assert!(!clear_label(lang).is_empty());}
+        assert_eq!(clear_label(Lang::Ru),"Очистить незакреплённое");
+    }
+
+    #[test]
+    fn duplicate_legacy_id_disables_shared_copy_delete_pin_and_menu(){
+        let mut st=state();
+        st.stash.push(StashKind::Text("kept fixture".into()),1,None);
+        let id=st.stash.items[0].id;
+        st.stash.set_pinned(id,true);
+        let mut same=st.stash.items[0].clone();
+        same.kind=StashKind::Text("other fixture".into());same.pinned=false;
+        st.stash.items.push(same);
+        st.clips=vec![id];
+        for act in [Act::StashCopy(id),Act::Paste(id),Act::StashDelete(id),Act::StashPin(id),
+            Act::StashSetPinned(id,false),Act::Open(What::Menu(Menu::Stash(id)))]{
+            assert!(!action_available(&st,&act));
+        }
+        assert!(clear_snapshot(&st,Instant::now()).is_none());
+        assert!(st.stash.live_items(Instant::now()).is_empty());
+    }
+
+    #[test]
+    #[ignore="Windows native offscreen clipboard row geometry; run alone"]
+    fn private_clipboard_row_controls_and_clear_geometry()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::private_clipboard_row_controls_and_clear_geometry")){return Ok(());}
+        use smooth_compose::Gfx;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;
+        let mut st=state();
+        st.stash.push(StashKind::Text("ordinary synthetic fixture".into()),1,None);
+        let id=st.stash.items[0].id;
+        let (code,_)=st.stash.offer_notification_code("synthetic-offer".into(),"fixture".into(),2,2,Instant::now(),false).unwrap();
+        st.clips=st.stash.find("",Sort::All);
+        st.selected=0;
+        for (width,wide) in [(450,true),(290,false)]{
+            gfx.offscreen(width,220,1.0,|p|{
+                let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:0,w:width as f32,h:220.0});
+                body(&mut ui);
+                let normal=ui.out.spots.iter().find(|s|matches!(s.act,Act::Paste(x) if x==id)).unwrap();
+                let otp=ui.out.spots.iter().find(|s|matches!(s.act,Act::StashCopy(x) if x==code)&&matches!(s.role,Role::Radio(_))).unwrap();
+                assert_eq!(normal.take,Some(id));assert!(otp.take.is_none());
+                let controls:Vec<_>=ui.out.spots.iter().filter(|s|matches!(s.act,Act::StashCopy(_)|Act::StashSetPinned(..)|Act::StashDelete(_)) && s.role==Role::Button).collect();
+                assert_eq!(controls.len(),if wide{5}else{0});
+                for button in controls{
+                    assert!(button.take.is_none() && button.drag.is_none());
+                    assert!(button.detail.starts_with('#'));
+                    let parent=match &button.act{
+                        Act::StashCopy(x)|Act::StashDelete(x) if *x==code=>otp,
+                        _=>normal,
+                    };
+                    assert!(button.r.x>=parent.r.x && button.r.right()<=parent.r.right() && button.r.y>=parent.r.y && button.r.bottom()<=parent.r.bottom());
+                    assert!(!matches!(button.act,Act::StashSetPinned(x,_) if x==code));
+                }
+            })?;
+        }
+        gfx.offscreen(800,620,1.0,|p|{
+            let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:0,w:800.0,h:620.0});
+            draw(&mut ui);
+            let ids=st.stash.clear_snapshot().unwrap();
+            let controls:Vec<_>=ui.out.spots.iter().filter(|s|matches!(&s.act,Act::StashClearSnapshot(x) if x==&ids)).collect();
+            assert_eq!(controls.len(),1);
+            assert_eq!(controls[0].role,Role::Button);
+            assert_eq!(controls[0].label,clear_label(smooth_core::i18n::language()));
+            let field=ui.out.edits.iter().find(|x|x.0==Field::Clips).unwrap();
+            assert!(controls[0].r.right()<field.1.x,"clear and search cannot overlap");
+        })?;
+        Ok(())
+    }
 }

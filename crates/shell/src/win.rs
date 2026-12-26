@@ -50,6 +50,8 @@ pub enum Ev {
     Visible(bool),
     Power,
     Explorer,
+    /// The exact owned appbar window reported a work-area change.
+    Strip(isize),
     /// The session ends; keep what must be kept.
     Ending,
     /// Another instance was started with this request.
@@ -177,11 +179,37 @@ impl ClickMap {
     #[cfg(test)]
     fn allows(&self, x: i32, y: i32, button: Button) -> bool { self.intent(x, y, button).is_some() }
 }
+thread_local! {
+    static DISPLAY_EPOCH: std::cell::Cell<u64>=const {std::cell::Cell::new(0)};
+    static DISPLAY_PROVED: std::cell::Cell<u64>=const {std::cell::Cell::new(0)};
+}
+pub(crate) fn display_epoch()->u64 {DISPLAY_EPOCH.get()}
+pub(crate) fn display_inputs_current()->bool {let epoch=display_epoch();epoch!=u64::MAX&&DISPLAY_PROVED.get()==epoch}
+pub(crate) fn prove_display_epoch(epoch:u64)->bool {
+    if epoch==u64::MAX || display_epoch()!=epoch{return false;}
+    DISPLAY_PROVED.set(epoch);true
+}
+fn retire_display_maps() {
+    DISPLAY_EPOCH.set(display_epoch().saturating_add(1));
+    CLICK_MAPS.with_borrow_mut(|maps|maps.clear());
+    CLICK_PENDING.set(None);DROP_ACCESS.set((false,false));
+}
+#[cfg(test)]
+#[test]
+fn display_input_epoch_requires_current_proof_after_every_retirement() {
+    let first=display_epoch();assert!(prove_display_epoch(first));
+    retire_display_maps();assert!(!display_inputs_current());assert!(!prove_display_epoch(first));
+    let second=display_epoch();retire_display_maps();
+    assert!(!prove_display_epoch(second));assert!(prove_display_epoch(display_epoch()));
+    assert!(display_inputs_current());
+}
 pub(crate) fn publish_click_map(input: isize, map: ClickMap) {
-    CLICK_MAPS.with_borrow_mut(|maps| { maps.insert(input, map); });
+    if display_inputs_current(){CLICK_MAPS.with_borrow_mut(|maps| { maps.insert(input, map); });}
 }
 /// Called synchronously by IDropTarget before requesting any dragged content.
-pub(crate) fn set_drop_access(stash_enabled:bool,hover_enabled:bool) {DROP_ACCESS.set((stash_enabled,hover_enabled));}
+pub(crate) fn set_drop_access(stash_enabled:bool,hover_enabled:bool) {
+    let live=display_inputs_current();DROP_ACCESS.set((live&&stash_enabled,live&&hover_enabled));
+}
 pub(crate) fn drag_interaction_enabled()->bool {let (stash,hover)=DROP_ACCESS.get();stash||hover}
 pub(crate) fn drop_at(input:isize,x:i32,y:i32)->crate::drop_policy::Policy {
     let (stash,hover)=DROP_ACCESS.get();
@@ -190,7 +218,7 @@ pub(crate) fn drop_at(input:isize,x:i32,y:i32)->crate::drop_policy::Policy {
 fn click_intent(input: isize, x: i32, y: i32, button: Button) -> Option<ClickIntent> {
     CLICK_MAPS.with_borrow(|maps| maps.get(&input).and_then(|map| map.intent(x, y, button)))
 }
-fn forget_click_map(h: isize) {
+pub(crate) fn forget_click_map(h: isize) {
     CLICK_MAPS.with_borrow_mut(|maps| { maps.remove(&h); });
     if CLICK_PENDING.get().is_some_and(|(input, _)| input == h) { CLICK_PENDING.set(None); }
 }
@@ -353,6 +381,9 @@ pub const STRIP: u32 = WM_APP + 2;
 
 pub fn push(e: Ev) {
     QUEUE.with_borrow_mut(|q| {
+        if let Ev::Strip(h) = &e {
+            if q.iter().any(|pending| matches!(pending,Ev::Strip(old) if old==h)) { return; }
+        }
         if let (Ev::Move(a, ..), Some(Ev::Move(b, ..))) = (&e, q.back()) {
             if a == b {
                 q.pop_back();
@@ -487,9 +518,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_CLIPBOARDUPDATE => push(Ev::Clipboard),
             WM_SETTINGCHANGE => push(Ev::Settings(w.0 as u32)),
-            WM_DISPLAYCHANGE | WM_DPICHANGED => push(Ev::Display),
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {retire_display_maps();push(Ev::Display);},
             WM_POWERBROADCAST => match w.0 as u32 {
-                PBT_APMRESUMEAUTOMATIC => push(Ev::Resumed),
+                PBT_APMRESUMEAUTOMATIC => {retire_display_maps();push(Ev::Resumed);},
                 PBT_POWERSETTINGCHANGE => {
                     let s = &*(l.0 as *const POWERBROADCAST_SETTING);
                     if s.PowerSetting == windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE {
@@ -514,6 +545,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
                 return DefWindowProcW(h, m, w, l);
             }
+            // ABN_POSCHANGED is not a foreground activation: recheck the owned strip.
+            STRIP if w.0 == 1 => push(Ev::Strip(me)),
             // ABN_FULLSCREENAPP and friends: look at the windows again.
             STRIP => push(Ev::Shell(4, 0)),
             _ if m == shell && shell != 0 => push(Ev::Shell(w.0 as u32, l.0)),

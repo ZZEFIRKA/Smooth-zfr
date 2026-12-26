@@ -165,6 +165,9 @@ pub fn draw(ui: &mut Ui, p: Page) {
         search_box(ui, search);
     }
     a.cut_top(8.0);
+    if ui.st.config_save_pending {
+        ui.text(tr("Settings not saved. Retrying…"),a.cut_top(22.0),12.0,600,c.warn);
+    }
     // Measure the page by laying it out without painting.
     let h = {
         let query=ui.st.draft(Field::SettingsSearch).trim().to_lowercase();
@@ -240,6 +243,9 @@ impl List<'_, '_, '_> {
     /// The frame of one setting. The exact same widths and wrapping determine its
     /// scrollable height during the measure and paint passes.
     fn row(&mut self, title: &str, sub: &str, ctl: f32) -> Option<Rect> {
+        self.setting_card(title, sub, ctl).map(|(_, control)| control)
+    }
+    fn setting_card(&mut self, title: &str, sub: &str, ctl: f32) -> Option<(Rect, Rect)> {
         if !self.matches(title,sub){return None;}
         self.group_heading();
         let ctl = self.control_width(ctl);
@@ -269,24 +275,28 @@ impl List<'_, '_, '_> {
         if sub_h > 0.0 {
             wrapped_row_text(self.ui, sub, rect(q.x, y + title_h, w, sub_h), 12.0, c.faint);
         }
-        Some(below.unwrap_or(q))
+        Some((r, below.unwrap_or(q)))
     }
     fn toggle(&mut self, title: &str, sub: &str, on: bool, f: fn(&mut Config)) {
         self.switch(title, sub, on, Act::Set(Rc::new(f)));
     }
     fn switch(&mut self, title: &str, sub: &str, on: bool, act: Act) {
-        if let Some(r) = self.row(title, sub, 44.0) {
-            self.ui.toggle(r.inset(-16.,0.), ROW_PAD, ROW_RADIUS, on, title, act);
+        if let Some((r, control)) = self.setting_card(title, sub, 44.0) {
+            self.ui.toggle_card(r, control, 14.0, on, title, act);
         }
     }
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
+        let v:Vec<_>=items.iter().map(|(label,on,f)|(*label,*on,Act::Set(f.clone()))).collect();
+        self.pick_actions(title,sub,&v);
+    }
+    fn pick_actions(&mut self,title:&str,sub:&str,items:&[(&str,bool,Act)]) {
         if !self.matches(title,sub){return;}
         let w = items.iter().map(|i| self.ui.p.measure(i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
         let available = self.control_width(f32::MAX);
         let w = (w * items.len() as f32).min(if available < 400.0 { available } else { available * 0.62 });
         let Some(q) = self.row(title, sub, w) else { return };
         let r = rect(q.right() - w, q.cy() - 17.0, w, 34.0);
-        let v: Vec<_> = items.iter().map(|(l, on, f)| (l.to_string(), *on, Act::Set(f.clone()))).collect();
+        let v: Vec<_> = items.iter().map(|(l, on, a)| (l.to_string(), *on, a.clone())).collect();
         let from = self.ui.out.spots.len();
         self.ui.segments(r, &v);
         // Whoever cannot see the row hears which one it is.
@@ -461,39 +471,36 @@ fn rows(l:&mut List,p:Page) {
 
 fn display_panels(l:&mut List) {
     let st=l.ui.st;
-    if st.displays.is_empty(){return;}
+    if !st.cfg.bar.all_screens || st.display_profiles.entries().is_empty(){return;}
     l.section(tr("Panels by display"));
-    for (index,(monitor,key)) in st.displays.iter().enumerate(){
+    for (index,(monitor,_)) in st.display_profiles.entries().iter().enumerate(){
+        let Some(key)=st.display_profiles.key(*monitor) else {continue;};
         let current=st.panels(*monitor);
         let profile=current.cloned().unwrap_or_default();
-        let change=|next:Option<DisplayPanels>|->Change{
-            let key=key.clone();
-            Rc::new(move|c:&mut Config|{
-                if let Some(p)=&next {c.bar.displays.insert(key.clone(),p.clone());}
-                else {c.bar.displays.remove(&key);}
-            })
-        };
+        let change=|next:Option<DisplayPanels>|st.display_profiles.edit(&st.cfg.bar,*monitor,next).map_or(Act::None,Act::DisplayProfile);
         let title=format!("{} {} · {}",tr("Display"),index+1,key.trim_start_matches(r"\\.\"));
-        l.pick(&title,if *monitor==st.main{tr("Main display")}else{""},&[
+        l.pick_actions(&title,if *monitor==st.main{tr("Main display")}else{""},&[
             (tr("Shared"),current.is_none(),change(None)),
-            (tr("Apps and time"),profile.compact,change(Some(DisplayPanels::apps_and_time()))),
-            (tr("Custom"),current.is_some() && !profile.compact,change(Some(if profile.compact{DisplayPanels::default()}else{profile.clone()}))),
+            // Re-selecting a preset does not silently reset its explicit
+            // local-app or hide-Start choices. Switching to it uses PR #7.
+            (tr("Apps and time"),profile.compact,change(Some(if profile.compact{profile.clone()}else{DisplayPanels::apps_and_time()}))),
+            (tr("Custom"),current.is_some()&&!profile.compact,change(Some(if profile.compact{DisplayPanels::default()}else{profile.clone()}))),
         ]);
-        if current.is_none() {continue;}
+        if current.is_none(){continue;}
         if !profile.compact {
-        for &i in &st.cfg.bar.order {
-            let on=profile.shows(i);
-            let mut next=profile.clone();
-            if on {next.hidden.push(i);} else {next.hidden.retain(|x|*x!=i);}
-            let label=match i {Island::TrayGroup(n)=>format!("{} {}",island_name(i),n),_=>island_name(i).into()};
-            l.switch(&label,&title,on,Act::Set(change(Some(next))));
-        }
+            for &i in &st.cfg.bar.order {
+                let on=profile.shows(i);
+                let mut next=profile.clone();
+                if on {next.hidden.push(i);}else{next.hidden.retain(|x|*x!=i);}
+                let label=match i{Island::TrayGroup(n)=>format!("{} {}",island_name(i),n),_=>island_name(i).into()};
+                l.switch(&label,&title,on,change(Some(next)));
+            }
         }
         for (text,on,k) in [(tr("Time only"),profile.time_only,0),(tr("Only open apps on this display"),profile.local_apps,1),(tr("Hide Start button"),profile.hide_start,2)] {
-            if profile.compact && k==0 {continue;}
+            if profile.compact&&k==0{continue;}
             let mut next=profile.clone();
             match k {0=>next.time_only^=true,1=>next.local_apps^=true,_=>next.hide_start^=true}
-            l.switch(text,&title,on,Act::Set(change(Some(next))));
+            l.switch(text,&title,on,change(Some(next)));
         }
     }
 }
@@ -621,8 +628,8 @@ fn page_rows(l: &mut List, p: Page) {
                     tr("On the bar of each screen"),
                     picks!(cfg.bar.apps_on, bar.apps_on; tr("All") => AppsOn::Everywhere, tr("All on main") => AppsOn::MainAndOwn, tr("Only its own") => AppsOn::Own),
                 );
+                display_panels(l);
             }
-            if cfg.bar.all_screens { display_panels(l); }
             l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
             l.pick(
                 tr("Hide by itself"),
@@ -841,6 +848,12 @@ fn page_rows(l: &mut List, p: Page) {
         Page::Keys => {
             l.section(tr("Taken over from Windows"));
             l.toggle(tr("Windows key"), tr("Start, Win+1–9, Win+A, Win+B, Win+S"), cfg.general.win_key, |c| c.general.win_key ^= true);
+            l.toggle("Win+N", tr("Notifications"), cfg.general.notifications_key, |c| c.general.notifications_key ^= true);
+            l.toggle("Win+Ctrl+V", tr("Volume mixer"), cfg.general.sound_key, |c| c.general.sound_key ^= true);
+            l.toggle("Ctrl+Esc",tr("Start and search"),cfg.general.ctrl_esc_key,|c|c.general.ctrl_esc_key^=true);
+            if cfg.general.ctrl_esc_key&&st.ctrl_esc_gate.paused(){
+                l.note(tr("Press Ctrl+Esc to open Windows Start, then return to Smooth to refresh."));
+            }
             l.toggle(tr("Administrator app shortcuts"), tr("Ask for Windows permission only when needed; ordinary apps still launch normally"), cfg.general.elevated_input, |c| c.general.elevated_input ^= true);
             if cfg.general.elevated_input {
                 let status = match st.elevated_input_status {
@@ -896,12 +909,14 @@ fn page_rows(l: &mut List, p: Page) {
                     l.row("T3 Code", tr("Not on this PC. It knows the limits of all accounts you use in it"), 0.0);
                 }
             }
-            if st.claude_ready {
-                l.row("Claude Code", tr("Connected: limits update while you use it"), 0.0);
-            } else {
-                l.button("Claude Code", tr("Reads your limits from its status line, never your account"), tr("Connect"), Act::ClaudeSetup);
+            l.toggle("Claude Code", tr("Reads your limits from its status line, never your account"), cfg.ai.claude, |c| c.ai.claude ^= true);
+            if cfg.ai.claude {
+                if st.claude_ready {
+                    l.row("Claude Code", tr("Connected: limits update while you use it"), 0.0);
+                } else {
+                    l.button("Claude Code", tr("Reads your limits from its status line, never your account"), tr("Connect"), Act::ClaudeSetup);
+                }
             }
-            l.toggle("Claude",tr("Reads what it writes down on this PC"),cfg.ai.claude,|c|c.ai.claude^=true);
             l.toggle("Codex", tr("Reads what it writes down on this PC"), cfg.ai.codex, |c| c.ai.codex ^= true);
             for (i, s) in cfg.ai.sources.iter().enumerate() {
                 let name = if s.starts_with("https://") { short_url(s) } else { smooth_platform::util::file_stem(s) };
@@ -1140,11 +1155,16 @@ fn themes(l:&mut List) {
     l.button(tr("Reset appearance"),tr("Keep your saved themes and layout"),tr("Reset"),Act::Set(Rc::new(|c|Appearance::default().apply(c))));
 }
 
+fn language_choices() -> Vec<(Lang, &'static str)> {
+    std::iter::once((Lang::Auto, tr("Automatic")))
+        .chain(smooth_core::i18n::locales().iter().map(|locale| (locale.lang, locale.name())))
+        .collect()
+}
 fn language(l: &mut List) {
     let selected = l.ui.st.cfg.general.language;
     let choice = SettingsChoice::Language;
     let open = l.ui.st.settings_choice == Some(choice);
-    let options: Vec<_> = std::iter::once((Lang::Auto,tr("Automatic"))).chain(smooth_core::locale::locales().iter().map(|l|(smooth_core::i18n::by_code(l.code),l.name()))).collect();
+    let options = language_choices();
     let title = tr("Language");
     let label = options.iter().find(|(k, _)| *k == selected).map(|(_, label)| *label).unwrap_or(tr("Automatic"));
     let width = l.control_width(155.0_f32.min(if l.a.w < 400.0 { l.a.w } else { l.a.w * 0.5 }));
@@ -1267,8 +1287,6 @@ mod tests {
             smooth_core::i18n::set_language(language);
             let mut st = State::new(Config::default(), SystemLook { dark: true, transparency: true, animations: false, h24: true, language });
             st.cfg.general.language = language;
-            st.displays=vec![(1,"DISPLAY1".into()),(2,"DISPLAY2".into())];
-            st.cfg.bar.displays.insert("DISPLAY2".into(),DisplayPanels::default());
             for (w, h) in [(960.0, 720.0), (640.0, 460.0), (440.0, 380.0), (480.0, 270.0)] {
                 let ctx = Ctx { apps: 0, monitor: 2, w, h };
                 let (pw, ph) = (W.min(w - 24.0), H.min(h - 90.0));
@@ -1435,6 +1453,40 @@ mod tests {
     }
 
     #[test]
+    #[ignore="Windows native offscreen display-profile controls; run alone"]
+    fn display_profiles_render_exact_controls_and_no_stale_edit() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::display_profiles_render_exact_controls_and_no_stale_edit")) {return Ok(());}
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?};
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;
+        for language in [Lang::En,Lang::Ru,Lang::Pl] {
+            smooth_core::i18n::set_language(language);
+            let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language});
+            st.main=1;st.display_profiles.replace(vec![(1,"fixture-one".into()),(2,"fixture-two".into())]);
+            st.cfg.bar.displays.insert("fixture-two".into(),DisplayPanels::apps_and_time());
+            let ctx=Ctx{apps:0,monitor:1,w:960.,h:720.};
+            let mut old=None;
+            gfx.offscreen(440,1300,1.0,|p|{
+                let mut ui=Ui::new(p,&st,ctx);
+                body(&mut ui,Page::Bar);
+                let edits:Vec<_>=ui.out.spots.iter().filter_map(|s|if let Act::DisplayProfile(edit)=&s.act{Some((s,edit))}else{None}).collect();
+                // Shared primary: three choices. Compact secondary: three
+                // choices plus local-app and hide-Start; no individual hides.
+                assert_eq!(edits.len(),8,"{language:?}");
+                assert!(edits.iter().all(|(s,e)|st.display_profiles.valid(&st.cfg.bar,e)&&s.r.x>=0.0&&s.r.right()<=440.1));
+                for (s,e) in edits { if s.label==tr("Hide Start button"){old=Some(e.clone());} }
+            })?;
+            let old=old.expect("compact hide Start toggle");
+            assert!(st.display_profiles.valid(&st.cfg.bar,&old));
+            st.display_profiles.replace(vec![(8,"fixture-two".into()),(9,"fixture-one".into())]);
+            assert!(!st.display_profiles.valid(&st.cfg.bar,&old));
+            assert!(!st.cfg.bar.displays["fixture-two"].hide_start);
+        }
+        smooth_core::i18n::set_language(Lang::En);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "Windows native offscreen text rendering; run alone"]
     fn private_russian_language_selector_and_glyphs() -> windows::core::Result<()> {
         if crate::isolated_graphics_test(concat!(module_path!(), "::private_russian_language_selector_and_glyphs")) { return Ok(()); }
@@ -1452,7 +1504,8 @@ mod tests {
             let mut ui = Ui::new(p, &st, ctx);
             body(&mut ui, Page::General);
             let options: Vec<_> = ui.out.spots.iter().filter(|s| matches!(s.act, Act::SettingsLanguage(_))).collect();
-            assert_eq!(options.len(), smooth_core::locale::locales().len()+1);
+            assert_eq!(options.len(), Lang::ALL.len());
+            assert_eq!(options.iter().filter(|s| s.role == Role::Radio(true)).count(), 1);
             assert!(options.iter().any(|s|matches!(s.act,Act::SettingsLanguage(Lang::Ru)) && s.label=="Русский" && s.role==Role::Radio(true)));
             let (w,h)=p.shared().measure("Настройки • Русский", 14.0, 600, None);
             assert!(w > 90.0 && h > 10.0);
@@ -1460,5 +1513,23 @@ mod tests {
         assert!(pixels.chunks_exact(4).any(|p|p[3]>32));
         smooth_core::i18n::set_language(Lang::En);
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn language_dropdown_has_all_supported_choices_and_no_duplicates() {
+    let choices = language_choices();
+    assert_eq!(choices.len(), Lang::ALL.len());
+    assert_eq!(choices.first().map(|(lang,_)| *lang), Some(Lang::Auto));
+    for &lang in Lang::ALL {
+        let matching: Vec<_> = choices.iter().filter(|(l,_)| *l == lang).collect();
+        assert_eq!(matching.len(), 1);
+        assert!(!matching[0].1.is_empty());
+    }
+    for (lang, native) in [(Lang::Ru,"Русский"),(Lang::Pl,"Polski"),(Lang::Ja,"日本語"),
+        (Lang::ZhCn,"简体中文"),(Lang::ZhTw,"繁體中文"),(Lang::Ko,"한국어")] {
+        assert!(choices.contains(&(lang,native)));
     }
 }

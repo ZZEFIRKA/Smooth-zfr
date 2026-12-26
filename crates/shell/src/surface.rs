@@ -230,6 +230,9 @@ impl Body {
 fn clip_selection(spots: &mut [Spot], selected: Option<u64>) -> Option<(Rect, f32)> {
     let mut ring = None;
     for s in spots {
+        // Row action icons may also copy the same item. Only the primary
+        // Radio spot owns the selected ring and selection metadata.
+        if !matches!(s.role,Role::Radio(_)){continue;}
         if let Act::Paste(id) | Act::StashCopy(id) = s.act {
             let on = selected == Some(id);
             s.role = Role::Radio(on);
@@ -990,8 +993,8 @@ impl Surface {
             let was = std::mem::replace(&mut self.page, next);
             was.leave(out)?;
             self.old.push((was, Instant::now() + out));
-        } else if sized || other || dirty & views::live_topics(cx.st, what) != 0 {
-            let only_selection = matches!(what, What::Clips) && !sized && !other && dirty & views::live_topics(cx.st, what) == views::topic::CLIP_SELECTION;
+        } else if sized || other || dirty & views::live_topics(cx.st, what,cx.ctx.monitor) != 0 {
+            let only_selection = matches!(what, What::Clips) && !sized && !other && dirty & views::live_topics(cx.st, what,cx.ctx.monitor) == views::topic::CLIP_SELECTION;
             self.page.paint_with_body(cx, &self.glass, what, r, !only_selection,false)?;
         }
         self.rect = r;
@@ -1209,5 +1212,14 @@ mod hover_tests {
         assert_eq!(spots[1].role, Role::Radio(true));
         assert!(matches!(spots[1].act, Act::StashCopy(11)));
         assert_eq!(spots[1].take, None);
+        let mut copy=row(11,60.0);
+        copy.act=Act::StashCopy(11);copy.role=Role::Button;copy.take=None;
+        copy.r=rect(80.0,60.0,30.0,30.0);
+        let mut with_button=[spots[0].clone(),spots[1].clone(),copy];
+        assert_eq!(clip_selection(&mut with_button,Some(11)),Some((with_button[1].r,14.0)));
+        assert_eq!(with_button[2].role,Role::Button);
+        assert!(with_button[2].take.is_none());
+        assert_eq!(clip_selection(&mut with_button,Some(7)),Some((with_button[0].r,14.0)));
+        assert_eq!(with_button[2].role,Role::Button);
     }
 }

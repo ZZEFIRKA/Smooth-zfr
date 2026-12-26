@@ -13,13 +13,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[path = "tray_popup.rs"]
+mod popup;
+pub use popup::{PopupOwner, popup_owner, sample as popup_sample};
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Icon {
     pub hwnd: isize,
     pub uid: u32,
     guid: u128,
-    /// Window handles, list positions and tooltips can all change during a session.
-    pub pin_key: String,
     pub tip: String,
     pub image: Option<std::sync::Arc<Pixels>>,
     pub hidden: bool,
@@ -27,33 +29,26 @@ pub struct Icon {
     version: u32,
 }
 
+/// The registered notification message and negotiated wire format are part
+/// of a click target, even when its visible icon/HWND/UID never change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallbackIdentity {
+    pub message: u32,
+    pub version: u32,
+}
+
 impl Icon {
+    pub fn callback_identity(&self) -> CallbackIdentity {
+        CallbackIdentity { message: self.callback, version: self.version }
+    }
     /// Native GUIDs survive window recreation; process path and UID are a fallback only.
     pub fn group_identity(&self, process_path: Option<&str>) -> smooth_core::tray_keys::Identity {
         smooth_core::tray_keys::Identity::new(self.guid, process_path, &self.tip, self.uid)
     }
-    pub fn available(&self) -> bool {
-        !self.hidden && !self.of_windows() && self.image.is_some()
-    }
-
     /// Volume, network, battery and notifications, which Windows itself puts there.
     pub fn of_windows(&self) -> bool {
         (0x7820_AE73..=0x7820_AE76).contains(&(self.guid as u32))
     }
-}
-
-fn pin_key(r: &Request, by_guid: bool) -> String {
-    if by_guid {
-        return format!("guid:{:032x}", r.guid);
-    }
-    let h = hwnd(r.hwnd);
-    if let Some(path) = crate::util::process_path(crate::wins::pid(h)) {
-        return format!("app:{}:{}", crate::util::file_stem(&path).to_lowercase(), r.uid);
-    }
-    // A higher-integrity process may not allow a query for its executable.
-    let mut name = [0u16; 256];
-    let len = unsafe { GetClassNameW(h, &mut name) };
-    format!("class:{}:{}", String::from_utf16_lossy(&name[..len as usize]), r.uid)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,8 +129,11 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             true
         }),
         SETVERSION => at.map(|i| {
+            // The UI's callback payload changes with the negotiated version.
+            // Publish a new snapshot even though the artwork is unchanged.
+            let changed = list[i].version != r.version;
             list[i].version = r.version;
-            false
+            changed
         }),
         ADD | MODIFY => {
             // A late, self-contained update can recover an ADD sent to Explorer during startup.
@@ -144,7 +142,7 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
                 return None;
             }
             let i = at.unwrap_or_else(|| {
-                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid: if by_guid { r.guid } else { 0 }, pin_key: pin_key(r, by_guid), ..Default::default() });
+                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid: if by_guid { r.guid } else { 0 }, tip: String::new(), image: None, hidden: false, callback: 0, version: 0 });
                 list.len() - 1
             });
             let before = list[i].clone();
@@ -195,16 +193,20 @@ fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     LRESULT(out as isize)
 }
 
-/// Programs look on the first taskbar for the window that keeps the list of tasks. Without it `ITaskbarList` refuses to
-/// work at all, which some programs do not survive. Explorer still has one, and a new one whenever it starts again.
-unsafe fn lend_tasks(h: HWND) {
+/// Keep the ITaskbarList bridge on our receiver only. Explorer and its
+/// taskband must both still be live and owned by the verified shell process.
+unsafe fn lend_tasks(our: HWND) {
     const NAME: PCWSTR = w!("TaskbandHWND");
     unsafe {
-        let real = explorer().map(|e| GetPropW(e, NAME)).unwrap_or_default();
-        if real == GetPropW(h, NAME) {
-            return;
-        }
-        let _ = if real.is_invalid() { RemovePropW(h, NAME).map(|_| ()) } else { SetPropW(h, NAME, Some(real)) };
+        let target = crate::taskbar::primary_identity().and_then(|(bar, pid)| {
+            let taskband = GetPropW(hwnd(bar), NAME);
+            if taskband.is_invalid() { return None; }
+            let mut owner = 0;
+            GetWindowThreadProcessId(HWND(taskband.0), Some(&mut owner));
+            (owner == pid && owner != 0).then_some(taskband)
+        }).unwrap_or_default();
+        if GetPropW(our, NAME) == target { return; }
+        let _ = if target.is_invalid() { RemovePropW(our, NAME).map(|_| ()) } else { SetPropW(our, NAME, Some(target)) };
     }
 }
 
@@ -328,19 +330,41 @@ pub enum Click {
     Middle,
 }
 
-/// Tell the icon's owner it was clicked at a point on screen.
-pub fn click(i: &Icon, c: Click, x: i32, y: i32) {
+/// The cached legacy badge must still refer to the same *full* executable
+/// path, not just another file with the same basename. Both values come from
+/// QueryFullProcessImageName; compare without expanding or following aliases.
+fn same_wireless_path(cached: &str, live: &str) -> bool {
+    cached.to_ascii_lowercase().ends_with(r"\wirelessbattery.exe") && live.eq_ignore_ascii_case(cached)
+}
+
+/// The tray catalogue's executable cache is keyed by HWND; a recycled handle
+/// must not turn a stale WirelessBattery badge into a click on another app.
+pub fn wireless_callback_matches(i: &Icon, expected_pid: u32, cached: &str) -> bool {
+    expected_pid != 0 && owner_pid(i) == expected_pid
+        && crate::util::process_path(expected_pid).is_some_and(|live| same_wireless_path(cached, &live))
+        && owner_pid(i) == expected_pid
+}
+
+/// Tell the icon's owner it was clicked at a point on screen. Only the legacy
+/// headset badge has the optional process-path guard; all ordinary tray
+/// notifications use their existing route.
+pub fn click(i: &Icon, c: Click, x: i32, y: i32, observed: Option<&PopupOwner>,
+    headset: Option<(u32, &str)>) -> bool {
     unsafe {
-        if i.callback == 0 || !IsWindow(Some(hwnd(i.hwnd))).as_bool() {
-            return;
+        if i.callback == 0 || !IsWindow(Some(hwnd(i.hwnd))).as_bool()
+            || observed.is_some_and(|owner| popup_owner(i).as_ref() != Some(owner))
+            || headset.is_some_and(|(pid, path)| !wireless_callback_matches(i, pid, path)) {
+            return false;
         }
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd(i.hwnd), Some(&mut pid));
+        if pid == 0 || headset.is_some_and(|(expected, _)| pid != expected) { return false; }
         let _ = AllowSetForegroundWindow(pid);
         let modern = i.version >= 4;
-        let send = |msg: u32| {
+        let mut sent = true;
+        let mut send = |msg: u32| {
             let (w, l) = if modern { (((y as u16 as usize) << 16) | x as u16 as usize, ((i.uid << 16) | msg) as isize) } else { (i.uid as usize, msg as isize) };
-            let _ = SendNotifyMessageW(hwnd(i.hwnd), i.callback, WPARAM(w), LPARAM(l));
+            sent &= SendNotifyMessageW(hwnd(i.hwnd), i.callback, WPARAM(w), LPARAM(l)).is_ok();
         };
         send(WM_MOUSEMOVE);
         match c {
@@ -367,6 +391,7 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32) {
                 send(WM_MBUTTONUP);
             }
         }
+        sent
     }
 }
 pub fn owner_pid(i: &Icon) -> u32 {
@@ -407,6 +432,38 @@ mod tests {
         assert!(l.is_empty());
     }
     #[test]
+    fn wireless_badge_path_must_match_the_actual_full_executable() {
+        let cached = r"C:\Devices\WirelessBattery.exe";
+        assert!(same_wireless_path(cached, r"c:\devices\wirelessbattery.exe"));
+        assert!(!same_wireless_path(cached, r"C:\Other\WirelessBattery.exe"));
+        assert!(!same_wireless_path(cached, r"C:\Devices\other.exe"));
+        assert!(!same_wireless_path(r"C:\Devices\other.exe", r"C:\Devices\other.exe"));
+        assert!(!same_wireless_path("WirelessBattery.exe", "WirelessBattery.exe"));
+        assert!(!same_wireless_path(cached, ""));
+    }
+    #[test]
+    fn callback_and_wire_version_changes_publish_even_when_artwork_is_unchanged() {
+        let mut icons = vec![];
+        let apply_wire = |icons: &mut Vec<Icon>, bytes: Vec<u8>| apply(icons, &parse(&bytes).unwrap(), |_| None);
+        assert_eq!(apply_wire(&mut icons, wire(ADD, 7, NIF_MESSAGE.0, "")), Some(true));
+        let old = icons[0].clone();
+        assert_eq!(old.callback_identity(), CallbackIdentity { message: 1234, version: 0 });
+        let mut set = wire(SETVERSION, 7, 0, "");
+        set[808..812].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(apply_wire(&mut icons, set.clone()), Some(true));
+        let modern = icons[0].clone();
+        assert_eq!(modern.callback_identity(), CallbackIdentity { message: 1234, version: 4 });
+        assert_ne!(modern.callback_identity(), old.callback_identity());
+        assert_eq!((modern.hwnd, modern.uid, modern.guid), (old.hwnd, old.uid, old.guid));
+        assert_eq!(apply_wire(&mut icons, set), Some(false), "same version is not churn");
+        let mut change = wire(MODIFY, 7, NIF_MESSAGE.0, "");
+        change[24..28].copy_from_slice(&9876u32.to_le_bytes());
+        assert_eq!(apply_wire(&mut icons, change.clone()), Some(true));
+        assert_eq!(icons[0].callback_identity(), CallbackIdentity { message: 9876, version: 4 });
+        assert_eq!((icons[0].hwnd, icons[0].uid, icons[0].guid), (old.hwnd, old.uid, old.guid));
+        assert_eq!(apply_wire(&mut icons, change), Some(false), "same callback is not churn");
+    }
+    #[test]
     fn recover_complete_update_only() {
         let mut icons=vec![];
         let mut req=parse(&wire(MODIFY,7,7,"App")).unwrap();
@@ -429,12 +486,8 @@ mod tests {
         let mut l = vec![];
         let go = |l: &mut Vec<Icon>, b: Vec<u8>| apply(l, &parse(&b).unwrap(), |_| None);
         assert_eq!(go(&mut l, named(ADD, 67296, NIS_HIDDEN.0)), Some(true));
-        let key = l[0].pin_key.clone();
         assert_eq!(go(&mut l, named(MODIFY, 0, 0)), Some(true), "it comes out of hiding");
         assert_eq!((l.len(), l[0].hwnd, l[0].hidden), (1, 67296, false));
-        go(&mut l, named(DELETE, 67296, 0));
-        go(&mut l, named(ADD, 72951, 0));
-        assert_eq!(l[0].pin_key, key);
     }
     #[test]
     fn native_guid_icons_with_the_same_uid_keep_distinct_group_keys() {

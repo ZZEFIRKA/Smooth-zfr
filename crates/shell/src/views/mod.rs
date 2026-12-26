@@ -113,9 +113,9 @@ pub fn topics(w: &What) -> u32 {
 
 /// Do not repaint unrelated status/tray islands on each second just because
 /// one of their siblings contains the actual clock.
-pub fn live_topics(st: &State, what: &What) -> u32 {
+pub fn live_topics(st: &State, what: &What, monitor:isize) -> u32 {
     let all = topics(what);
-    if matches!(what, What::Island(i) if !bar::clock_island(st, *i) && !(*i==smooth_core::config::Island::Status && st.cfg.bar.displays.values().any(|p|p.time_only))) { all & !topic::CLOCK_SECONDS }
+    if matches!(what, What::Island(i) if !bar::clock_island_on(st, *i,monitor)) { all & !topic::CLOCK_SECONDS }
     else { all }
 }
 
@@ -166,7 +166,6 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Start => (format!("start{}", st.browsing), format!("{:?}{:?}{:?}",st.rank,st.folder,st.naming)),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
-        What::Windows(_) => ("preview".into(),String::new()),
         w => (format!("{w:?}"), String::new()),
     };
     Key { shell, content }
@@ -177,7 +176,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
     match w {
         What::Island(i) => bar::size(st, sh, ctx, *i),
         What::Music if st.external_media() => (460.0f32.min(ctx.w - 24.), 144.),
-        What::Music => (728.0f32.min(ctx.w - 24.0), 460.0f32.min(ctx.h - 84.0)),
+        What::Music => smooth_core::player_layout::size(ctx.w,ctx.h),
         What::Calendar => home::date_size(st, ctx),
         What::Home => home::size(st, ctx),
         What::Start => start::size(st, ctx),

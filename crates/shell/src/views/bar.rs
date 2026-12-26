@@ -6,7 +6,7 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
+use smooth_core::config::{Ai, Count, Detail, DiskShows, Island, APP_ICON_MIN, APP_ICON_MAX};
 use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, tr, weekday_short};
@@ -102,9 +102,9 @@ fn detail(st: &State, i: Island) -> String {
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
-        Island::Disk => s.disks.first().map_or(String::new(), |d| match st.cfg.bar.disk {
+        Island::Disk => s.disks.first().map_or_else(|| tr("Awaiting refresh").into(), |d| match st.cfg.bar.disk {
             DiskShows::Free => format!("{}: {} {}", d.letter, bytes(d.free), tr("free")),
-            DiskShows::Activity => format!("{}: {} {}", d.letter, percent(d.busy), tr("active")),
+            DiskShows::Activity => format!("{}: {}", d.letter, disk_activity(d.busy)),
         }),
         Island::Network => if let (Some(down),Some(up))=(s.down,s.up) {
             format!("{} {}, {} {}",tr("Download"),speed(down),tr("Upload"),speed(up))
@@ -131,7 +131,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                 (
                     format!("{}: {}. {}", t.note.app, t.note.title, t.note.body),
                     match &t.to {
-                        To::Sender => Act::NoteOpen(t.note.id, t.native_lease),
+                        To::Sender => Act::NoteOpen(t.note.key(), t.native_lease),
                         To::Thread(id) => Act::Agent(id.clone()),
                         To::Update => Act::Open(What::Update),
                     },
@@ -169,7 +169,13 @@ fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth
 }
 
 pub fn percent(v: f32) -> String {
-    format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as u32)
+    smooth_core::i18n::percent((v.clamp(0.0, 1.0) * 100.0).round() as u32)
+}
+fn activity_sample(value: Option<f32>) -> Option<f32> {
+    value.filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+}
+pub(super) fn disk_activity(value: Option<f32>) -> String {
+    activity_sample(value).map_or_else(|| tr("Awaiting refresh").into(), |v| format!("{} {}", percent(v), tr("active")))
 }
 pub fn load_color(c: &Palette, v: f32) -> Color {
     if v > 0.92 {
@@ -269,15 +275,15 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::TrayGroup(id) => return background_apps(f, st, id),
         Island::Status => {
             f.gap(6.0);
-            if st.panels(ctx.monitor).is_some_and(|p|p.time_only) {
+            if st.time_only(ctx.monitor) {
                 let clock=st.current_clock();
-                let width=current_clock_width(st,f.sh,&clock,13.5,600).ceil()+18.;
+                let width=current_clock_width(st,f.sh,&clock,13.5,600).ceil()+18.0;
                 f.add(width, |ui,r| {
                     ui.center(&clock,r,13.5,600,c.text);
                     let spot=ui.spot(r,tr("Calendar"),16.,Act::Toggle(What::Calendar));
                     spot.alt=Act::Open(What::Menu(Menu::Bar));
                 });
-            } else {controls(f, st, None);}
+            } else { controls(f, st, None); }
             if f.x == 6.0 { f.x = 0.0; return; }
             f.gap(6.0);
             return;
@@ -313,17 +319,27 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             let d = st.stats.disks.first().cloned().unwrap_or_default();
             match st.cfg.bar.disk {
                 DiskShows::Free => {
-                    let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
-                    gauge(f, v, g::DISK);
+                    if d.total > 0 {
+                        gauge(f, 1.0 - d.free as f32 / d.total as f32, g::DISK);
+                    } else {
+                        f.add(24.0, |ui, r| ui.p.icon(g::DISK, r, 13.0, c.dim));
+                    }
                     f.gap(8.0);
-                    f.text(&bytes(d.free), 13.0, 600, c.text);
+                    f.text(&if d.total > 0 { bytes(d.free) } else { "—".into() }, 13.0, 600, c.text);
                     f.gap(5.0);
                     f.text(tr("free"), 12.5, 400, c.dim);
                 }
                 DiskShows::Activity => {
-                    gauge(f, d.busy, g::DISK);
+                    let sample = activity_sample(d.busy);
+                    if let Some(v) = sample {
+                        gauge(f, v, g::DISK);
+                    } else {
+                        // Absent telemetry is not an idle drive.
+                        f.add(24.0, |ui, r| ui.p.icon(g::DISK, r, 13.0, c.dim));
+                    }
                     f.gap(8.0);
-                    f.sized(&percent(d.busy), "88%", 13.0, 600, c.text);
+                    let reading = sample.map_or_else(|| "—".into(), percent);
+                    f.sized(&reading, "100%", 13.0, 600, c.text);
                 }
             }
         }
@@ -452,7 +468,22 @@ pub(super) fn current_clock_width(st: &State, sh: &Shared, text: &str, size: f32
 }
 
 /// The clock can be a status control or moved to its own background group.
-pub fn clock_island(st: &State, island: Island) -> bool {
+pub fn clock_island_on(st: &State, island:Island, monitor:isize)->bool {
+    st.bar_shows(monitor,island) && (island==Island::Status && st.time_only(monitor) || clock_island(st,island))
+}
+/// Configured, potentially visible pinned receiver control. The explicit pin
+/// supplies consent; a profile that hides that control does not request it.
+pub fn headset_control_on(st:&State,island:Island,monitor:isize)->bool {
+    if !st.bar_shows(monitor,island){return false;}
+    let b=&st.cfg.bar;
+    match island {
+        Island::Status=>!st.time_only(monitor)&&control_visible(b,"control:headset",None),
+        Island::TrayGroup(id)=>control_visible(b,"control:headset",Some("control:headset"))&&
+            b.tray_group(id).is_some_and(|g|g.icons.iter().any(|k|k=="control:headset")),
+        _=>false,
+    }
+}
+fn clock_island(st: &State, island: Island) -> bool {
     let bar = &st.cfg.bar;
     match island {
         Island::Status => control_visible(bar, "control:clock", None),
@@ -467,6 +498,52 @@ fn control_visible(bar:&smooth_core::config::Bar,key:&str,only:Option<&str>)->bo
         Some(k)=>k==key,
         None=>!bar.tray_groups.iter().any(|g|g.icons.iter().any(|k| k==key)),
     }
+}
+
+/// The native tray icon itself and the legacy WirelessBattery status badge
+/// are different visible owners. Moving control:headset does not pin the
+/// WirelessBattery icon in that group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarTraySource {
+    NativeGroup(u16),
+    Headset(Island),
+}
+
+fn tray_source_from_facts(bar: &smooth_core::config::Bar, island: Island, idx: usize,
+    marker: Option<&str>, key: &str, native_group: Option<u16>, fallback: Option<usize>,
+    icon_visible: bool, windows_icon: bool) -> Option<BarTraySource> {
+    if windows_icon { return None; }
+    if marker == Some("control:headset") {
+        // The fallback is an *ungrouped* native tray icon shown as the
+        // existing badge. Never substitute any other control or measurement.
+        if fallback != Some(idx) || native_group.is_some() { return None; }
+        let visible = match island {
+            Island::Status => control_visible(bar, "control:headset", None),
+            Island::TrayGroup(id) => control_visible(bar, "control:headset", Some("control:headset"))
+                && bar.tray_group(id).is_some_and(|g| g.icons.iter().any(|k| k == "control:headset")),
+            _ => false,
+        };
+        return visible.then_some(BarTraySource::Headset(island));
+    }
+    if !icon_visible || marker != Some(key) { return None; }
+    match island {
+        Island::TrayGroup(id) if native_group == Some(id) => Some(BarTraySource::NativeGroup(id)),
+        _ => None,
+    }
+}
+
+/// Validate the marker of an actual rendered tray spot against the same
+/// fallback and control visibility used by controls(). Does not edit pins.
+pub(crate) fn tray_source(st: &State, island: Island, idx: usize, marker: Option<&str>) -> Option<BarTraySource> {
+    let icon = st.tray.get(idx)?;
+    let key = st.tray_keys.get(idx)?;
+    if st.tray_keys.index(key) != Some(idx) { return None; }
+    let fallback = if marker == Some("control:headset") && device_battery::pinned(st).is_none() {
+        super::quick::wireless_headset(st).map(|(n, _)| n)
+    } else { None };
+    tray_source_from_facts(&st.cfg.bar, island, idx, marker, key,
+        st.tray_keys.group_of(&st.cfg.bar, key), fallback,
+        !icon.hidden || st.cfg.bar.show_hidden_tray, icon.of_windows())
 }
 
 fn controls(f:&mut Flow,st:&State,only:Option<&str>) {
@@ -588,20 +665,21 @@ fn background_apps(f: &mut Flow, st: &State, id: u16) {
     if f.x==10.0 {f.x=0.0;} else {f.gap(10.0);}
 }
 
-fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
-    let size = st.cfg.bar.icon_size.clamp(16, 32) as f32;
-    let c = f.c;
+fn app_icon_size(st: &State) -> f32 {
+    f32::from(st.cfg.bar.icon_size.clamp(APP_ICON_MIN, APP_ICON_MAX))
+}
 
+fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
+    let size = app_icon_size(st);
+    let c = f.c;
     f.gap(5.0);
-    if !st.panels(ctx.monitor).is_some_and(|p|p.hide_start) {
-    f.add(SLOT, |ui, r| {
+    if !st.hide_start(ctx.monitor) { f.add(SLOT, |ui, r| {
         let a = r.center(36.0, 32.0);
         ui.out.sprites.push(Sprite { key: START.into(), r: a.center((size + 4.0).min(34.0), (size + 4.0).min(34.0)), draw: Drawn::Mark, magnify: true });
         let s = ui.spot(a, tr("Start"), 11.0, Act::Toggle(What::Start));
         s.alt = Act::Open(What::Menu(Menu::Power));
         s.pic = Some(START.into());
-    });
-    }
+    }); }
     let tasks = st.tasks_on(ctx.monitor);
     let n = tasks.len().min(ctx.apps);
     for t in &tasks[..n] {
@@ -613,7 +691,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let s = ui.spot(r.center(38.0, 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
             s.tip = Some(name.clone());
-            if !st.cfg.bar.native_taskbar_pins { s.drag = Some(t.id.clone()); }
+            if !st.cfg.bar.native_taskbar_pins && !unresolved_window(&t.id) { s.drag = Some(t.id.clone()); }
             s.pic = Some(t.id.clone());
             let icon = rect(r.cx() - size / 2.0, r.cy() - size / 2.0 - 1.0, size, size);
             let key = st.cfg.bar.icons.get(&t.id).unwrap_or(&t.id);
@@ -809,7 +887,7 @@ fn pill(f: &mut Flow, st: &State) {
             });
             f.gap(8.0);
             f.add(30.0, |ui, r| {
-                ui.icon_button(r.center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id, *native_lease));
+                ui.icon_button(r.center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.key(), *native_lease));
             });
             f.gap(12.0);
         }
@@ -921,6 +999,62 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn wireless_headset_fallback_tracks_the_control_not_a_native_group_pin() {
+        let mut bar = smooth_core::config::Bar::default();
+        let marker = Some("control:headset");
+        let key = "guid:fixture";
+        let idx = 3;
+        let status = Island::Status;
+        assert_eq!(tray_source_from_facts(&bar, status, idx, marker, key, None, Some(idx), false, false),
+            Some(BarTraySource::Headset(status)), "the rendered status badge may show an ungrouped hidden tray icon");
+        let id = bar.place_tray_icon("control:headset".into(), None, None).unwrap();
+        let detached = Island::TrayGroup(id);
+        assert_eq!(tray_source_from_facts(&bar, detached, idx, marker, key, None, Some(idx), false, false),
+            Some(BarTraySource::Headset(detached)), "moving the control never pins its native icon");
+        assert_eq!(tray_source_from_facts(&bar, status, idx, marker, key, None, Some(idx), true, false), None);
+        let other = Island::TrayGroup(bar.place_tray_icon("control:clock".into(), None, None).unwrap());
+        for (island, drag, grouped, fallback, windows) in [
+            (other, marker, None, Some(idx), false),
+            (Island::Apps, marker, None, Some(idx), false),
+            (detached, Some("control:clock"), None, Some(idx), false),
+            (detached, marker, None, Some(idx + 1), false),
+            (detached, marker, None, None, false), // pinned measured badge, missing or different fallback
+            (detached, marker, Some(id), Some(idx), false), // explicitly pinned native icon
+            (detached, marker, None, Some(idx), true),
+        ] { assert_eq!(tray_source_from_facts(&bar, island, idx, drag, key, grouped, fallback, true, windows), None); }
+        assert_eq!(tray_source_from_facts(&bar, detached, idx, Some(key), key, Some(id), None, true, false),
+            Some(BarTraySource::NativeGroup(id)), "ordinary native group access unchanged");
+        assert_eq!(tray_source_from_facts(&bar, detached, idx, Some("guid:other"), key, Some(id), None, true, false), None);
+        bar.hidden_controls.push("control:headset".into());
+        assert_eq!(tray_source_from_facts(&bar, detached, idx, marker, key, None, Some(idx), true, false), None);
+    }
+
+    #[test]
+    fn application_icon_renderer_honors_both_settings_limits() {
+        let mut st = State::new(Default::default(), SystemLook { dark: true, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::En });
+        let (min, max, _) = SettingSlider::IconSize.range();
+        assert_eq!((min, max), (16, 32));
+        for (requested, shown) in [(0, 16.0), (16, 16.0), (17, 17.0), (31, 31.0), (32, 32.0), (100, 32.0)] {
+            st.cfg.bar.icon_size = requested;
+            st.cfg.repair();
+            assert_eq!(app_icon_size(&st), shown);
+        }
+    }
+
+    #[test]
+    fn time_only_clock_topics_and_receiver_controls_are_monitor_scoped() {
+        use crate::views::{live_topics,topic};
+        let mut st=State::new(Default::default(),smooth_platform::util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        st.main=1;st.display_profiles.replace(vec![(1,"one".into()),(2,"two".into())]);
+        let group=st.cfg.bar.place_tray_icon("control:clock".into(),None,None).unwrap();
+        st.cfg.bar.displays.insert("two".into(),smooth_core::config::DisplayPanels::apps_and_time());
+        assert!(!clock_island_on(&st,Island::Status,1));assert!(clock_island_on(&st,Island::Status,2));
+        assert!(clock_island_on(&st,Island::TrayGroup(group),1));assert!(!clock_island_on(&st,Island::TrayGroup(group),2));
+        assert_eq!(live_topics(&st,&What::Island(Island::Status),1)&topic::CLOCK_SECONDS,0);
+        assert_ne!(live_topics(&st,&What::Island(Island::Status),2)&topic::CLOCK_SECONDS,0);
+        assert!(headset_control_on(&st,Island::Status,1));assert!(!headset_control_on(&st,Island::Status,2));
+    }
+    #[test]
     fn seconds_only_refresh_actual_clock_island_or_current_time_header() {
         use crate::views::{live_topics, topic};
         use smooth_core::config::{Clock, Lang};
@@ -935,7 +1069,7 @@ mod tests {
         assert_eq!(st.current_clock(), "1:05:07 PM");
         st.cfg.general.clock = Clock::H24;
         assert_eq!(st.current_clock(), "13:05:07");
-        let seconds = |st: &State, what| live_topics(st, &what) & topic::CLOCK_SECONDS != 0;
+        let seconds = |st: &State, what| live_topics(st, &what, st.main) & topic::CLOCK_SECONDS != 0;
         assert!(seconds(&st, What::Island(Island::Status)));
         assert!(seconds(&st, What::Home));
         assert!(seconds(&st, What::Calendar));
@@ -1070,5 +1204,20 @@ mod tests {
         assert_eq!(super::spaced("482913"), "482 913");
         assert_eq!(super::spaced("1234"), "1234");
         assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+    }
+}
+
+
+#[cfg(test)]
+mod activity_tests {
+    use super::activity_sample;
+
+    #[test]
+    fn unavailable_disk_activity_is_distinct_from_idle() {
+        assert_eq!(activity_sample(Some(0.0)), Some(0.0));
+        assert_eq!(activity_sample(Some(0.42)), Some(0.42));
+        for v in [None, Some(f32::NAN), Some(f32::INFINITY), Some(-0.2), Some(1.01)] {
+            assert_eq!(activity_sample(v), None);
+        }
     }
 }

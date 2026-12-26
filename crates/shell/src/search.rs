@@ -3,7 +3,7 @@ use crate::state::*;
 use crate::ui::g;
 use smooth_core::i18n::tr;
 use smooth_core::removal::Remove;
-use smooth_core::{calc, search};
+use smooth_core::{calc, quickadd, search};
 
 /// Pages of Windows settings people look for, with words they might type.
 const PAGES: &[(&str, &str, char)] = &[
@@ -52,6 +52,8 @@ pub fn actions(st:&State,h:&Hit)->Vec<(char,&'static str,Act)> {
 }
 /// Where the program of an app is.
 pub fn place(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
+    // Do not reveal an executable or unverified link as the profile's shortcut.
+    if st.known_browser_profile(id) { return None; }
     let a = st.app(id);
     let act = match a {
         // A pinned program goes by its path.
@@ -104,7 +106,7 @@ pub fn start_pin_action(st: &State, id: &str) -> (char, &'static str, Act) {
 /// What else can be done with an app: to run it, to have it at hand, to be rid of it.
 pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
     let mut run = vec![];
-    if !id.starts_with("steam:") {
+    if !id.starts_with("steam:") && !st.known_browser_profile(id) {
         run.push((g::SHIELD, tr("Run as administrator"), Act::Admin(id.into())));
     }
     run.extend(place(st, id));
@@ -115,7 +117,7 @@ pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
     v.push(start_pin_action(st, id));
     v.push(bar_pin_action(st, id));
     v.extend(bar_keep_action(st, id));
-    let gone = match st.app(id).map_or(&Remove::No, |a| &a.remove) {
+    let gone = match if st.known_browser_profile(id) { &Remove::No } else { st.app(id).map_or(&Remove::No, |a| &a.remove) } {
         Remove::No => vec![],
         // Steam asks by itself, and the list of Windows has a button of its own.
         Remove::Steam(_) => vec![(g::DELETE, tr("Uninstall…"), Act::Uninstall(id.into()))],
@@ -228,8 +230,8 @@ fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) ->
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
     }
     let words: Vec<&str> = q.split_whitespace().collect();
-    if let Some(s) = smooth_core::multilingual::timer(q) {
-        v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::locale::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
+    if let Some(s) = quickadd::timer(q) {
+        v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::date::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
     }
     if let Some((name, url)) = search::shortcut_enabled(q, &st.cfg.search.disabled_shortcuts) {
         v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
@@ -294,7 +296,8 @@ pub fn sort(v: &mut [Hit]) {
 /// Recompute search results after the app list changed, keeping file hits that arrived earlier.
 pub fn refresh(st: &State, query: &str, previous: &[Hit]) -> Vec<Hit> {
     let mut v = results(st, query);
-    if !v.is_empty() {
+    let q = query.trim();
+    if st.cfg.search.files && st.rank == Rank::Relevant && !q.starts_with('>') && q.chars().nth(1).is_some() {
         v.extend(previous.iter().filter(|h| matches!(h.icon, IconRef::File(_))).cloned());
         sort(&mut v);
     }

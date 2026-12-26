@@ -2,7 +2,7 @@
 use crate::image::{self, Pixels};
 use crate::Post;
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 use std::time::Instant;
 use windows::core::*;
 use windows::Foundation::TypedEventHandler;
@@ -256,33 +256,43 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
         let mut transports = Vec::new();
         let mut players = Vec::new();
         let mut sequence = 0;
-        let mut all: Vec<Session> = vec![];
         loop {
+            // Query on user commands too: a manager can remove a session
+            // before Windows delivers the notification to this worker.
+            let live: Vec<Session> = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
             if cmd == Cmd::Sessions {
-                all = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
-                // A stale preview click must never control a replacement session.
-                transports = all
+                transports = live
                     .iter()
                     .filter_map(|s| {
+                        if SPOTIFY_ONLY.load(Ordering::Relaxed) && !s.SourceAppUserModelId().is_ok_and(|id| spotify_source(&id.to_string())) {
+                            return None;
+                        }
                         sequence += 1;
                         Transport::new(sequence, s.clone(), &own).ok()
                     })
                     .collect();
             }
             if let Cmd::Preview(key, button) = cmd {
-                if let Some(p) = transports.iter().find(|p| p.key == key) {
-                    let _ = p.press(button);
+                let allowed = !SPOTIFY_ONLY.load(Ordering::Relaxed);
+                if let Some(p) = transports.iter().find(|p| p.key == key && (allowed || spotify_source(&p.app))) {
+                    // Same exact WinRT object, not just another player's source name.
+                    // Ambiguous source IDs never authorize a cached click.
+                    if live.iter().any(|s| s == &p.session)
+                        && live.iter().filter(|s| s.SourceAppUserModelId().is_ok_and(|id| p.app.eq_ignore_ascii_case(&id.to_string()))).count() == 1
+                    {
+                        let _ = p.press(button);
+                    }
                 }
             }
-            if matches!(cmd, Cmd::Sessions | Cmd::Players) {
-                let next: Vec<_> = transports.iter().filter_map(|p| p.state().ok()).collect();
+            if matches!(cmd, Cmd::Sessions | Cmd::Players | Cmd::Preview(_, _)) {
+                let next: Vec<_> = transports.iter().filter(|p| live.iter().any(|s| s == &p.session)).filter_map(|p| p.state().ok()).collect();
                 if players != next {
                     players = next;
                     post_players(players.clone());
                 }
             }
             let name = |s: &Session| s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
-            if cmd==Cmd::Sessions && SPOTIFY_ONLY.load(std::sync::atomic::Ordering::Relaxed){all.retain(|s|spotify_source(&name(s)));}
+            let all: Vec<_> = live.into_iter().filter(|s| !SPOTIFY_ONLY.load(Ordering::Relaxed) || spotify_source(&name(s))).collect();
             if cmd == Cmd::Other && all.len() > 1 {
                 let at = watch.as_ref().and_then(|w| all.iter().position(|s| name(s) == name(&w.session))).unwrap_or(0);
                 picked = Some(name(&all[(at + 1) % all.len()]));

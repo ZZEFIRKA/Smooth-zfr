@@ -69,14 +69,17 @@ pub fn link(xml: &str) -> Option<String> {
     if !tag.starts_with(char::is_whitespace) || !attr(tag, "activationType")?.eq_ignore_ascii_case("protocol") {
         return None;
     }
-    attr(tag, "launch").filter(|l| is_link(l))
+    attr(tag, "launch").filter(|l| safe_link(l))
 }
-/// `ms-settings:…` or `https://…`, but no file and nothing that starts a program by its path.
-fn is_link(s: &str) -> bool {
-    let Some((scheme, _)) = s.split_once(':') else { return false };
-    // One letter is a drive.
-    let named = scheme.len() > 1 && scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    named && !["file", "shell"].iter().any(|n| scheme.eq_ignore_ascii_case(n))
+/// Permit ordinary web URLs on an explicit click, never custom Windows program handlers.
+pub fn safe_link(s: &str) -> bool {
+    if !s.is_ascii() || s.len() > 2048 || s.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'\\' | b'<' | b'>' | b'"')) {
+        return false;
+    }
+    let Some((scheme, rest)) = s.split_once("://") else { return false };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") { return false; }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty() && host.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b':' | b'[' | b']'))
 }
 
 fn attr(tag: &str, name: &str) -> Option<String> {
@@ -167,8 +170,8 @@ mod tests {
     #[test]
     fn finds_where_a_click_leads() {
         let to = |l: &str| Some(l.to_string());
-        assert_eq!(link(r#"<toast activationType="protocol" launch="ms-settings:printers"><visual/></toast>"#), to("ms-settings:printers"));
-        assert_eq!(link("<?xml version='1.0'?><toast launch='https://example.com/?a=1&amp;b=>' scenario='reminder' activationType = 'Protocol'/>"), to("https://example.com/?a=1&b=>"));
+        assert_eq!(link(r#"<toast activationType="protocol" launch="ms-settings:printers"><visual/></toast>"#), None);
+        assert_eq!(link("<?xml version='1.0'?><toast launch='https://example.com/?a=1&amp;b=2' scenario='reminder' activationType = 'Protocol'/>"), to("https://example.com/?a=1&b=2"));
         for x in [
             "",
             "<toast",
@@ -189,6 +192,10 @@ mod tests {
             r#"<toast activationType="protocol" launch="shell:AppsFolder\x"/>"#,
             r#"<toast activationType="protocol" launch=" ms-settings:printers"/>"#,
             r#"<toast activationType="protocol" launch="1a:b"/>"#,
+            r#"<toast activationType="protocol" launch="app-handler:command"/>"#,
+            r#"<toast activationType="protocol" launch="https://alice@example.com"/>"#,
+            r#"<toast activationType="protocol" launch="https://exa%00mple.com"/>"#,
+            r#"<toast activationType="protocol" launch="https:///empty"/>"#,
         ] {
             assert_eq!(link(x), None, "{x}");
         }

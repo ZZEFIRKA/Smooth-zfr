@@ -278,7 +278,8 @@ impl MenuGuard {
 /// the code digits, are the identity carried by press/focus and UIA snapshots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClipCommand {
-    CopyCode(u64), Copy(u64), Paste(u64), Pin(u64), Delete(u64), Menu(u64),
+    CopyCode(u64), Copy(u64), Paste(u64), Pin(u64), SetPinned(u64,bool), Delete(u64), Menu(u64),
+    ClearSnapshot(Vec<u64>),
 }
 impl ClipCommand {
     fn of(act: &Act) -> Option<Self> {
@@ -287,7 +288,9 @@ impl ClipCommand {
             Act::StashCopy(id) => Self::Copy(*id),
             Act::Paste(id) => Self::Paste(*id),
             Act::StashPin(id) => Self::Pin(*id),
+            Act::StashSetPinned(id,on) => Self::SetPinned(*id,*on),
             Act::StashDelete(id) => Self::Delete(*id),
+            Act::StashClearSnapshot(ids)=>Self::ClearSnapshot(ids.clone()),
             Act::Open(What::Menu(Menu::Stash(id))) => Self::Menu(*id),
             _ => return None,
         })
@@ -319,13 +322,13 @@ impl WifiCommand {
 /// The same note ID, label or position may be reused after a new Windows
 /// grant. A queued pointer/keyboard/UIA action carries the exact old lease.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum NoteCommand { Open(u32, Option<u64>), Dismiss(u32, Option<u64>), Clear(u64) }
+enum NoteCommand { Open(smooth_platform::notify::NoteKey, Option<u64>), Dismiss(smooth_platform::notify::NoteKey, Option<u64>), Clear(u64, Vec<smooth_platform::notify::NoteKey>) }
 impl NoteCommand {
     fn of(act: &Act) -> Option<Self> {
         Some(match act {
-            Act::NoteOpen(id, lease) => Self::Open(*id, *lease),
-            Act::NoteDismiss(id, lease) => Self::Dismiss(*id, *lease),
-            Act::NotesClear(lease) => Self::Clear(*lease),
+            Act::NoteOpen(key, lease) => Self::Open(key.clone(), *lease),
+            Act::NoteDismiss(key, lease) => Self::Dismiss(key.clone(), *lease),
+            Act::NotesClear(lease, keys) => Self::Clear(*lease, keys.clone()),
             _ => return None,
         })
     }
@@ -339,11 +342,11 @@ impl std::fmt::Debug for SpotifyCommandKey{
 #[derive(Clone,PartialEq)]
 enum TrayCommand {
     Surface, Passive, SwitchLayout, Open(What), Toggle(What),
-    Icon {hwnd:isize,uid:u32,key:Option<String>,menu:bool},
+    Icon {hwnd:isize,uid:u32,pid:u32,callback:smooth_platform::tray::CallbackIdentity,key:Option<String>,menu:bool},
 }
 #[derive(Clone,PartialEq)]
 struct TrayAccess {
-    monitor:isize, group:u16, generation:u64, membership:Vec<String>, control:Option<String>, command:TrayCommand,
+    monitor:isize, group:Option<u16>, generation:u64, membership:Vec<String>, control:Option<String>, command:TrayCommand,
 }
 impl std::fmt::Debug for TrayAccess {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
@@ -361,13 +364,37 @@ pub fn tray_access(st:&State,monitor:isize,group:u16,action:Option<&Act>,control
         Some(Act::Open(w))=>TrayCommand::Open(w.clone()),
         Some(Act::Toggle(w))=>TrayCommand::Toggle(w.clone()),
         Some(Act::Tray(n)|Act::TrayMenu(n))=>{
-            let icon=st.tray.get(*n)?;
-            TrayCommand::Icon{hwnd:icon.hwnd,uid:icon.uid,key:st.tray_keys.get(*n).cloned(),menu:matches!(action,Some(Act::TrayMenu(_)))}
+            crate::views::bar::tray_source(st, smooth_core::config::Island::TrayGroup(group), *n, control)?;
+            native_tray_command(st, *n, matches!(action,Some(Act::TrayMenu(_))))?
         }
         _=>return None,
     };
-    Some(ActivationKey(Activation::TrayGroup(TrayAccess{monitor,group,generation:st.tray_access_generation,
+    Some(ActivationKey(Activation::TrayGroup(TrayAccess{monitor,group:Some(group),generation:st.tray_access_generation,
         membership:saved.icons.clone(),control:control.map(str::to_owned),command})))
+}
+fn native_tray_command(st: &State, index: usize, menu: bool) -> Option<TrayCommand> {
+    let icon = st.tray.get(index)?;
+    Some(TrayCommand::Icon { hwnd: icon.hwnd, uid: icon.uid, pid: smooth_platform::tray::owner_pid(icon),
+        callback: icon.callback_identity(), key: st.tray_keys.get(index).cloned(), menu })
+}
+/// Only the resting legacy headset marker is special. An inline Quick tray
+/// occupies the same Status slot but uses native icon keys (or no key).
+pub fn status_headset_spot(slot: crate::overlay::Slot, spot: &crate::ui::Spot) -> bool {
+    slot == crate::overlay::Slot::Bar(smooth_core::config::Island::Status)
+        && matches!(spot.act, Act::Tray(_)) && spot.drag.as_deref() == Some("control:headset")
+}
+
+/// The only native notification icon embedded directly in the *resting*
+/// Status bar is the legacy headset fallback. Other actions stay as before.
+pub fn status_tray_access(st:&State,monitor:isize,spot:&crate::ui::Spot)->Option<ActivationKey>{
+    let Act::Tray(index) = spot.act else { return None; };
+    use crate::views::bar::{self, BarTraySource};
+    use smooth_core::config::Island;
+    if bar::tray_source(st, Island::Status, index, spot.drag.as_deref()) != Some(BarTraySource::Headset(Island::Status)) {
+        return None;
+    }
+    Some(ActivationKey(Activation::TrayGroup(TrayAccess { monitor, group: None, generation: st.tray_access_generation,
+        membership: vec![], control: spot.drag.clone(), command: native_tray_command(st, index, false)? })))
 }
 pub fn tray_runtime_scope(key:Option<&ActivationKey>)->Option<(isize,u64)> {
     match key.map(|k|&k.0){Some(Activation::TrayGroup(access))=>Some((access.monitor,access.generation)),_=>None}
@@ -383,8 +410,28 @@ enum Activation {
     Brightness(smooth_platform::power::Target),
     SpotifyVolume(crate::spotify_volume::Source,Option<u8>),
     SpotifyCommand(SpotifyCommandKey),
+    MediaPreview(u64, smooth_platform::media::Button),
+    Taskbar(TaskbarCommand),
     Calendar(smooth_core::calendar_sync::CalendarTarget),
     TrayGroup(TrayAccess),
+    DisplayProfile(smooth_core::display_profiles::Edit),
+}
+#[derive(Clone, Debug, PartialEq)]
+enum TaskbarCommand {
+    Activate(String), Menu(String), Close(String), End(String), Window(isize), CloseWindow(isize),
+}
+impl TaskbarCommand {
+    fn of(act: &Act) -> Option<Self> {
+        Some(match act {
+            Act::App(id) => Self::Activate(id.clone()),
+            Act::Open(What::Menu(Menu::App(id))) => Self::Menu(id.clone()),
+            Act::CloseApp(id) => Self::Close(id.clone()),
+            Act::EndTask(id) => Self::End(id.clone()),
+            Act::Window(h) => Self::Window(*h),
+            Act::CloseWindow(h) => Self::CloseWindow(*h),
+            _ => return None,
+        })
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActivationKey(Activation);
@@ -397,16 +444,22 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::Search(invocation.clone())))
     } else if let Some(guard) = guard {
         Some(ActivationKey(Activation::Menu(guard.clone(), ActionKey::of(act).unwrap_or(ActionKey::Unsupported))))
+    } else if let Some(command)=TaskbarCommand::of(act) {
+        Some(ActivationKey(Activation::Taskbar(command)))
     } else if let Some(command)=NoteCommand::of(act) {
         Some(ActivationKey(Activation::Notification(command)))
     } else if let Some(command)=WifiCommand::of(act) {
         Some(ActivationKey(Activation::Wifi(command)))
+    } else if let Act::Media(smooth_platform::media::Cmd::Preview(session, button))=act {
+        Some(ActivationKey(Activation::MediaPreview(*session, *button)))
     } else if let Act::Spotify(cmd,provider)=act {
         Some(ActivationKey(Activation::SpotifyCommand(SpotifyCommandKey(cmd.clone(),*provider))))
     } else if let Act::Slide(Slide::SpotifyVolume(source))=act {
         Some(ActivationKey(Activation::SpotifyVolume(source.clone(),None)))
     } else if let Act::SpotifyVolume(source,percent)=act {
         Some(ActivationKey(Activation::SpotifyVolume(source.clone(),Some(*percent))))
+    } else if let Act::DisplayProfile(edit)=act {
+        Some(ActivationKey(Activation::DisplayProfile(edit.clone())))
     } else if let Act::CalendarRemove(target)=act {
         Some(ActivationKey(Activation::Calendar(target.clone())))
     } else if let Act::Slide(Slide::Brightness(target))=act {
@@ -435,7 +488,17 @@ pub fn keyboard_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crat
         let alternate=tray_access(st,monitor,id,Some(&spot.alt),spot.drag.as_deref());
         if primary.is_none(){return None;}
         Some(PressKey{primary,alternate})
+    }else if status_headset_spot(slot,spot) {
+        Some(PressKey { primary: Some(status_tray_access(st,monitor,spot)?), alternate: activation_key(&spot.alt,guard) })
     }else{press_key(&spot.act,&spot.alt,guard)}
+}
+/// A detached native tray icon needs its exact group epoch and window/key
+/// for pointer release too. Keep other controls' existing drag/click policy.
+pub fn pointer_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crate::ui::Spot,guard:Option<&MenuGuard>)->Option<PressKey>{
+    if matches!(slot,crate::overlay::Slot::Bar(smooth_core::config::Island::TrayGroup(_))) && matches!(spot.act,Act::Tray(_))
+        || status_headset_spot(slot,spot) {
+        keyboard_key(st,monitor,slot,spot,guard)
+    } else { press_key(&spot.act,&spot.alt,guard) }
 }
 pub fn selected_target(st: &State) -> Option<Target> {
     st.results.get(st.selected).and_then(target).cloned()
@@ -464,6 +527,38 @@ mod tests {
         assert!(!format!("{key:?}").contains("synthetic-a"));assert!(!format!("{key:?}").contains("example.invalid"));
         assert_ne!(press_key(&left,&Act::None,None),press_key(&right,&Act::None,None));
         let queued=crate::uia::Ask::Press(Some(key),crate::ui::Role::Button);assert!(!queued.matches(&activation_key(&right,None),crate::ui::Role::Button));
+    }
+
+    #[test]
+    fn same_label_taskbar_buttons_cannot_retarget_close_or_open() {
+        for event in [
+            (Act::App("first".into()), Act::App("replacement".into())),
+            (Act::CloseApp("first".into()), Act::CloseApp("replacement".into())),
+            (Act::CloseWindow(101), Act::CloseWindow(102)),
+        ] {
+            let (before, after) = event;
+            assert_ne!(press_key(&before, &Act::None, None), press_key(&after, &Act::None, None));
+            let ask = crate::uia::Ask::Press(activation_key(&before, None), crate::ui::Role::Button);
+            assert!(!ask.matches(&activation_key(&after, None), crate::ui::Role::Button));
+        }
+    }
+
+    #[test]
+    fn same_preview_label_cannot_retarget_another_player_or_operation() {
+        use smooth_platform::media::{Button, Cmd};
+        let act = |key, button| Act::Media(Cmd::Preview(key, button));
+        let old = act(1, Button::Play);
+        let same = act(1, Button::Play);
+        let different_source = act(2, Button::Play);
+        let different_operation = act(1, Button::Pause);
+        assert!(press_key(&old, &Act::None, None).is_some());
+        assert_eq!(press_key(&old, &Act::None, None), press_key(&same, &Act::None, None));
+        let queued = crate::uia::Ask::Press(activation_key(&old, None), crate::ui::Role::Button);
+        assert!(queued.matches(&activation_key(&same, None), crate::ui::Role::Button));
+        for other in [&different_source, &different_operation] {
+            assert_ne!(press_key(&old, &Act::None, None), press_key(other, &Act::None, None));
+            assert!(!queued.matches(&activation_key(other, None), crate::ui::Role::Button));
+        }
     }
 
     fn state() -> State {
@@ -506,7 +601,20 @@ mod tests {
         }
         assert_ne!(activation_key(&Act::CopyCode(10), None), activation_key(&Act::StashCopy(10), None));
         assert_ne!(activation_key(&Act::StashCopy(10), None), activation_key(&Act::StashDelete(10), None));
-        assert!(activation_key(&Act::StashClear, None).is_none()); // no positional item
+        assert!(activation_key(&Act::StashClear, None).is_none()); // old non-positional command
+        for (a,b) in [
+            (Act::StashSetPinned(10,true),Act::StashSetPinned(10,false)),
+            (Act::StashSetPinned(10,true),Act::StashSetPinned(11,true)),
+            (Act::StashSetPinned(10,true),Act::StashPin(10)),
+            (Act::StashClearSnapshot(vec![10,11]),Act::StashClearSnapshot(vec![10,11,12])),
+            (Act::StashClearSnapshot(vec![10,11]),Act::StashClear),
+        ]{
+            let key=activation_key(&a,None);assert!(key.is_some());
+            assert_ne!(key,activation_key(&b,None));
+            assert_ne!(press_key(&a,&Act::None,None),press_key(&b,&Act::None,None));
+            let ask=crate::uia::Ask::Press(key,crate::ui::Role::Button);
+            assert!(!ask.matches(&activation_key(&b,None),crate::ui::Role::Button));
+        }
     }
 
     #[test]
@@ -675,16 +783,23 @@ mod tests {
     }
     #[test]
     fn rendered_notification_open_dismiss_clear_match_exact_grant_and_operation() {
-        let old = [Act::NoteOpen(7, Some(1)), Act::NoteDismiss(7, Some(1)), Act::NotesClear(1)];
-        let new = [Act::NoteOpen(7, Some(2)), Act::NoteDismiss(7, Some(2)), Act::NotesClear(2)];
+        let key = |id, ticks| smooth_platform::notify::NoteKey::new(id, ticks, "Fixture".into());
+        let a = key(7, 100);
+        let b = key(7, 101);
+        let old = [Act::NoteOpen(a.clone(), Some(1)), Act::NoteDismiss(a.clone(), Some(1)), Act::NotesClear(1, vec![a.clone()])];
+        let new = [Act::NoteOpen(a.clone(), Some(2)), Act::NoteDismiss(a.clone(), Some(2)), Act::NotesClear(2, vec![a.clone()])];
+        let reused = [Act::NoteOpen(b.clone(), Some(1)), Act::NoteDismiss(b.clone(), Some(1)), Act::NotesClear(1, vec![b.clone()])];
+        for (old, reused) in old.iter().zip(reused.iter()) {
+            assert_ne!(activation_key(old, None), activation_key(reused, None));
+        }
         for (a, b) in old.iter().zip(new.iter()) {
             assert!(activation_key(a, None).is_some());
             assert_ne!(activation_key(a, None), activation_key(b, None));
             assert_ne!(press_key(a, &Act::None, None), press_key(b, &Act::None, None));
         }
         assert_ne!(activation_key(&old[0], None), activation_key(&old[1], None));
-        assert_ne!(activation_key(&Act::NoteOpen(7, Some(1)), None), activation_key(&Act::NoteOpen(8, Some(1)), None));
-        assert_ne!(activation_key(&Act::NoteDismiss(7, Some(1)), None), activation_key(&Act::NoteDismiss(7, None), None));
+        assert_ne!(activation_key(&Act::NoteOpen(a.clone(), Some(1)), None), activation_key(&Act::NoteOpen(key(8, 100), Some(1)), None));
+        assert_ne!(activation_key(&Act::NoteDismiss(a.clone(), Some(1)), None), activation_key(&Act::NoteDismiss(a, None), None));
     }
 
 }
@@ -703,4 +818,17 @@ fn spotify_volume_activation_cannot_retarget_same_position_or_provider() {
     let pressed=press_key(&slider(a.clone()),&Act::None,None).unwrap();
     assert_eq!(Some(pressed),press_key(&slider(a.clone()),&Act::None,None));
     assert_ne!(Some(key),activation_key(&Act::SpotifyVolume(a,0),None));
+}
+
+#[cfg(test)]
+#[test]
+fn tray_access_callback_encoding_is_part_of_the_exact_command() {
+    use smooth_platform::tray::CallbackIdentity;
+    let build = |message, version| TrayCommand::Icon {
+        hwnd: 3, uid: 5, pid: 7, callback: CallbackIdentity { message, version },
+        key: Some("guid:fixture".into()), menu: false,
+    };
+    assert!(build(1234, 3) == build(1234, 3));
+    assert!(build(1234, 3) != build(1234, 4));
+    assert!(build(1234, 4) != build(5678, 4));
 }

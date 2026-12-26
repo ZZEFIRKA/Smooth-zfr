@@ -40,11 +40,12 @@ pub enum Msg {
     RadioDevices(crate::headsetcontrol::Snapshot),
     HeadsetControlPicked(crate::headsetcontrol::Picked),
     Screens(os::power::Snapshot),
+    PowerSchemes(crate::power_scope::Lease, Option<os::power::Mode>, Vec<os::power::Plan>),
     InUse(os::privacy::InUse),
-    Notes(os::notify::Event),
+    Notes(u64, os::notify::Event),
     Tray(os::tray::Event),
     Windows(os::wins::Change),
-    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
+    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>, crate::stats_scope::Scope),
     Copied(Capture),
     PictureEdit(Result<(), &'static str>),
     /// The pointer moves with something dragged out of the stash.
@@ -54,19 +55,19 @@ pub enum Msg {
     Icon(String, Option<Pixels>, Option<u64>),
     /// The id and the name of an app that is gone, or what went wrong.
     Uninstalled(String, String, Result<(), String>),
-    Apps(Vec<os::apps::App>),
-    /// What is pinned to the taskbar: the id and the program.
-    Pins(Vec<smooth_core::tasks::Shortcut>, smooth_core::pins::ReadStatus),
-    NativeStart(Option<smooth_core::pins::NativeStart>, smooth_core::pins::ReadStatus),
+    Apps(u64, Vec<os::apps::App>),
     AppsChanged,
+    /// What is pinned to the taskbar: the id and the program.
+    Pins(Vec<(String, String)>, smooth_core::pins::ReadStatus, os::apps::BrowserProfiles),
+    NativeStart(Option<smooth_core::pins::NativeStart>, smooth_core::pins::ReadStatus),
     Name(String, String),
     Recent(Vec<(String, String)>),
-    Files(String, Vec<os::files::Hit>),
+    Files(u64, String, Vec<os::files::Hit>),
     Weather(Option<Weather>),
     Towns(Vec<Town>),
     Events(u64, Option<Vec<(String, Option<Vec<Event>>)>>),
     Github(Vec<(Date, u8, u32)>),
-    Limits(Vec<Plan>, Found),
+    Limits(u64, Vec<Plan>, Found),
     Release(crate::update::Answer),
     /// How much of the new version is here, 0–1.
     Fetched(f32),
@@ -112,6 +113,38 @@ impl Link {
         let me = Mutex::new(self.clone());
         Arc::new(move |v| me.lock().unwrap().send(wrap(v)))
     }
+}
+
+/// One read-only worker; the UI authorizes a single exact visible pane.
+/// Repeated openings coalesce to the latest request, never queue setters.
+pub(crate) struct PowerReader {
+    mailbox: Arc<crate::power_scope::Mailbox>,
+    wake: std::sync::mpsc::SyncSender<()>,
+}
+impl PowerReader {
+    pub fn new(link: &Link) -> Self {
+        let mailbox=Arc::new(crate::power_scope::Mailbox::default());
+        let pending=mailbox.clone();
+        let (wake,rx)=std::sync::mpsc::sync_channel::<()>(1);
+        let link=link.clone();
+        thread("power-schemes",move || while rx.recv().is_ok() {
+            let Some(lease)=pending.take() else {continue;};
+            let live=||pending.current(lease);
+            if !live(){continue;}
+            let Some(mode)=os::power::mode_while(&live) else {continue;};
+            if !live(){continue;}
+            let Some(plans)=os::power::plans_while(&live) else {continue;};
+            if live(){link.send(Msg::PowerSchemes(lease,mode,plans));}
+        });
+        Self{mailbox,wake}
+    }
+    pub fn request(&self, lease: Option<crate::power_scope::Lease>) {
+        self.mailbox.replace(lease);
+        if lease.is_some(){let _=self.wake.try_send(());}
+    }
+}
+impl Drop for PowerReader {
+    fn drop(&mut self){self.mailbox.replace(None);}
 }
 
 /// Loads pictures. Windows takes some 35 ms for one icon of a store app, hence several threads.
@@ -277,18 +310,38 @@ impl PreparedPicture {
     }
 }
 
-/// Measures the computer when asked: `Some(true)` also lists what takes the most memory, `Some(false)` processor.
-pub fn stats(link: &Link) -> Sender<Option<bool>> {
-    let (tx, rx) = channel::<Option<bool>>();
+pub enum StatsRequest {
+    Sample(crate::stats_scope::Scope),
+    Visibility(crate::stats_scope::Scope),
+}
+
+/// Measure only when asked. Visibility commands release old provider queries
+/// and process timing epochs even when the last visible stats timer stops.
+pub fn stats(link: &Link) -> Sender<StatsRequest> {
+    let (tx, rx) = channel();
     let link = link.clone();
     thread("stats", move || {
         let mut s = os::stats::Sampler::default();
-        while let Ok(mut top) = rx.recv() {
-            while let Ok(t) = rx.try_recv() {
-                top = t;
+        let mut current = crate::stats_scope::Scope::default();
+        while let Ok(first) = rx.recv() {
+            let mut selected = false;
+            for request in std::iter::once(first).chain(rx.try_iter()) {
+                match request {
+                    StatsRequest::Sample(scope) if scope == current => selected = true,
+                    StatsRequest::Sample(_) => {},
+                    StatsRequest::Visibility(scope) if scope != current => {
+                        if current.activity != scope.activity || current.capacity != scope.capacity { s.clear_disk_activity(); }
+                        if current.top != scope.top { s.clear_top(); }
+                        current = scope;
+                        // The timer for the new surface has its own request.
+                        selected = false;
+                    }
+                    StatsRequest::Visibility(_) => {},
+                }
             }
-            let now = s.sample();
-            link.send(Msg::Stats(now, top.map(|m| s.top(6, m))));
+            if !selected { continue; }
+            let now = s.sample_for(current.capacity.is_some(), current.activity.is_some());
+            link.send(Msg::Stats(now, current.top.map(|(_, memory)| s.top(6, memory)), current));
         }
     });
     tx
@@ -297,8 +350,8 @@ pub fn stats(link: &Link) -> Sender<Option<bool>> {
 pub fn refresh_pin_snapshot(link: &Link) {
     let link = link.clone();
     thread("Windows taskbar pins", move || {
-        let (pins, status) = os::apps::taskbar_pin_snapshot();
-        link.send(Msg::Pins(pins, status));
+        let (pins, status, profiles) = os::apps::taskbar_snapshot_with_browser_profiles();
+        link.send(Msg::Pins(pins, status, profiles));
     });
 }
 /// A slow Taskband COM read must not stall fresh Start pins.
@@ -310,13 +363,9 @@ pub fn refresh_start_snapshot(link: &Link) {
     });
 }
 
-static APPS: AtomicU64 = AtomicU64::new(0);
-pub fn apps(link: &Link) {
+pub fn apps(link: &Link, generation: u64) {
     let link = link.clone();
-    let turn = APPS.fetch_add(1, SeqCst) + 1;
     thread("apps", move || {
-        // Quick to read, so the bar does not wait for the list of apps to have its pins.
-
         let mut v = os::apps::installed();
         for g in os::apps::steam() {
             // Steam puts shortcuts of its own into the Start menu.
@@ -325,10 +374,10 @@ pub fn apps(link: &Link) {
             }
         }
         v.sort_by_key(|a| a.name.chars().flat_map(|c| smooth_core::search::fold(c).to_lowercase()).collect::<String>());
-        // A newer scan has started in the meantime.
-        if APPS.load(SeqCst) == turn {
-            link.send(Msg::Apps(v));
+        for app in &mut v {
+            app.installed_at = os::apps::install_time(app);
         }
+        link.send(Msg::Apps(generation, v));
     });
 }
 /// Remove an app, and tell when it is gone. An uninstaller asks questions and starts others to do the
@@ -376,25 +425,29 @@ pub fn wallpapers(link: &Link) {
 }
 
 static QUERY: AtomicU64 = AtomicU64::new(0);
-pub fn files(link: &Link, query: String) {
+pub fn invalidate_files() {
+    QUERY.fetch_add(1, SeqCst);
+}
+
+pub fn files(link: &Link, query: String) -> u64 {
     let link = link.clone();
-    let turn = QUERY.fetch_add(1, SeqCst) + 1;
+    let turn = QUERY.fetch_add(1, SeqCst).wrapping_add(1);
     thread("files", move || {
         const MAX: usize = 8;
-        // Something else may be typed in the meantime.
         let current = || QUERY.load(SeqCst) == turn;
-        let mut hits = os::files::search(&query, MAX).unwrap_or_default();
-        if current() {
-            link.send(Msg::Files(query.clone(), hits.clone()));
-        }
-        if hits.len() < MAX && current() {
-            let more = os::files::elsewhere(&query, MAX - hits.len());
+        if !current() { return; }
+        let mut hits = os::files::search(&query, MAX as u32).unwrap_or_default();
+        if !current() { return; }
+        link.send(Msg::Files(turn, query.clone(), hits.clone()));
+        if hits.len() < MAX {
+            let more = os::files::elsewhere(&query, MAX - hits.len(), &hits, current);
             if !more.is_empty() && current() {
                 hits.extend(more);
-                link.send(Msg::Files(query, hits));
+                link.send(Msg::Files(turn, query, hits));
             }
         }
     });
+    turn
 }
 
 pub fn weather(link: &Link, t: &Town) {
@@ -515,17 +568,190 @@ pub fn agents(link: &Link) {
         link.send(Msg::Agents(rows.map(|r| smooth_core::agents::agents(&r))));
     });
 }
+/// A current consent generation for the existing owned Claude status-line
+/// file, independent of explicitly configured T3/other sources. Off/on may
+/// never authorize an earlier queued worker or its reading.
+#[derive(Clone)]
+pub(crate) struct ClaudeAccess(Arc<AtomicU64>);
+impl ClaudeAccess {
+    pub fn new(enabled: bool) -> Self { Self(Arc::new(AtomicU64::new(enabled as u64))) }
+    pub fn set_enabled(&self, enabled: bool) -> bool {
+        let bit=enabled as u64;
+        self.0.fetch_update(SeqCst,SeqCst,|old| ((old&1)!=bit).then_some((old.wrapping_add(2)&!1)|bit)).is_ok()
+    }
+    pub fn ticket(&self) -> u64 { self.0.load(SeqCst) }
+    pub fn current(&self, ticket: u64) -> bool { self.ticket() == ticket }
+    pub fn enabled(&self) -> bool { self.ticket()&1!=0 }
+    fn allows(&self, ticket: u64) -> bool { ticket&1!=0 && self.current(ticket) }
+    fn read<T>(&self, ticket: u64, read: impl FnOnce()->Option<T>) -> Option<T> {
+        if !self.allows(ticket) { return None; }
+        let value=read()?;
+        self.allows(ticket).then_some(value)
+    }
+}
+/// A plain, absolute local DOS path only. No UNC/device/ADS, parent or
+/// trailing-dot/space aliases. The normalized handle name must agree exactly.
+fn claude_local_name(path: &std::path::Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    let mut parts=path.components();
+    let drive=match parts.next()? {
+        Component::Prefix(p)=>match p.kind(){Prefix::Disk(d)|Prefix::VerbatimDisk(d)=>d,_=>return None},
+        _=>return None,
+    };
+    if parts.next()!=Some(Component::RootDir) {return None;}
+    let mut name=format!("{}:\\",drive as char);
+    for component in parts {
+        let Component::Normal(part)=component else{return None};
+        let part=part.to_str()?;
+        if part.is_empty() || part.ends_with(['.',' ']) || part.contains([':','\\','/']) {return None;}
+        if !name.ends_with('\\'){name.push('\\');}
+        name.push_str(part);
+    }
+    Some(name)
+}
+fn claude_plain_profile(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT};
+    use windows::core::PCWSTR;
+    let Some(name)=claude_local_name(path) else{return false};
+    let drive=[name.as_bytes()[0] as u16,b':' as u16,b'\\' as u16,0];
+    if unsafe{GetDriveTypeW(PCWSTR(drive.as_ptr()))}!=3{return false;} // fixed local disk only
+    // Top-down: reject a redirected ancestor before querying its child.
+    let ancestors:Vec<_>=path.ancestors().filter(|p|p.is_absolute()).collect();
+    ancestors.iter().rev().all(|&part|std::fs::symlink_metadata(part).is_ok_and(|m|
+        m.is_dir()&&m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT.0==0))
+}
+#[derive(PartialEq,Eq)]
+struct ClaudeObject {volume:u64,id:[u8;16],name:String}
+fn claude_object(file: &std::fs::File, directory: bool) -> Option<ClaudeObject> {
+    use std::os::windows::{fs::MetadataExt,io::AsRawHandle};
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{self, BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, FILE_ATTRIBUTE_REPARSE_POINT};
+    let meta=file.metadata().ok()?;
+    if (if directory{!meta.is_dir()}else{!meta.is_file()}) || meta.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT.0!=0 {return None;}
+    let handle=HANDLE(file.as_raw_handle() as _);
+    let mut id=FILE_ID_INFO::default();
+    let mut legacy=BY_HANDLE_FILE_INFORMATION::default();
+    let mut name=vec![0u16;32768];
+    let n=unsafe {
+        FileSystem::GetFileInformationByHandleEx(handle,FileIdInfo,(&mut id as *mut FILE_ID_INFO).cast(),std::mem::size_of::<FILE_ID_INFO>() as u32).ok()?;
+        FileSystem::GetFileInformationByHandle(handle,&mut legacy).ok()?;
+        FileSystem::GetFinalPathNameByHandleW(handle,&mut name,Default::default()) as usize
+    };
+    if id.FileId.Identifier==[0;16] || (!directory&&legacy.nNumberOfLinks!=1) || n==0 || n>=name.len() {return None;}
+    let name=PathBuf::from(std::ffi::OsString::from_wide(&name[..n]));
+    Some(ClaudeObject{volume:id.VolumeSerialNumber,id:id.FileId.Identifier,name:claude_local_name(&name)?})
+}
+fn claude_dir(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,FILE_SHARE_WRITE};
+    std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0|FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0|FILE_FLAG_OPEN_REPARSE_POINT.0).open(path).ok()
+}
+const CLAUDE_MAX:usize=1024*1024;
+fn claude_read_bytes(access:&ClaudeAccess,ticket:u64,reader:&mut impl std::io::Read,expected:usize)->Option<Vec<u8>> {
+    if expected>CLAUDE_MAX || !access.allows(ticket){return None;}
+    let mut bytes=Vec::with_capacity(expected);
+    let mut chunk=[0u8;8192];
+    loop {
+        if !access.allows(ticket){return None;}
+        let n=reader.read(&mut chunk).ok()?;
+        if !access.allows(ticket){return None;}
+        if n==0{break;}
+        if n>chunk.len() || bytes.len().checked_add(n)?>expected {return None;}
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    (bytes.len()==expected&&access.allows(ticket)).then_some(bytes)
+}
+/// Only our existing specific file. Bound allocation, refuse profile ancestry
+/// and final reparse points, require a single-link file and exact current path
+/// identities of the directory and child. No delete sharing while reading.
+fn owned_claude(access: &ClaudeAccess, ticket: u64) -> Option<Plan> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ};
+    access.read(ticket,|| {
+        let path=claude_file();
+        let root=path.parent()?;
+        let expected_dir=claude_local_name(root)?;
+        let expected_file=claude_local_name(&path)?;
+        if !access.allows(ticket) || !claude_plain_profile(root) {return None;}
+        let dir=claude_dir(root)?;
+        let proof=claude_object(&dir,true)?;
+        if !proof.name.eq_ignore_ascii_case(&expected_dir) {return None;}
+        let current_dir=|| {
+            claude_plain_profile(root)&&claude_object(&dir,true).as_ref()==Some(&proof)
+                &&claude_dir(root).and_then(|d|claude_object(&d,true)).as_ref()==Some(&proof)
+        };
+        if !access.allows(ticket) || !current_dir(){return None;}
+        let mut f=std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(&path).ok()?;
+        let child=claude_object(&f,false)?;
+        if child.volume!=proof.volume || !child.name.eq_ignore_ascii_case(&expected_file)
+            || !current_dir() || !access.allows(ticket) {return None;}
+        let before=f.metadata().ok()?;
+        if before.len()>CLAUDE_MAX as u64 {return None;}
+        let stamp=before.modified().ok()?;
+        let seen=stamp.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs().try_into().ok()?;
+        let bytes=claude_read_bytes(access,ticket,&mut f,before.len() as usize)?;
+        let after=f.metadata().ok()?;
+        if !access.allows(ticket) || after.len()!=before.len() || bytes.len() as u64!=before.len()
+            || after.modified().ok()?!=stamp || claude_object(&f,false).as_ref()!=Some(&child) || !current_dir() || !access.allows(ticket) {return None;}
+        usage::claude(std::str::from_utf8(&bytes).ok()?,seen)
+    })
+}
+#[cfg(test)]
+#[test]
+fn claude_profile_path_is_exact_plain_dos_only() {
+    use std::path::Path;
+    assert_eq!(claude_local_name(Path::new(r"C:\Private\Smooth-zfr\claude.json")).as_deref(),Some(r"C:\Private\Smooth-zfr\claude.json"));
+    assert_eq!(claude_local_name(Path::new(r"\\?\C:\Private\Smooth-zfr\claude.json")).as_deref(),Some(r"C:\Private\Smooth-zfr\claude.json"));
+    for path in [r"C:\Private\..\claude.json",r"C:\Private\Smooth-zfr.\claude.json",r"C:\Private\claude.json:secret",r"\\server\share\claude.json",r"C:claude.json",r"claude.json"] {
+        assert_eq!(claude_local_name(Path::new(path)),None,"{path}");
+    }
+}
+#[cfg(test)]
+#[test]
+fn claude_chunk_read_stops_immediately_when_consent_is_revoked() {
+    use std::io::{self,Read,Cursor};
+    struct Revokes<'a>{access:&'a ClaudeAccess,calls:usize}
+    impl Read for Revokes<'_>{fn read(&mut self,buf:&mut[u8])->io::Result<usize>{
+        self.calls+=1;buf[0]=7;self.access.set_enabled(false);Ok(1)
+    }}
+    let a=ClaudeAccess::new(true);let t=a.ticket();
+    let mut r=Revokes{access:&a,calls:0};
+    assert!(claude_read_bytes(&a,t,&mut r,4).is_none());assert_eq!(r.calls,1);
+    assert!(claude_read_bytes(&a,t,&mut r,4).is_none());assert_eq!(r.calls,1);
+    assert!(a.set_enabled(true));let t=a.ticket();
+    assert_eq!(claude_read_bytes(&a,t,&mut Cursor::new(b"abc"),3).as_deref(),Some(&b"abc"[..]));
+    assert!(claude_read_bytes(&a,t,&mut Cursor::new(b"abc"),2).is_none());
+    assert!(claude_read_bytes(&a,t,&mut Cursor::new(b"abc"),4).is_none());
+    assert!(claude_read_bytes(&a,t,&mut Cursor::new(b"abc"),CLAUDE_MAX+1).is_none());
+}
+#[cfg(test)]
+#[test]
+fn claude_read_authority_rejects_disabled_stale_and_revoked_workers() {
+    use std::cell::Cell;
+    let a=ClaudeAccess::new(false);
+    let disabled=a.ticket();
+    let calls=Cell::new(0);
+    let read=|| {calls.set(calls.get()+1);Some(7)};
+    assert_eq!(a.read(disabled,read),None);assert_eq!(calls.get(),0);
+    assert!(a.set_enabled(true));let first=a.ticket();
+    assert_ne!(first,disabled);assert_eq!(a.read(first,read),Some(7));assert_eq!(calls.get(),1);
+    assert!(!a.set_enabled(true));
+    assert_eq!(a.read(first,|| {a.set_enabled(false);Some(8)}),None);
+    let off=a.ticket();assert!(a.current(off));assert!(!a.current(first));
+    assert!(a.set_enabled(true));let second=a.ticket();assert_ne!(second,first);
+    assert_eq!(a.read(first,read),None);assert_eq!(calls.get(),1);
+    assert_eq!(a.read(second,read),Some(7));assert_eq!(calls.get(),2);
+}
 /// Reads the limits the tools left on this computer, and whatever else the settings name.
-pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
-    let (link, cfg) = (link.clone(), cfg.clone());
+pub(crate) fn limits(link: &Link, cfg: &smooth_core::config::Ai, access: &ClaudeAccess) {
+    let (link, cfg, access) = (link.clone(), cfg.clone(), access.clone());
+    let ticket=access.ticket();
     thread("limits", move || {
-        let f = claude_file();
-        let mut all=Vec::new();
-        if cfg.claude {
-            let code=std::fs::read_to_string(&f).ok().and_then(|t|usage::claude(&t,age(&f)?));
-            let desktop=claude_app_file().and_then(claude_app);
-            all.extend(code.into_iter().chain(desktop).max_by_key(|p|p.seen));
-        }
+        let mut all: Vec<Plan> = cfg.claude.then(|| owned_claude(&access,ticket)).flatten().into_iter().collect();
         if cfg.codex {
             all.extend(codex());
         }
@@ -554,7 +780,7 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
             "codex" => 1,
             _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
         });
-        link.send(Msg::Limits(all, found));
+        if access.current(ticket) { link.send(Msg::Limits(ticket, all, found)); }
     });
 }
 /// A page, asked for at most every five minutes.
@@ -569,25 +795,6 @@ fn fetched(url: &str) -> String {
     kept.push((url.into(), Instant::now(), text.clone()));
     text
 }
-type Dated = (std::time::SystemTime, PathBuf);
-/// In the folder of the Claude app: there is one for each edition of it.
-fn claude_app_file() -> Option<Dated> {
-    const NAME: &str = "plan-usage-history.json";
-    let dir = |v: &str| std::env::var_os(v).map(PathBuf::from);
-    let editions = std::fs::read_dir(dir("LOCALAPPDATA")?.join("Claude-Data")).into_iter().flatten().flatten().map(|e| e.path());
-    let files = editions.chain(dir("APPDATA").map(|d| d.join("Claude"))).map(|d| d.join(NAME));
-    files.filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f))).max_by_key(|f| f.0)
-}
-fn claude_app(f: Dated) -> Option<Plan> {
-    // It is written a few times an hour and looked at more often.
-    static KEPT: std::sync::Mutex<Option<(Dated, String)>> = std::sync::Mutex::new(None);
-    let mut kept = KEPT.lock().unwrap();
-    if kept.as_ref().is_none_or(|k| k.0 != f) {
-        let text = std::fs::read_to_string(&f.1).ok()?;
-        *kept = Some((f, text));
-    }
-    usage::claude_app(&kept.as_ref()?.1, os::util::now())
-}
 fn codex() -> Option<Plan> {
     use std::io::{Read, Seek, SeekFrom};
     let root = PathBuf::from(std::env::var_os("USERPROFILE")?).join(r".codex\sessions");
@@ -601,15 +808,14 @@ fn codex() -> Option<Plan> {
     let days = newest(&root).into_iter().take(2).flat_map(|y| newest(&y).into_iter().take(2)).flat_map(|m| newest(&m).into_iter().take(4));
     let mut files: Vec<_> = days.take(6).flat_map(|d| newest(&d)).filter_map(|f| Some((age(&f)?, f))).collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.truncate(12);
-    usage::newest_codex(&files,None,|f| {
+    files.iter().take(5).find_map(|(at, f)| {
         // The limits are repeated all the time, so the end of the file is enough.
         let mut f = std::fs::File::open(f).ok()?;
         let len = f.metadata().ok()?.len();
         f.seek(SeekFrom::Start(len.saturating_sub(512 << 10))).ok()?;
         let mut b = vec![];
         f.read_to_end(&mut b).ok()?;
-        Some(b)
+        usage::codex(&String::from_utf8_lossy(&b), *at)
     })
 }
 

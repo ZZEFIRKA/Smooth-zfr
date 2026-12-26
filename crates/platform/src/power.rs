@@ -40,14 +40,24 @@ fn powrprof(name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
 }
 /// The slider in Windows' power settings. `None` when the current plan has no modes.
 pub fn mode() -> Option<Mode> {
+    mode_while(|| true).flatten()
+}
+/// Outer None is a retired request; inner None retains the existing no-mode
+/// result. Do not query another mode after a blocking symbol lookup retires it.
+pub fn mode_while(current: impl Fn() -> bool) -> Option<Option<Mode>> {
+    if !current(){return None;}
     unsafe {
-        let f: unsafe extern "system" fn(*mut GUID) -> u32 = std::mem::transmute(powrprof(s!("PowerGetEffectiveOverlayScheme"))?);
+        let Some(symbol)=powrprof(s!("PowerGetEffectiveOverlayScheme")) else{return current().then_some(None);};
+        let f: unsafe extern "system" fn(*mut GUID) -> u32 = std::mem::transmute(symbol);
         let mut g = GUID::zeroed();
-        (f(&mut g) == 0).then_some(match g {
+        if !current(){return None;}
+        let ok=f(&mut g)==0;
+        if !current(){return None;}
+        Some(ok.then_some(match g {
             EFFICIENCY => Mode::Efficiency,
             BEST | BETTER => Mode::Performance,
             _ => Mode::Balanced,
-        })
+        }))
     }
 }
 pub fn set_mode(m: Mode) -> bool {
@@ -70,27 +80,39 @@ pub struct Plan {
     pub active: bool,
 }
 pub fn plans() -> Vec<Plan> {
+    plans_while(|| true).unwrap_or_default()
+}
+/// A visible consumer may retire the enumeration between native reads.
+/// None means the request was cancelled, not an empty set of power plans.
+pub fn plans_while(current: impl Fn() -> bool) -> Option<Vec<Plan>> {
+    if !current() { return None; }
     unsafe {
         let mut p = std::ptr::null_mut();
         let active = if PowerGetActiveScheme(None, &mut p).is_ok() && !p.is_null() {
-            let g = *p;
+            let g = current().then(|| *p);
             let _ = LocalFree(Some(HLOCAL(p as _)));
             g
         } else {
-            GUID::zeroed()
+            None
         };
+        if !current() { return None; }
         let mut out = vec![];
         for i in 0.. {
+            if !current() { return None; }
             let (mut g, mut n) = (GUID::zeroed(), 16u32);
-            if PowerEnumerate(None, None, None, ACCESS_SCHEME, i, Some(&mut g as *mut _ as _), &mut n).is_err() {
-                break;
-            }
+            let read=PowerEnumerate(None, None, None, ACCESS_SCHEME, i, Some(&mut g as *mut _ as _), &mut n);
+            if !current() { return None; }
+            if read.is_err() { break; }
+            if n != 16 { continue; }
             let (mut b, mut n) = ([0u16; 256], 512u32);
-            if PowerReadFriendlyName(None, Some(&g), None, None, Some(b.as_mut_ptr() as _), &mut n).is_ok() {
-                out.push(Plan { id: g.to_u128(), name: crate::util::text(&b), active: g == active });
+            if !current() { return None; }
+            let name=PowerReadFriendlyName(None, Some(&g), None, None, Some(b.as_mut_ptr() as _), &mut n);
+            if !current() { return None; }
+            if name.is_ok() && n <= 512 && n % 2 == 0 {
+                out.push(Plan { id: g.to_u128(), name: crate::util::text(&b), active: active==Some(g) });
             }
         }
-        out
+        current().then_some(out)
     }
 }
 pub fn set_plan(id: u128) -> bool {

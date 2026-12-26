@@ -8,6 +8,7 @@ pub(crate) struct HookPolicy {
     pub menu: Policy,
     pub alt_tab: bool,
     pub volume: bool,
+    pub ctrl_escape: bool,
 }
 impl HookPolicy {
     pub fn current(cfg: &Config, on: bool, game: bool) -> Self {
@@ -18,13 +19,16 @@ impl HookPolicy {
                 win: on && g.win_key && (!game || g.replace_taskbar),
                 alone: game,
                 clips: normal && g.clips_key && cfg.feeds.clipboard,
+                notifications: normal && g.win_key && g.notifications_key && cfg.home.notifications,
+                sound: normal && g.win_key && g.sound_key,
             },
             alt_tab: normal && g.alt_tab,
             volume: normal && g.media_keys,
+            ctrl_escape: normal && g.win_key && g.ctrl_esc_key,
         }
     }
     pub fn local_menu(self, elevated_owns: bool) -> Policy {
-        if elevated_owns { Policy { win: false, clips: false, alone: self.menu.alone } }
+        if elevated_owns { Policy { alone: self.menu.alone, ..Policy::default() } }
         else { self.menu }
     }
     pub fn allows_local(self, key: Key, elevated_owns: bool) -> bool {
@@ -34,12 +38,26 @@ impl HookPolicy {
             VolumeUp | VolumeDown | Mute => self.volume,
             Switch(..) | SwitchDone(..) | SwitchKey(..) => self.alt_tab,
             WinBlocked(_) => local.win,
+            CtrlEsc(..) => self.ctrl_escape && !elevated_owns,
             _ => local.allows(key),
         }
     }
     pub fn allows_elevated(self, key: Key, elevated_owns: bool, ready: bool) -> bool {
         elevated_owns && ready && self.menu.allows(key)
     }
+}
+
+/// Runtime manual-native-Start bypass, not another stored preference.
+/// An unobserved/timed-out native editor cannot re-arm interception of the
+/// very physical fallback it told the user to press.
+#[derive(Default,Debug)]
+pub(crate) struct CtrlEscGate { paused:bool }
+impl CtrlEscGate {
+    pub fn begin(&mut self){self.paused=true;}
+    pub fn finished(&mut self,seen:bool,still_native:Option<bool>){if seen&&still_native==Some(false){self.paused=false;}}
+    pub fn reenable(&mut self){self.paused=false;}
+    pub fn permits(&self,medium:bool,editing:bool)->bool {medium&&!editing&&!self.paused}
+    pub fn paused(&self)->bool {self.paused}
 }
 
 #[cfg(test)]
@@ -117,6 +135,59 @@ mod tests {
         assert!(!policy.allows_local(Key::WinBlocked(12), true));
         assert!(!policy.allows_elevated(Key::WinBlocked(12), true, true));
         assert!(!policy.allows_elevated(Key::App(9, false), true, true));
+    }
+    #[test]
+    fn new_shortcuts_require_current_opt_in_feature_and_owner() {
+        let mut cfg=enabled();
+        for k in [Key::Notifications,Key::Sound] {
+            assert!(!HookPolicy::current(&cfg,true,false).allows_local(k,false));
+            assert!(!HookPolicy::current(&cfg,true,false).allows_elevated(k,true,true));
+        }
+        cfg.general.notifications_key=true; cfg.general.sound_key=true;cfg.home.notifications=true;
+        for k in [Key::Notifications,Key::Sound] {
+            let p=HookPolicy::current(&cfg,true,false);
+            assert!(p.allows_local(k,false));assert!(p.allows_elevated(k,true,true));
+            assert!(!p.allows_local(k,true));assert!(!p.allows_elevated(k,true,false));
+            assert!(!HookPolicy::current(&cfg,true,true).allows_local(k,false));
+            assert!(!HookPolicy::current(&cfg,false,false).allows_elevated(k,true,true));
+        }
+        cfg.home.notifications=false;
+        let p=HookPolicy::current(&cfg,true,false);
+        assert!(!p.allows_local(Key::Notifications,false));assert!(!p.allows_elevated(Key::Notifications,true,true));
+        assert!(p.allows_local(Key::Sound,false));
+        cfg.general.win_key=false;
+        assert!(!HookPolicy::current(&cfg,true,false).allows_local(Key::Sound,false));
+    }
+    #[test]
+    fn ctrlesc_policy_is_local_opt_in_and_never_grants_broker_focus() {
+        let mut cfg=enabled();let k=Key::CtrlEsc(42,10);
+        assert!(!HookPolicy::current(&cfg,true,false).allows_local(k,false));
+        cfg.general.ctrl_esc_key=true;
+        let p=HookPolicy::current(&cfg,true,false);
+        assert!(p.allows_local(k,false));assert!(!p.allows_local(k,true));
+        assert!(!p.allows_elevated(k,true,true));
+        assert!(!HookPolicy::current(&cfg,true,true).allows_local(k,false));
+        assert!(!HookPolicy::current(&cfg,false,false).allows_local(k,false));
+        cfg.general.win_key=false;
+        assert!(!HookPolicy::current(&cfg,true,false).allows_local(k,false));
+    }
+    #[test]
+    fn native_editor_timeout_cannot_revoke_promised_manual_ctrlesc() {
+        let mut gate=CtrlEscGate::default();
+        assert!(gate.permits(true,false));assert!(!gate.permits(false,false));
+        gate.begin();
+        assert!(gate.paused());assert!(!gate.permits(true,true));
+        gate.finished(false,Some(false)); // watch times out, never confirmed native Start
+        assert!(!gate.permits(true,false));
+        gate.finished(true,Some(true)); // proven native Start still in foreground
+        assert!(!gate.permits(true,false));
+        gate.finished(true,None); // a temporary unreadable or changing foreground is not closure
+        assert!(!gate.permits(true,false));
+        gate.finished(true,Some(false)); // confirmed native completed
+        assert!(gate.permits(true,false));
+        gate.begin();gate.finished(false,Some(false));gate.reenable();
+        assert!(!gate.permits(true,true),"active editor still wins");
+        assert!(gate.permits(true,false));
     }
     #[test]
     fn inactive_policy_dispatches_no_hook_actions() {
