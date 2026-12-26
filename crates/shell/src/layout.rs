@@ -8,6 +8,9 @@ use smooth_core::layout::{anchored_row, fit_apps, grow, Item, Placed};
 use smooth_core::{rect, Rect};
 use std::cmp::Ordering;
 
+#[path = "layout_popover.rs"]
+mod popover_geometry;
+
 pub const MARGIN: f32 = 8.0;
 /// The strip kept free for the bar.
 pub fn strip(st: &State) -> f32 {
@@ -18,8 +21,8 @@ pub fn strip(st: &State) -> f32 {
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
     let spacing = f32::from(st.cfg.bar.panel_gap);
-    let profile = st.panels(ctx.monitor);
     let order = &st.cfg.bar.order;
+    let profile=st.panels(ctx.monitor);
     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
     let mut items: Vec<_> = order
         .iter()
@@ -29,11 +32,15 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         .collect();
     // The apps take what the others leave.
     let n = if items.iter().any(|i|i.kind==Island::Apps) {st.tasks_on(ctx.monitor).len()} else {0};
-    if n==0 && profile.is_some_and(|p|p.hide_start) {items.retain(|i|i.kind!=Island::Apps);}
+    let hide_start=st.hide_start(ctx.monitor);
+    if n==0 && hide_start {items.retain(|i|i.kind!=Island::Apps);}
+    ctx.apps=0;
     while items.iter().any(|i|i.kind==Island::Apps) {
         let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + spacing).sum();
-        let (least, room) = (10.0 + bar::SLOT, ctx.w - MARGIN * 2.0 - others);
-        ctx.apps = fit_apps(n, bar::SLOT, least, room);
+        let pad=10.0+if hide_start {0.0}else{bar::SLOT};
+        let least=10.0+bar::SLOT;
+        let room=ctx.w-MARGIN*2.0-others;
+        ctx.apps = fit_apps(n, bar::SLOT, pad, room);
         if ctx.apps >= n.min(4) && room >= least {
             break;
         }
@@ -45,7 +52,11 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = bar::size(st, sh, *ctx, Island::Apps).0;
     }
-    let mut placed = anchored_row(&items, ctx.w, spacing, MARGIN, |i| if profile.is_some_and(|p|p.compact) { if i==Island::Status { smooth_core::config::IslandAnchor::Right } else {smooth_core::config::IslandAnchor::Center} } else {st.cfg.bar.anchor(i)});
+    let mut placed = anchored_row(&items, ctx.w, spacing, MARGIN, |i| {
+        use smooth_core::config::IslandAnchor;
+        if profile.is_some_and(|p|p.compact) {if i==Island::Status {IslandAnchor::Right}else{IslandAnchor::Center}}
+        else {st.cfg.bar.anchor(i)}
+    });
     if let Some((i, s)) = grown {
         // A panel stays over its island, and one from the side opens away from the pill.
         let at = order.iter().position(|o| *o == i).unwrap_or(mid);
@@ -72,16 +83,30 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     placed.into_iter().map(place).collect()
 }
 
-/// Keep the whole row clear, even when a notification makes the pill taller.
-pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
-    let gap = if st.cfg.bar.magnify { 16.0 } else { 10.0 };
-    let inset = MARGIN + bar::pill_height(st) + gap;
-    let w = size.0.min((ctx.w - 2.0 * MARGIN).max(1.0));
-    let h = size.1.min((ctx.h - inset - MARGIN).max(1.0));
-    let x = (from.cx() - w / 2.0).clamp(MARGIN, (ctx.w - w - MARGIN).max(MARGIN));
-    let y = if st.cfg.bar.edge == Edge::Bottom { ctx.h - inset - h } else { inset };
-    rect(x, y, w, h)
+/// Content-side clearance for a bar-owned floating panel. The normal row
+/// keeps the fork's existing 16-DIP total safety margin. An expanded pill or
+/// a larger configured gap can require more room than the work-area strip.
+fn popover_bounds(st: &State, ctx: Ctx) -> Rect {
+    let edge = f32::from(st.cfg.bar.edge_offset);
+    let visual_gap: f32 = if st.cfg.bar.magnify { 13.0 } else { 10.0 };
+    let gap = visual_gap.max(f32::from(st.cfg.bar.panel_gap));
+    let inward = (strip(st) + MARGIN).max(edge + bar::pill_height(st) + gap);
+    popover_geometry::bounds(ctx.w, ctx.h, inward, st.cfg.bar.edge == Edge::Bottom, MARGIN)
 }
+
+/// Existing view measurement expects to receive the panel room before its
+/// safety margins are subtracted. Use the same envelope as actual placement.
+pub fn popover_room(st: &State, ctx: Ctx) -> Ctx {
+    let room = popover_bounds(st, ctx);
+    Ctx { h: (room.h + 2.0 * MARGIN).min(ctx.h), ..ctx }
+}
+
+/// Keep the whole row clear on both edges, including when a toast makes the
+/// pill taller. The anchor chooses the x-position, never a conflicting y.
+pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
+    popover_geometry::place(popover_bounds(st, ctx), from.cx(), size, st.cfg.bar.edge == Edge::Bottom)
+}
+
 /// The strip under and between the islands; not an input target when the bar hides.
 pub fn edge_strip(st: &State, ctx: Ctx) -> Rect {
     let h = strip(st).min(ctx.h);
@@ -207,30 +232,25 @@ mod tests {
     fn compact_display_mirrors_start_and_pins_unless_explicitly_hidden() {
         let sh=shared();
         let (mut ctx,mut st)=screen(1920.,1080.);
-        st.main=1;
-        ctx.monitor=2;
-        st.displays=vec![(1,"primary".into()),(2,"secondary".into())];
+        st.main=1;ctx.monitor=2;
+        st.display_profiles.replace(vec![(1,"primary".into()),(2,"secondary".into())]);
         st.cfg.bar.displays.insert("secondary".into(),smooth_core::config::DisplayPanels::apps_and_time());
-        st.tasks.push(smooth_core::tasks::Task{id:"pinned".into(),pinned:true,windows:vec![]});
+        st.tasks.push(smooth_core::tasks::Task{id:"fixture-pin".into(),pinned:true,windows:vec![]});
         let mirrored=islands(&st,&sh,&mut ctx,None);
         assert_eq!(mirrored.len(),2);
-        assert_eq!(mirrored.iter().find(|p|p.0==Island::Apps).unwrap().1.w,bar::SLOT*2.+10.);
-        let profile=st.cfg.bar.displays.get_mut("secondary").unwrap();
-        profile.local_apps=true;
-        profile.hide_start=true;
-        let panels=islands(&st,&sh,&mut ctx,None);
-        assert_eq!(panels.len(),1);
-        assert_eq!(panels[0].0,Island::Status);
-        assert!(panels[0].1.w<150. && panels[0].1.right()>1900.);
-        st.tasks.push(smooth_core::tasks::Task{id:"test".into(),pinned:false,windows:vec![42]});
-        st.wins.push(smooth_platform::wins::Win{hwnd:42,monitor:2,extent:(800,640),title:"Test".into(),aumid:String::new(),exe:String::new(),pid:1,minimized:false});
-        let panels=islands(&st,&sh,&mut ctx,None);
-        assert_eq!(panels.len(),2);
-        let apps=panels.iter().find(|p|p.0==Island::Apps).unwrap().1;
-        assert_eq!(apps.w,bar::SLOT+10.);
-        assert!((apps.cx()-960.).abs()<1.);
+        assert_eq!(mirrored.iter().find(|p|p.0==Island::Apps).unwrap().1.w,bar::SLOT*2.0+10.0);
+        assert_eq!(ctx.apps,1);
+        let p=st.cfg.bar.displays.get_mut("secondary").unwrap();p.hide_start=true;
+        let no_start=islands(&st,&sh,&mut ctx,None);
+        assert_eq!(no_start.iter().find(|p|p.0==Island::Apps).unwrap().1.w,bar::SLOT+10.0);
+        st.cfg.bar.displays.get_mut("secondary").unwrap().local_apps=true;
+        let compact=islands(&st,&sh,&mut ctx,None);
+        assert_eq!(compact.len(),1);assert_eq!(compact[0].0,Island::Status);assert_eq!(ctx.apps,0);
+        st.cfg.bar.displays.insert("secondary".into(),smooth_core::config::DisplayPanels{hidden:vec![Island::Apps,Island::Pill], ..Default::default()});
+        let custom=islands(&st,&sh,&mut ctx,None);
+        assert!(custom.iter().all(|(i,_)|!matches!(i,Island::Apps|Island::Pill)));assert_eq!(ctx.apps,0);
         ctx.monitor=1;
-        assert!(islands(&st,&sh,&mut ctx,None).iter().any(|p|p.0==Island::Pill));
+        assert!(islands(&st,&sh,&mut ctx,None).iter().any(|(i,_)|*i==Island::Apps));
     }
     #[test]
     fn private_popovers_leave_toggle_targets_exposed() {
@@ -242,7 +262,7 @@ mod tests {
                 st.cfg.bar.edge = edge;
                 let original = islands(&st, &sh, &mut ctx, None);
                 for what in [What::Music, What::Calendar, What::Start, What::Clips, What::Quick(crate::state::Quick::Main)] {
-                    assert_eq!(grows_from(&st,&what), None);
+                    assert_eq!(grows_from(&st, &what), None);
                     let mut available = ctx;
                     available.h -= strip(&st);
                     let size = views::size(&st, &sh, available, &what);
@@ -251,6 +271,29 @@ mod tests {
                     for (_, b) in &original {
                         assert!(r.bottom() <= b.y || r.y >= b.bottom(), "{what:?} {r:?} {b:?}");
                     }
+                }
+            }
+        }
+    }
+    #[test]
+    fn floating_panel_uses_the_same_safe_room_for_measurement_and_placement() {
+        for (w, h) in [(1920.0, 1080.0), (457.14, 257.14), (540.0, 960.0)] {
+            let (ctx, mut st) = screen(w, h);
+            st.cfg.bar.edge_offset = 36;
+            st.cfg.bar.panel_gap = 8;
+            let source = rect(w - 18.0, 0.0, 20.0, 32.0);
+            for edge in [Edge::Top, Edge::Bottom] {
+                st.cfg.bar.edge = edge;
+                let measured = popover_room(&st, ctx);
+                assert!((measured.h - (ctx.h - strip(&st))).abs() < 0.01);
+                let r = popover(&st, ctx, source, (w, h));
+                assert!(r.x >= MARGIN - 0.01 && r.right() <= w - MARGIN + 0.01);
+                assert!(r.y >= MARGIN - 0.01 && r.bottom() <= h - MARGIN + 0.01);
+                assert!((r.h - (measured.h - 2.0 * MARGIN)).abs() < 0.01);
+                if edge == Edge::Top {
+                    assert!(r.y >= strip(&st) + MARGIN - 0.01);
+                } else {
+                    assert!(r.bottom() <= h - strip(&st) - MARGIN + 0.01);
                 }
             }
         }

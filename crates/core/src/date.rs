@@ -124,16 +124,8 @@ pub fn countdown(secs: i64) -> String {
 }
 
 /// `4h 13m`, `8m`, `20s`.
-fn localized(secs:i64,exact:bool)->String {
-    if crate::i18n::language()==crate::config::Lang::Ru {
-        let s=if exact{raw_exact(secs)}else{raw_span(secs)};
-        return s.replace('h'," ч").replace('m'," мин").replace('d'," д").replace('s'," с");
-    }
-    if exact {crate::locale::exact(secs)}else{crate::locale::span(secs)}
-}
-pub fn span(secs:i64)->String { localized(secs,false) }
-pub(crate) fn raw_span(secs: i64) -> String {
-    let (day, hour, minute, second) = ("d", "h", "m", "s");
+pub fn span(secs: i64) -> String {
+    let (day, hour, minute, second) = crate::i18n::duration_units();
     if (1..60).contains(&secs) {
         return format!("{secs}{second}");
     }
@@ -148,14 +140,13 @@ pub(crate) fn raw_span(secs: i64) -> String {
 }
 
 /// The same without rounding, for what somebody has asked for: `1m 30s`.
-pub fn exact(secs:i64)->String { localized(secs,true) }
-pub(crate) fn raw_exact(secs: i64) -> String {
+pub fn exact(secs: i64) -> String {
     match secs {
         61..3600 if secs % 60 != 0 => {
-            let (m, s) = ("m", "s");
+            let (_, _, m, s) = crate::i18n::duration_units();
             format!("{}{m} {}{s}", secs / 60, secs % 60)
         }
-        _ => raw_span(secs),
+        _ => span(secs),
     }
 }
 

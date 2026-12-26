@@ -16,6 +16,8 @@ impl SwitchCapture {
         Self { issued: AtomicU64::new(0), active: AtomicU64::new(0), dismissed: AtomicU64::new(0) }
     }
     pub fn active(&self) -> u64 { self.active.load(SeqCst) }
+    /// Latest physically issued identity, even after its actual Alt release.
+    pub fn issued(&self) -> u64 { self.issued.load(SeqCst) }
     pub fn eligible(&self, id: u64) -> bool {
         id != 0 && id > self.dismissed.load(SeqCst) && id <= self.issued.load(SeqCst)
     }

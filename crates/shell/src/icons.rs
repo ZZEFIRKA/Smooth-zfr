@@ -13,9 +13,13 @@ pub const ACCOUNT: &str = "account-photo:";
 
 /// Pictures to look at closely: only a few of them are kept.
 pub const BIG: &str = "big:";
+pub const BROWSER: &str = "browser-icon:";
 
 /// Slow; runs on a worker thread.
 pub fn load(key: &str) -> Option<Pixels> {
+    if let Some(exe) = key.strip_prefix(BROWSER) {
+        return apps::browser_icon(exe, SIZE.load(Relaxed));
+    }
     if key == ACCOUNT {
         return image::account_picture();
     }

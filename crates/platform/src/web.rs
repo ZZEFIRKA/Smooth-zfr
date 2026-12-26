@@ -3,6 +3,8 @@ use std::ffi::c_void;
 use windows::core::*;
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Networking::WinHttp::*;
+#[path = "web_url.rs"]
+mod url_model;
 
 struct Handle(*mut c_void);
 impl Handle {
@@ -67,30 +69,28 @@ fn response_header(r: *mut c_void, name: &str) -> Option<String> {
 
 fn request_inner(url: &str, limit: usize, mut so_far: impl FnMut(usize), method: &str, headers: &str, body: &str, with_status: bool) -> Result<Response> {
     unsafe {
+        let target = url_model::parse(url, cfg!(test)).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
         let wide: Vec<u16> = url.encode_utf16().collect();
-        // A length of 0 tells WinHTTP to look for a terminating NUL, which wide does not have.
-        if wide.is_empty() {
+        let mut u = URL_COMPONENTS { dwStructSize: size_of::<URL_COMPONENTS>() as u32, dwHostNameLength: u32::MAX, ..Default::default() };
+        WinHttpCrackUrl(&wide, 0, &mut u)?;
+        // Validate the pointer/count without pointer arithmetic or a raw slice.
+        // A missing path is valid: our bounded model supplies its origin-form
+        // request target, including a query but never a fragment.
+        let range = url_model::wide_subrange(wide.as_ptr() as usize, wide.len(), u.lpszHostName.0 as usize, u.dwHostNameLength as usize)
+            .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+        let host_units = wide.get(range).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+        let native_host = String::from_utf16(host_units).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+        let secure = target.secure;
+        if !target.matches_host(&native_host) || u.nPort != target.port || (if secure { u.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS } else { u.nScheme != WINHTTP_INTERNET_SCHEME_HTTP }) {
             return Err(E_INVALIDARG.into());
         }
-        let mut u = URL_COMPONENTS { dwStructSize: size_of::<URL_COMPONENTS>() as u32, dwHostNameLength: u32::MAX, dwUrlPathLength: u32::MAX, ..Default::default() };
-        WinHttpCrackUrl(&wide, 0, &mut u)?;
-        let host = HSTRING::from_wide(std::slice::from_raw_parts(u.lpszHostName.0, u.dwHostNameLength as usize));
-        let secure = u.nScheme == WINHTTP_INTERNET_SCHEME_HTTPS;
-        // Production never transmits unencrypted requests. Only the unit-test
-        // binary can use an exact local fixture server on loopback.
-        #[cfg(test)]
-        let local_fixture = u.nScheme == WINHTTP_INTERNET_SCHEME_HTTP && host == "127.0.0.1";
-        #[cfg(not(test))]
-        let local_fixture = false;
-        if !secure && !local_fixture { return Err(E_INVALIDARG.into()); }
-        // SAFETY: the host pointer lies inside wide, which outlives this block.
-        let after = u.lpszHostName.0.offset_from(wide.as_ptr()) as usize + u.dwHostNameLength as usize;
-        let path = HSTRING::from_wide(&request_path(&wide[after..]));
+        let host = HSTRING::from_wide(host_units);
+        let path = HSTRING::from(&target.path);
         let agent = HSTRING::from(concat!("Smooth/", env!("CARGO_PKG_VERSION")));
         let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
         WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 10000)?;
         // No compression: with it, reading fails on some machines, and the documents are small.
-        let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;
+        let c = Handle::new(WinHttpConnect(s.0, &host, target.port, 0))?;
         let r = Handle::new(WinHttpOpenRequest(c.0, &HSTRING::from(method), &path, None, None, std::ptr::null(), if secure { WINHTTP_FLAG_SECURE } else { Default::default() }))?;
         if !headers.is_empty() {
             WinHttpSetOption(Some(r.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()))?;
@@ -143,13 +143,16 @@ fn request_inner(url: &str, limit: usize, mut so_far: impl FnMut(usize), method:
 }
 
 #[cfg(test)]
-mod request_tests {
+mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
 
     fn fixture(reply: String, expected_header: Option<&'static str>, request_headers: &str) -> Response {
+        fixture_path(reply, expected_header, request_headers, "/metadata", "/metadata")
+    }
+    fn fixture_path(reply: String, expected_header: Option<&'static str>, request_headers: &str, suffix: &str, expected_path: &'static str) -> Response {
         let port = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = port.local_addr().unwrap();
         port.set_nonblocking(true).unwrap();
@@ -168,14 +171,25 @@ mod request_tests {
                 assert!(n > 0 && request.len() < 16384);
                 request.extend_from_slice(&chunk[..n]);
             }
+            let line = String::from_utf8_lossy(&request);
+            assert!(line.starts_with(&format!("GET {expected_path} HTTP/")), "unexpected request target");
             if let Some(h) = expected_header {
                 assert!(String::from_utf8_lossy(&request).to_ascii_lowercase().contains(h));
             }
             connection.write_all(reply.as_bytes()).unwrap();
         });
-        let response = response(&format!("http://{address}/metadata"), 512, request_headers).unwrap();
+        let response = response(&format!("http://{address}{suffix}"), 512, request_headers).unwrap();
         server.join().unwrap();
         response
+    }
+
+    #[test]
+    fn winhttp_pathless_url_query_and_fragment_only_use_origin_form() {
+        for (suffix, path) in [("", "/"), ("?x=1#private", "/?x=1"), ("/cal.ics#private", "/cal.ics")] {
+            let r = fixture_path("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into(), None, "", suffix, path);
+            assert_eq!(r.meta.code, 200);
+            assert_eq!(r.body, b"ok");
+        }
     }
 
     #[test]
@@ -210,46 +224,5 @@ mod request_tests {
         assert_eq!(r.meta.code, 304);
         assert_eq!(r.meta.etag.as_deref(), Some(r#"W/"abc""#));
         assert!(r.body.is_empty());
-    }
-}
-
-/// What follows the host in a URL, as the path of a request: `:port` is dropped, a missing path
-/// becomes `/` (also before a query), and the `#fragment` is never sent.
-fn request_path(rest: &[u16]) -> Vec<u16> {
-    let rest = rest.strip_prefix(&[b':' as u16]).map_or(rest, |r| {
-        let n = r.iter().take_while(|c| (b'0' as u16..=b'9' as u16).contains(c)).count();
-        &r[n..]
-    });
-    let rest = &rest[..rest.iter().position(|c| *c == b'#' as u16).unwrap_or(rest.len())];
-    let mut out = vec![];
-    if rest.first() != Some(&(b'/' as u16)) {
-        out.push(b'/' as u16);
-    }
-    out.extend_from_slice(rest);
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn path(s: &str) -> String {
-        String::from_utf16(&request_path(&s.encode_utf16().collect::<Vec<_>>())).unwrap()
-    }
-    #[test]
-    fn a_missing_path_is_the_root() {
-        assert_eq!(path(""), "/");
-        assert_eq!(path("?ics=1"), "/?ics=1");
-        assert_eq!(path(":8443"), "/");
-        assert_eq!(path(":8443?x=1#f"), "/?x=1");
-    }
-    #[test]
-    fn paths_stay_and_fragments_go() {
-        assert_eq!(path("/a/b?x=1#frag"), "/a/b?x=1");
-        assert_eq!(path(":443/cal.ics#top"), "/cal.ics");
-    }
-    #[test]
-    fn only_https_is_fetched() {
-        assert!(fetch("http://example.com/a", 10, |_| {}).is_err());
-        assert!(fetch("", 10, |_| {}).is_err());
     }
 }

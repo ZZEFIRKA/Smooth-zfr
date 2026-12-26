@@ -13,7 +13,7 @@ use windows::core::w;
 
 #[path = "power_brightness_model.rs"]
 mod model;
-use model::{Backend, Binding, Connector, Identity, Path, Registry, WriteResult};
+use model::{Backend, Binding, Connector, HdrAddress, Identity, Path, Registry, WriteResult};
 pub use model::{Screen, Target, merge_preview, screen_for_monitor};
 
 #[derive(Clone, Copy, Debug)]
@@ -186,107 +186,67 @@ fn power_policy()->Option<u8> {
     match power.ACLineStatus {1=>Some(1),0=>Some(2),_=>None}
 }
 
-fn built_in(t: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> bool {
-    [DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED].contains(&t)
-}
-/// Windows counts the brightness of ordinary content on an HDR screen in thousandths of 80 nits.
-/// Its own slider has a hundred steps, from 80 to 480 nits.
-const DIMMEST: u32 = 1000;
-const STEP: u32 = 50;
-fn level_of(white: u32) -> f32 {
-    (white.saturating_sub(DIMMEST) as f32 / STEP as f32 / 100.0).min(1.0)
-}
-fn white_of(level: f32) -> u32 {
-    DIMMEST + STEP * (level.clamp(0.0, 1.0) * 100.0).round() as u32
-}
-
-/// `DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2`, which tells HDR from a wide range of colours.
+// DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 from wingdi.h is newer than the
+// pinned windows-rs metadata. Unlike the legacy enabled bit it distinguishes
+// active HDR from WCG; a failed/ambiguous query does not authorize an HDR SET.
+const GET_ADVANCED_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+const ADVANCED_COLOR_HDR: u32 = 2;
+const HDR_SUPPORTED: u32 = 1 << 4;
 #[repr(C)]
-struct ColorInfo {
+struct AdvancedColorInfo2 {
     header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
     flags: u32,
     encoding: u32,
-    bits: u32,
-    mode: u32,
+    bits_per_channel: u32,
+    active_mode: u32,
 }
+
+// Upstream Smooth's undocumented SET_SDR_WHITE_LEVEL packet (54532c4).
+// Never use this for switching HDR on/off or for an enumerated set of monitors.
+// The padding is explicit so native callers get a fully initialized packet.
+const SET_SDR_WHITE_LEVEL: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(-18);
 #[repr(C)]
 struct SetWhite {
     header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
     white: u32,
-    last: u8,
+    flag: u8,
+    reserved: [u8; 3],
 }
-const COLOR_INFO: i32 = 15;
-const HDR: u32 = 2;
-/// Not documented, though Twinkle Tray uses it too. So the answer is always checked.
-const SET_WHITE: i32 = 0xFFFF_FFEE_u32 as i32;
+const _: () = {
+    assert!(size_of::<DISPLAYCONFIG_DEVICE_INFO_HEADER>() == 20);
+    assert!(size_of::<AdvancedColorInfo2>() == 36);
+    assert!(size_of::<SetWhite>() == 28);
+};
 
-
-fn header<T>(kind: i32, t: &DISPLAYCONFIG_PATH_TARGET_INFO) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
-    DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(kind), size: size_of::<T>() as u32, adapterId: t.adapterId, id: t.id }
-}
-/// Whether a target shows HDR right now. Versions of Windows without the newer question only know "advanced colour".
-fn shows_hdr(t: &DISPLAYCONFIG_PATH_TARGET_INFO) -> bool {
-    unsafe {
-        let mut c = ColorInfo { header: header::<ColorInfo>(COLOR_INFO, t), flags: 0, encoding: 0, bits: 0, mode: 0 };
-        if DisplayConfigGetDeviceInfo(&mut c.header) == 0 {
-            return c.mode == HDR;
-        }
-        let kind = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO.0;
-        let mut c = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO { header: header::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(kind, t), ..Default::default() };
-        DisplayConfigGetDeviceInfo(&mut c.header) == 0 && c.Anonymous.value & 2 != 0
+fn hdr_header<T>(kind: DISPLAYCONFIG_DEVICE_INFO_TYPE, at: HdrAddress) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: kind,
+        size: size_of::<T>() as u32,
+        adapterId: LUID { LowPart: at.adapter.0, HighPart: at.adapter.1 },
+        id: at.target,
     }
 }
-/// The targets behind a screen on a cable that shows HDR; more than one when it is duplicated.
-fn hdr_targets(m: isize) -> Vec<DISPLAYCONFIG_PATH_TARGET_INFO> {
-    let Some(screen) = crate::util::monitors().into_iter().find(|s| s.id == m) else { return vec![] };
-    unsafe {
-        let (mut n, mut k) = (0, 0);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n, &mut k) != ERROR_SUCCESS {
-            return vec![];
-        }
-        let (mut paths, mut modes) = (vec![DISPLAYCONFIG_PATH_INFO::default(); n as usize], vec![DISPLAYCONFIG_MODE_INFO::default(); k as usize]);
-        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut n, paths.as_mut_ptr(), &mut k, modes.as_mut_ptr(), None) != ERROR_SUCCESS {
-            return vec![];
-        }
-        paths.truncate(n as usize);
-        let here = |p: &DISPLAYCONFIG_PATH_INFO| {
-            let header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: p.sourceInfo.adapterId,
-                id: p.sourceInfo.id,
-            };
-            let mut s = DISPLAYCONFIG_SOURCE_DEVICE_NAME { header, ..Default::default() };
-            DisplayConfigGetDeviceInfo(&mut s.header) == 0 && crate::util::text(&s.viewGdiDeviceName) == screen.name
-        };
-        // The panel of a laptop keeps its own brightness, with HDR too.
-        paths.iter().filter(|p| here(p)).map(|p| p.targetInfo).filter(|t| !built_in(t.outputTechnology) && shows_hdr(t)).collect()
+fn hdr_read(at: HdrAddress) -> Option<u32> {
+    let mut color = AdvancedColorInfo2 {
+        header: hdr_header::<AdvancedColorInfo2>(GET_ADVANCED_COLOR_INFO_2, at),
+        flags: 0, encoding: 0, bits_per_channel: 0, active_mode: 0,
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(std::ptr::addr_of_mut!(color).cast()) } != 0
+        || color.active_mode != ADVANCED_COLOR_HDR || color.flags & HDR_SUPPORTED == 0 {
+        return None;
     }
+    let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+        header: hdr_header::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, at),
+        SDRWhiteLevel: 0,
+    };
+    (unsafe { DisplayConfigGetDeviceInfo(std::ptr::addr_of_mut!(white).cast()) } == 0).then_some(white.SDRWhiteLevel)
 }
-/// A screen that shows HDR. Some of them take a brightness over the cable and then do nothing with it, so
-/// this is the one Windows has for ordinary content, as in Settings → Display → HDR.
-fn hdr(m: isize, set: Option<f32>) -> Option<f32> {
-
-    let mut out = None;
-    for t in hdr_targets(m) {
-        unsafe {
-            if let Some(v) = set {
-                let s = SetWhite { header: header::<SetWhite>(SET_WHITE, &t), white: white_of(v), last: 1 };
-                if DisplayConfigSetDeviceInfo(&s.header) != 0 {
-
-                    return None;
-                }
-                out = set;
-            } else {
-                let kind = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL.0;
-                let mut w = DISPLAYCONFIG_SDR_WHITE_LEVEL { header: header::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(kind, &t), ..Default::default() };
-                if DisplayConfigGetDeviceInfo(&mut w.header) == 0 {
-                    out = Some(level_of(w.SDRWhiteLevel));
-                }
-            }
-        }
-    }
-    out
+fn hdr_set(at: HdrAddress, white: u32) -> bool {
+    let packet = SetWhite {
+        header: hdr_header::<SetWhite>(SET_SDR_WHITE_LEVEL, at),
+        white, flag: 1, reserved: [0; 3],
+    };
+    (unsafe { DisplayConfigSetDeviceInfo(std::ptr::addr_of!(packet).cast()) }) == 0
 }
 
 fn discover()->Vec<(Binding,f32)> {
@@ -294,15 +254,16 @@ fn discover()->Vec<(Binding,f32)> {
     let all=ids.iter().any(|p|p.path.connector==Connector::Internal).then(internal_paths).flatten();
     let mut found=Vec::new();
     for identity in ids {
+        // On verified external HDR, Windows' SDR content slider is meaningful
+        // even for displays that ignore DDC while in HDR. Internal HDR panels
+        // still use their physical brightness, not this white-level backend.
+        if let Some(level) = model::hdr_address(&identity).and_then(hdr_read).and_then(model::hdr_level) {
+            found.push((Binding { identity, backend: Backend::Hdr }, level));
+            continue;
+        }
         // Preserve DDC on a single physical monitor if it is genuinely
         // supported. The global LCD endpoint is considered during DISCOVERY
         // only for a uniquely confirmed internal target, never on write error.
-        if identity.path.connector == Connector::Wired {
-            if let Some(level) = hdr(identity.monitor,None) {
-                found.push((Binding{identity,backend:Backend::Hdr},level));
-                continue;
-            }
-        }
         let ddc=Physical::open(identity.monitor).and_then(|p|p.level());
         if let Some(level)=ddc {
             found.push((Binding{identity,backend:Backend::Ddc},level));
@@ -315,19 +276,13 @@ fn discover()->Vec<(Binding,f32)> {
     // No stale topology snapshot can expose a now-different physical target.
     let Some(now)=active() else{return Vec::new()};
     let all=found.iter().any(|(b,_)|b.backend==Backend::Panel).then(internal_paths).flatten();
-    found.retain(|(b,_)|model::still_bound(b,&now,all.as_deref()));
+    found.retain(|(b,_)| model::still_bound(b,&now,all.as_deref()));
     found
 }
 fn write(binding:&Binding,value:f32,live:&impl Fn()->bool)->WriteResult {
     if !live() {return WriteResult::unavailable();}
     match binding.backend {
-        Backend::Hdr=>{
-            if !current(binding) || !live(){return WriteResult::unavailable();}
-            let m=binding.identity.monitor;
-            let accepted=hdr(m,Some(value)).is_some();
-            let measured=hdr(m,None).filter(|_|live() && current(binding));
-            WriteResult{accepted,measured}
-        }
+        Backend::Hdr => model::write_hdr(binding, value, current, live, hdr_read, hdr_set),
         Backend::Ddc=>Physical::open(binding.identity.monitor).map_or_else(WriteResult::unavailable,|p|p.write(binding,value,live)),
         Backend::Panel=>Lcd::open().map_or_else(WriteResult::unavailable,|lcd|lcd.write(binding,value,live)),
     }

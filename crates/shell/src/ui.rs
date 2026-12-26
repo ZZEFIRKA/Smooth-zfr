@@ -37,7 +37,6 @@ pub mod g {
     pub const RIGHT: char = '\u{E76C}';
     pub const LEFT: char = '\u{E76B}';
     pub const DOWN: char = '\u{E70D}';
-    pub const UP: char = '\u{E70E}';
     pub const BACK: char = '\u{E72B}';
     pub const FOLDER: char = '\u{E8B7}';
     pub const FILE: char = '\u{E8A5}';
@@ -110,12 +109,21 @@ pub fn action_available(st: &State, act: &Act) -> bool {
     match act {
         Act::None | Act::SettingsGrip => false,
         Act::Field(_) | Act::WifiPasswordField(_) => st.field_for_action(act).is_some(),
+        Act::StashCopy(id)|Act::StashDelete(id)|Act::Open(What::Menu(Menu::Stash(id)))=>
+            st.stash.fresh(*id,std::time::Instant::now()).is_some(),
+        Act::Paste(id)|Act::StashPin(id)=>st.stash.fresh(*id,std::time::Instant::now()).is_some_and(|i|i.can_keep()),
+        Act::StashSetPinned(id,on)=>st.stash.fresh(*id,std::time::Instant::now()).is_some_and(|i|i.can_keep() && i.pinned!=*on),
+        Act::CopyCode(id)=>st.code.as_ref().is_some_and(|c|c.copyable(*id,std::time::Instant::now()) &&
+            st.stash.fresh(*id,std::time::Instant::now()).is_some_and(|i|matches!(&i.kind, smooth_core::stash::StashKind::Code{code,from} if code==&c.digits && from==&c.from))),
+        Act::StashClearSnapshot(ids)=>crate::views::clips::clear_snapshot(st,std::time::Instant::now()).as_ref()==Some(ids),
+        Act::DisplayProfile(edit) => st.display_profiles.valid(&st.cfg.bar,edit),
         _ => true,
     }
 }
 
 #[derive(Clone)]
 pub struct Spot {
+    pub(crate) native_tray: Option<crate::app::tray_popup::RenderedTray>,
     pub r: Rect,
     pub act: Act,
     /// Right click.
@@ -139,9 +147,23 @@ pub struct Spot {
     pub pic: Option<String>,
 }
 impl Spot {
+    /// A native tray action must still denote the registration that was drawn.
+    /// Local controls and the headset's alternate local menu are unchanged.
+    pub(crate) fn native_tray_snapshot_current(&self,st:&State)->bool {
+        match self.act {
+            Act::Tray(n)=>self.native_tray.is_some_and(|p|p.snapshot_current(st,n)),
+            _=>true,
+        }
+    }
+    pub(crate) fn native_tray_current(&self,st:&State)->bool {
+        match self.act {
+            Act::Tray(n)=>self.native_tray.is_some_and(|p|p.current(st,n)),
+            _=>true,
+        }
+    }
     pub fn navigation_role(&self, st: &State) -> Role {
-        if action_available(st,&self.act) { self.role }
-        else if action_available(st,&self.alt) { Role::Context }
+        if self.native_tray_snapshot_current(st) && action_available(st,&self.act) { self.role }
+        else if !matches!(self.alt,Act::TrayMenu(_)) && action_available(st,&self.alt) { Role::Context }
         else { Role::Label }
     }
 }
@@ -248,7 +270,9 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// Make an area clickable.
     pub fn spot(&mut self, r: Rect, label: &str, glow: f32, act: Act) -> &mut Spot {
+        let native_tray=if let Act::Tray(n)=act {crate::app::tray_popup::RenderedTray::capture(self.st,n)}else{None};
         self.out.spots.push(Spot {
+            native_tray,
             r,
             act,
             alt: Act::None,
@@ -289,16 +313,17 @@ impl<'a, 'p> Ui<'a, 'p> {
         }
         self.spot(r, label, q, act)
     }
-    /// The whole row is interactive. Padding positions only the switch itself.
-    pub fn toggle(&mut self, r: Rect, pad: f32, radius: f32, on: bool, label: &str, act: Act) {
-        self.draw_toggle(r, pad, on);
-        self.spot(r, label, radius, act).role = Role::Toggle(on);
+    pub fn toggle(&mut self, r: Rect, on: bool, label: &str, act: Act) {
+        self.toggle_card(r, r, 12.0, on, label, act);
     }
-    fn draw_toggle(&self, r: Rect, pad: f32, on: bool) {
-        let t = rect(r.right() - pad - 42.0, r.cy() - 12.0, 42.0, 24.0);
+    /// A single toggle target, even on stacked settings rows. Only its switch
+    /// is placed in the control lane; the whole card responds to the pointer.
+    pub fn toggle_card(&mut self, card: Rect, control: Rect, radius: f32, on: bool, label: &str, act: Act) {
+        let t = rect(control.right() - 42.0, control.cy() - 12.0, 42.0, 24.0);
         self.p.fill(t, 12.0, if on { self.c.accent } else { self.c.track });
         let x = if on { t.right() - 12.0 } else { t.x + 12.0 };
         self.p.circle(x, t.cy(), 8.5, if on { self.c.on_accent } else { self.c.dim });
+        self.spot(card, label, radius, act).role = Role::Toggle(on);
     }
     /// A thick slider with an icon inside.
     pub fn slider(&mut self, r: Rect, value: f32, glyph: Option<char>, label: &str, slide: Slide) {

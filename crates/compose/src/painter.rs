@@ -41,14 +41,12 @@ pub struct Shared {
     dwrite: IDWriteFactory,
     formats: RefCell<HashMap<Key, IDWriteTextFormat>>,
     family: RefCell<(HSTRING, HSTRING)>,
-    /// The language of the texts. It decides which typeface stands in for signs that the chosen one does not have.
+    /// Locale of ordinary text for DirectWrite system font fallback.
     locale: RefCell<HSTRING>,
     round: ID2D1StrokeStyle,
     /// Figures of equal width, so clocks and percentages do not wobble.
     tabular: IDWriteTypography,
     widths: RefCell<Widths>,
-    /// Texts that did not fit where they were drawn, once somebody asked for them.
-    cut: RefCell<Option<std::collections::BTreeSet<String>>>,
 }
 
 /// The size of a line of text, by its text, size and weight.
@@ -65,7 +63,6 @@ impl Shared {
                 dwrite,
                 tabular,
                 widths: Default::default(),
-                cut: Default::default(),
                 formats: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
                 locale: Default::default(),
@@ -80,17 +77,13 @@ impl Shared {
         self.formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
     }
-    /// Texts that were drawn since the last call and had to be cut. Nothing is collected before the first one.
-    pub fn cut(&self) -> Vec<String> {
-        self.cut.replace(Some(Default::default())).into_iter().flatten().collect()
-    }
-    /// A tag such as `ja-JP`.
+    /// Choose the locale of normal text (e.g. ja-JP) without changing the
+    /// configured font family or the dedicated icon-font formats.
     pub fn set_locale(&self, tag: &str) {
-        if *self.locale.borrow() != tag {
-            *self.locale.borrow_mut() = tag.into();
-            self.formats.borrow_mut().clear();
-            self.widths.borrow_mut().clear();
-        }
+        if *self.locale.borrow() == tag { return; }
+        *self.locale.borrow_mut() = tag.into();
+        self.formats.borrow_mut().retain(|key, _| key.4);
+        self.widths.borrow_mut().clear();
     }
     pub fn has_family(&self, name: &str) -> bool {
         unsafe {
@@ -113,7 +106,9 @@ impl Shared {
             } else {
                 fam.0.clone()
             };
-            let f = self.dwrite.CreateTextFormat(&name, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &*self.locale.borrow())?;
+            let locale = self.locale.borrow();
+            let tag = if icon || locale.is_empty() { w!("") } else { PCWSTR(locale.as_ptr()) };
+            let f = self.dwrite.CreateTextFormat(&name, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, tag)?;
             f.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -351,12 +346,6 @@ impl<'a> Painter<'a> {
     }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
-        if let Some(cut) = self.gfx.shared.cut.borrow_mut().as_mut() {
-            let (w, h) = self.gfx.shared.measure(s, t.size, t.weight, t.wrap.then_some(a.w));
-            if a.w > 0.0 && if t.wrap { h > a.h + 0.5 } else { w > a.w + 0.5 } {
-                cut.insert(s.to_string());
-            }
-        }
         if s.is_empty() || a.w <= 0.0 || !self.sees(a) {
             return;
         }
@@ -478,5 +467,32 @@ impl Drop for Painter<'_> {
         while !self.clips.is_empty() {
             self.unclip();
         }
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::*;
+
+    #[test]
+    fn changing_locale_invalidates_only_text_formats_and_measurements() {
+        let shared = crate::gfx::Gfx::fonts().unwrap();
+        shared.set_locale("ja-JP");
+        let normal = shared.format(14.0, 400, Align::Left, false, false).unwrap();
+        let icon = shared.format(14.0, 400, Align::Left, false, true).unwrap();
+        assert!(shared.measure("日本語", 14.0, 400, None).0 > 0.0);
+        let widths = shared.widths.borrow().len();
+        let formats = shared.formats.borrow().len();
+        assert!(widths > 0 && formats >= 2);
+        shared.set_locale("ja-JP");
+        assert_eq!(shared.widths.borrow().len(), widths);
+        assert_eq!(shared.formats.borrow().len(), formats);
+        assert_eq!(shared.format(14.0, 400, Align::Left, false, false).unwrap().as_raw(), normal.as_raw());
+        shared.set_locale("zh-TW");
+        assert!(shared.widths.borrow().is_empty());
+        assert!(shared.formats.borrow().keys().all(|key| key.4));
+        assert_eq!(shared.format(14.0, 400, Align::Left, false, true).unwrap().as_raw(), icon.as_raw());
+        assert!(shared.format(14.0, 400, Align::Left, false, false).is_ok());
+        assert!(*shared.locale.borrow() == "zh-TW");
     }
 }

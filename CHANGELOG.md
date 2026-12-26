@@ -2,6 +2,20 @@
 
 For full notes, see the linked releases and [revision handoff](docs/REVISION.md). Smooth-zfr is based on [Smooth 0.5.0](https://github.com/fursonek/smooth/releases/tag/v0.5.0) with [selected later changes](https://github.com/fursonek/smooth/commit/f8599a8).
 
+## [1.5.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.5.0) - 2026-12-27
+
+### Messenger alerts
+- Choose Message, App only or Off for Telegram, Discord, WhatsApp, Signal, Slack, Microsoft Teams, Viber, Messenger, WeChat, VK Messenger, Zoom and Element in **Settings → Notifications → Messengers**.
+- Windows supplies message previews. If an app uses custom popups, Smooth can show a generic activity hint when its taskbar button flashes. If neither signal is available, no alert appears. Smooth does not sign in to chat accounts.
+- App only hides sender details, message text, pictures, links and code offers. Off silences the pill for that app. Windows notification settings stay unchanged.
+
+### Desktop fixes
+- Refresh track details when the player changes songs. Improve tray focus after a fullscreen app, repeated Alt+Tab and snapping windows at the auto-hidden edge.
+- Keep the full application strip in the secondary Apps and time layout. Local windows remain optional.
+- Improve notification access handling and stale data cleanup. Restore local Claude Desktop usage history as an opt-in under Claude Code.
+
+Based on [Smooth 0.5.0 by fursonek](https://github.com/fursonek/smooth/releases/tag/v0.5.0) with selected changes from the [0.6.0 source](https://github.com/fursonek/smooth/commit/f8599a8).
+
 ## [1.4.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.4.0) - 2026-12-26
 
 - Pick a panel set for each display under **Settings → Bar → On every screen → Panels by display**. **Apps and time** keeps the full app strip and clock. You can hide Start or limit the strip to local windows. **Custom** lets you hide individual panels, Start or the rest of the status controls.

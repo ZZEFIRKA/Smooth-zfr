@@ -198,12 +198,13 @@ pub fn edit_copy(source: &std::path::Path, folder: &std::path::Path, now: i64) -
     Err(io::Error::new(ErrorKind::AlreadyExists, "too many edits with the same timestamp"))
 }
 
-pub const MAX_DROP_FILES: usize = 2000;
+pub const MAX_DROP_FILES: usize = 2_000;
 pub const MAX_PATH_UNITS: usize = 32_767;
 pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// Validate the DROPFILES header and complete bounded multistring before letting
 /// Shell interpret it. An invalid/truncated list must not produce a partial copy.
 pub fn file_list_count(b: &[u8]) -> Option<usize> {
+    if !(22..=MAX_FILE_BYTES).contains(&b.len()) { return None; }
     let u32_at = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
     let offset = u32_at(0)? as usize;
     let wide = u32_at(16)? != 0;
@@ -244,6 +245,108 @@ pub fn file_list_count(b: &[u8]) -> Option<usize> {
         }
     }
     None
+}
+
+/// Complete UTF-16 wire cost and conservative pretty-JSON file history cost.
+/// ANSI input may expand after conversion, so its raw allocation alone is
+/// insufficient. Structural overhead includes item metadata and path escapes.
+pub const MAX_FILE_HISTORY_BYTES: usize = 32 * 1024 * 1024;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileBatchCost {
+    pub encoded_bytes: usize,
+    pub history_bytes: usize,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileBatchError { Invalid, HistoryFull }
+
+pub fn file_batch_cost(paths: &[String]) -> Option<FileBatchCost> {
+    if !(1..=MAX_DROP_FILES).contains(&paths.len()) { return None; }
+    let mut encoded = 22usize; // DROPFILES header + final list terminator.
+    let mut history = 512usize; // item metadata and formatting.
+    for path in paths {
+        if path.is_empty() || path.len() > MAX_PATH_UNITS * 4 { return None; }
+        let mut units = 0usize;
+        let mut json = 32usize; // quotes, comma, newline and indentation.
+        for c in path.chars() {
+            if c == '\0' { return None; }
+            units = units.checked_add(c.len_utf16())?;
+            if units > MAX_PATH_UNITS { return None; }
+            let escaped = match c {
+                '\\' | '"' => 2,
+                '\u{0001}'..='\u{001f}' => 6,
+                _ => c.len_utf8(),
+            };
+            json = json.checked_add(escaped)?;
+        }
+        encoded = encoded.checked_add((units + 1).checked_mul(2)?)?;
+        if encoded > MAX_FILE_BYTES { return None; }
+        history = history.checked_add(json)?;
+    }
+    Some(FileBatchCost { encoded_bytes: encoded, history_bytes: history })
+}
+
+/// No lossy UTF-16 replacement, short copy, or embedded terminator.
+pub fn exact_file_path(units: &[u16], count: usize) -> Option<String> {
+    if !(1..=MAX_PATH_UNITS).contains(&count) || units.len() != count + 1
+        || units[count] != 0 || units[..count].contains(&0) { return None; }
+    String::from_utf16(&units[..count]).ok()
+}
+
+/// Decode a complete bounded DROPFILES allocation. Wide paths come directly
+/// from the validated UTF-16 bytes. The caller supplies strict ANSI conversion
+/// with its remaining UTF-16 budget *before* allocating the converted path.
+pub fn decode_file_batch(
+    b: &[u8],
+    authorized: &impl Fn() -> bool,
+    mut ansi: impl FnMut(&[u8], usize) -> Option<String>,
+) -> Option<Vec<String>> {
+    if !authorized() { return None; }
+    let count = file_list_count(b)?;
+    let offset = u32::from_le_bytes(b[0..4].try_into().ok()?) as usize;
+    let wide = u32::from_le_bytes(b[16..20].try_into().ok()?) != 0;
+    let mut at = offset;
+    let mut encoded = 22usize;
+    let mut paths = Vec::with_capacity(count);
+    for _ in 0..count {
+        if !authorized() { return None; }
+        let max_units = ((MAX_FILE_BYTES.checked_sub(encoded)? / 2).checked_sub(1)?).min(MAX_PATH_UNITS);
+        let path = if wide {
+            let n = b.get(at..)?.chunks_exact(2).position(|c| c == [0,0])?;
+            if !(1..=max_units).contains(&n) { return None; }
+            let end = at.checked_add((n+1)*2)?;
+            let units: Vec<_> = b.get(at..end)?.chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0],c[1]])).collect();
+            at = end;
+            exact_file_path(&units,n)?
+        } else {
+            let n = b.get(at..)?.iter().position(|&c| c == 0)?;
+            let end = at.checked_add(n)?;
+            let path = ansi(b.get(at..end)?, max_units)?;
+            at = end.checked_add(1)?;
+            path
+        };
+        if !authorized() || path.contains('\0') { return None; }
+        let units = path.encode_utf16().count();
+        if !(1..=max_units).contains(&units) { return None; }
+        encoded = encoded.checked_add((units+1)*2)?;
+        paths.push(path);
+    }
+    let cost = file_batch_cost(&paths)?;
+    (authorized() && cost.encoded_bytes == encoded).then_some(paths)
+}
+
+/// All-or-none encoding, prevalidated before opening/emptying the clipboard.
+pub fn encode_file_batch(paths: &[String]) -> Option<Vec<u8>> {
+    let cost = file_batch_cost(paths)?;
+    let mut bytes = vec![0; 20];
+    bytes.reserve_exact(cost.encoded_bytes - 20);
+    bytes[0] = 20;
+    bytes[16] = 1;
+    for path in paths {
+        bytes.extend(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    }
+    bytes.extend([0,0]);
+    (bytes.len() == cost.encoded_bytes).then_some(bytes)
 }
 
 /// Existing even-sized image hashes remain unchanged; the final pixel of an
@@ -454,13 +557,37 @@ impl Stash {
         self.items.iter().any(|i| matches!(&i.kind, StashKind::Code { code, .. } if code == text) && self.alive(i, now))
     }
 
+    /// Admission bounds new file-list history, including pinned entries.
+    /// Legacy over-budget/malformed lists are kept as-is. Re-copying an
+    /// existing valid item adds no bytes. Failed admission changes nothing.
+    fn admit_files(&self, paths: &[String], limit: usize) -> Result<(), FileBatchError> {
+        let new = file_batch_cost(paths).ok_or(FileBatchError::Invalid)?;
+        if self.items.iter().any(|i| matches!(&i.kind, StashKind::Files(f) if f == paths)) { return Ok(()); }
+        let mut sum = new.history_bytes;
+        for item in &self.items {
+            if let StashKind::Files(old) = &item.kind {
+                let cost = file_batch_cost(old).ok_or(FileBatchError::HistoryFull)?;
+                sum = sum.checked_add(cost.history_bytes).ok_or(FileBatchError::HistoryFull)?;
+                if sum > limit { return Err(FileBatchError::HistoryFull); }
+            }
+        }
+        if sum > limit { Err(FileBatchError::HistoryFull) } else { Ok(()) }
+    }
     /// The same thing copied again moves up. Returns image files that fell out.
+    /// Call try_push when the user needs a whole-batch rejection notice.
     pub fn push(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> Vec<String> {
-        self.push_at(kind, at, picture, Instant::now())
+        self.try_push(kind, at, picture).unwrap_or_default()
+    }
+    pub fn try_push(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> Result<Vec<String>, FileBatchError> {
+        self.try_push_at(kind, at, picture, Instant::now(), MAX_FILE_HISTORY_BYTES)
     }
     /// Only a fresh notification creates/renews a code offer. Copy and paste
     /// callers must not re-push one as an ordinary history item.
     pub fn push_at(&mut self, kind: StashKind, at: i64, picture: Option<Picture>, now: Instant) -> Vec<String> {
+        self.try_push_at(kind, at, picture, now, MAX_FILE_HISTORY_BYTES).unwrap_or_default()
+    }
+    fn try_push_at(&mut self, kind: StashKind, at: i64, picture: Option<Picture>, now: Instant, file_limit: usize) -> Result<Vec<String>, FileBatchError> {
+        if let StashKind::Files(paths) = &kind { self.admit_files(paths, file_limit)?; }
         if kind.is_code() { self.expire_codes(now); }
         let mut new = match self.items.iter().position(|x| x.kind == kind) {
             Some(i) => self.items.remove(i),
@@ -487,11 +614,11 @@ impl Stash {
             });
             // Codes have a separate memory bound; they cannot evict a real
             // non-code clipboard item to make room for themselves.
-            return vec![];
+            return Ok(vec![]);
         }
         let image = new.is_image();
         self.items.insert(0, new);
-        self.trim(image)
+        Ok(self.trim(image))
     }
     /// Let go of the oldest ones of a kind while there are too many. The newest always stays.
     fn trim(&mut self, image: bool) -> Vec<String> {
@@ -506,14 +633,70 @@ impl Stash {
             }
         }
     }
+    /// Legacy storage can contain an ambiguous ID. Never turn it into the
+    /// first row's data, or remove multiple rows under one action identity.
     pub fn get(&self, id: u64) -> Option<&StashItem> {
-        self.items.iter().find(|i| i.id == id)
+        if id==0{return None;}
+        let mut rows=self.items.iter().filter(|i|i.id==id);
+        let one=rows.next()?;
+        rows.next().is_none().then_some(one)
     }
     pub fn remove(&mut self, id: u64) -> Vec<String> {
+        if self.get(id).is_none(){return vec![];}
         self.code_deadlines.remove(&id);
         let (gone, keep) = std::mem::take(&mut self.items).into_iter().partition(|i| i.id == id);
         self.items = keep;
         images(&gone)
+    }
+    /// Explicit idempotent pin state for a stable, ordinary history item.
+    /// A repeated Keep command must never turn into Unpin; an ambiguous
+    /// legacy ID or any ephemeral code is not an ordinary item.
+    pub fn set_pinned(&mut self, id:u64, pinned:bool)->bool {
+        if id==0{return false;}
+        let mut rows=self.items.iter_mut().filter(|i|i.id==id);
+        let Some(i)=rows.next()else{return false;};
+        if rows.next().is_some() || !i.can_keep() || i.pinned==pinned{return false;}
+        i.pinned=pinned;
+        true
+    }
+    /// Live, unambiguous rows in their existing history order. A malformed
+    /// duplicate (even one expired offer) cannot select either row by ID.
+    pub fn live_items(&self,now:Instant)->Vec<&StashItem>{
+        let mut known=std::collections::HashSet::new();
+        let duplicates:std::collections::HashSet<_>=self.items.iter()
+            .filter_map(|i|(!known.insert(i.id)).then_some(i.id)).collect();
+        self.items.iter().filter(|i|i.id!=0 && !duplicates.contains(&i.id) && self.alive(i,now)).collect()
+    }
+    /// Exact complete displayed ID set, with no ambiguity hidden by filtering.
+    pub fn live_snapshot(&self,now:Instant)->Option<Vec<u64>>{
+        let mut known=std::collections::HashSet::new();
+        let mut live=Vec::new();
+        for i in &self.items{
+            if i.id==0||!known.insert(i.id){return None;}
+            if self.alive(i,now){live.push(i.id);}
+        }
+        live.sort_unstable();
+        Some(live)
+    }
+    /// Exact identity of what a clear-unpinned affordance would remove.
+    /// Sorting permits a harmless reorder, never a new, removed or newly
+    /// pinned item. No title, code, path or clipboard contents are read.
+    pub fn clear_snapshot(&self)->Option<Vec<u64>> {
+        let mut known=std::collections::HashSet::new();
+        let mut ids=Vec::new();
+        for item in &self.items{
+            if item.id==0 || !known.insert(item.id){return None;}
+            if !item.pinned || !item.can_keep(){ids.push(item.id);}
+        }
+        ids.sort_unstable();
+        (!ids.is_empty()).then_some(ids)
+    }
+    /// The rendered list may have changed between a pointer press and
+    /// release, or during a queued accessibility invocation. Reject rather
+    /// than silently deleting a different history set.
+    pub fn clear_if_snapshot(&mut self, expected:&[u64])->Option<Vec<String>>{
+        if self.clear_snapshot().as_deref()!=Some(expected){return None;}
+        Some(self.clear())
     }
     /// Pinned things survive.
     pub fn clear(&mut self) -> Vec<String> {
@@ -526,7 +709,7 @@ impl Stash {
     pub fn find(&self, query: &str, sort: Sort) -> Vec<u64> {
         let words: Vec<String> = query.split_whitespace().map(|w| w.chars().map(fold).collect()).collect();
         let now = Instant::now();
-        let mut v: Vec<&StashItem> = self.items.iter().filter(|i| i.is(sort) && self.alive(i, now)).collect();
+        let mut v: Vec<&StashItem> = self.live_items(now).into_iter().filter(|i| i.is(sort)).collect();
         if !words.is_empty() {
             v.retain(|i| {
                 let t = i.words();
@@ -536,6 +719,55 @@ impl Stash {
         v.sort_by_key(|i| !i.pinned);
         v.iter().map(|i| i.id).collect()
     }
+    /// Only actual old image paths, never the underlying copied Files.
+    /// A retained Image OR copied file reference can keep the same owned
+    /// picture alive. Compare bounded conservative lexical Windows identity
+    /// without probing a user's Files paths, network or filesystem. Unknown
+    /// path form/reference count means preserve the old owned file.
+    pub fn cleanup_candidates(&self,gone:Vec<String>)->Vec<String>{
+        const MAX_REFS:usize=4096;
+        if gone.is_empty(){return gone;}
+        let mut known=std::collections::HashSet::new();
+        let mut n=0usize;
+        for i in &self.items{
+            let refs=match &i.kind{
+                StashKind::Image(p)=>std::slice::from_ref(p),
+                StashKind::Files(p)=>p.as_slice(),
+                _=>&[],
+            };
+            for p in refs{
+                n+=1;
+                if n>MAX_REFS{return vec![];}
+                let Some(key)=cleanup_path_key(p)else{return vec![];};
+                known.insert(key);
+            }
+        }
+        let mut seen=std::collections::HashSet::new();
+        gone.into_iter().filter(|p|cleanup_path_key(p)
+            .is_some_and(|key|!known.contains(&key)&&seen.insert(key))).collect()
+    }
+}
+
+/// Local drive spelling only. Normalize case, slash and the ordinary
+/// extended-drive prefix; refuse special or ambiguous spelling rather than
+/// guess which actual file it identifies. A false negative merely retains
+/// an unused owned picture, not a removed pinned file.
+fn cleanup_path_key(path:&str)->Option<String>{
+    let slash=path.replace('/',"\\");
+    let p=slash.strip_prefix(r"\\?\").unwrap_or(&slash);
+    let b=p.as_bytes();
+    if b.len()<4||!b[0].is_ascii_alphabetic()||b[1]!=b':'||b[2]!=b'\\'{return None;}
+    for part in p.get(3..)?.split('\\'){
+        if part.is_empty() || matches!(part,"."|"..") || part.ends_with(['.',' ']) ||
+            part.chars().any(|c|c.is_control()||matches!(c,':'|'*'|'?'|'"'|'<'|'>'|'|'|'~')){return None;}
+        let stem=part.split('.').next()?.to_ascii_uppercase();
+        if matches!(stem.as_str(),"CON"|"PRN"|"AUX"|"NUL"|"CONIN$"|"CONOUT$") ||
+            stem.strip_prefix("COM").or_else(||stem.strip_prefix("LPT"))
+                .is_some_and(|d|matches!(d,"¹"|"²"|"³") || d.len()==1 && d.bytes().all(|b|b.is_ascii_digit())){return None;}
+    }
+    // Broad Unicode case folding can retain extra files (e.g. distinct
+    // case-sensitive names), but must not remove one on a case alias.
+    Some(p.to_lowercase().to_uppercase())
 }
 
 fn images(v: &[StashItem]) -> Vec<String> {
@@ -550,6 +782,209 @@ fn images(v: &[StashItem]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_batches_keep_500_to_2000_exact_paths_or_none() {
+        let read = |b: &[u8]| decode_file_batch(b, &|| true, |_,_| panic!("wide input must not use ANSI"));
+        for n in [1,500,501,800,2000] {
+            let paths: Vec<_> = (0..n).map(|i| format!(r"C:\fixture\путь😀\{i}.txt")).collect();
+            let cost = file_batch_cost(&paths).unwrap();
+            let bytes = encode_file_batch(&paths).unwrap();
+            assert_eq!(cost.encoded_bytes, bytes.len());
+            assert_eq!(file_list_count(&bytes), Some(n));
+            assert_eq!(read(&bytes), Some(paths.clone()));
+            let mut s = Stash::default();
+            s.try_push(StashKind::Files(paths), 1, None).unwrap();
+            assert!(cost.history_bytes >= serde_json::to_string_pretty(&s).unwrap().len());
+        }
+        let escape = vec![format!("{}{}{}😀", '\\', '"', '\u{001f}').repeat(128)];
+        let cost = file_batch_cost(&escape).unwrap();
+        let mut s = Stash::default();
+        s.try_push(StashKind::Files(escape), 1, None).unwrap();
+        assert!(cost.history_bytes >= serde_json::to_string_pretty(&s).unwrap().len());
+        let many: Vec<_> = (0..2001).map(|n|format!("fixture-{n}")).collect();
+        assert!(encode_file_batch(&many).is_none());
+        let mut raw = vec![0;20]; raw[0] = 20;
+        for path in &many { raw.extend(path.as_bytes()); raw.push(0); }
+        raw.push(0);
+        assert!(file_list_count(&raw).is_none());
+        assert!(decode_file_batch(&raw, &||true, |_,_|panic!("reject count before decoding")).is_none());
+        for path in ["", "fixture\0bad", &"x".repeat(MAX_PATH_UNITS+1)] {
+            assert!(encode_file_batch(&[path.into()]).is_none());
+        }
+        assert!(exact_file_path(&[0xd800,0],1).is_none());
+        assert!(exact_file_path(&[1,0,2,0],3).is_none());
+        assert!(exact_file_path(&[1,2],1).is_none());
+        let mut raw = encode_file_batch(&["😀".into()]).unwrap();
+        raw[22..24].copy_from_slice(&0x0041u16.to_le_bytes()); // lone high surrogate
+        assert!(read(&raw).is_none());
+        let mut raw = encode_file_batch(&["a".into(),"b".into()]).unwrap();
+        raw.truncate(raw.len()-2);
+        assert!(read(&raw).is_none());
+    }
+    #[test]
+    fn aggregate_wire_budget_is_checked_after_ansi_conversion() {
+        let long = "x".repeat(MAX_PATH_UNITS);
+        let paths = vec![long.clone();128];
+        assert!(file_batch_cost(&paths).is_none());
+        let mut raw = vec![0;20]; raw[0] = 20;
+        for path in &paths { raw.extend(path.as_bytes()); raw.push(0); }
+        raw.push(0);
+        assert!(raw.len() < MAX_FILE_BYTES);
+        assert_eq!(file_list_count(&raw), Some(128));
+        let conversion = |b:&[u8], max| (b.len()<=max).then(||str::from_utf8(b).unwrap().to_owned());
+        assert_eq!(decode_file_batch(&raw, &||true, conversion), None);
+        raw.truncate(20+127*(MAX_PATH_UNITS+1));
+        raw.push(0);
+        assert_eq!(decode_file_batch(&raw, &||true, conversion), Some(vec![long;127]));
+        raw.resize(MAX_FILE_BYTES+1, 0);
+        assert_eq!(file_list_count(&raw), None);
+        // Failed conversion/revocation cannot produce a prefix.
+        let mut raw = vec![0;20]; raw[0] = 20; raw.extend(b"valid\0\xff\0\0");
+        assert!(decode_file_batch(&raw, &||true, |b,_|str::from_utf8(b).ok().map(str::to_owned)).is_none());
+        let live = std::cell::Cell::new(true);
+        assert!(decode_file_batch(&raw, &||live.get(), |_,_|{ live.set(false); Some("valid".into()) }).is_none());
+    }
+    #[test]
+    fn new_file_budget_includes_pinned_and_never_mutates_old_history_on_rejection() {
+        let mut s = Stash::default();
+        let now = Instant::now();
+        let old = vec![r"C:\old".to_owned()];
+        let new = vec![r"C:\new".to_owned()];
+        let cost = file_batch_cost(&old).unwrap().history_bytes;
+        s.try_push_at(StashKind::Files(old.clone()),1,None,now,cost).unwrap();
+        s.items[0].pinned = true;
+        let before = serde_json::to_string(&s).unwrap();
+        assert_eq!(s.try_push_at(StashKind::Files(new.clone()),2,None,now,cost), Err(FileBatchError::HistoryFull));
+        assert_eq!(s.try_push_at(StashKind::Files(vec!["bad\0path".into()]),3,None,now,cost), Err(FileBatchError::Invalid));
+        assert_eq!(serde_json::to_string(&s).unwrap(), before);
+        s.try_push_at(StashKind::Files(old.clone()),4,None,now,1).unwrap();
+        assert!(s.items[0].pinned);
+        assert_eq!(s.items[0].kind, StashKind::Files(old));
+        assert_eq!(s.next, 1);
+        let mut legacy: Stash = serde_json::from_str(r#"{"items":[{"id":7,"at":1,"pinned":true,"kind":{"Files":["bad\u0000path"]}}],"next":7}"#).unwrap();
+        let before = serde_json::to_string(&legacy).unwrap();
+        assert_eq!(legacy.try_push(StashKind::Files(new),5,None), Err(FileBatchError::HistoryFull));
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), before);
+        legacy.try_push(StashKind::Text("ordinary fixture".into()),6,None).unwrap();
+        assert_eq!(legacy.items.len(), 2);
+        assert_eq!(legacy.items[1].id, 7);
+    }
+
+    #[test]
+    fn explicit_pin_is_idempotent_and_never_accepts_ephemeral_codes() {
+        let now=Instant::now();
+        let mut st=Stash::default();
+        st.push(StashKind::Text("ordinary fixture".into()),1,None);
+        let id=st.items[0].id;
+        assert!(st.set_pinned(id,true));
+        assert!(!st.set_pinned(id,true));
+        assert!(st.get(id).unwrap().pinned);
+        assert!(st.set_pinned(id,false));
+        assert!(!st.set_pinned(id,false));
+        let (code,_)=st.offer_notification_code("fixture-auth".into(),"fixture".into(),2,2,now,false).unwrap();
+        assert!(!st.set_pinned(code,true));
+        assert!(!st.set_pinned(code,false));
+        assert!(!st.get(code).unwrap().pinned);
+        assert!(st.fresh(code,now+Stash::CODE_TTL).is_none());
+        assert!(!serde_json::to_string(&st).unwrap().contains("fixture-auth"));
+        // Duplicate legacy IDs are never an exact target.
+        let mut duplicate=st.get(id).unwrap().clone();
+        duplicate.pinned=true;
+        st.items.push(duplicate);
+        assert!(!st.set_pinned(id,true));
+        assert!(st.clear_snapshot().is_none());
+    }
+    #[test]
+    fn clear_snapshot_is_exact_and_preserves_every_kept_item() {
+        let now=Instant::now();
+        let mut st=Stash::default();
+        st.push(StashKind::Text("kept fixture".into()),1,None);
+        let keep=st.items[0].id;
+        st.set_pinned(keep,true);
+        st.push(StashKind::Text("recent fixture".into()),2,None);
+        let recent=st.items[0].id;
+        let (offer,_)=st.offer_notification_code("fixture-auth".into(),"fixture".into(),3,3,now,true).unwrap();
+        let old=st.clear_snapshot().unwrap();
+        assert_eq!(old,vec![recent,offer]);
+        st.push(StashKind::Text("new fixture".into()),4,None);
+        let added=st.items[0].id;
+        assert!(st.clear_if_snapshot(&old).is_none());
+        assert!(st.get(recent).is_some() && st.get(offer).is_some() && st.get(added).is_some());
+        let next=st.clear_snapshot().unwrap();
+        assert!(st.set_pinned(added,true));
+        assert!(st.clear_if_snapshot(&next).is_none());
+        assert_eq!(st.clear_snapshot().unwrap(),old);
+        st.items.reverse();
+        assert!(st.clear_if_snapshot(&old).is_some());
+        assert!(st.fresh(offer,now).is_none());
+        assert!(st.get(recent).is_none());
+        assert!(st.get(keep).unwrap().pinned && st.get(added).unwrap().pinned);
+        assert!(st.clear_snapshot().is_none());
+        assert!(st.clear_if_snapshot(&[]).is_none());
+    }
+
+    #[test]
+    fn duplicate_id_never_retargets_or_removes_a_distinct_kept_item() {
+        let now=Instant::now();
+        let mut st=Stash::default();
+        st.push(StashKind::Text("kept fixture".into()),1,None);
+        let id=st.items[0].id;
+        assert!(st.set_pinned(id,true));
+        let mut other=st.items[0].clone();
+        other.kind=StashKind::Text("different fixture".into());
+        other.pinned=false;
+        st.items.insert(0,other);
+        let before=st.items.clone();
+        assert!(st.get(id).is_none());
+        assert!(st.fresh(id,now).is_none());
+        assert!(st.find("",Sort::All).is_empty());
+        assert!(st.live_snapshot(now).is_none());
+        assert!(st.remove(id).is_empty());
+        assert!(!st.set_pinned(id,false));
+        assert!(st.clear_snapshot().is_none());
+        assert_eq!(st.items,before);
+        let mut zero=st.items[0].clone();zero.id=0;
+        st.items.push(zero);
+        assert!(st.get(0).is_none());
+        assert!(st.remove(0).is_empty());
+    }
+    #[test]
+    fn retained_image_and_file_refs_prevent_physical_cleanup_candidates(){
+        let mut st=Stash::default();
+        let item=|id,pinned,kind|StashItem{id,at:1,pinned,kind,picture:None};
+        let a=r"C:\Owned\Stash\a.png".to_owned();
+        let b=r"C:\Owned\Stash\b.png".to_owned();
+        let c=r"C:\Owned\Stash\c.png".to_owned();
+        let extended=format!("{}{}",r"\\?\",b.to_ascii_lowercase());
+        st.items=vec![
+            item(1,true,StashKind::Image(a.clone())),
+            item(2,false,StashKind::Image(a.clone())),
+            item(3,true,StashKind::Files(vec![extended])),
+            item(4,false,StashKind::Image(b.clone())),
+            item(5,false,StashKind::Image(c.clone())),
+        ];
+        let snapshot=st.clear_snapshot().unwrap();
+        assert_eq!(snapshot,vec![2,4,5]);
+        let mut gone=st.clear_if_snapshot(&snapshot).unwrap();
+        gone.push(c.replace('\\',"/").to_ascii_uppercase());
+        assert_eq!(st.cleanup_candidates(gone),vec![c.clone()]);
+        assert!(st.get(1).unwrap().pinned && st.get(3).unwrap().pinned);
+        // Same underlying ordinary spelling, not just the same ID.
+        st.items.push(item(6,false,StashKind::Image(a.replace('\\',"/").to_ascii_lowercase())));
+        let gone=st.remove(6);
+        assert!(st.cleanup_candidates(gone).is_empty());
+        assert_eq!(cleanup_path_key(r"C:\Owned\Stash\ı.png"),cleanup_path_key(r"c:\owned\stash\I.PNG"));
+        // UNC, relative, alternate streams, dot segments, device prefix,
+        // short/aliased or trailing-dot spellings cannot establish safety.
+        for bad in [r"relative.png",r"\\server\share\picture.png",r"\\.\C:\picture.png",
+            r"C:\Owned\..\picture.png",r"C:\picture.png:stream",r"C:\OWNED~1\picture.png",
+            r"C:\picture.png.",r"C:relative.png"]{
+            st.items.push(item(7,true,StashKind::Files(vec![bad.into()])));
+            assert!(st.cleanup_candidates(vec![c.clone()]).is_empty(),"{bad}");
+            st.items.pop();
+        }
+    }
+
     #[test]
     fn notification_revocation_clears_only_native_ephemeral_codes() {
         let now = Instant::now();

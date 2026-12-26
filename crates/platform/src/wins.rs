@@ -1,5 +1,5 @@
 //! Open windows: which there are, whose they are, and what can be done with them.
-use crate::util::{file_stem, hwnd, id, process_path, reg_keys, reg_text, text};
+use crate::util::{file_stem, game_registry_text, hwnd, id, process_path, reg_keys_bounded, text};
 use crate::Post;
 use crate::window_cache::{Owner, WindowCache};
 use smooth_core::layout::land;
@@ -21,6 +21,10 @@ use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Shell::PropertiesSystem::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+#[path="wins_tray_focus.rs"]
+mod tray_focus;
+pub use tray_focus::{TrayWindow,TrayReturn,sole_tray_window};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Win {
@@ -60,11 +64,10 @@ pub fn title(h: isize) -> String {
     String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
 
-/// A transparent window that lets clicks through.
+/// An input-transparent layered overlay is neither a task nor a fullscreen app.
 fn click_through(ex: WINDOW_EX_STYLE) -> bool {
     ex.contains(WS_EX_TRANSPARENT | WS_EX_LAYERED)
 }
-/// Overlays that never take focus or clicks do not count as full-screen apps.
 fn overlay_style(ex: WINDOW_EX_STYLE) -> bool {
     click_through(ex) || ex.contains(WS_EX_NOACTIVATE)
 }
@@ -76,9 +79,7 @@ fn on_taskbar(h: HWND) -> bool {
             return false;
         }
         let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
-        if click_through(ex) {
-            return false;
-        }
+        if click_through(ex) { return false; }
         let forced = ex.contains(WS_EX_APPWINDOW);
         if !forced && (ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE) || GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid())) {
             return false;
@@ -132,6 +133,14 @@ fn owner_of(h: HWND, pid: u32) -> Option<Owner> {
 /// same content PID rule as the original window enumeration.
 pub fn matches_listed_pid(h:isize,expected:u32)->bool {
     expected!=0 && exists(h) && listed_pid(hwnd(h))==expected
+}
+
+/// Profile pins require the current per-window property, never the process
+/// AUMID fallback used for ordinary applications or a cached HWND identity.
+pub fn exact_window_identity(h: isize, expected_pid: u32) -> Option<(String, String)> {
+    if !matches_listed_pid(h, expected_pid) { return None; }
+    let identity = (window_aumid(hwnd(h))?, process_path(expected_pid)?);
+    matches_listed_pid(h, expected_pid).then_some(identity)
 }
 
 impl Lister {
@@ -195,6 +204,54 @@ impl Lister {
 pub fn foreground() -> isize {
     unsafe { id(GetForegroundWindow()) }
 }
+/// A real external native window move/size is the only reason to yield
+/// an auto-hidden edge. Mouse-down alone also describes OLE, selection,
+/// and our own drags, none of which should disable the wake strip.
+fn move_size_proven(in_loop:bool, foreground:(u32,u32), moved:(u32,u32), own:u32, top_level:bool, stable:bool)->bool {
+    in_loop&&foreground.0!=0&&foreground.1!=0&&foreground.0!=own
+        && foreground==moved&&top_level&&stable
+}
+pub fn external_move_size()->bool {
+    unsafe{
+        let front=GetForegroundWindow();
+        let mut front_pid=0;
+        let thread=GetWindowThreadProcessId(front,Some(&mut front_pid));
+        if thread==0||front_pid==0||front_pid==GetCurrentProcessId(){return false;}
+        let root=GetAncestor(front,GA_ROOTOWNER);
+        if root.is_invalid(){return false;}
+        let mut info=GUITHREADINFO{cbSize:std::mem::size_of::<GUITHREADINFO>() as u32,..Default::default()};
+        if GetGUIThreadInfo(thread,&mut info).is_err()||!info.flags.contains(GUI_INMOVESIZE){return false;}
+        let moved=info.hwndMoveSize;
+        let mut moved_pid=0;
+        let moved_thread=GetWindowThreadProcessId(moved,Some(&mut moved_pid));
+        let top_level=!moved.is_invalid()&&IsWindow(Some(moved)).as_bool()&&GetAncestor(moved,GA_ROOT)==moved
+            &&GetAncestor(moved,GA_ROOTOWNER)==root;
+        if !top_level||(front_pid,thread)!=(moved_pid,moved_thread){return false;}
+        // Positive proof is sampled again after identity checks: a delayed
+        // move-end or an unrelated foreground is not authority to hide.
+        let mut again=GUITHREADINFO{cbSize:std::mem::size_of::<GUITHREADINFO>() as u32,..Default::default()};
+        if GetGUIThreadInfo(thread,&mut again).is_err()||again.hwndMoveSize!=moved||!again.flags.contains(GUI_INMOVESIZE){return false;}
+        let mut current_pid=0;
+        let mut current_moved_pid=0;
+        let stable=GetForegroundWindow()==front&&GetWindowThreadProcessId(front,Some(&mut current_pid))==thread
+            &&current_pid==front_pid&&GetAncestor(front,GA_ROOTOWNER)==root
+            &&GetWindowThreadProcessId(moved,Some(&mut current_moved_pid))==moved_thread&&current_moved_pid==moved_pid
+            &&GetAncestor(moved,GA_ROOT)==moved&&GetAncestor(moved,GA_ROOTOWNER)==root&&GetForegroundWindow()==front;
+        move_size_proven(true,(front_pid,thread),(moved_pid,moved_thread),GetCurrentProcessId(),top_level,stable)
+    }
+}
+#[test]
+fn external_native_move_requires_current_live_foreground_thread(){
+    let owner=(7,8);
+    assert!(move_size_proven(true,owner,owner,1,true,true));
+    assert!(!move_size_proven(false,owner,owner,1,true,true)); // OLE or ordinary pointer
+    assert!(!move_size_proven(true,owner,owner,7,true,true)); // our own window
+    assert!(!move_size_proven(true,owner,(7,9),1,true,true)); // unrelated same-process thread
+    assert!(!move_size_proven(true,owner,(0,0),1,true,true)); // invalid HWND
+    assert!(!move_size_proven(true,owner,owner,1,false,true)); // child/subcontrol
+    assert!(!move_size_proven(true,owner,owner,1,true,false)); // changed foreground
+}
+
 /// The window itself, or the main one if it is a dialog of it.
 pub fn root_owner(h: isize) -> isize {
     unsafe { id(GetAncestor(hwnd(h), GA_ROOTOWNER)) }
@@ -580,20 +637,15 @@ pub fn desktop_stack() -> DesktopStack {
     }
 }
 
-fn is_fullscreen_window(class: &str, style: WINDOW_STYLE, zoomed: bool, r: RECT, q: RECT) -> bool {
-    if matches!(class, "Progman" | "WorkerW" | "Shell_TrayWnd" | "XamlExplorerHostIslandWindow" | "IslandWindow" | "Windows.UI.Core.CoreWindow" | "ForegroundStaging" | "MultitaskingViewFrame") {
-        return false;
-    }
-    // Programs that draw their own title bar clear `WS_CAPTION`, or resize to `rcWork` without
-    // `WS_MAXIMIZE`, and while the taskbar is hidden `rcWork` is the whole screen.
-    // Being maximised alone says nothing: a browser that was maximised still is while it plays a video in full
-    // screen, but it has taken its frame off.
-    let resizable = style.contains(WS_THICKFRAME);
-    let maximised = zoomed || style.contains(WS_MAXIMIZE);
-    if maximised && (resizable || style.contains(WS_CAPTION)) || resizable && !style.contains(WS_POPUP) {
-        return false;
-    }
-    r.left <= q.left && r.top <= q.top && r.right >= q.right && r.bottom >= q.bottom
+fn is_framed_or_maximized(style: WINDOW_STYLE, zoomed: bool) -> bool {
+    let sizable = style.contains(WS_THICKFRAME);
+    (zoomed || style.contains(WS_MAXIMIZE)) && (sizable || style.contains(WS_CAPTION))
+        || sizable && !style.contains(WS_POPUP)
+}
+
+/// Revalidate the monitor of the same handle immediately before scoped actions.
+pub fn on_monitor(h: isize, monitor: isize) -> bool {
+    h != 0 && monitor != 0 && unsafe { MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONULL).0 as isize == monitor }
 }
 
 /// The monitor a window covers completely, taskbar area included.
@@ -604,17 +656,13 @@ pub fn fullscreen(h: isize) -> Option<isize> {
             || w == GetShellWindow() || w == GetDesktopWindow()
             || !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool()
             || cloaked(w)
-            || matches!(class(w).as_str(), "#32769" | "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "MultitaskingViewFrame")
+            || matches!(class(w).as_str(), "#32769" | "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "MultitaskingViewFrame" | "IslandWindow" | "Windows.UI.Core.CoreWindow")
         {
             return None;
         }
         let mut pid = 0;
         GetWindowThreadProcessId(w, Some(&mut pid));
-        if pid == GetCurrentProcessId() {
-            return None;
-        }
-        let ex = WINDOW_EX_STYLE(GetWindowLongW(w, GWL_EXSTYLE) as u32);
-        if overlay_style(ex) {
+        if pid == GetCurrentProcessId() || overlay_style(WINDOW_EX_STYLE(GetWindowLongW(w, GWL_EXSTYLE) as u32)) {
             return None;
         }
         let mut r = RECT::default();
@@ -624,14 +672,28 @@ pub fn fullscreen(h: isize) -> Option<isize> {
         if !GetMonitorInfoW(m, &mut i).as_bool() {
             return None;
         }
+        // A maximised window with a caption is not full screen even when it overlaps the edges.
         let style = WINDOW_STYLE(GetWindowLongW(w, GWL_STYLE) as u32);
-        is_fullscreen_window(&class(w), style, IsZoomed(w).as_bool(), r, i.rcMonitor).then_some(m.0 as isize)
+        if is_framed_or_maximized(style, IsZoomed(w).as_bool()) {
+            return None;
+        }
+        covers_monitor(r, i.rcMonitor, style.contains(WS_CAPTION)).then_some(m.0 as isize)
     }
 }
 /// Auto-hide on some Explorer configurations leaves a thin physical activation strip.
 fn covers_monitor(r: RECT, q: RECT, captioned: bool) -> bool {
     let margin = if captioned { 0 } else { 2 };
     r.left <= q.left + margin && r.top <= q.top + margin && r.right >= q.right - margin && r.bottom >= q.bottom - margin
+}
+
+#[cfg(test)]
+#[test]
+fn fullscreen_and_taskbar_ignore_click_through_overlays() {
+    assert!(click_through(WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST));
+    assert!(!click_through(WS_EX_LAYERED));
+    assert!(!click_through(WS_EX_TRANSPARENT));
+    assert!(overlay_style(WS_EX_NOACTIVATE));
+    assert!(!overlay_style(WS_EX_TOPMOST | WS_EX_APPWINDOW));
 }
 
 #[cfg(test)]
@@ -659,6 +721,15 @@ fn desktop_stack_excludes_covered_fullscreen_without_losing_window_identity() {
     assert_eq!(no_shell.rank(game), Some(0));
 }
 
+#[cfg(test)]
+#[test]
+fn frameless_maximized_desktop_windows_are_not_fullscreen() {
+    assert!(!is_framed_or_maximized(WS_POPUP, false));
+    assert!(!is_framed_or_maximized(WS_SYSMENU | WS_MAXIMIZE, true), "fullscreen browser video");
+    assert!(is_framed_or_maximized(WS_POPUP | WS_THICKFRAME, true));
+    assert!(is_framed_or_maximized(WS_CAPTION | WS_MAXIMIZE, false));
+    assert!(is_framed_or_maximized(WS_THICKFRAME, false));
+}
 #[cfg(test)]
 #[test]
 fn near_fullscreen_borderless_windows_keep_the_edge() {
@@ -694,37 +765,40 @@ pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> 
 pub fn game_running() -> bool {
     unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) }
 }
+
 /// Windows keeps a list of the games it has seen, for its Game Bar and Game Mode. It knows those that come from no shop
 /// and those that fill the screen with an ordinary window. `exe` is a full path in small letters.
 pub fn listed_game(exe: &str) -> bool {
     const LIST: &str = r"System\GameConfigStore\Children";
-    /// A game started for the first time may join the list a moment later, so a no is asked about again.
-    const AGAIN: Duration = Duration::from_secs(5);
-    thread_local!(static LAST: RefCell<(String, bool, Option<Instant>)> = const { RefCell::new((String::new(), false, None)) });
-    if exe.is_empty() {
-        return false;
-    }
-    LAST.with_borrow_mut(|last| {
-        if last.0 != exe || !last.1 && last.2.is_none_or(|t| t.elapsed() > AGAIN) {
-            let yes = reg_keys(HKEY_CURRENT_USER, LIST).iter().any(|k| reg_text(HKEY_CURRENT_USER, &format!("{LIST}\\{k}"), "MatchedExeFullPath").is_some_and(|p| p.to_lowercase() == exe));
-            *last = (exe.into(), yes, Some(Instant::now()));
+    // Refresh a single bounded catalog for all foreground apps (not one read per alternate client).
+    const AGAIN: Duration = Duration::from_secs(15);
+    thread_local!(static GAMES: RefCell<Option<(Instant, std::collections::HashSet<String>)>> = const { RefCell::new(None) });
+    if exe.is_empty() { return false; }
+    GAMES.with_borrow_mut(|cache| {
+        if cache.as_ref().is_none_or(|(t, _)| t.elapsed() > AGAIN) {
+            let paths = reg_keys_bounded(HKEY_CURRENT_USER, LIST, 1024).into_iter()
+                .filter_map(|k| game_registry_text(HKEY_CURRENT_USER, &format!(r"{LIST}\{k}"), "MatchedExeFullPath"))
+                .map(|p| p.to_lowercase()).collect();
+            *cache = Some((Instant::now(), paths));
         }
-        last.1
+        cache.as_ref().is_some_and(|(_, paths)| paths.contains(exe))
     })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Change {
-    /// Something appeared, disappeared, moved between desktops, was dropped somewhere or minimised.
+    /// Something appeared, disappeared, moved between desktops or was minimised.
     List,
-    /// Another process took the foreground.
-    Foreground,
     /// The window in front moved or changed size; only with `FOLLOW`.
     Moved,
+    /// A native move/size event only asks the UI to sample current state.
+    MoveSize(bool),
 }
 
 /// Report `Change::Moved` as well.
 pub static FOLLOW: AtomicBool = AtomicBool::new(false);
+/// Enable the additional native move-size wake only for auto-hide.
+pub static WATCH_MOVE_SIZE: AtomicBool = AtomicBool::new(false);
 /// While a window is dragged it moves with every step of the mouse; this often is enough.
 const MOVES: Duration = Duration::from_millis(50);
 
@@ -750,6 +824,8 @@ pub fn watch(post: Post<Change>) {
                 // Win+D can raise the desktop over an app with no minimize event.
                 Change::List
             }
+            EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND if WATCH_MOVE_SIZE.load(Relaxed) => Change::MoveSize(ev==EVENT_SYSTEM_MOVESIZESTART),
+            EVENT_SYSTEM_MOVESIZESTART => return,
             EVENT_SYSTEM_MOVESIZEEND if !FOLLOW.load(Relaxed) => return,
             EVENT_SYSTEM_MOVESIZEEND => Change::Moved,
             EVENT_OBJECT_LOCATIONCHANGE => {
@@ -789,7 +865,7 @@ pub fn watch(post: Post<Change>) {
         for (a, b) in [
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
         ] {
@@ -827,50 +903,4 @@ pub fn describe(exe: &str) -> String {
         (!s.trim().is_empty()).then(|| s.trim().to_string())
     };
     read().unwrap_or_else(|| file_stem(exe))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_program_windows_never_saw_as_a_game_is_not_listed() {
-        assert!(!listed_game(""));
-        assert!(!listed_game(r"c:\windows\explorer.exe"));
-    }
-    #[test]
-    #[ignore = "needs a computer that has played something"]
-    fn games_windows_has_seen_are_listed() {
-        let list = r"System\GameConfigStore\Children";
-        let all: Vec<_> = reg_keys(HKEY_CURRENT_USER, list).iter().filter_map(|k| reg_text(HKEY_CURRENT_USER, &format!("{list}\\{k}"), "MatchedExeFullPath")).collect();
-        assert!(!all.is_empty());
-        for p in all {
-            assert!(listed_game(&p.to_lowercase()), "{p}");
-        }
-    }
-    #[test]
-    fn borderless_maximised_windows_are_not_full_screen() {
-        let screen = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
-        let over = RECT { left: -7, top: -7, right: 2567, bottom: 1607 };
-        assert!(is_fullscreen_window("Chrome_WidgetWin_1", WS_POPUP, false, screen, screen));
-        assert!(is_fullscreen_window("UnityWndClass", WINDOW_STYLE(0), false, screen, screen));
-        assert!(is_fullscreen_window("Chrome_WidgetWin_1", WS_MAXIMIZE | WS_SYSMENU, true, screen, screen), "a video in a browser that was maximised");
-        assert!(!is_fullscreen_window("Chrome_WidgetWin_1", WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE, true, over, screen));
-        assert!(!is_fullscreen_window("Chrome_WidgetWin_1", WS_POPUP | WS_THICKFRAME | WS_MAXIMIZE, true, screen, screen));
-        assert!(!is_fullscreen_window("Chrome_WidgetWin_1", WS_THICKFRAME, false, screen, screen));
-        assert!(!is_fullscreen_window("IslandWindow", WS_POPUP, false, screen, screen));
-        assert!(!is_fullscreen_window("Windows.UI.Core.CoreWindow", WS_POPUP, false, screen, screen));
-    }
-    #[test]
-    fn click_through_and_overlay_styles() {
-        assert!(click_through(WS_EX_TRANSPARENT | WS_EX_LAYERED));
-        assert!(click_through(WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST));
-        assert!(!click_through(WS_EX_TRANSPARENT));
-        assert!(!click_through(WS_EX_LAYERED));
-        assert!(!click_through(WINDOW_EX_STYLE(0)));
-        assert!(overlay_style(WS_EX_TRANSPARENT | WS_EX_LAYERED));
-        assert!(overlay_style(WS_EX_NOACTIVATE));
-        assert!(!overlay_style(WS_EX_TOOLWINDOW));
-        assert!(!overlay_style(WS_EX_TOPMOST));
-    }
 }

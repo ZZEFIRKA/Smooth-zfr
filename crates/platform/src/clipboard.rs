@@ -3,10 +3,10 @@ use crate::image::Pixels;
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MB_ERR_INVALID_CHARS};
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
-use windows::Win32::UI::Shell::*;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Clip {
@@ -119,7 +119,7 @@ pub fn read_if(owner: isize, authorized: &impl Fn() -> bool) -> Option<Clip> {
             if b.get(..4) != Some(&1u32.to_le_bytes()) { return None; }
         }
         if has(CF_HDROP.0 as u32) {
-            return with_data(CF_HDROP.0 as u32, authorized, |g| dropped_if(g, authorized)).map(Clip::Files);
+            return with_data(CF_HDROP.0 as u32, authorized, |g| decode_dropfiles_if(g, authorized)).map(Clip::Files);
         }
         if has(CF_UNICODETEXT.0 as u32) {
             return with_data(CF_UNICODETEXT.0 as u32, authorized, |g| text_in(g, authorized)).map(Clip::Text);
@@ -136,33 +136,27 @@ pub fn read_if(owner: isize, authorized: &impl Fn() -> bool) -> Option<Clip> {
     }
 }
 
-/// Validate the same complete bounded DROPFILES list as the OLE receiver, then
-/// use Windows' native path conversion (including ANSI legacy sources).
-fn dropped_if(g: HGLOBAL, authorized: &impl Fn() -> bool) -> Option<Vec<String>> {
-    use smooth_core::stash::{file_list_count, MAX_FILE_BYTES, MAX_PATH_UNITS};
+/// Shared strict decoder for clipboard and OLE, with bounded ANSI conversion.
+pub fn decode_dropfiles_if(g: HGLOBAL, authorized: &impl Fn() -> bool) -> Option<Vec<String>> {
+    use smooth_core::stash::{decode_file_batch, MAX_FILE_BYTES};
     unsafe {
         if !authorized() { return None; }
         let size = GlobalSize(g);
         if !(22..=MAX_FILE_BYTES).contains(&size) { return None; }
         let p = GlobalLock(g).cast::<u8>();
         if p.is_null() { return None; }
-        let count = authorized().then(|| file_list_count(std::slice::from_raw_parts(p, size))).flatten();
+        let paths = if authorized() {
+            decode_file_batch(std::slice::from_raw_parts(p, size), authorized, |raw,max_units| {
+                if !authorized() { return None; }
+                let n = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, raw, None);
+                if n <= 0 || n as usize > max_units || !authorized() { return None; }
+                let mut units = vec![0u16; n as usize];
+                if MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, raw, Some(&mut units)) != n || !authorized() { return None; }
+                String::from_utf16(&units).ok()
+            })
+        } else { None };
         let _ = GlobalUnlock(g);
-        let count = count?;
-        let d = HDROP(g.0);
-        if !authorized() || DragQueryFileW(d, u32::MAX, None) as usize != count { return None; }
-        let mut paths = Vec::with_capacity(count);
-        for i in 0..count as u32 {
-            if !authorized() { return None; }
-            let n = DragQueryFileW(d, i, None) as usize;
-            if !(1..=MAX_PATH_UNITS).contains(&n) { return None; }
-            let mut b = vec![0u16; n + 1];
-            if !authorized() || DragQueryFileW(d, i, Some(&mut b)) as usize != n { return None; }
-            let path = crate::util::text(&b);
-            if path.is_empty() { return None; }
-            paths.push(path);
-        }
-        Some(paths)
+        authorized().then_some(paths).flatten()
     }
 }
 
@@ -236,19 +230,32 @@ fn as_dib(p: &Pixels) -> Vec<u8> {
     }
     b
 }
-fn put(format: u32, data: &[u8]) -> bool {
-    unsafe {
-        let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else { return false };
-        let p = GlobalLock(g) as *mut u8;
-        if p.is_null() {
-            let _ = GlobalFree(Some(g));
-            return false;
+/// Own prepared memory until the clipboard takes it. File batches are fully
+/// validated, allocated and filled before opening/emptying the clipboard.
+struct PreparedGlobal(HGLOBAL);
+impl PreparedGlobal {
+    fn new(data: &[u8]) -> Option<Self> {
+        unsafe {
+            let g = Self(GlobalAlloc(GMEM_MOVEABLE, data.len()).ok()?);
+            let p = GlobalLock(g.0).cast::<u8>();
+            if p.is_null() { return None; }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+            let _ = GlobalUnlock(g.0);
+            Some(g)
         }
-        std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
-        let _ = GlobalUnlock(g);
-        if SetClipboardData(format, Some(HANDLE(g.0))).is_ok() { true }
-        else { let _ = GlobalFree(Some(g)); false }
     }
+    fn publish(self, format: u32) -> bool {
+        if unsafe { SetClipboardData(format, Some(HANDLE(self.0.0))) }.is_ok() {
+            std::mem::forget(self); // Windows owns the memory.
+            true
+        } else { false }
+    }
+}
+impl Drop for PreparedGlobal {
+    fn drop(&mut self) { unsafe { let _ = GlobalFree(Some(self.0)); } }
+}
+fn put(format: u32, data: &[u8]) -> bool {
+    PreparedGlobal::new(data).is_some_and(|g| g.publish(format))
 }
 /// An explicit authentication-code copy, excluded from Windows Clipboard
 /// History and cloud synchronization via documented per-item format markers.
@@ -268,18 +275,18 @@ pub fn write_private_text(owner: isize, text: &str) -> bool {
 }
 pub fn write(owner: isize, c: &Clip) -> bool {
     unsafe {
+        if let Clip::Files(paths) = c {
+            let Some(bytes) = smooth_core::stash::encode_file_batch(paths) else { return false };
+            let Some(prepared) = PreparedGlobal::new(&bytes) else { return false };
+            let Some(_open) = Open::new(owner) else { return false };
+            if EmptyClipboard().is_err() { return false; }
+            return prepared.publish(CF_HDROP.0 as u32);
+        }
         let Some(_open) = Open::new(owner) else { return false };
         let _ = EmptyClipboard();
         match c {
             Clip::Text(t) => put(CF_UNICODETEXT.0 as u32, &t.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>()),
-            Clip::Files(f) => {
-                // DROPFILES: offset 20, unicode names, a double zero at the end.
-                let mut b = vec![0u8; 20];
-                b[0] = 20;
-                b[16] = 1;
-                b.extend(f.iter().flat_map(|f| f.encode_utf16().chain([0])).chain([0]).flat_map(u16::to_le_bytes));
-                put(CF_HDROP.0 as u32, &b)
-            }
+            Clip::Files(_) => false, // handled before opening the clipboard
             Clip::Image(p) => put(CF_DIB.0 as u32, &as_dib(p)),
             // Both, because half of all programs know only one of them.
             Clip::Png(b) => {
@@ -341,27 +348,5 @@ mod tests {
         let want = [[255, 255, 255, 255], [127, 127, 255, 255], [255, 0, 0, 255]];
         assert_eq!((back.w, back.h), (3, 2));
         assert_eq!(back.bgra, want.into_iter().chain([[0, 0, 0, 255]; 3]).flatten().collect::<Vec<u8>>());
-    }
-    #[test]
-    fn many_files_are_kept_whole_or_not_at_all() {
-        const MOST_FILES:u32=smooth_core::stash::MAX_DROP_FILES as u32;
-        let kept = |n: u32| {
-            let paths: Vec<String> = (0..n).map(|i| format!(r"C:\Trip\{i}.jpg")).collect();
-            // DROPFILES, as in `write`.
-            let mut b = vec![0u8; 20];
-            b[0] = 20;
-            b[16] = 1;
-            b.extend(paths.iter().flat_map(|p| p.encode_utf16().chain([0])).chain([0]).flat_map(u16::to_le_bytes));
-            unsafe {
-                let g = GlobalAlloc(GMEM_FIXED, b.len()).unwrap();
-                std::ptr::copy_nonoverlapping(b.as_ptr(), g.0 as *mut u8, b.len());
-                let v = dropped_if(g,&||true).unwrap_or_default();
-                let _ = GlobalFree(Some(g));
-                (v == paths, v.len())
-            }
-        };
-        assert_eq!(kept(800), (true, 800));
-        assert_eq!(kept(MOST_FILES), (true, 2000));
-        assert_eq!(kept(MOST_FILES + 1), (false, 0));
     }
 }

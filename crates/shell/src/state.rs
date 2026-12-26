@@ -2,7 +2,8 @@
 use smooth_compose::Bitmap;
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, AppsOn, Config, Island, Lang};
+use smooth_core::config::{Agents, Config, Island, Lang};
+#[cfg(test)] use smooth_core::config::AppsOn;
 use smooth_core::date::Date;
 use smooth_core::edit::TextBox;
 use smooth_core::feeds::{Town, Weather};
@@ -140,6 +141,7 @@ pub enum Field {
 /// Which settings popover is expanded within the settings panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsChoice {
+    Messengers,
     TrayApps,
     PinReview,
     PaletteShare,
@@ -237,7 +239,7 @@ impl SettingSlider {
             Self::PanelGap => (2, 24, " px"),
             Self::PanelRadius => (0, 24, " px"),
             Self::EdgeOffset => (0, 36, " px"),
-            Self::IconSize => (16, 32, " px"),
+            Self::IconSize => (smooth_core::config::APP_ICON_MIN, smooth_core::config::APP_ICON_MAX, " px"),
             Self::PlayerWidth => (224, 320, " px"),
             Self::PreviewSize => (120, 260, " px"),
             Self::BarOutlineWidth => (0, 40, " px"),
@@ -298,7 +300,7 @@ pub enum Slide {
     Brightness(os::power::Target),
     App(String),
     SpotifyVolume(crate::spotify_volume::Source),
-    Seek,
+    Seek(u64),
     Tint,
     Setting(SettingSlider),
     Colour(ColourSetting, usize),
@@ -378,18 +380,22 @@ pub enum Act {
     Paste(u64),
     StashCopy(u64),
     StashPin(u64),
+    /// Explicit desired state from a particular rendered clipboard row.
+    StashSetPinned(u64,bool),
     StashDelete(u64),
     StashClear,
+    /// Clear only the exact complete unpinned history set shown in Win+V.
+    StashClearSnapshot(Vec<u64>),
     Sort(Sort),
     /// Draw on a picture.
     Edit(String),
     TodoDone(usize),
     TodoDelete(usize),
-    NoteOpen(u32, Option<u64>),
+    NoteOpen(os::notify::NoteKey, Option<u64>),
     /// Show a thread of T3 Code.
     Agent(String),
-    NoteDismiss(u32, Option<u64>),
-    NotesClear(u64),
+    NoteDismiss(os::notify::NoteKey, Option<u64>),
+    NotesClear(u64, Vec<os::notify::NoteKey>),
     CopyCode(u64),
     Day(Date),
     Month,
@@ -444,6 +450,7 @@ pub enum Act {
     CopySetting(String),
     Town(Town),
     Set(Change),
+    DisplayProfile(smooth_core::display_profiles::Edit),
     SettingsChoice(SettingsChoice),
     SettingsLanguage(Lang),
     SettingsColour(ColourSetting, String),
@@ -639,7 +646,10 @@ pub enum ElevatedInputStatus {
 
 pub struct State {
     pub cfg: Config,
+    /// Latest config is visible but a normal atomic write could not finish.
+    pub config_save_pending: bool,
     pub elevated_input_status: ElevatedInputStatus,
+    pub(crate) ctrl_esc_gate: crate::input_policy::CtrlEscGate,
     pub layout_code:String,
     pub look: os::util::SystemLook,
     pub pal: Palette,
@@ -680,7 +690,9 @@ pub struct State {
     pub native_start: Option<smooth_core::pins::NativeStart>,
     pub native_start_view: Option<smooth_core::pins::StartLayout>,
     /// The same pins as Windows keeps them: the id and the program.
-    pub shortcuts: Vec<smooth_core::tasks::Shortcut>,
+    pub shortcuts: Vec<(String, String)>,
+    /// Ephemeral proof from the same complete Taskband read, not config.
+    pub browser_profiles: os::apps::BrowserProfiles,
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
     pub wanted: RefCell<HashSet<String>>,
 
@@ -690,12 +702,13 @@ pub struct State {
     pub spotify_local_volume:Option<(crate::spotify_volume::Source,u8)>,
     pub spotify_local_muted:bool,
     pub track: Option<os::media::Track>,
+    /// Ephemeral exact selected native media session, never saved.
+    pub media_source: u64,
     pub players: Vec<os::media::Player>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
     pub app_output_menu: Option<String>,
-    pub mixer: bool,
     pub net: os::net::Net,
     /// None until the first receiver scan (or after its readings expire).
     pub radio_devices: Option<Vec<os::radio_battery::Device>>,
@@ -704,6 +717,8 @@ pub struct State {
     pub screens: Vec<os::power::Screen>,
     pub brightness_epoch: u64,
     pub mode: Option<os::power::Mode>,
+    /// Only a current verified pane snapshot may expose editable choices.
+    pub power_choices_ready: bool,
     pub plans: Vec<os::power::Plan>,
     pub in_use: os::privacy::InUse,
 
@@ -769,11 +784,13 @@ pub struct State {
     pub switch_selected: usize,
     pub monitor: isize,
     /// The main one of the screens with a bar.
-    pub displays: Vec<(isize,String)>,
     pub main: isize,
+    pub(crate) display_profiles: smooth_core::display_profiles::Topology,
     pub claude_ready: bool,
     pub autostart: bool,
 }
+
+pub(crate) fn unresolved_window(id: &str) -> bool { id.starts_with("smooth:unresolved-window:") }
 
 fn cached_native_start(bar: &smooth_core::config::Bar) -> Option<smooth_core::pins::StartLayout> {
     if bar.start_protect_legacy && bar.start_native_seen.is_none() { return None; }
@@ -810,7 +827,9 @@ impl State {
             layout_code:os::util::layout_code(),
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
+            config_save_pending:false,
             elevated_input_status: ElevatedInputStatus::Idle,
+            ctrl_esc_gate: Default::default(),
             look,
             accent,
             previous_palette: None,
@@ -843,6 +862,7 @@ impl State {
             native_start: None,
             native_start_view,
             shortcuts: vec![],
+            browser_profiles: os::apps::BrowserProfiles::default(),
             icons: Default::default(),
             wanted: Default::default(),
             music_offset: [0; 3],
@@ -850,12 +870,12 @@ impl State {
             spotify_volume: Default::default(),
             spotify_local_volume:None,spotify_local_muted:false,
             track: None,
+            media_source: 0,
             players: vec![],
             cover: None,
             levels: Default::default(),
             sound: Default::default(),
             app_output_menu: None,
-            mixer: false,
             net: Default::default(),
             radio_devices: None,
             headsetcontrol_status: Default::default(),
@@ -863,6 +883,7 @@ impl State {
             screens: vec![],
             brightness_epoch: 0,
             mode: None,
+            power_choices_ready: false,
             plans: vec![],
             in_use: Default::default(),
             stats: Default::default(),
@@ -916,8 +937,8 @@ impl State {
             switch: vec![],
             switch_selected: crate::switch_session::NO_SELECTION,
             monitor: 0,
-            displays: vec![],
             main: 0,
+            display_profiles: Default::default(),
             claude_ready: false,
             autostart: false,
         }
@@ -966,7 +987,19 @@ impl State {
     }
     /// The picture for an app or file, or nothing yet; a missing one is asked for.
     pub fn icon(&self, key: &str) -> Option<Rc<Bitmap>> {
-        if !self.face_authorized(key) { return None; }
+        if !self.face_authorized(key) || unresolved_window(key) { return None; }
+        // Use the ordinary local browser icon, not an arbitrary .lnk icon
+        // reference which could be remote. Profile IDs stay distinct in UI.
+        let browser_key;
+        let key = if self.browser_profiles.claimed(key) {
+            match self.browser_launch(key) {
+                os::apps::ProfileLaunch::Ready(p) => {
+                    browser_key = format!("{}{}", crate::icons::BROWSER, p.executable());
+                    browser_key.as_str()
+                },
+                _ => return None,
+            }
+        } else { key };
         let icons = self.icons.borrow();
         match icons.get(key) {
             Some(i) => i.clone(),
@@ -977,6 +1010,20 @@ impl State {
         }
     }
     /// The app behind a notification. Some programs send theirs under a name of their own.
+    /// Keep the original Windows identity for permission checks and dismissal.
+    /// Redact before requesting an avatar, presenting an accessible label or detecting codes.
+    pub fn present_note(&self, n:&mut os::notify::Note)->bool {
+        use smooth_core::messenger::{mode,Preview};
+        let Some((app,preview))=mode(&self.cfg.alerts.messengers,&n.aumid,&n.app) else{return true;};
+        n.app=app.into();
+        if preview!=Preview::Message {
+            n.title=app.into();
+            n.body=smooth_core::i18n::tr("New activity").into();
+            n.face=None;
+            n.link=None;
+        }
+        preview!=Preview::Off
+    }
     pub fn sender(&self, n: &os::notify::Note) -> String {
         let (id, name) = (&n.aumid, &n.app);
         let under = |a: &str| id.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
@@ -990,16 +1037,65 @@ impl State {
             return None;
         }
         self.wins.iter()
-            .filter(|w| self.owner.get(&w.hwnd).is_some_and(|a| a.eq_ignore_ascii_case(id)) || w.aumid.eq_ignore_ascii_case(id) || w.exe.eq_ignore_ascii_case(id))
+            .filter(|w| {
+                if self.known_browser_profile(id) { return self.browser_window_live(id, w); }
+                self.owner.get(&w.hwnd).is_some_and(|a| a.eq_ignore_ascii_case(id)) || w.aumid.eq_ignore_ascii_case(id) || w.exe.eq_ignore_ascii_case(id)
+            })
             .min_by_key(|w| (w.hwnd != self.active, w.minimized))
             .map(|w| w.hwnd)
     }
 
     pub fn app_name(&self, id: &str) -> String {
+        if unresolved_window(id) {
+            if let Some(w) = self.wins.iter().find(|w| self.owner.get(&w.hwnd).is_some_and(|owner| owner == id)) { return w.title.clone(); }
+        }
+        if let Some(p) = self.browser_profiles.display(id) {
+            return format!("{} ({})", os::util::file_stem(p.shortcut()), p.label());
+        }
         if let Some(a) = self.app(id) {
             return a.name.clone();
         }
         self.names.get(id).cloned().unwrap_or_else(|| os::util::file_stem(id))
+    }
+    pub fn known_browser_profile(&self, id: &str) -> bool {
+        self.browser_profiles.claimed(id) || self.apps.iter().any(|a| a.id.eq_ignore_ascii_case(id) && a.browser_profile_hint())
+    }
+    pub fn browser_drag_blocked(&self, w: &os::wins::Win) -> bool {
+        if self.known_browser_profile(&w.aumid) { return true; }
+        if !os::apps::profile_browser_executable(&w.exe) { return false; }
+        match os::wins::exact_window_identity(w.hwnd, w.pid) {
+            Some((id, _)) => self.known_browser_profile(&id),
+            None => self.browser_profiles.has_browser_executable(&w.exe),
+        }
+    }
+    pub fn browser_launch(&self, id: &str) -> os::apps::ProfileLaunch<'_> {
+        use os::apps::ProfileLaunch;
+        if unresolved_window(id) { return ProfileLaunch::Blocked; }
+        match self.browser_profiles.launch_for(id, self.native_pin_status, &self.apps) {
+            ProfileLaunch::NotProfile if self.apps.iter().any(|a| a.id.eq_ignore_ascii_case(id) && a.browser_profile_hint()) => ProfileLaunch::Blocked,
+            ProfileLaunch::NotProfile if !id.contains(":\\") && !id.starts_with("steam:")
+                && !self.apps.iter().any(|a| a.id.eq_ignore_ascii_case(id))
+                && (self.pins().iter().any(|p| p.eq_ignore_ascii_case(id))
+                    || self.start_layout().pins.iter().any(|p| p.eq_ignore_ascii_case(id)))
+                && !self.shortcuts.iter().any(|(p, target)| p.eq_ignore_ascii_case(id) && !target.is_empty()) => ProfileLaunch::Blocked,
+            other => other,
+        }
+    }
+    /// A profile action never uses the ordinary executable/owner heuristic.
+    pub fn browser_window_live(&self, id: &str, w: &os::wins::Win) -> bool {
+        let os::apps::ProfileLaunch::Ready(proof) = self.browser_launch(id) else { return false; };
+        proof.matches_window(&w.aumid, &w.exe)
+            && os::wins::exact_window_identity(w.hwnd, w.pid).is_some_and(|(a, e)| proof.matches_window(&a, &e))
+    }
+    pub fn browser_window_owner(&self, w: &os::wins::Win) -> Option<String> {
+        if !self.browser_profiles.claimed(&w.aumid) || !self.browser_window_live(&w.aumid, w) { return None; }
+        let proof = self.browser_profiles.window_for(&w.aumid, &w.exe, self.native_pin_status, &self.apps)?;
+        Some(self.effective_pins().into_iter().find(|p| p.eq_ignore_ascii_case(proof.id())).unwrap_or_else(|| proof.id().into()))
+    }
+    pub fn profile_end_task_blocked(&self, id: &str) -> bool {
+        unresolved_window(id) || self.known_browser_profile(id) || self.wins.iter().any(|w|
+            self.owner.get(&w.hwnd).is_some_and(|a| a.eq_ignore_ascii_case(id))
+                && self.wins.iter().any(|other| other.pid == w.pid && self.known_browser_profile(&other.aumid)))
     }
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)
@@ -1017,11 +1113,13 @@ impl State {
         let known: Vec<_> = self.apps.iter().map(|a| a.id.as_str()).collect();
         smooth_core::pins::project(self.pins(), self.cfg.bar.start_pins.as_deref(), &known,
             !self.cfg.bar.native_taskbar_pins && !self.cfg.bar.native_start_pins && self.cfg.bar.follow_start_pins)
+            .into_iter().filter(|id| !unresolved_window(id)).collect()
     }
     /// Ordinary user dock pin/unpin. This is a config transaction, not an
     /// Explorer or Start write. Native following only restores/excludes a
     /// currently imported pin and preserves the independent custom fallback.
     pub fn change_dock_pin(&self, cfg: &mut Config, id: &str, on: bool) -> bool {
+        if on && unresolved_window(id) { return false; }
         if cfg.bar.native_taskbar_pins {
             if !self.pins().iter().any(|p| p.eq_ignore_ascii_case(id)) { return false; }
             if on { cfg.bar.allow_dock_pin(id); }
@@ -1105,6 +1203,7 @@ impl State {
             .and_then(|seen| seen.iter().find(|pin| pin.names(id))).map(|pin| pin.raw.clone())
     }
     pub fn change_start_pin(&self, cfg: &mut smooth_core::config::Config, id: &str, on: bool) {
+        if on && unresolved_window(id) { return; }
         let aliases = self.start_aliases(id);
         let current_native_known = !self.using_cached_start() && self.native_start_status == smooth_core::pins::ReadStatus::Read;
         let native_history_known = self.cfg.bar.start_native_seen.is_some() || current_native_known;
@@ -1233,19 +1332,27 @@ impl State {
         }
         self.rebuild_native_start();
     }
-    pub fn accept_native_taskbar(&mut self, pins: Vec<smooth_core::tasks::Shortcut>, status: smooth_core::pins::ReadStatus) {
+    #[cfg(test)]
+    pub fn accept_native_taskbar(&mut self, pins: Vec<(String, String)>, status: smooth_core::pins::ReadStatus) {
+        self.accept_native_taskbar_profiles(pins, status, os::apps::BrowserProfiles::default());
+    }
+    pub fn accept_native_taskbar_profiles(&mut self, pins: Vec<(String, String)>, status: smooth_core::pins::ReadStatus, mut profiles: os::apps::BrowserProfiles) {
         self.native_pin_status = status;
         if status == smooth_core::pins::ReadStatus::Read {
+            profiles.retain_claims(&self.browser_profiles);
+            self.browser_profiles = profiles;
             self.native_taskbar_loaded = true;
             self.shortcuts = pins;
             self.rebuild_native_taskbar();
+        } else {
+            self.browser_profiles.observe_incomplete(&profiles);
         }
     }
     pub fn rebuild_native_taskbar(&mut self) {
         if !self.native_taskbar_loaded { return; }
-        let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
+        let apps: Vec<_> = self.apps.iter().filter(|a| !a.browser_profile_hint() && !self.browser_profiles.claimed(&a.id) && !self.browser_profiles.claimed(&a.native.shortcut)).map(|a| a.pin_identity()).collect();
         let source = smooth_core::pins::NativeStart {
-            pins: self.shortcuts.iter().map(|s| smooth_core::pins::NativePin { id: s.id.clone(), target: s.program.clone(), shortcut:s.file.clone(), ..Default::default() }).collect(),
+            pins: self.shortcuts.iter().map(|(id, target)| smooth_core::pins::NativePin { id: id.clone(), target: if self.browser_profiles.claimed(id) { String::new() } else { target.clone() }, ..Default::default() }).collect(),
             folders: None,
         };
         self.taskbar_pins = source.resolved(&apps).into_iter().map(|(id, _)| id).collect();
@@ -1257,33 +1364,32 @@ impl State {
     pub fn external_media(&self) -> bool {
         !self.cfg.bar.spotify_only && self.track.as_ref().is_some_and(|t| !os::media::spotify_source(&t.app))
     }
-    /// Whether the bar of a screen leaves out what is on the others.
-    pub fn panels(&self, monitor:isize)->Option<&smooth_core::config::DisplayPanels>{
-        let b=&self.cfg.bar;
-        if !b.all_screens {return None;}
-        let (_,key)=self.displays.iter().find(|(id,_)|*id==monitor)?;
-        b.displays.get(key)
+    /// Current profile is keyed by a unique present Windows display name.
+    pub fn panels(&self, monitor:isize)->Option<&smooth_core::config::DisplayPanels> {
+        self.display_profiles.profile(&self.cfg.bar,monitor)
     }
-    fn own_only(&self, monitor: isize) -> bool {
-        let b = &self.cfg.bar;
-        self.panels(monitor).is_some_and(|p|p.local_apps) || b.all_screens && (b.apps_on == AppsOn::Own || b.apps_on == AppsOn::MainAndOwn && monitor != self.main)
+    pub fn bar_shows(&self,monitor:isize,island:Island)->bool {
+        self.display_profiles.shows(&self.cfg.bar,monitor,island)
+    }
+    pub fn hide_start(&self,monitor:isize)->bool { self.panels(monitor).is_some_and(|p|p.hide_start) }
+    pub fn time_only(&self,monitor:isize)->bool { self.panels(monitor).is_some_and(|p|p.only_time()) }
+    /// A single scope for rendering, hover, activation, task close and drag.
+    pub(crate) fn own_only(&self, monitor: isize) -> bool {
+        self.display_profiles.own_only(&self.cfg.bar,monitor,self.main)
     }
     /// The app buttons of one screen.
     pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
         if !self.own_only(monitor) {
             return self.tasks.clone();
         }
-        smooth_core::tasks::only(&self.tasks, monitor == self.main && !self.panels(monitor).is_some_and(|p|p.local_apps), |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
+        smooth_core::tasks::only(&self.tasks, self.display_profiles.keep_local_pins(&self.cfg.bar,monitor,self.main), |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
     }
-    /// The windows an app button of that screen stands for, front to back. If they are all elsewhere, those.
+    /// The same logical scope as the rendered app tile. Never fall back to another monitor.
     pub fn windows_on(&self, id: &str, monitor: isize) -> Vec<&os::wins::Win> {
-        let all: Vec<_> = self.wins.iter().filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == id)).collect();
-        let own: Vec<_> = all.iter().copied().filter(|w| w.monitor == monitor).collect();
-        if own.is_empty() || !self.own_only(monitor) {
-            all
-        } else {
-            own
-        }
+        let Some(task) = self.tasks.iter().find(|t| t.id == id) else { return vec![] };
+        task.windows.iter().filter_map(|h| self.wins.iter().find(|w| w.hwnd == *h))
+            .filter(|w| !self.own_only(monitor) || w.monitor == monitor)
+            .collect()
     }
     pub fn pill(&self) -> Pill {
         let now = Instant::now();
@@ -1402,6 +1508,80 @@ pub struct AgendaEvent<'a> {
 mod tests {
     use super::*;
     #[test]
+    fn unresolved_window_is_never_an_idle_pin() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: false, animations: false, h24: true, language: smooth_core::config::Lang::En });
+        st.cfg.bar.native_start_pins = false;
+        st.cfg.bar.native_taskbar_pins = false;
+        let id = "smooth:unresolved-window:45";
+        let before = st.cfg.clone();
+        let mut cfg = before.clone();
+        assert!(!st.change_dock_pin(&mut cfg, id, true));
+        st.change_start_pin(&mut cfg, id, true);
+        assert_eq!(cfg, before);
+        st.cfg.bar.pins = Some(vec![id.into(), "other".into()]);
+        assert_eq!(st.effective_pins(), vec!["other"]);
+        assert!(st.icon(id).is_none() && !st.wanted.borrow().contains(id));
+    }
+    #[test]
+    fn unresolved_saved_pin_does_not_fall_back_to_generic_app_launch() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: false, animations: false, h24: true, language: smooth_core::config::Lang::En });
+        st.cfg.bar.native_start_pins = false;
+        st.cfg.bar.native_taskbar_pins = false;
+        st.cfg.bar.pins = Some(vec!["Chrome.Profile".into(), "Chrome".into()]);
+        st.cfg.bar.exclude_dock_pin("Chrome.Profile".into());
+        st.apps.push(os::apps::App { id: "Chrome".into(), ..Default::default() });
+        assert!(matches!(st.browser_launch("Chrome.Profile"), os::apps::ProfileLaunch::Blocked));
+        assert!(matches!(st.browser_launch("Chrome"), os::apps::ProfileLaunch::NotProfile));
+        let before = st.cfg.clone();
+        st.accept_native_taskbar_profiles(vec![], smooth_core::pins::ReadStatus::Partial, Default::default());
+        assert_eq!(st.cfg, before);
+        assert!(st.cfg.bar.dock_pin_excluded("Chrome.Profile"));
+    }
+    #[test]
+    fn a_hidden_subscription_event_is_not_in_the_agenda_or_next_pill() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
+        let d = Date::new(2026, 12, 24);
+        st.now = d.at(11 * 60);
+        let key = EventKey { source: 1, uid: "a".into(), occurrence: None };
+        st.events = vec![Event { title: "Preview".into(), place: String::new(), start: d.at(690), end: d.at(720), start_utc: None, all_day: false, key: Some(key.clone()) }];
+        st.own = vec![OwnEvent::on_day("Preview".into(),d,Some(690))];
+        assert_eq!(st.agenda(d).len(), 2);
+        assert_eq!(st.next_event(), Some(smooth_core::calendar_entries::Upcoming::Synced(0)));
+        st.hidden_events.push(HiddenEvent { key, label: "Preview".into() });
+        let v = st.agenda(d);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].own, Some(0));
+        assert_eq!(st.next_event(), Some(smooth_core::calendar_entries::Upcoming::Own(0)));
+        st.hidden_events.clear();
+        assert_eq!(st.agenda(d).len(), 2);
+    }
+    #[test]
+    fn notification_focus_never_uses_an_unrelated_active_app() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
+        let win = |hwnd, aumid: &str, minimized| os::wins::Win {
+            hwnd, title: String::new(), aumid: aumid.into(), exe: String::new(), pid: 1, minimized, extent: (800, 600), monitor: 1,
+        };
+        st.wins = vec![win(11, "other", false), win(12, "codex", true), win(13, "codex", false)];
+        st.active = 11;
+        assert!(st.tasks.is_empty());
+        assert_eq!(st.focus_app_window("Codex"), Some(13));
+        st.active = 13;
+        assert_eq!(st.focus_app_window("codex"), Some(13));
+        st.active = 11;
+        st.wins.pop();
+        assert_eq!(st.focus_app_window("codex"), Some(12));
+        assert_eq!(st.focus_app_window("missing-app"), None);
+    }
+    #[test]
+    fn transparent_tint_keeps_independent_blur() {
+        let mut c=Config::default();
+        SettingSlider::BarBlur.put(&mut c,18);
+        SettingSlider::BarTransparency.put(&mut c,100);
+        assert_eq!((c.bar.background_opacity,c.bar.background_blur),(0,18));
+        SettingSlider::BarBlur.put(&mut c,0);
+        assert_eq!(c.bar.background_opacity,0);
+    }
+    #[test]
     fn a_second_screen_shows_what_is_on_it() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
         st.main = 1;
@@ -1414,22 +1594,25 @@ mod tests {
         let shown = |st: &State, m| st.tasks_on(m).iter().map(|t| format!("{}{}", t.id, t.windows.len())).collect::<Vec<_>>().join(" ");
         let windows = |st: &State, id, m| st.windows_on(id, m).iter().map(|w| w.hwnd).collect::<Vec<_>>();
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "pin0 a2 b1".into()));
-        st.displays=vec![(1,"main".into()),(2,"other".into())];
-        st.cfg.bar.displays.insert("other".into(),smooth_core::config::DisplayPanels::apps_and_time());
-        assert_eq!(shown(&st,2),shown(&st,1));
+        st.display_profiles.replace(vec![(1,"first".into()),(2,"second".into())]);
+        st.cfg.bar.displays.insert("second".into(),smooth_core::config::DisplayPanels::apps_and_time());
+        assert_eq!(shown(&st,2),shown(&st,1),"PR #7 mirroring includes pins and remote windows");
         assert_eq!(windows(&st,"a",2),[10,11]);
-        st.cfg.bar.displays.get_mut("other").unwrap().local_apps=true;
+        st.cfg.bar.displays.get_mut("second").unwrap().local_apps=true;
         assert_eq!(shown(&st,2),"a1");
-        assert_eq!(shown(&st,1),"pin0 a2 b1");
         assert_eq!(windows(&st,"a",2),[11]);
-        st.displays[1].0=22;
-        assert!(st.panels(22).unwrap().time_only);
-        assert!(st.panels(2).is_none());
+        assert!(windows(&st,"b",2).is_empty());
+        st.cfg.bar.displays.get_mut("second").unwrap().hide_start=true;
+        assert!(st.hide_start(2));assert!(!st.hide_start(1));assert!(st.time_only(2));
+        assert!(!st.bar_shows(2,Island::Pill));assert!(st.bar_shows(1,Island::Pill));
+        st.cfg.bar.all_screens=false;
+        assert_eq!(shown(&st,2),shown(&st,1));assert!(!st.hide_start(2));
+        st.cfg.bar.all_screens=true;
         st.cfg.bar.displays.clear();
         st.cfg.bar.apps_on = AppsOn::MainAndOwn;
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "a1".into()));
         assert_eq!((windows(&st, "a", 1), windows(&st, "a", 2)), (vec![10, 11], vec![11]));
-        assert_eq!(windows(&st, "b", 2), [12], "better the one elsewhere than a second one");
+        assert!(windows(&st, "b", 2).is_empty(), "a hidden remote window is not a local target");
         st.cfg.bar.apps_on = AppsOn::Own;
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a1 b1".into(), "a1".into()));
         // With a single bar nothing may go missing.
@@ -1448,12 +1631,27 @@ mod tests {
         assert!(st.agenda(d.add(2)).is_empty());
     }
     #[test]
+    fn private_messenger_preview_preserves_identity_without_message_data() {
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let mut n=os::notify::Note{id:9,arrival_ticks:10,at:1,app:"Telegram Desktop".into(),aumid:"Telegram.TelegramDesktop".into(),title:"Example".into(),body:"Login code 123456".into(),link:Some("https://example.org".into()),face:None};
+        let key=n.key();
+        assert!(st.present_note(&mut n));
+        assert_eq!(n.body,"Login code 123456");
+        st.cfg.alerts.messengers.insert("Telegram".into(),smooth_core::messenger::Preview::App);
+        assert!(st.present_note(&mut n));
+        assert!(n.link.is_none() && n.face.is_none() && !n.body.contains("123456"));
+        assert_eq!(n.title,"Telegram");
+        assert_eq!(n.key(),key);
+        st.cfg.alerts.messengers.insert("Telegram".into(),smooth_core::messenger::Preview::Off);
+        assert!(!st.present_note(&mut n));
+    }
+    #[test]
     fn revoked_notifications_clear_native_cache_and_late_faces_but_keep_local_toast() {
         let mut st = State::new(Config::default(), os::util::SystemLook {
             dark: true, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::En,
         });
         let native = os::notify::Note { link:None, id: 7, app: "Fixture".into(), aumid: "fixture.native".into(),
-            title: "Synthetic title".into(), body: "Synthetic body".into(), at: 1,
+            title: "Synthetic title".into(), body: "Synthetic body".into(), at: 1, arrival_ticks: 116444736010000000,
             face: Some(smooth_core::toast::Face { path: "synthetic-face".into(), round: false }) };
         st.notes_lease = Some(42);
         st.notes = vec![native.clone()];
@@ -1480,7 +1678,7 @@ mod tests {
         assert!(st.icon_result_authorized(&face_key, Some(43)));
         assert!(st.icon_result_authorized("synthetic-generic", None));
         let local = os::notify::Note { link:None, id: 0, app: "Smooth".into(), aumid: String::new(),
-            title: "Local result".into(), body: String::new(), at: 1, face: None };
+            title: "Local result".into(), body: String::new(), at: 1, arrival_ticks: 0, face: None };
         st.toast = Some(Toast { note: local, native_lease: None, until: Instant::now(), to: To::Sender });
         st.revoke_native_notes();
         assert!(st.toast.is_some_and(|t| t.native_lease.is_none()));
