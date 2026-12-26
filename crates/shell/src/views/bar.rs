@@ -6,7 +6,7 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, Island};
+use smooth_core::config::{Ai, Count, Detail, DiskShows, Island, APP_ICON_MIN, APP_ICON_MAX};
 use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, tr, weekday_short};
@@ -71,7 +71,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
     let width = if i == Island::Pill && !matches!(st.pill(), Pill::Toast) { st.cfg.bar.player_width.clamp(224, 320) as f32 } else { f.x.ceil() };
     (width, h)
 }
-fn pill_height(st: &State) -> f32 {
+pub fn pill_height(st: &State) -> f32 {
     match st.pill() {
         Pill::Toast => 62.0,
         _ => pill_rest(st),
@@ -102,7 +102,10 @@ fn detail(st: &State, i: Island) -> String {
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
-        Island::Disk => s.disks.first().map_or(String::new(), |d| format!("{}: {} {}", d.letter, bytes(d.free), tr("free"))),
+        Island::Disk => s.disks.first().map_or_else(|| tr("Awaiting refresh").into(), |d| match st.cfg.bar.disk {
+            DiskShows::Free => format!("{}: {} {}", d.letter, bytes(d.free), tr("free")),
+            DiskShows::Activity => format!("{}: {}", d.letter, disk_activity(d.busy)),
+        }),
         Island::Network => if let (Some(down),Some(up))=(s.down,s.up) {
             format!("{} {}, {} {}",tr("Download"),speed(down),tr("Upload"),speed(up))
         }else{tr("Awaiting refresh").into()},
@@ -167,6 +170,12 @@ fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth
 
 pub fn percent(v: f32) -> String {
     format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as u32)
+}
+fn activity_sample(value: Option<f32>) -> Option<f32> {
+    value.filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+}
+pub(super) fn disk_activity(value: Option<f32>) -> String {
+    activity_sample(value).map_or_else(|| tr("Awaiting refresh").into(), |v| format!("{} {}", percent(v), tr("active")))
 }
 pub fn load_color(c: &Palette, v: f32) -> Color {
     if v > 0.92 {
@@ -300,12 +309,28 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         }
         Island::Disk => {
             let d = st.stats.disks.first().cloned().unwrap_or_default();
-            let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
-            gauge(f, v, g::DISK);
-            f.gap(8.0);
-            f.text(&bytes(d.free), 13.0, 600, c.text);
-            f.gap(5.0);
-            f.text(tr("free"), 12.5, 400, c.dim);
+            match st.cfg.bar.disk {
+                DiskShows::Free => {
+                    let v = if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 };
+                    gauge(f, v, g::DISK);
+                    f.gap(8.0);
+                    f.text(&bytes(d.free), 13.0, 600, c.text);
+                    f.gap(5.0);
+                    f.text(tr("free"), 12.5, 400, c.dim);
+                }
+                DiskShows::Activity => {
+                    let sample = activity_sample(d.busy);
+                    if let Some(v) = sample {
+                        gauge(f, v, g::DISK);
+                    } else {
+                        // Absent telemetry is not an idle drive.
+                        f.add(24.0, |ui, r| ui.p.icon(g::DISK, r, 13.0, c.dim));
+                    }
+                    f.gap(8.0);
+                    let reading = sample.map_or_else(|| "—".into(), percent);
+                    f.sized(&reading, "100%", 13.0, 600, c.text);
+                }
+            }
         }
         Island::Network => {
             for (glyph, v) in [('↓', st.stats.down), ('↑', st.stats.up)] {
@@ -568,8 +593,12 @@ fn background_apps(f: &mut Flow, st: &State, id: u16) {
     if f.x==10.0 {f.x=0.0;} else {f.gap(10.0);}
 }
 
+fn app_icon_size(st: &State) -> f32 {
+    f32::from(st.cfg.bar.icon_size.clamp(APP_ICON_MIN, APP_ICON_MAX))
+}
+
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
-    let size = st.cfg.bar.icon_size.clamp(20, 30) as f32;
+    let size = app_icon_size(st);
     let c = f.c;
     f.gap(5.0);
     f.add(SLOT, |ui, r| {
@@ -579,8 +608,9 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         s.alt = Act::Open(What::Menu(Menu::Power));
         s.pic = Some(START.into());
     });
-    let n = st.tasks.len().min(ctx.apps);
-    for t in &st.tasks[..n] {
+    let tasks = st.tasks_on(ctx.monitor);
+    let n = tasks.len().min(ctx.apps);
+    for t in &tasks[..n] {
         f.add(SLOT, |ui, r| {
             let name = st.app_name(&t.id);
             let on = t.windows.contains(&st.active);
@@ -617,9 +647,9 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             }
         });
     }
-    if n < st.tasks.len() {
+    if n < tasks.len() {
         f.add(SLOT, |ui, r| {
-            let alert = st.tasks[n..].iter().any(|t| st.alert(t));
+            let alert = tasks[n..].iter().any(|t| st.alert(t));
             ui.p.icon(g::MORE, r, 16.0, if alert { c.warn } else { c.dim });
             ui.spot(r.center(36.0, 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
         });
@@ -897,6 +927,18 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn application_icon_renderer_honors_both_settings_limits() {
+        let mut st = State::new(Default::default(), SystemLook { dark: true, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::En });
+        let (min, max, _) = SettingSlider::IconSize.range();
+        assert_eq!((min, max), (16, 32));
+        for (requested, shown) in [(0, 16.0), (16, 16.0), (17, 17.0), (31, 31.0), (32, 32.0), (100, 32.0)] {
+            st.cfg.bar.icon_size = requested;
+            st.cfg.repair();
+            assert_eq!(app_icon_size(&st), shown);
+        }
+    }
+
+    #[test]
     fn seconds_only_refresh_actual_clock_island_or_current_time_header() {
         use crate::views::{live_topics, topic};
         use smooth_core::config::{Clock, Lang};
@@ -1046,5 +1088,20 @@ mod tests {
         assert_eq!(super::spaced("482913"), "482 913");
         assert_eq!(super::spaced("1234"), "1234");
         assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+    }
+}
+
+
+#[cfg(test)]
+mod activity_tests {
+    use super::activity_sample;
+
+    #[test]
+    fn unavailable_disk_activity_is_distinct_from_idle() {
+        assert_eq!(activity_sample(Some(0.0)), Some(0.0));
+        assert_eq!(activity_sample(Some(0.42)), Some(0.42));
+        for v in [None, Some(f32::NAN), Some(f32::INFINITY), Some(-0.2), Some(1.01)] {
+            assert_eq!(activity_sample(v), None);
+        }
     }
 }

@@ -13,15 +13,20 @@ The first milestone shipped in 1.3.0. Later milestones describe planned work. Th
 - [x] Check Spotify session, library and queue reads. Test file recovery after an interrupted update on disposable copies of both releases.
 - [ ] Verify remote playback control and physical monitor hot-plug during a brightness drag.
 
+## Implemented after 1.3.0 · Awaiting release
+
+- [x] Pin project folders from a Windows picker. Open them from Start in File Explorer, Windows Terminal or VS Code without invoking a command shell. Unpinning leaves the folder on disk.
+- [x] Show local redraw timing, graphics recovery counts and data age in About. Keep only the latest 120 measurements in memory.
+
 ## Next · Per-monitor controls
 
 - Save separate layouts by display. Preview a move before applying it and provide a keyboard path back to the primary display.
 - Handle docking, mixed display scaling and sleep without losing detached controls. Test disconnecting a screen with a menu open.
-- Add a local diagnostic page for frame timing, service freshness and recovery state. Leave event titles, clipboard data and account identifiers out of reports.
+- Test display changes with the diagnostics view open. Compare redraw timing at common scaling factors.
 
 ## Next · App integrations
 
-- Offer pinned project folders with explicit targets for Explorer, Windows Terminal and VS Code. Validate paths and avoid shell command strings.
+- Extend project launching to nonstandard editor installations. Verify the selected application before opening folders.
 - Save optional audio scenes with device availability checks and a preview of every affected session. Preserve routing on missing devices.
 - Add calendar source status, refresh and read-only event links. Keep external writes separate from subscriptions.
 - Keep Codex account usage experimental until provider identity, cancellation, timeout and no-prompt behavior can be verified. See [protocol notes](docs/CODEX-LIMITS-PROTOTYPE.md).

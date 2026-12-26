@@ -1,5 +1,5 @@
 //! Open windows: which there are, whose they are, and what can be done with them.
-use crate::util::{file_stem, hwnd, id, process_path, text};
+use crate::util::{file_stem, game_registry_text, hwnd, id, process_path, reg_keys_bounded, text};
 use crate::Post;
 use crate::window_cache::{Owner, WindowCache};
 use smooth_core::layout::land;
@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::EnhancedStorage::*;
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::HiDpi::*;
@@ -59,6 +60,14 @@ pub fn title(h: isize) -> String {
     String::from_utf16_lossy(&b[..n.max(0) as usize])
 }
 
+/// An input-transparent layered overlay is neither a task nor a fullscreen app.
+fn click_through(ex: WINDOW_EX_STYLE) -> bool {
+    ex.contains(WS_EX_TRANSPARENT | WS_EX_LAYERED)
+}
+fn overlay_style(ex: WINDOW_EX_STYLE) -> bool {
+    click_through(ex) || ex.contains(WS_EX_NOACTIVATE)
+}
+
 /// Would the taskbar show it?
 fn on_taskbar(h: HWND) -> bool {
     unsafe {
@@ -66,6 +75,7 @@ fn on_taskbar(h: HWND) -> bool {
             return false;
         }
         let ex = WINDOW_EX_STYLE(GetWindowLongW(h, GWL_EXSTYLE) as u32);
+        if click_through(ex) { return false; }
         let forced = ex.contains(WS_EX_APPWINDOW);
         if !forced && (ex.contains(WS_EX_TOOLWINDOW) || ex.contains(WS_EX_NOACTIVATE) || GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid())) {
             return false;
@@ -567,6 +577,17 @@ pub fn desktop_stack() -> DesktopStack {
     }
 }
 
+fn is_framed_or_maximized(style: WINDOW_STYLE, zoomed: bool) -> bool {
+    let sizable = style.contains(WS_THICKFRAME);
+    (zoomed || style.contains(WS_MAXIMIZE)) && (sizable || style.contains(WS_CAPTION))
+        || sizable && !style.contains(WS_POPUP)
+}
+
+/// Revalidate the monitor of the same handle immediately before scoped actions.
+pub fn on_monitor(h: isize, monitor: isize) -> bool {
+    h != 0 && monitor != 0 && unsafe { MonitorFromWindow(hwnd(h), MONITOR_DEFAULTTONULL).0 as isize == monitor }
+}
+
 /// The monitor a window covers completely, taskbar area included.
 pub fn fullscreen(h: isize) -> Option<isize> {
     unsafe {
@@ -575,13 +596,13 @@ pub fn fullscreen(h: isize) -> Option<isize> {
             || w == GetShellWindow() || w == GetDesktopWindow()
             || !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool()
             || cloaked(w)
-            || matches!(class(w).as_str(), "#32769" | "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "MultitaskingViewFrame")
+            || matches!(class(w).as_str(), "#32769" | "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "XamlExplorerHostIslandWindow" | "ForegroundStaging" | "MultitaskingViewFrame" | "IslandWindow" | "Windows.UI.Core.CoreWindow")
         {
             return None;
         }
         let mut pid = 0;
         GetWindowThreadProcessId(w, Some(&mut pid));
-        if pid == GetCurrentProcessId() {
+        if pid == GetCurrentProcessId() || overlay_style(WINDOW_EX_STYLE(GetWindowLongW(w, GWL_EXSTYLE) as u32)) {
             return None;
         }
         let mut r = RECT::default();
@@ -593,7 +614,7 @@ pub fn fullscreen(h: isize) -> Option<isize> {
         }
         // A maximised window with a caption is not full screen even when it overlaps the edges.
         let style = WINDOW_STYLE(GetWindowLongW(w, GWL_STYLE) as u32);
-        if style.contains(WS_CAPTION) && style.contains(WS_MAXIMIZE) {
+        if is_framed_or_maximized(style, IsZoomed(w).as_bool()) {
             return None;
         }
         covers_monitor(r, i.rcMonitor, style.contains(WS_CAPTION)).then_some(m.0 as isize)
@@ -603,6 +624,16 @@ pub fn fullscreen(h: isize) -> Option<isize> {
 fn covers_monitor(r: RECT, q: RECT, captioned: bool) -> bool {
     let margin = if captioned { 0 } else { 2 };
     r.left <= q.left + margin && r.top <= q.top + margin && r.right >= q.right - margin && r.bottom >= q.bottom - margin
+}
+
+#[cfg(test)]
+#[test]
+fn fullscreen_and_taskbar_ignore_click_through_overlays() {
+    assert!(click_through(WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST));
+    assert!(!click_through(WS_EX_LAYERED));
+    assert!(!click_through(WS_EX_TRANSPARENT));
+    assert!(overlay_style(WS_EX_NOACTIVATE));
+    assert!(!overlay_style(WS_EX_TOPMOST | WS_EX_APPWINDOW));
 }
 
 #[cfg(test)]
@@ -630,6 +661,15 @@ fn desktop_stack_excludes_covered_fullscreen_without_losing_window_identity() {
     assert_eq!(no_shell.rank(game), Some(0));
 }
 
+#[cfg(test)]
+#[test]
+fn frameless_maximized_desktop_windows_are_not_fullscreen() {
+    assert!(!is_framed_or_maximized(WS_POPUP, false));
+    assert!(!is_framed_or_maximized(WS_SYSMENU | WS_MAXIMIZE, true), "fullscreen browser video");
+    assert!(is_framed_or_maximized(WS_POPUP | WS_THICKFRAME, true));
+    assert!(is_framed_or_maximized(WS_CAPTION | WS_MAXIMIZE, false));
+    assert!(is_framed_or_maximized(WS_THICKFRAME, false));
+}
 #[cfg(test)]
 #[test]
 fn near_fullscreen_borderless_windows_keep_the_edge() {
@@ -664,6 +704,25 @@ pub fn reaches(h: isize, monitor: isize, (l, t, r, b): (i32, i32, i32, i32)) -> 
 /// Windows itself says a full-screen game is running.
 pub fn game_running() -> bool {
     unsafe { SHQueryUserNotificationState().is_ok_and(|s| s == QUNS_RUNNING_D3D_FULL_SCREEN) }
+}
+
+/// Windows keeps a list of the games it has seen, for its Game Bar and Game Mode. It knows those that come from no shop
+/// and those that fill the screen with an ordinary window. `exe` is a full path in small letters.
+pub fn listed_game(exe: &str) -> bool {
+    const LIST: &str = r"System\GameConfigStore\Children";
+    // Refresh a single bounded catalog for all foreground apps (not one read per alternate client).
+    const AGAIN: Duration = Duration::from_secs(15);
+    thread_local!(static GAMES: RefCell<Option<(Instant, std::collections::HashSet<String>)>> = const { RefCell::new(None) });
+    if exe.is_empty() { return false; }
+    GAMES.with_borrow_mut(|cache| {
+        if cache.as_ref().is_none_or(|(t, _)| t.elapsed() > AGAIN) {
+            let paths = reg_keys_bounded(HKEY_CURRENT_USER, LIST, 1024).into_iter()
+                .filter_map(|k| game_registry_text(HKEY_CURRENT_USER, &format!(r"{LIST}\{k}"), "MatchedExeFullPath"))
+                .map(|p| p.to_lowercase()).collect();
+            *cache = Some((Instant::now(), paths));
+        }
+        cache.as_ref().is_some_and(|(_, paths)| paths.contains(exe))
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

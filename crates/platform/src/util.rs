@@ -64,6 +64,17 @@ pub fn local_now() -> i64 {
     to_local(now())
 }
 
+/// Live host blur is supported on Windows 11 (build 22000+).
+/// Unavailable build metadata chooses the wallpaper/solid fallback.
+pub fn live_glass_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber")
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|build| build >= 22000)
+    })
+}
+
 pub fn reg_u32(root: HKEY, path: &str, name: &str) -> Option<u32> {
     let (mut v, mut n) = (0u32, 4u32);
     unsafe { RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(name), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut n)) }.is_ok().then_some(v)
@@ -81,13 +92,16 @@ pub fn reg_bytes(root: HKEY, path: &str, name: &str) -> Option<Vec<u8>> {
 }
 /// The names of the keys under a key.
 pub fn reg_keys(root: HKEY, path: &str) -> Vec<String> {
+    reg_keys_bounded(root, path, usize::MAX)
+}
+pub(crate) fn reg_keys_bounded(root: HKEY, path: &str, max: usize) -> Vec<String> {
     let mut out = vec![];
     unsafe {
         let mut k = HKEY::default();
         if RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ, &mut k).is_ok() {
             // No key has a longer name.
             let (mut b, mut n) = ([0u16; 256], 256);
-            while RegEnumKeyExW(k, out.len() as u32, Some(PWSTR(b.as_mut_ptr())), &mut n, None, None, None, None).is_ok() {
+            while out.len() < max && RegEnumKeyExW(k, out.len() as u32, Some(PWSTR(b.as_mut_ptr())), &mut n, None, None, None, None).is_ok() {
                 out.push(String::from_utf16_lossy(&b[..n as usize]));
                 n = 256;
             }
@@ -99,6 +113,15 @@ pub fn reg_keys(root: HKEY, path: &str) -> Vec<String> {
 pub fn reg_text(root: HKEY, path: &str, name: &str) -> Option<String> {
     let b = reg_bytes(root, path, name)?;
     Some(text(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()))
+}
+/// A short REG_SZ from the current user's GameConfigStore; never allocate using a value length.
+pub(crate) fn game_registry_text(root: HKEY, path: &str, name: &str) -> Option<String> {
+    let mut b = [0u16; 2048];
+    let mut n = std::mem::size_of_val(&b) as u32;
+    unsafe { RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(name), RRF_RT_REG_SZ,
+        None, Some(b.as_mut_ptr().cast()), Some(&mut n)) }.ok().ok()?;
+    (n >= 2 && n % 2 == 0 && n as usize <= std::mem::size_of_val(&b))
+        .then(|| text(&b[..n as usize / 2]))
 }
 pub fn reg_set_text(root: HKEY, path: &str, name: &str, value: &str) -> Result<()> {
     let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
@@ -429,4 +452,8 @@ fn windows_ui_and_format_locale_choose_language() {
     assert_eq!(windows_language(0x0409, "en-US"), Lang::En);
     assert_eq!(windows_language(0x0407, "de-DE"), Lang::En);
     assert_eq!(windows_language(0x0409, ""), Lang::En);
+}
+
+pub fn windows_accent()->Option<u32>{
+    reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM","AccentColor").map(|c|c.swap_bytes()>>8)
 }

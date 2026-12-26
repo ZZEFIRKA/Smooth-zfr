@@ -252,6 +252,58 @@ fn clean_owned(exe:&Path,ledger_file:&Path,record:&UpdateArtifacts,own:release::
     let _=delete_owned(&new(exe),&record.candidate);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnedRoom { Ready, Waiting, Blocked }
+
+/// A second update may arrive while the prior helper still watches this
+/// image. Wait for its exact transaction, not arbitrary reserved filenames.
+/// A live claim must not be disturbed by a ledger/image read lock: the
+/// helper might need to roll back. After claiming, verify anew before any
+/// deletion. The claim and all read handles end with this single attempt.
+fn owned_room_step(exe: &Path, ledger_file: &Path, record: &UpdateArtifacts, own: release::Version) -> OwnedRoom {
+    if record.executable != path_key(exe) || record.parent_pid == 0 || record.parent_created == 0
+        || record.previous == record.candidate { return OwnedRoom::Blocked; }
+    let (Some(previous_version), Some(candidate_version)) = (release::Version::parse(&record.previous_version), release::Version::parse(&record.candidate_version))
+        else { return OwnedRoom::Blocked; };
+    if previous_version >= candidate_version { return OwnedRoom::Blocked; }
+    let Some(_claim) = HandoverClaim::lock(record) else {
+        // Only a previously started handover to this version can be settling.
+        // Waiting on the claim is advisory, never permission to delete.
+        return if record.handover_started && candidate_version == own { OwnedRoom::Waiting } else { OwnedRoom::Blocked };
+    };
+    let Ok(Some((_ledger, recheck))) = read_recovery_record(ledger_file) else { return OwnedRoom::Blocked; };
+    let Some((_running, current)) = read_artifact(exe, false) else { return OwnedRoom::Blocked; };
+    if recheck != *record || !running_exact(&current, record, own)
+        || (current == record.candidate && !record.handover_started) { return OwnedRoom::Blocked; }
+    let (backup, stage) = (old(exe), new(exe));
+    let owned_or_vacant = || (vacant(&backup) || artifact_matches(&backup, &record.previous))
+        && (vacant(&stage) || artifact_matches(&stage, &record.candidate));
+    // Do not wait for or delete unknown or unreadable objects. In particular,
+    // byte-identical replacements are not owned file identities.
+    if !owned_or_vacant() { return OwnedRoom::Blocked; }
+    let _ = delete_owned(&backup, &record.previous);
+    let _ = delete_owned(&stage, &record.candidate);
+    if vacant(&backup) && vacant(&stage) { OwnedRoom::Ready }
+    else if owned_or_vacant() { OwnedRoom::Waiting }
+    else { OwnedRoom::Blocked }
+}
+
+/// A bounded monotonic budget, with no locks or read handles spanning pauses.
+fn wait_owned_room(mut step: impl FnMut() -> OwnedRoom, budget: Duration, elapsed: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration)) -> bool {
+    loop {
+        match step() {
+            OwnedRoom::Ready => return true,
+            OwnedRoom::Blocked => return false,
+            OwnedRoom::Waiting => (),
+        }
+        let remaining = budget.saturating_sub(elapsed());
+        if remaining.is_zero() { return false; }
+        pause(remaining.min(Duration::from_millis(200)));
+        if elapsed() >= budget { return false; }
+    }
+}
+
 /// Refuse a reparse point and keep the verified staged executable locked
 /// without share-write/delete throughout its version probe.
 #[cfg(test)]
@@ -278,8 +330,15 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
         Some((_,record))=>record,
         None=>UpdateArtifacts::default(),
     };
-    clean_owned(exe,&artifacts_file(),&earlier,release::Version::own());
-    if !vacant(&new) || !vacant(&old) {
+    let at = Instant::now();
+    let room = (vacant(&new) && vacant(&old)) || wait_owned_room(|| {
+        if smooth_platform::elevated_input::broker_active() { OwnedRoom::Blocked }
+        else { owned_room_step(exe, &artifacts_file(), &earlier, release::Version::own()) }
+    }, Duration::from_secs(30), || at.elapsed(), std::thread::sleep);
+    if !normal_runtime(trial) || !smooth_platform::elevated_input::medium_process() || smooth_platform::elevated_input::broker_active() {
+        return Err(tr("Restart Smooth normally to install an update.").into());
+    }
+    if !room || !vacant(&new) || !vacant(&old) {
         return Err(tr("An existing update staging or backup file was left untouched.").into());
     }
     let (_, previous) = read_artifact(exe, false).ok_or_else(|| tr("Smooth cannot verify its own file").to_owned())?;
@@ -830,6 +889,98 @@ mod tests {
         assert_eq!(std::fs::read(&to).unwrap(), b"ours");
         assert!(vacant(&from));
         std::fs::remove_file(&to).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn owned_room_wait_is_bounded_and_stops_on_blocked_step() {
+        use std::cell::Cell;
+        let clock = Cell::new(Duration::ZERO);
+        let calls = Cell::new(0);
+        let pause = |d| clock.set(clock.get() + d);
+        assert!(wait_owned_room(|| { calls.set(calls.get() + 1);
+            if calls.get() == 3 { OwnedRoom::Ready } else { OwnedRoom::Waiting }
+        }, Duration::from_secs(1), || clock.get(), pause));
+        assert_eq!((calls.get(), clock.get()), (3, Duration::from_millis(400)));
+        calls.set(0); clock.set(Duration::ZERO);
+        assert!(!wait_owned_room(|| { calls.set(calls.get() + 1);
+            if calls.get() == 2 { OwnedRoom::Blocked } else { OwnedRoom::Waiting }
+        }, Duration::from_secs(1), || clock.get(), pause));
+        assert_eq!((calls.get(), clock.get()), (2, Duration::from_millis(200)));
+        calls.set(0); clock.set(Duration::ZERO);
+        assert!(!wait_owned_room(|| { calls.set(calls.get() + 1); OwnedRoom::Waiting },
+            Duration::from_millis(450), || clock.get(), pause));
+        assert_eq!((calls.get(), clock.get()), (3, Duration::from_millis(450)));
+        assert!(!wait_owned_room(|| OwnedRoom::Blocked, Duration::from_secs(1), || Duration::ZERO, |_| panic!("unknown must not wait")));
+    }
+
+    #[test]
+    fn exact_owned_room_wait_releases_claim_and_read_handles_before_pause() {
+        let suffix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("smooth-owned-room-{}-{suffix}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("smooth.exe"); let backup = old(&exe); let ledger = dir.join("ownership.json");
+        let legacy = exe.with_extension("old.exe");
+        std::fs::write(&exe, b"candidate").unwrap(); std::fs::write(&backup, b"previous").unwrap();
+        std::fs::write(&legacy, b"unowned legacy").unwrap();
+        let mut record = fixture_record(&exe, &backup, &exe);
+        record.handover_started = true;
+        record.parent_created = record.parent_created.wrapping_add(926);
+        std::fs::write(&ledger, serde_json::to_vec(&record).unwrap()).unwrap();
+        let claim = HandoverClaim::lock(&record).unwrap();
+        // A live watch claim is never a license to remove the backup.
+        assert_eq!(owned_room_step(&exe, &ledger, &record, release::Version::own()), OwnedRoom::Waiting);
+        assert!(artifact_matches(&backup, &record.previous));
+        drop(claim);
+        // Allow reads but deny DELETE, like a transient sharing lock.
+        let mut held = Some(std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&backup).unwrap());
+        assert_eq!(owned_room_step(&exe, &ledger, &record, release::Version::own()), OwnedRoom::Waiting);
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        assert!(wait_owned_room(|| owned_room_step(&exe, &ledger, &record, release::Version::own()), Duration::from_secs(1),
+            || elapsed.get(), |d| {
+                // No retained locks from the attempt across its pause.
+                let _claim = HandoverClaim::lock(&record).expect("claim released");
+                assert!(std::fs::OpenOptions::new().write(true).open(&ledger).is_ok());
+                assert!(std::fs::OpenOptions::new().write(true).open(&exe).is_ok());
+                assert!(held.take().is_some()); elapsed.set(elapsed.get() + d);
+            }));
+        assert_eq!(elapsed.get(), Duration::from_millis(200));
+        assert!(vacant(&backup)); assert!(artifact_matches(&exe, &record.candidate));
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"unowned legacy");
+        for file in [exe, legacy, ledger] { std::fs::remove_file(file).unwrap(); }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn owned_room_rejects_replaced_sibling_and_superseded_record_without_mutation() {
+        let suffix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("smooth-room-stale-{}-{suffix}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe = dir.join("smooth.exe"); let backup = old(&exe); let stage = new(&exe); let ledger = dir.join("ownership.json");
+        let other = dir.join("other");
+        std::fs::write(&exe, b"candidate").unwrap(); std::fs::write(&backup, b"previous").unwrap();
+        let mut record = fixture_record(&exe, &backup, &exe);
+        record.handover_started = true;
+        record.parent_created = record.parent_created.wrapping_add(927);
+        std::fs::write(&ledger, serde_json::to_vec(&record).unwrap()).unwrap();
+        std::fs::write(&stage, b"unowned stage").unwrap();
+        assert_eq!(owned_room_step(&exe, &ledger, &record, release::Version::own()), OwnedRoom::Blocked);
+        assert!(artifact_matches(&backup, &record.previous));
+        assert_eq!(std::fs::read(&stage).unwrap(), b"unowned stage");
+        std::fs::remove_file(&stage).unwrap();
+        let mut superseded = record.clone(); superseded.parent_created = superseded.parent_created.wrapping_add(1);
+        std::fs::write(&ledger, serde_json::to_vec(&superseded).unwrap()).unwrap();
+        assert_eq!(owned_room_step(&exe, &ledger, &record, release::Version::own()), OwnedRoom::Blocked);
+        assert!(artifact_matches(&backup, &record.previous));
+        std::fs::write(&ledger, serde_json::to_vec(&record).unwrap()).unwrap();
+        std::fs::write(&other, b"previous").unwrap();
+        let replacement = read_artifact(&other, false).unwrap().1;
+        assert_ne!(replacement.file_id, record.previous.file_id);
+        assert_eq!(replacement.digest, record.previous.digest);
+        std::fs::remove_file(&backup).unwrap(); move_owned(&other, &backup, &replacement).unwrap();
+        assert_eq!(owned_room_step(&exe, &ledger, &record, release::Version::own()), OwnedRoom::Blocked);
+        assert!(artifact_matches(&backup, &replacement)); assert!(artifact_matches(&exe, &record.candidate));
+        for file in [exe, backup, ledger] { std::fs::remove_file(file).unwrap(); }
         std::fs::remove_dir(dir).unwrap();
     }
 

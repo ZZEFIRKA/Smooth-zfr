@@ -2,7 +2,7 @@
 use crate::image::{self, Pixels};
 use crate::Post;
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 use std::time::Instant;
 use windows::core::*;
 use windows::Foundation::TypedEventHandler;
@@ -66,6 +66,90 @@ pub enum Cmd {
     Seek(f64),
     /// Follow the next app that has something to play.
     Other,
+    Players,
+    Preview(u64, Button),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Button {
+    Previous,
+    Play,
+    Pause,
+    Next,
+}
+
+/// Window previews need only the transport state, even for players that are not current.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Player {
+    pub key: u64,
+    pub app: String,
+    pub playing: bool,
+    pub can_play_pause: bool,
+    pub can_prev: bool,
+    pub can_next: bool,
+}
+
+struct Transport {
+    key: u64,
+    app: String,
+    session: Session,
+    token: i64,
+}
+impl Transport {
+    fn new(key: u64, session: Session, tx: &Sender<Cmd>) -> Result<Self> {
+        let app = session.SourceAppUserModelId()?.to_string();
+        let tx = tx.clone();
+        let token = session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = tx.send(Cmd::Players);
+            Ok(())
+        }))?;
+        Ok(Self { key, app, session, token })
+    }
+
+    fn state(&self) -> Result<Player> {
+        let info = self.session.GetPlaybackInfo()?;
+        let c = info.Controls()?;
+        let playing = info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        Ok(Player {
+            key: self.key,
+            app: self.app.clone(),
+            playing,
+            can_play_pause: c.IsPlayPauseToggleEnabled()? || if playing { c.IsPauseEnabled()? } else { c.IsPlayEnabled()? },
+            can_prev: c.IsPreviousEnabled()?,
+            can_next: c.IsNextEnabled()?,
+        })
+    }
+
+    fn press(&self, button: Button) -> Result<()> {
+        let s = &self.session;
+        let info = s.GetPlaybackInfo()?;
+        let c = info.Controls()?;
+        let playing = info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        match button {
+            Button::Previous if c.IsPreviousEnabled()? => {
+                s.TrySkipPreviousAsync()?;
+            }
+            Button::Next if c.IsNextEnabled()? => {
+                s.TrySkipNextAsync()?;
+            }
+            Button::Pause if playing && c.IsPauseEnabled()? => {
+                s.TryPauseAsync()?;
+            }
+            Button::Play if !playing && c.IsPlayEnabled()? => {
+                s.TryPlayAsync()?;
+            }
+            Button::Play | Button::Pause if playing == (button == Button::Pause) && c.IsPlayPauseToggleEnabled()? => {
+                s.TryTogglePlayPauseAsync()?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+impl Drop for Transport {
+    fn drop(&mut self) {
+        let _ = self.session.RemovePlaybackInfoChanged(self.token);
+    }
 }
 
 const TICKS: f64 = 1e7;
@@ -149,7 +233,7 @@ fn only_desktop_spotify() {
     assert!(spotify_source("Spotify.exe") && spotify_source("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"));
     assert!(!spotify_source("Chrome") && !spotify_source("YouTube") && !spotify_source("Microsoft.MicrosoftEdge"));
 }
-pub fn start(post: Post<Option<Track>>) -> Sender<Cmd> {
+pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     let own = tx.clone();
     crate::util::thread("media", move || {
@@ -169,12 +253,46 @@ pub fn start(post: Post<Option<Track>>) -> Sender<Cmd> {
         let mut song = (String::new(), String::new(), None);
         let mut last: Option<Track> = None;
         let mut cmd = Cmd::Sessions;
+        let mut transports = Vec::new();
+        let mut players = Vec::new();
+        let mut sequence = 0;
         loop {
-            let all: Vec<Session> = m
-                .GetSessions()
-                .map(|v| v.into_iter().filter(|s| !SPOTIFY_ONLY.load(std::sync::atomic::Ordering::Relaxed) || s.SourceAppUserModelId().is_ok_and(|id| spotify_source(&id.to_string()))).collect())
-                .unwrap_or_default();
+            // Query on user commands too: a manager can remove a session
+            // before Windows delivers the notification to this worker.
+            let live: Vec<Session> = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
+            if cmd == Cmd::Sessions {
+                transports = live
+                    .iter()
+                    .filter_map(|s| {
+                        if SPOTIFY_ONLY.load(Ordering::Relaxed) && !s.SourceAppUserModelId().is_ok_and(|id| spotify_source(&id.to_string())) {
+                            return None;
+                        }
+                        sequence += 1;
+                        Transport::new(sequence, s.clone(), &own).ok()
+                    })
+                    .collect();
+            }
+            if let Cmd::Preview(key, button) = cmd {
+                let allowed = !SPOTIFY_ONLY.load(Ordering::Relaxed);
+                if let Some(p) = transports.iter().find(|p| p.key == key && (allowed || spotify_source(&p.app))) {
+                    // Same exact WinRT object, not just another player's source name.
+                    // Ambiguous source IDs never authorize a cached click.
+                    if live.iter().any(|s| s == &p.session)
+                        && live.iter().filter(|s| s.SourceAppUserModelId().is_ok_and(|id| p.app.eq_ignore_ascii_case(&id.to_string()))).count() == 1
+                    {
+                        let _ = p.press(button);
+                    }
+                }
+            }
+            if matches!(cmd, Cmd::Sessions | Cmd::Players | Cmd::Preview(_, _)) {
+                let next: Vec<_> = transports.iter().filter(|p| live.iter().any(|s| s == &p.session)).filter_map(|p| p.state().ok()).collect();
+                if players != next {
+                    players = next;
+                    post_players(players.clone());
+                }
+            }
             let name = |s: &Session| s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
+            let all: Vec<_> = live.into_iter().filter(|s| !SPOTIFY_ONLY.load(Ordering::Relaxed) || spotify_source(&name(s))).collect();
             if cmd == Cmd::Other && all.len() > 1 {
                 let at = watch.as_ref().and_then(|w| all.iter().position(|s| name(s) == name(&w.session))).unwrap_or(0);
                 picked = Some(name(&all[(at + 1) % all.len()]));

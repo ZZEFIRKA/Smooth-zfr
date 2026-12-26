@@ -128,7 +128,7 @@ impl App {
                     }
                 }
                 // A menu of the bar has nothing to do with the panel that is open next to it.
-                if matches!(at.slot, Slot::Bar(i) if self.panel().is_some_and(|p| grows_from(p) != Some(i))) {
+                if matches!(at.slot, Slot::Bar(i) if self.panel().is_some_and(|p| grows_from(&self.st,p) != Some(i))) {
                     // The old panel may have borrowed keyboard focus. Restore its previous
                     // foreground before opening a pointer-only context menu, not after losing it.
                     self.close(true);
@@ -228,12 +228,20 @@ impl App {
                 c.bar.icons.remove(&id);
             }),
             Act::CloseApp(id) => {
-                for h in self.windows_of(&id) {
-                    wins::close(h);
+                if self.run.hands_off { return; }
+                for w in self.st.windows_on(&id, at.monitor) {
+                    if wins::matches_listed_pid(w.hwnd, w.pid)
+                        && (!self.st.own_only(at.monitor) || wins::on_monitor(w.hwnd, at.monitor))
+                    {
+                        wins::close(w.hwnd);
+                    }
                 }
             }
             Act::EndTask(id) => {
-                let mut pids: Vec<u32> = self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd) == Some(&id)).map(|w| w.pid).collect();
+                // A close can be window-local, but killing a process cannot.
+                if self.run.hands_off || self.st.own_only(at.monitor) { return; }
+                let mut pids: Vec<u32> = self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd) == Some(&id)
+                    && wins::matches_listed_pid(w.hwnd, w.pid)).map(|w| w.pid).collect();
                 pids.sort_unstable();
                 pids.dedup();
                 let failed = pids.into_iter().filter(|p| !wins::end_task(*p)).count();
@@ -249,12 +257,20 @@ impl App {
             Act::Window(h) => {
                 if at.slot == Slot::Sheet && self.panel() == Some(&What::Switcher) {
                     if let Some(target) = self.live_switch_target(h) { self.select_window_for_pid(h, at.monitor, Some(target.pid)); }
+                } else if let Some(What::Windows(id)) = self.shown.panel.as_ref().filter(|p| p.monitor == at.monitor).map(|p| &p.what) {
+                    if let Some(pid) = self.live_preview_pid(id, h, at.monitor) {
+                        self.select_window_for_pid(h, at.monitor, Some(pid));
+                    }
                 } else { self.select_window(h, at.monitor); }
             }
             Act::CloseWindow(h) => {
                 if at.slot == Slot::Sheet && self.panel() == Some(&What::Switcher) {
                     self.close_switch_window(h);
                 } else {
+                    if self.run.hands_off { return; }
+                    if let Some(What::Windows(id)) = self.shown.panel.as_ref().filter(|p| p.monitor == at.monitor).map(|p| &p.what) {
+                        if self.live_preview_pid(id, h, at.monitor).is_none() { return; }
+                    }
                     wins::close(h);
                     self.after(Tick::Windows, 200);
                 }
@@ -292,6 +308,17 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                 crate::spotify::request_bound(&self.link,cmd,provider);
             }
             Act::Media(c) => {
+                if let media::Cmd::Preview(session, button) = c {
+                    if self.run.hands_off || self.run.trial { return; }
+                    let Some(What::Windows(id)) = self.shown.panel.as_ref().filter(|p| p.monitor == at.monitor).map(|p| &p.what) else { return };
+                    if !self.st.windows_on(id, at.monitor).iter().any(|w| self.live_preview_pid(id, w.hwnd, at.monitor).is_some())
+                        || !crate::views::widgets::preview_command_is_current(&self.st, id, at.monitor, session, button)
+                    {
+                        return;
+                    }
+                    let _ = self.to.media.send(c);
+                    return;
+                }
                 let playback = crate::spotify::playback(self.st.track.as_ref().map(|t| t.playing), self.st.spotify.web, self.st.spotify.playing);
                 if self.panel() == Some(&What::Music)
                     && matches!(playback, crate::spotify::Playback::Web(_))
@@ -375,6 +402,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                 }
             }
             Act::NoteOpen(id, lease) => {
+                if self.run.hands_off || self.run.trial { return; }
                 if lease.is_some() && self.st.notes_lease != lease { return; }
                 let note = if lease.is_some() {
                     self.st.notes.iter().find(|n| n.id == id)
@@ -382,7 +410,11 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     .filter(|t| t.native_lease == lease && t.note.id == id).map(|t| &t.note)).cloned();
                 let Some(n) = note else { return };
                 self.dismiss(id, lease);
-                if !n.aumid.is_empty() { self.focus_app(self.st.sender(&n), at.monitor); }
+                if let Some(link) = n.link.as_deref().filter(|s| lease.is_some() && smooth_core::toast::safe_link(s)) {
+                    self.act(Act::Url(link.to_owned()), at);
+                } else if !n.aumid.is_empty() {
+                    self.focus_app(self.st.sender(&n), at.monitor);
+                }
             }
             Act::NoteDismiss(id, lease) => self.dismiss(id, lease),
             Act::NotesClear(lease) => {
@@ -611,6 +643,25 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     self.dirty |= topic::VIEW;
                 }
             }
+            Act::DiagnosticsReset => {
+                self.st.diagnostics.clear_counts();
+                self.dirty |= topic::VIEW;
+            }
+            Act::DiagnosticsRefresh => self.dirty |= topic::VIEW,
+            Act::ChooseProject => {
+                if self.run.hands_off || self.st.choosing_project { return; }
+                self.st.choosing_project = true;
+                self.dirty |= topic::VIEW;
+                let owner = self.screen(at.monitor).map_or(0, |s| s.input);
+                crate::projects::choose(&self.link, owner);
+            }
+            Act::OpenProject(path, target) => {
+                if !self.run.hands_off && self.st.cfg.search.project_folders.contains(&path) {
+                    self.expect();
+                    self.close(false);
+                    crate::projects::launch(&self.link, path, target);
+                }
+            }
             Act::ApplyWorkspace(name) => {
                 if self.st.cfg.workspaces.contains_key(&name) {
                     self.close(true);
@@ -729,14 +780,18 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         }
     }
 
-    fn windows_of(&self, id: &str) -> Vec<isize> {
-        self.st.tasks.iter().find(|t| t.id == id).map(|t| t.windows.clone()).unwrap_or_default()
+    fn live_preview_pid(&self, id: &str, h: isize, monitor: isize) -> Option<u32> {
+        let w = self.st.windows_on(id, monitor).into_iter().find(|w| w.hwnd == h)?;
+        (wins::matches_listed_pid(h, w.pid)
+            && (!self.st.own_only(monitor) || wins::on_monitor(h, monitor))).then_some(w.pid)
     }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str, monitor: isize) {
         if self.run.hands_off { return; }
         self.cancel_switch_for_action();
-        let w = self.windows_of(id);
+        let Some(task) = self.st.tasks_on(monitor).into_iter().find(|t| t.id == id) else { return };
+        let w: Vec<_> = task.windows.iter().copied().filter(|h| self.live_preview_pid(id, *h, monitor).is_some()).collect();
+        if w.is_empty() && !task.windows.is_empty() { return; }
         let current = wins::root_owner(wins::foreground());
         let external = if self.screens.iter().any(|s| s.input == current) { wins::root_owner(self.before()) } else { current };
         let front = w.iter().position(|h| *h == external);
@@ -754,11 +809,12 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             Some(_) => {
                 self.poke(id, Poke::Hop(STEP));
                 // The one at the very back comes next, so clicking again goes through all of them.
-                self.select_window(*w.last().unwrap(), monitor);
+                let h = *w.last().unwrap();
+                if let Some(pid) = self.live_preview_pid(id, h, monitor) { self.select_window_for_pid(h, monitor, Some(pid)); }
             }
             None => {
                 self.poke(id, Poke::Hop(STEP));
-                self.select_window(first, monitor);
+                if let Some(pid) = self.live_preview_pid(id, first, monitor) { self.select_window_for_pid(first, monitor, Some(pid)); }
             }
         }
     }
@@ -788,11 +844,8 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         if let (Some(t), Some(screen)) = (self.st.tray.get(i).cloned(), self.screen(at.monitor)) {
             let x = screen.m.x + (at.x * screen.scale).round() as i32;
             let y = screen.m.y + (at.y * screen.scale).round() as i32;
-            if c == tray::Click::Right && self.panel() == Some(&What::Quick(Quick::Tray)) {
-                self.close(false);
-                for screen in &mut self.screens {
-                    screen.clear_tray_popup(&self.st);
-                }
+            if c == tray::Click::Right {
+                self.begin_tray_menu(i, at.monitor, screen.input);
             }
             tray::click(&t, c, x, y);
         }
@@ -1080,16 +1133,16 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
 
     /// The colour under the pointer, and the click that takes it.
     pub fn picked(&mut self, p: Option<(smooth_core::color::Color, i32, i32, bool)>) {
-        self.shown.tip = None;
+        self.shown.picker = None;
         self.dirty |= topic::VIEW;
-        let Some((c, _, _, taken)) = p else { return };
+        let Some((c, x, y, taken)) = p else { return };
         let hex = c.hex();
         if taken {
             self.copy(&hex);
             self.keep(StashKind::Text(hex.clone()));
             self.say(tr("Copied"), &hex);
         } else {
-            self.cursor_tip(hex);
+            self.cursor_tip(hex, x, y);
         }
     }
 

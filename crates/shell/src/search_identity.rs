@@ -5,6 +5,7 @@ use smooth_core::{pins::NativePin, removal::Remove, result_binding::{self, Bindi
 
 #[derive(Clone, Debug, PartialEq)]
 enum ActionKey {
+    Project(String, crate::projects::Target),
     Profile(String), Launch(String), Admin(String), Url(String), Copy(String), Reveal(String),
     Timer(i64), Focus, ColorPicker, Open(What), Session(Session), Window(isize),
     Pin(String), Unpin(String), StartPin(String, bool), Uninstall(String),
@@ -13,6 +14,7 @@ enum ActionKey {
 impl ActionKey {
     fn of(act: &Act) -> Option<Self> {
         Some(match act {
+            Act::OpenProject(path, target) => Self::Project(path.clone(), *target),
             Act::ApplyWorkspace(name) => Self::Profile(name.clone()),
             Act::Launch(v) => Self::Launch(v.clone()),
             Act::Admin(v) => Self::Admin(v.clone()),
@@ -75,7 +77,7 @@ impl Target {
         let primary = ActionKey::of(act)?;
         // Apps and windows always have a catalogue identity. Never create
         // an unguarded launcher from an action alone.
-        if !matches!(primary, ActionKey::Profile(_) | ActionKey::Url(_) | ActionKey::Copy(_) | ActionKey::Timer(_) |
+        if !matches!(primary, ActionKey::Project(..) | ActionKey::Profile(_) | ActionKey::Url(_) | ActionKey::Copy(_) | ActionKey::Timer(_) |
             ActionKey::Focus | ActionKey::ColorPicker | ActionKey::Open(_) | ActionKey::Session(_)) {
             return None;
         }
@@ -92,6 +94,7 @@ impl Target {
             (ActionKey::Launch(id), Guard::App { .. }) => st.app(id).is_some_and(|app| Guard::app(app) == self.0.guard),
             (ActionKey::Window(hwnd), Guard::Window { raw_pid, .. }) => st.wins.iter().find(|w| w.hwnd == *hwnd).is_some_and(|w| Guard::window(w, *raw_pid) == self.0.guard),
             (ActionKey::Launch(_) | ActionKey::Window(_), _) => false,
+            (ActionKey::Project(path, _), Guard::Plain) => st.cfg.search.project_folders.contains(path),
             (ActionKey::Profile(name), Guard::Plain) => st.cfg.workspaces.contains_key(name),
             (_, Guard::Plain) => true,
             _ => false,
@@ -380,8 +383,27 @@ enum Activation {
     Brightness(smooth_platform::power::Target),
     SpotifyVolume(crate::spotify_volume::Source,Option<u8>),
     SpotifyCommand(SpotifyCommandKey),
+    MediaPreview(u64, smooth_platform::media::Button),
+    Taskbar(TaskbarCommand),
     Calendar(smooth_core::calendar_sync::CalendarTarget),
     TrayGroup(TrayAccess),
+}
+#[derive(Clone, Debug, PartialEq)]
+enum TaskbarCommand {
+    Activate(String), Menu(String), Close(String), End(String), Window(isize), CloseWindow(isize),
+}
+impl TaskbarCommand {
+    fn of(act: &Act) -> Option<Self> {
+        Some(match act {
+            Act::App(id) => Self::Activate(id.clone()),
+            Act::Open(What::Menu(Menu::App(id))) => Self::Menu(id.clone()),
+            Act::CloseApp(id) => Self::Close(id.clone()),
+            Act::EndTask(id) => Self::End(id.clone()),
+            Act::Window(h) => Self::Window(*h),
+            Act::CloseWindow(h) => Self::CloseWindow(*h),
+            _ => return None,
+        })
+    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActivationKey(Activation);
@@ -394,10 +416,14 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::Search(invocation.clone())))
     } else if let Some(guard) = guard {
         Some(ActivationKey(Activation::Menu(guard.clone(), ActionKey::of(act).unwrap_or(ActionKey::Unsupported))))
+    } else if let Some(command)=TaskbarCommand::of(act) {
+        Some(ActivationKey(Activation::Taskbar(command)))
     } else if let Some(command)=NoteCommand::of(act) {
         Some(ActivationKey(Activation::Notification(command)))
     } else if let Some(command)=WifiCommand::of(act) {
         Some(ActivationKey(Activation::Wifi(command)))
+    } else if let Act::Media(smooth_platform::media::Cmd::Preview(session, button))=act {
+        Some(ActivationKey(Activation::MediaPreview(*session, *button)))
     } else if let Act::Spotify(cmd,provider)=act {
         Some(ActivationKey(Activation::SpotifyCommand(SpotifyCommandKey(cmd.clone(),*provider))))
     } else if let Act::Slide(Slide::SpotifyVolume(source))=act {
@@ -461,6 +487,38 @@ mod tests {
         assert!(!format!("{key:?}").contains("synthetic-a"));assert!(!format!("{key:?}").contains("example.invalid"));
         assert_ne!(press_key(&left,&Act::None,None),press_key(&right,&Act::None,None));
         let queued=crate::uia::Ask::Press(Some(key),crate::ui::Role::Button);assert!(!queued.matches(&activation_key(&right,None),crate::ui::Role::Button));
+    }
+
+    #[test]
+    fn same_label_taskbar_buttons_cannot_retarget_close_or_open() {
+        for event in [
+            (Act::App("first".into()), Act::App("replacement".into())),
+            (Act::CloseApp("first".into()), Act::CloseApp("replacement".into())),
+            (Act::CloseWindow(101), Act::CloseWindow(102)),
+        ] {
+            let (before, after) = event;
+            assert_ne!(press_key(&before, &Act::None, None), press_key(&after, &Act::None, None));
+            let ask = crate::uia::Ask::Press(activation_key(&before, None), crate::ui::Role::Button);
+            assert!(!ask.matches(&activation_key(&after, None), crate::ui::Role::Button));
+        }
+    }
+
+    #[test]
+    fn same_preview_label_cannot_retarget_another_player_or_operation() {
+        use smooth_platform::media::{Button, Cmd};
+        let act = |key, button| Act::Media(Cmd::Preview(key, button));
+        let old = act(1, Button::Play);
+        let same = act(1, Button::Play);
+        let different_source = act(2, Button::Play);
+        let different_operation = act(1, Button::Pause);
+        assert!(press_key(&old, &Act::None, None).is_some());
+        assert_eq!(press_key(&old, &Act::None, None), press_key(&same, &Act::None, None));
+        let queued = crate::uia::Ask::Press(activation_key(&old, None), crate::ui::Role::Button);
+        assert!(queued.matches(&activation_key(&same, None), crate::ui::Role::Button));
+        for other in [&different_source, &different_operation] {
+            assert_ne!(press_key(&old, &Act::None, None), press_key(other, &Act::None, None));
+            assert!(!queued.matches(&activation_key(other, None), crate::ui::Role::Button));
+        }
     }
 
     fn state() -> State {

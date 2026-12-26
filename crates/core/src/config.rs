@@ -18,6 +18,11 @@ macro_rules! choice {
 choice!(Edge { Bottom, Top });
 choice!(IslandAnchor { Center, Left, Right });
 choice!(
+    /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
+    /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
+    AppsOn { Everywhere, MainAndOwn, Own }
+);
+choice!(
     /// When the bar leaves by itself.
     Hide { Never, Covered, Always }
 );
@@ -40,6 +45,10 @@ choice!(
 choice!(
     /// Where an AI account is shown.
     Seat { Bar, Panel, Hidden }
+);
+choice!(
+    /// What the disk island tells: the space that is left, or how busy the drive is.
+    DiskShows { Free, Activity }
 );
 choice!(Glass { Live, Wallpaper, Solid });
 choice!(Theme { Dark, Light, Auto });
@@ -211,17 +220,28 @@ pub struct HeadsetControlApproval {
     pub sha256: String,
 }
 
+pub const APP_ICON_MIN: u16 = 16;
+pub const APP_ICON_MAX: u16 = 32;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
     pub edge: Edge,
     pub order: Vec<Island>,
     pub all_screens: bool,
+    /// Only with a bar on every screen.
+    pub apps_on: AppsOn,
+    /// Open panels beside the bar without moving its islands.
+    pub floating_panels: bool,
     pub hide: Hide,
     /// Only while the bar never hides.
     pub reserve_space: bool,
+    /// App icon size in device-independent pixels.
+
     pub magnify: bool,
+    pub middle_click_closes: bool,
     pub labels: bool,
+    pub disk: DiskShows,
     /// Explicit custom dock app IDs. Native Windows taskbar following is opt-in.
     pub pins: Option<Vec<String>>,
     /// Local unpins of imported dock pins. These do not hide running windows.
@@ -316,6 +336,7 @@ pub struct WeatherCfg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchCfg {
+    pub project_folders: Vec<String>,
     pub disabled_shortcuts: Vec<String>,
     pub engine: Engine,
     pub files: bool,
@@ -519,10 +540,15 @@ impl Default for Bar {
             edge: Edge::Bottom,
             order: vec![Clipboard, Pill, Apps, Status],
             all_screens: true,
+            apps_on: AppsOn::Everywhere,
+            floating_panels: true,
             hide: Hide::Never,
             reserve_space: true,
+
             magnify: true,
+            middle_click_closes: false,
             labels: true,
+            disk: DiskShows::Free,
             pins: None,
             dock_unpinned: vec![],
             icons: BTreeMap::new(),
@@ -703,7 +729,7 @@ impl Default for WeatherCfg {
 }
 impl Default for SearchCfg {
     fn default() -> Self {
-        Self { disabled_shortcuts: vec![], engine: Engine::Google, files: true, recent: false }
+        Self { project_folders: vec![], disabled_shortcuts: vec![], engine: Engine::Google, files: true, recent: false }
     }
 }
 impl Default for Alerts {
@@ -824,6 +850,8 @@ impl Config {
         c
     }
     pub fn repair(&mut self) {
+        let mut seen_folders = std::collections::HashSet::new();
+        self.search.project_folders.retain(|p| !p.is_empty() && seen_folders.insert(p.to_lowercase()));
         self.workspaces.retain(|name, _| crate::workspace::valid_name(name));
         if self.bar.start_restore_v2_once.is_none() {
             self.bar.start_restore_v2_edits.clear();
@@ -860,7 +888,8 @@ impl Config {
             }
         }
         self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
-        for hex in [&mut self.look.accent, &mut self.look.background, &mut self.look.shadow_color, &mut self.look.outline_color, &mut self.bar.background, &mut self.bar.panel_color] {
+        if self.look.accent!="windows" && Color::parse(&self.look.accent).is_none(){self.look.accent.clear();}
+        for hex in [ &mut self.look.background, &mut self.look.shadow_color, &mut self.look.outline_color, &mut self.bar.background, &mut self.bar.panel_color] {
             if !hex.is_empty() && Color::parse(hex).is_none() {
                 hex.clear();
             }
@@ -871,7 +900,7 @@ impl Config {
         self.look.shadow_opacity = self.look.shadow_opacity.min(100);
         self.look.outline_opacity = self.look.outline_opacity.min(100);
         self.look.outline_width = self.look.outline_width.clamp(1, 5);
-        self.bar.icon_size = self.bar.icon_size.clamp(20, 30);
+        self.bar.icon_size = self.bar.icon_size.clamp(APP_ICON_MIN, APP_ICON_MAX);
         self.bar.player_width = self.bar.player_width.clamp(224, 320);
         self.bar.background_opacity = self.bar.background_opacity.min(100);
         self.bar.background_blur = self.bar.background_blur.min(30);
@@ -1218,13 +1247,26 @@ mod tests {
         assert_eq!(Lang::Ru.resolve(Lang::Pl), Lang::Ru);
     }
     #[test]
+    fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
+        let mut c = Config::parse("[bar]\nmagnify = false");
+        assert!(!c.bar.middle_click_closes);
+        c.bar.middle_click_closes = true;
+        let saved = Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert!(saved.bar.middle_click_closes);
+        assert!(!saved.bar.magnify);
+    }
+
+    #[test]
     fn round_trip() {
         let mut c = Config::default();
         c.bar.icons.insert("app".into(), "C:\\x.png".into());
         c.weather.town = Some(Town { name: "Łódź".into(), region: "PL".into(), lat: 51.7, lon: 19.4 });
         c.bar.pins = Some(vec!["a".into()]);
+        assert!(Config::parse("[bar]\nall_screens = false").bar.floating_panels);
+        c.bar.floating_panels = true;
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
+
     #[test]
     fn background_panels_round_trip_split_move_and_remove() {
         let mut c = Config::default();
@@ -1342,5 +1384,6 @@ mod tests {
     fn values_are_clamped() {
         let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
         assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
+        assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
     }
 }

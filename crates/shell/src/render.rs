@@ -50,6 +50,13 @@ pub fn run(args: &[String]) -> Result<()> {
             st.settings_choice = Some(SettingsChoice::PaletteShare);
             st.drafts.insert(Field::PaletteCode, TextBox::new("SZ1-D-8cd7ca-142127-081013-142127-_-_"));
         }
+        if has("projects") {
+            st.settings_choice = Some(SettingsChoice::Projects);
+            st.cfg.search.project_folders = vec![r"D:\Studio\Film".into(),r"D:\Code\Sample".into()];
+        }
+        if has("diagnostics") {
+            st.settings_choice = Some(SettingsChoice::Diagnostics);
+        }
         if has("profiles") {
             st.settings_choice = Some(SettingsChoice::Workspaces);
             st.cfg.save_workspace("Studio".into());
@@ -267,6 +274,13 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
         }
         "wide" => What::Windows(st.tasks[0].id.clone()),
         "windows" => What::Windows("Notes".into()),
+        "media-preview" | "media-paused" => {
+            let id = "MSEdge";
+            st.players.push(os::media::Player { key: 1, app: id.into(), playing: name == "media-preview", can_play_pause: true, can_prev: true, can_next: true });
+            st.owner.insert(401, id.into());
+            st.wins.push(os::wins::Win { extent:(1920,1080), hwnd: 401, title: "Northern Lights – The Quiet Hours".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: true, monitor: 1 });
+            What::Windows(id.into())
+        }
         "carried" => What::Carried(61),
         "quick" => What::Quick(Quick::Main),
         "wifi" => What::Quick(Quick::Wifi),
@@ -699,7 +713,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.mode = Some(os::power::Mode::Balanced);
     st.plans = vec![os::power::Plan { id: 1, name: "Balanced".into(), active: true }, os::power::Plan { id: 2, name: "High performance".into(), active: false }];
     const GB: u64 = 1 << 30;
-    let disk = |letter, label: &str, free, total| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB };
+    let disk = |letter, label: &str, free, total| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB, busy: None };
     st.stats = os::stats::Stats { cpu: 0.41, mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk('C', "", 296, 953), disk('D', "Games", 120, 1862)], down: Some(1.4e6), up: Some(9.2e4) };
     st.cpu = (0..60).map(|i| 0.25 + 0.2 * (i as f32 * 0.35).sin().abs() + if i % 13 == 0 { 0.25 } else { 0.0 }).collect();
     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
@@ -709,7 +723,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         .collect();
     let utc = os::util::now();
     let note =
-        |id, app: &str, aumid: &str, title: &str, body: &str, ago| os::notify::Note { id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), at: utc - ago, face: None };
+        |id, app: &str, aumid: &str, title: &str, body: &str, ago| os::notify::Note { link:None, id, app: app.into(), aumid: aumid.into(), title: title.into(), body: body.into(), at: utc - ago, face: None };
     st.notes_lease = Some(1);
     st.notes = vec![
         note(1, "Mail", "MSEdge", "Olek Kowal", "Are we still on for tomorrow? I can bring the prints.", 240),

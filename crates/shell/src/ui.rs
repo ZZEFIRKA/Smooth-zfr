@@ -289,12 +289,16 @@ impl<'a, 'p> Ui<'a, 'p> {
         self.spot(r, label, q, act)
     }
     pub fn toggle(&mut self, r: Rect, on: bool, label: &str, act: Act) {
-        let t = rect(r.right() - 42.0, r.cy() - 12.0, 42.0, 24.0);
+        self.toggle_card(r, r, 12.0, on, label, act);
+    }
+    /// A single toggle target, even on stacked settings rows. Only its switch
+    /// is placed in the control lane; the whole card responds to the pointer.
+    pub fn toggle_card(&mut self, card: Rect, control: Rect, radius: f32, on: bool, label: &str, act: Act) {
+        let t = rect(control.right() - 42.0, control.cy() - 12.0, 42.0, 24.0);
         self.p.fill(t, 12.0, if on { self.c.accent } else { self.c.track });
         let x = if on { t.right() - 12.0 } else { t.x + 12.0 };
         self.p.circle(x, t.cy(), 8.5, if on { self.c.on_accent } else { self.c.dim });
-        let s = self.spot(r, label, 12.0, act);
-        s.role = Role::Toggle(on);
+        self.spot(card, label, radius, act).role = Role::Toggle(on);
     }
     /// A thick slider with an icon inside.
     pub fn slider(&mut self, r: Rect, value: f32, glyph: Option<char>, label: &str, slide: Slide) {

@@ -1,7 +1,7 @@
 //! Notifications that other apps show.
 use crate::sqlite::Db;
 use crate::Post;
-use smooth_core::toast::{face, lines, Face};
+use smooth_core::toast::{face, lines, link, Face};
 use smooth_core::notification_access::{Access, Edge, Publish, Seen};
 use std::cell::Cell;
 use std::ffi::CStr;
@@ -22,6 +22,8 @@ pub struct Note {
     /// Seconds since 1970, UTC.
     pub at: i64,
     pub face: Option<Face>,
+    /// Where a click leads, when the notification says so itself.
+    pub link: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -60,6 +62,7 @@ fn read(ids: &[u32], known: &[Note], allowed: impl Fn() -> bool) -> Option<Vec<N
             body: lines.join("\n"),
             at: at.parse::<i64>().unwrap_or(0) / 10_000_000 - 11_644_473_600,
             face: face(&xml),
+            link: link(&xml),
         });
     }
     Some(out)
@@ -86,6 +89,7 @@ fn ask(n: &UserNotification) -> Result<Note> {
         body: lines.join("\n"),
         at: n.CreationTime()?.UniversalTime / 10_000_000 - 11_644_473_600,
         face: None,
+        link: None,
     })
 }
 

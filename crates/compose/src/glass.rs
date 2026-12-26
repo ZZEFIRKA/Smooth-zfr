@@ -68,11 +68,16 @@ impl GlassStyle {
 }
 
 pub fn live_blur(c: &Compositor, blur: f32, saturation: f32) -> Result<CompositionEffectBrush> {
+    let behind = c.CreateHostBackdropBrush()?;
+    live_blur_with(c, &behind, blur, saturation)
+}
+
+fn live_blur_with(c: &Compositor, behind: &CompositionBackdropBrush, blur: f32, saturation: f32) -> Result<CompositionEffectBrush> {
     let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
     let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, saturation);
     let fx = if blur > 0.0 { Effect::blur(fx.cast::<IGraphicsEffectSource>()?, blur) } else { fx };
     let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
-    brush.SetSourceParameter(h!("behind"), &c.CreateHostBackdropBrush()?)?;
+    brush.SetSourceParameter(h!("behind"), behind)?;
     Ok(brush)
 }
 
@@ -256,15 +261,16 @@ impl Glass {
         self.shadow.SetIsVisible(true)?;
         self.material.SetOpacity(s.opacity)?;
         let c = &self.gfx.compositor;
-        match &s.backdrop {
-            Backdrop::Live => {
-                self.backdrop.SetBrush(&live_blur(c, s.blur, if p.dark { 1.55 } else { 1.35 })?)?;
+        let behind = matches!(s.backdrop, Backdrop::Live).then(|| c.CreateHostBackdropBrush().ok()).flatten();
+        match (&s.backdrop, &behind) {
+            (Backdrop::Live, Some(behind)) => {
+                self.backdrop.SetBrush(&live_blur_with(c, behind, s.blur, if p.dark { 1.55 } else { 1.35 })?)?;
             }
-            Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
-            Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
+            (Backdrop::Wallpaper(b), _) => self.backdrop.SetBrush(b)?,
+            _ => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
         }
         if let Some(f) = &*self.frost.borrow() {
-            let live = matches!(s.backdrop, Backdrop::Live);
+            let live = behind.is_some();
             if live {
                 let src = CompositionEffectSourceParameter::Create(h!("below"))?;
                 let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;

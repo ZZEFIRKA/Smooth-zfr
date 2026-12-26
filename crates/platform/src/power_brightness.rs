@@ -13,7 +13,7 @@ use windows::core::w;
 
 #[path = "power_brightness_model.rs"]
 mod model;
-use model::{Backend, Binding, Connector, Identity, Path, Registry, WriteResult};
+use model::{Backend, Binding, Connector, HdrAddress, Identity, Path, Registry, WriteResult};
 pub use model::{Screen, Target, merge_preview, screen_for_monitor};
 
 #[derive(Clone, Copy, Debug)]
@@ -186,11 +186,81 @@ fn power_policy()->Option<u8> {
     match power.ACLineStatus {1=>Some(1),0=>Some(2),_=>None}
 }
 
+// DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 from wingdi.h is newer than the
+// pinned windows-rs metadata. Unlike the legacy enabled bit it distinguishes
+// active HDR from WCG; a failed/ambiguous query does not authorize an HDR SET.
+const GET_ADVANCED_COLOR_INFO_2: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+const ADVANCED_COLOR_HDR: u32 = 2;
+const HDR_SUPPORTED: u32 = 1 << 4;
+#[repr(C)]
+struct AdvancedColorInfo2 {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    flags: u32,
+    encoding: u32,
+    bits_per_channel: u32,
+    active_mode: u32,
+}
+
+// Upstream Smooth's undocumented SET_SDR_WHITE_LEVEL packet (54532c4).
+// Never use this for switching HDR on/off or for an enumerated set of monitors.
+// The padding is explicit so native callers get a fully initialized packet.
+const SET_SDR_WHITE_LEVEL: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(-18);
+#[repr(C)]
+struct SetWhite {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    white: u32,
+    flag: u8,
+    reserved: [u8; 3],
+}
+const _: () = {
+    assert!(size_of::<DISPLAYCONFIG_DEVICE_INFO_HEADER>() == 20);
+    assert!(size_of::<AdvancedColorInfo2>() == 36);
+    assert!(size_of::<SetWhite>() == 28);
+};
+
+fn hdr_header<T>(kind: DISPLAYCONFIG_DEVICE_INFO_TYPE, at: HdrAddress) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: kind,
+        size: size_of::<T>() as u32,
+        adapterId: LUID { LowPart: at.adapter.0, HighPart: at.adapter.1 },
+        id: at.target,
+    }
+}
+fn hdr_read(at: HdrAddress) -> Option<u32> {
+    let mut color = AdvancedColorInfo2 {
+        header: hdr_header::<AdvancedColorInfo2>(GET_ADVANCED_COLOR_INFO_2, at),
+        flags: 0, encoding: 0, bits_per_channel: 0, active_mode: 0,
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(std::ptr::addr_of_mut!(color).cast()) } != 0
+        || color.active_mode != ADVANCED_COLOR_HDR || color.flags & HDR_SUPPORTED == 0 {
+        return None;
+    }
+    let mut white = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+        header: hdr_header::<DISPLAYCONFIG_SDR_WHITE_LEVEL>(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, at),
+        SDRWhiteLevel: 0,
+    };
+    (unsafe { DisplayConfigGetDeviceInfo(std::ptr::addr_of_mut!(white).cast()) } == 0).then_some(white.SDRWhiteLevel)
+}
+fn hdr_set(at: HdrAddress, white: u32) -> bool {
+    let packet = SetWhite {
+        header: hdr_header::<SetWhite>(SET_SDR_WHITE_LEVEL, at),
+        white, flag: 1, reserved: [0; 3],
+    };
+    (unsafe { DisplayConfigSetDeviceInfo(std::ptr::addr_of!(packet).cast()) }) == 0
+}
+
 fn discover()->Vec<(Binding,f32)> {
     let Some(ids)=active() else{return Vec::new()};
     let all=ids.iter().any(|p|p.path.connector==Connector::Internal).then(internal_paths).flatten();
     let mut found=Vec::new();
     for identity in ids {
+        // On verified external HDR, Windows' SDR content slider is meaningful
+        // even for displays that ignore DDC while in HDR. Internal HDR panels
+        // still use their physical brightness, not this white-level backend.
+        if let Some(level) = model::hdr_address(&identity).and_then(hdr_read).and_then(model::hdr_level) {
+            found.push((Binding { identity, backend: Backend::Hdr }, level));
+            continue;
+        }
         // Preserve DDC on a single physical monitor if it is genuinely
         // supported. The global LCD endpoint is considered during DISCOVERY
         // only for a uniquely confirmed internal target, never on write error.
@@ -206,12 +276,13 @@ fn discover()->Vec<(Binding,f32)> {
     // No stale topology snapshot can expose a now-different physical target.
     let Some(now)=active() else{return Vec::new()};
     let all=found.iter().any(|(b,_)|b.backend==Backend::Panel).then(internal_paths).flatten();
-    found.retain(|(b,_)|model::still_bound(b,&now,all.as_deref()));
+    found.retain(|(b,_)| model::still_bound(b,&now,all.as_deref()));
     found
 }
 fn write(binding:&Binding,value:f32,live:&impl Fn()->bool)->WriteResult {
     if !live() {return WriteResult::unavailable();}
     match binding.backend {
+        Backend::Hdr => model::write_hdr(binding, value, current, live, hdr_read, hdr_set),
         Backend::Ddc=>Physical::open(binding.identity.monitor).map_or_else(WriteResult::unavailable,|p|p.write(binding,value,live)),
         Backend::Panel=>Lcd::open().map_or_else(WriteResult::unavailable,|lcd|lcd.write(binding,value,live)),
     }

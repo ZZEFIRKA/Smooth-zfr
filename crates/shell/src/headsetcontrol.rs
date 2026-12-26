@@ -120,7 +120,7 @@ pub fn choose(link: &Link, owner: isize, title: &'static str) {
 }
 /// A monitor's input HWND can disappear while the picker STA is starting.
 /// Do not give a possibly recycled handle modal ownership over another process.
-fn picker_owner(owner: isize) -> Option<windows::Win32::Foundation::HWND> {
+pub(crate) fn picker_owner(owner: isize) -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::UI::WindowsAndMessaging::*;
     if owner == 0 { return None; }
     let hwnd = smooth_platform::util::hwnd(owner);

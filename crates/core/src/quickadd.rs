@@ -119,7 +119,7 @@ fn drop_joiner(words: &mut Vec<&str>) {
     }
 }
 
-/// `25`, `10m`, `1h 30m`, `90s`, `1:30` → seconds.
+/// `25`, `10m`, `1.5h`, `1h 30m`, `90s`, `1:30` → seconds.
 pub fn duration(text: &str) -> Option<i64> {
     let t = text.trim().to_lowercase();
     if let Ok(m) = t.parse::<i64>() {
@@ -129,35 +129,36 @@ pub fn duration(text: &str) -> Option<i64> {
         let v = m.trim().parse::<i64>().ok()?.checked_mul(60)?.checked_add(s.trim().parse().ok()?)?;
         return (v > 0 && v <= DAY_MAX).then_some(v);
     }
-    let (mut total, mut num) = (0i64, String::new());
-    let mut unit = String::new();
-    let mut flush = |num: &mut String, unit: &mut String| -> Option<()> {
-        if num.is_empty() && unit.is_empty() {
-            return Some(());
-        }
-        let k = match unit.as_str() {
+
+    let mut total = 0i64;
+    let mut rest = t.as_str();
+    while !rest.is_empty() {
+        // Consume a complete number before the unit. Punctuation is not a
+        // separator to discard: otherwise 1.5h silently becomes fifteen hours.
+        let number_end = rest.find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | ',')).unwrap_or(rest.len());
+        let (num, tail) = rest.split_at(number_end);
+        let tail = tail.trim_start();
+        let unit_end = tail.find(|c: char| !c.is_alphabetic()).unwrap_or(tail.len());
+        let k = match &tail[..unit_end] {
             "h" | "hr" | "hour" | "hours" | "godz" | "g" | "ч" | "час" | "часа" | "часов" => 3600,
             "m" | "min" | "mins" | "minutes" | "minut" | "м" | "мин" | "минута" | "минуты" | "минут" => 60,
             "s" | "sec" | "secs" | "sek" | "с" | "сек" | "секунда" | "секунды" | "секунд" => 1,
             _ => return None,
         };
-        total = total.checked_add(num.parse::<i64>().ok()?.checked_mul(k)?)?;
-        num.clear();
-        unit.clear();
-        Some(())
-    };
-    for c in t.chars() {
-        if c.is_ascii_digit() {
-            if !unit.is_empty() {
-                flush(&mut num, &mut unit)?;
-            }
-            num.push(c);
-        } else if c.is_alphabetic() {
-            unit.push(c);
+        let decimal = num.split_once(['.', ',']);
+        let (integer, fraction) = decimal.map_or((num, None), |(i,f)| (i, Some(f)));
+        if integer.is_empty() || !integer.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        let mut seconds = integer.parse::<i64>().ok()?.checked_mul(k)?;
+        if let Some(f) = fraction {
+            if f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            let scale = 10i64.pow(f.len() as u32);
+            seconds = seconds.checked_add((f.parse::<i64>().ok()?.checked_mul(k)? + scale/2) / scale)?;
         }
+        total = total.checked_add(seconds)?;
+        if total > DAY_MAX { return None; }
+        rest = tail[unit_end..].trim_start();
     }
-    flush(&mut num, &mut unit)?;
-    (total > 0 && total <= DAY_MAX).then_some(total)
+    (total > 0).then_some(total)
 }
 const DAY_MAX: i64 = 86_400;
 
@@ -221,7 +222,10 @@ mod tests {
     }
     #[test]
     fn durations() {
-        for (s, v) in [("25", 1500), ("10m", 600), ("1h 30m", 5400), ("1h30", 0), ("90s", 90), ("1ч 30 мин", 5400), ("90 секунд", 90), ("1:30", 90), ("5 min", 300), ("0", 0), ("abc", 0), ("99999999999999999999h", 0)] {
+        for (s, v) in [("25", 1500), ("10m", 600), ("1h 30m", 5400), ("1h30", 0), ("90s", 90), ("1ч 30 мин", 5400), ("90 секунд", 90), ("1:30", 90), ("5 min", 300), ("0", 0), ("abc", 0), ("99999999999999999999h", 0),
+            ("1.5h", 5400), ("2,5 min", 150), ("0.5 h 10m", 2400), ("1,25ч30сек", 4530),
+            ("0.5s", 1), ("1..5h", 0), ("1,5.0h", 0), ("1.5", 0), (".5h", 0),
+            ("1.h", 0), ("-1.5h", 0), ("1!5h", 0), ("24.001h", 0)] {
             assert_eq!(duration(s).unwrap_or(0), v, "{s}");
         }
     }

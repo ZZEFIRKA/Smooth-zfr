@@ -60,6 +60,20 @@ pub(super) struct Identity {
 pub(super) enum Backend {
     Ddc,
     Panel,
+    Hdr,
+}
+/// Exactly one CCD address captured by the same validated identity as the ticket.
+/// The native HDR path must not look up a new destination by HMONITOR.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct HdrAddress {
+    pub adapter: (u32, i32),
+    pub target: u32,
+}
+pub(super) fn hdr_address(identity: &Identity) -> Option<HdrAddress> {
+    let path = &identity.path;
+    (identity.monitor != 0 && path.available && path.connector == Connector::Wired
+        && !path.source.is_empty() && !path.device.is_empty())
+        .then_some(HdrAddress { adapter: path.adapter, target: path.target })
 }
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Binding {
@@ -77,7 +91,8 @@ pub(super) fn identify(monitors: &[(isize, String)], paths: &[Path]) -> Vec<Iden
         let mut matching = paths.iter().filter(|p| p.source.eq_ignore_ascii_case(name));
         let p = matching.next()?;
         if matching.next().is_some() || !p.available || p.device.is_empty() || p.connector == Connector::Other
-            || paths.iter().filter(|q| q.device.eq_ignore_ascii_case(&p.device)).count() != 1 {
+            || paths.iter().filter(|q| q.device.eq_ignore_ascii_case(&p.device)).count() != 1
+            || paths.iter().filter(|q| q.adapter == p.adapter && q.target == p.target).count() != 1 {
             return None;
         }
         Some(Identity { monitor: *monitor, path: p.clone() })
@@ -102,7 +117,59 @@ pub(super) fn unique_internal(target: &Identity, all_paths: &[Path]) -> bool {
 pub(super) fn still_bound(binding: &Binding, active: &[Identity], all_paths: Option<&[Path]>) -> bool {
     active.iter().filter(|m|m.monitor==binding.identity.monitor).count()==1
         && active.iter().any(|m| m == &binding.identity)
-        && (binding.backend == Backend::Ddc || all_paths.is_some_and(|paths| unique_internal(&binding.identity, paths)))
+        && match binding.backend {
+            Backend::Ddc => true,
+            Backend::Panel => all_paths.is_some_and(|paths| unique_internal(&binding.identity, paths)),
+            Backend::Hdr => hdr_address(&binding.identity).is_some(),
+        }
+}
+
+// Windows stores SDR reference white as a multiplier of 80 nits in
+// thousandths. Keep the upstream slider's 80–480 nit domain; an outside
+// reading is not a trustworthy endpoint for this control.
+const HDR_MIN_WHITE: u32 = 1000;
+const HDR_WHITE_STEP: u32 = 50;
+const HDR_WHITE_STEPS: u32 = 100;
+pub(super) fn hdr_level(raw: u32) -> Option<f32> {
+    let offset = raw.checked_sub(HDR_MIN_WHITE)?;
+    let span = HDR_WHITE_STEP * HDR_WHITE_STEPS;
+    (offset <= span).then_some(offset as f32 / span as f32)
+}
+fn hdr_white(level: f32) -> Option<u32> {
+    level.is_finite().then(|| HDR_MIN_WHITE + HDR_WHITE_STEP
+        * (level.clamp(0.0, 1.0) * HDR_WHITE_STEPS as f32).round() as u32)
+}
+
+/// The callback can SET exactly the captured adapter/target (at most once).
+/// No failure calls a different backend, uses a new address, or publishes the
+/// requested value without a readback. The registry also checks the ticket.
+pub(super) fn write_hdr(
+    binding: &Binding,
+    value: f32,
+    current: impl Fn(&Binding) -> bool,
+    live: impl Fn() -> bool,
+    mut read: impl FnMut(HdrAddress) -> Option<u32>,
+    set: impl FnOnce(HdrAddress, u32) -> bool,
+) -> WriteResult {
+    let (Some(at), Some(desired)) = (hdr_address(&binding.identity), hdr_white(value)) else {
+        return WriteResult::unavailable();
+    };
+    if binding.backend != Backend::Hdr || !live() {
+        return WriteResult::unavailable();
+    }
+    let Some(before) = read(at).filter(|&v| hdr_level(v).is_some()) else {
+        return WriteResult::unavailable();
+    };
+    if !current(binding) || !live() {
+        return WriteResult::unavailable();
+    }
+    if before == desired {
+        return WriteResult { accepted: true, measured: hdr_level(before) };
+    }
+    let ok = set(at, desired);
+    let observed = if live() { read(at) } else { None };
+    let measured = observed.and_then(hdr_level).filter(|_| current(binding) && live());
+    WriteResult { accepted: ok && observed == Some(desired) && measured.is_some(), measured }
 }
 
 /// The LCD API only accepts explicitly reported 0–100 levels. Prefer the lower
@@ -278,4 +345,82 @@ mod tests {
         assert_eq!(nearest_level(&[101,255],0.5),None);
         assert_eq!(nearest_level(&[20,30],f32::NAN),None);
     }
+
+    #[test]
+    fn hdr_refuses_mirrors_duplicate_addresses_and_internal_or_stale_targets() {
+        let (m, mut p) = fixture();
+        let wired = identify(&m, &p)[0].clone();
+        let hdr = Binding { identity: wired.clone(), backend: Backend::Hdr };
+        assert_eq!(hdr_address(&wired), Some(HdrAddress { adapter: (1, 2), target: 1 }));
+        assert!(hdr_address(&identify(&m, &p)[1]).is_none());
+        assert!(still_bound(&hdr, &identify(&m, &p), None));
+        p.push(path("DISPLAY-A", "wired-C", Connector::Wired, 3));
+        assert!(!still_bound(&hdr, &identify(&m, &p), None));
+        p.pop();
+        p[1].target = 1; // address is not unique even though the names differ
+        assert!(identify(&m, &p).is_empty());
+        p[1].target = 2;
+        p[0].device = "replacement".into(); // same numeric address, different instance
+        assert!(!still_bound(&hdr, &identify(&m, &p), None));
+    }
+
+    #[test]
+    fn hdr_invalidated_before_write_never_calls_the_setter() {
+        let b = binding("A", "wired-A", 11, 1, Backend::Hdr);
+        let epoch = Cell::new(true);
+        let result = write_hdr(&b, 0.8, |_| {
+            epoch.set(false);
+            true
+        }, || epoch.get(), |_| Some(2500), |_, _| panic!("revoked HDR write"));
+        assert!(!result.accepted && result.measured.is_none());
+        let stale = write_hdr(&b, 0.8, |_| false, || true, |_| Some(2500), |_, _| panic!("stale HDR write"));
+        assert!(!stale.accepted && stale.measured.is_none());
+        let unknown_mode = write_hdr(&b, 0.8, |_| true, || true, |_| None, |_, _| panic!("unsupported HDR write"));
+        assert!(!unknown_mode.accepted && unknown_mode.measured.is_none());
+        let wrong_backend = Binding { backend: Backend::Ddc, ..b };
+        let result = write_hdr(&wrong_backend, 0.8, |_| true, || true, |_| panic!("unexpected HDR probe"), |_, _| panic!("unexpected HDR write"));
+        assert!(!result.accepted && result.measured.is_none());
+    }
+
+    #[test]
+    fn hdr_writes_one_exact_address_and_never_fabricates_readback() {
+        let b = binding("A", "wired-A", 11, 5, Backend::Hdr);
+        let at = HdrAddress { adapter: (1, 2), target: 5 };
+        let value = Cell::new(2000);
+        let calls = Cell::new(0);
+        let r = write_hdr(&b, 0.51, |_| true, || true, |a| {
+            assert_eq!(a, at);
+            Some(value.get())
+        }, |a, v| {
+            assert_eq!((a, v), (at, 3550));
+            calls.set(calls.get() + 1);
+            value.set(v);
+            true
+        });
+        assert!(r.accepted);
+        assert_eq!(r.measured, Some(0.51));
+        assert_eq!(calls.get(), 1);
+        let denied = write_hdr(&b, 0.8, |_| true, || true, |_| Some(3550), |a, _| {
+            assert_eq!(a, at);
+            false
+        });
+        assert!(!denied.accepted);
+        assert_eq!(denied.measured, Some(0.51));
+        let unchanged = write_hdr(&b, 0.8, |_| true, || true, |_| Some(3550), |_, _| true);
+        assert!(!unchanged.accepted);
+        assert_eq!(unchanged.measured, Some(0.51));
+        let live = Cell::new(true);
+        let invalidated = write_hdr(&b, 0.8, |_| true, || live.get(), |_| Some(3550), |_, _| {
+            live.set(false);
+            true
+        });
+        assert!(!invalidated.accepted && invalidated.measured.is_none());
+        for v in [0, 999, 6001, u32::MAX] {
+            assert!(hdr_level(v).is_none());
+        }
+        assert_eq!(hdr_level(1000), Some(0.0));
+        assert_eq!(hdr_level(6000), Some(1.0));
+        assert!(hdr_white(f32::NAN).is_none());
+    }
+
 }

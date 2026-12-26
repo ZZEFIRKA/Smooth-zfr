@@ -175,6 +175,23 @@ fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     LRESULT(out as isize)
 }
 
+/// Keep the ITaskbarList bridge on our receiver only. Explorer and its
+/// taskband must both still be live and owned by the verified shell process.
+unsafe fn lend_tasks(our: HWND) {
+    const NAME: PCWSTR = w!("TaskbandHWND");
+    unsafe {
+        let target = crate::taskbar::primary_identity().and_then(|(bar, pid)| {
+            let taskband = GetPropW(hwnd(bar), NAME);
+            if taskband.is_invalid() { return None; }
+            let mut owner = 0;
+            GetWindowThreadProcessId(HWND(taskband.0), Some(&mut owner));
+            (owner == pid && owner != 0).then_some(taskband)
+        }).unwrap_or_default();
+        if GetPropW(our, NAME) == target { return; }
+        let _ = if target.is_invalid() { RemovePropW(our, NAME).map(|_| ()) } else { SetPropW(our, NAME, Some(target)) };
+    }
+}
+
 const RAISE: usize = 1;
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -211,6 +228,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 ok
             }
             WM_TIMER => {
+                lend_tasks(h);
                 // Explorer raises its own window now and then; whoever is in front gets the icons.
                 if FindWindowW(w!("Shell_TrayWnd"), None).is_ok_and(|f| f != h) {
                     let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -231,6 +249,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = RemovePropW(h, w!("TaskbandHWND"));
                 PostQuitMessage(0);
                 LRESULT(0)
             }
@@ -256,6 +275,7 @@ pub fn start(post: Post<Event>) {
         let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
         // Programs running as administrator are allowed to talk to us, and so are the ones below.
         let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, None);
+        lend_tasks(h);
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         WINDOW.store(id(h), Relaxed);
         SetTimer(Some(h), RAISE, 2000, None);

@@ -15,6 +15,8 @@ use std::rc::Rc;
 pub const W: f32 = 880.0;
 pub const H: f32 = 620.0;
 const NAV: f32 = 216.0;
+const ROW_PAD: f32 = 16.0;
+const ROW_RADIUS: f32 = 14.0;
 
 pub(crate) fn page(p: Page) -> (char, &'static str) {
     match p {
@@ -241,6 +243,9 @@ impl List<'_, '_, '_> {
     /// The frame of one setting. The exact same widths and wrapping determine its
     /// scrollable height during the measure and paint passes.
     fn row(&mut self, title: &str, sub: &str, ctl: f32) -> Option<Rect> {
+        self.setting_card(title, sub, ctl).map(|(_, control)| control)
+    }
+    fn setting_card(&mut self, title: &str, sub: &str, ctl: f32) -> Option<(Rect, Rect)> {
         if !self.matches(title,sub){return None;}
         self.group_heading();
         let ctl = self.control_width(ctl);
@@ -270,14 +275,14 @@ impl List<'_, '_, '_> {
         if sub_h > 0.0 {
             wrapped_row_text(self.ui, sub, rect(q.x, y + title_h, w, sub_h), 12.0, c.faint);
         }
-        Some(below.unwrap_or(q))
+        Some((r, below.unwrap_or(q)))
     }
     fn toggle(&mut self, title: &str, sub: &str, on: bool, f: fn(&mut Config)) {
         self.switch(title, sub, on, Act::Set(Rc::new(f)));
     }
     fn switch(&mut self, title: &str, sub: &str, on: bool, act: Act) {
-        if let Some(q) = self.row(title, sub, 44.0) {
-            self.ui.toggle(q, on, title, act);
+        if let Some((r, control)) = self.setting_card(title, sub, 44.0) {
+            self.ui.toggle_card(r, control, 14.0, on, title, act);
         }
     }
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
@@ -535,6 +540,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.section(tr("Colours"));
             colour(l,tr("Panel colour"),tr("Clock, player and app buttons"),ColourSetting::Panel);
             colour(l,tr("Taskbar background colour"),tr("Full width behind the panels"),ColourSetting::Bar);
+            l.toggle(tr("As in Windows"), tr("Accent"), cfg.look.accent=="windows", |c| c.look.accent=if c.look.accent=="windows"{String::new()}else{"windows".into()});
             colour(l, tr("Accent"), tr("Automatic follows the wallpaper"), ColourSetting::Accent);
             colour(l, tr("Glass colour"), tr("Menus and popups"), ColourSetting::Glass);
             l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
@@ -576,6 +582,14 @@ fn page_rows(l: &mut List, p: Page) {
             l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
             l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
             l.slider(tr("Distance from screen edge"), tr("Moves the whole row vertically"), SettingSlider::EdgeOffset);
+            if cfg.bar.all_screens {
+                l.pick(
+                    tr("Open apps"),
+                    tr("On the bar of each screen"),
+                    picks!(cfg.bar.apps_on, bar.apps_on; tr("All") => AppsOn::Everywhere, tr("All on main") => AppsOn::MainAndOwn, tr("Only its own") => AppsOn::Own),
+                );
+            }
+            l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
             l.pick(
                 tr("Hide by itself"),
                 tr("Touch the edge of the screen to bring it back"),
@@ -662,10 +676,16 @@ fn page_rows(l: &mut List, p: Page) {
             headsetcontrol(l);
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));
+            l.button(tr("Tray icons"), "", tr("Choose"), Act::Open(What::Quick(Quick::Tray)));
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed()) {
                 let on = cfg.bar.order.contains(&i);
                 l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
             }
+            if cfg.bar.order.contains(&Island::Disk) {
+                l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
+            }
+            l.section(tr("Apps"));
+            l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
             l.section(tr("Background app panels"));
             l.note(tr("Drag an icon from Tray onto the bar, or onto another background app panel to group it."));
             l.toggle(tr("High resolution icons"),tr("Use app artwork for small tray icons"),cfg.bar.sharp_tray,|c|c.bar.sharp_tray^=true);
@@ -697,6 +717,20 @@ fn page_rows(l: &mut List, p: Page) {
             l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
         }
         Page::Search => {
+            let open = st.settings_choice == Some(SettingsChoice::Projects);
+            l.button(tr("Project folders"), tr("Type > in Start to open a pinned folder"),
+                if open { tr("Hide") } else { tr("Show") }, Act::SettingsChoice(SettingsChoice::Projects));
+            if open || !l.query.is_empty() {
+                l.button(tr("Choose a project folder"), tr("Unpinning keeps the folder on disk"),
+                    if st.choosing_project { "…" } else { tr("Browse") }, Act::ChooseProject);
+                l.note(tr("Use >dir for Explorer, >code for VS Code or >wt for Windows Terminal, followed by a space and the folder name."));
+                for path in &cfg.search.project_folders {
+                    let key = path.clone();
+                    l.button(crate::projects::title(path), path, tr("Unpin"), Act::Set(Rc::new(move |c| {
+                        c.search.project_folders.retain(|p| p != &key);
+                    })));
+                }
+            }
             let fallback = st.start_layout().pins;
             l.switch(tr("Follow Windows Start pins"), tr("Use the native Start app order"), st.cfg.bar.native_start_pins, Act::Set(Rc::new(move |c| {
                 c.bar.native_start_pins ^= true;
@@ -928,6 +962,7 @@ fn page_rows(l: &mut List, p: Page) {
                 (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("No newer version at last check"), last()), tr("Look again"), Act::LookForUpdate),
                 (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
             }
+            diagnostics(l);
             l.note(tr("Updates come from ZZEFIRKA/Smooth-zfr on GitHub."));
             l.toggle(tr("Automatic updates"), tr("Install new Smooth-zfr releases from GitHub"), cfg.general.updates, |c| c.general.updates ^= true);
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
@@ -938,6 +973,31 @@ fn page_rows(l: &mut List, p: Page) {
 
 /// Limits from anywhere, in the format of `usage::own`.
 const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
+
+fn diagnostics(l: &mut List) {
+    let st = l.ui.st;
+    let open = st.settings_choice == Some(SettingsChoice::Diagnostics);
+    l.button(tr("Local diagnostics"), tr("In memory only"), if open {tr("Hide")} else {tr("Show")},
+        Act::SettingsChoice(SettingsChoice::Diagnostics));
+    if !open && l.query.is_empty() { return; }
+    let d = &st.diagnostics;
+    let timings = d.timings().map_or_else(|| tr("No samples").to_owned(), |(n, median, high)| {
+        format!("P50  {median:.1} {}    P95  {high:.1} {}    n = {n}",tr("ms"),tr("ms"))
+    });
+    l.button(tr("UI refresh time"), &timings, tr("Refresh"), Act::DiagnosticsRefresh);
+    l.button(tr("Graphics errors / recoveries"), &format!("{} / {}",d.graphics_errors,d.graphics_restored),
+        tr("Reset"), Act::DiagnosticsReset);
+    l.section(tr("Time since last data"));
+    for (name, sample) in [(tr("App catalogue"),d.apps), (tr("Weather"),d.weather),
+        (tr("Calendar"),d.calendar), ("Spotify",d.spotify)] {
+        let age = sample.map_or_else(||tr("No samples").to_owned(), |at| match at.elapsed().as_secs() {
+            0..=59 => tr("now").to_owned(),
+            s @ 60..=3599 => format!("{} {}",s/60,tr("min")),
+            s => format!("{} {}",s/3600,tr("h")),
+        });
+        let _ = l.row(name,&age,0.);
+    }
+}
 
 fn workspaces(l: &mut List) {
     use smooth_core::workspace::Workspace;
@@ -1302,10 +1362,13 @@ mod tests {
             let mut st = State::new(Config::default(), SystemLook { dark, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::En });
             st.pal = smooth_core::color::Palette::new(dark, st.accent, st.cfg.look.tint);
             let ctx = Ctx { apps: 0, monitor: 0, w: 960.0, h: 720.0 };
+            st.cfg.search.project_folders.push(r"D:\Work\Studio".to_owned());
             st.cfg.save_workspace("Desk".into());
             st.drafts.insert(Field::PaletteCode, smooth_core::edit::TextBox::new("SZ1-D-abcdef-_-_-_-_-_"));
             for (page, choice, label) in [
                 (Page::Look, SettingsChoice::PaletteShare, "Apply"),
+                (Page::About, SettingsChoice::Diagnostics, "Refresh"),
+                (Page::Search, SettingsChoice::Projects, "Unpin"),
                 (Page::Panels, SettingsChoice::Workspaces, "Apply"),
                 (Page::Search, SettingsChoice::Integrations, "Steam"),
                 (Page::Look, SettingsChoice::Themes, "Apply"),

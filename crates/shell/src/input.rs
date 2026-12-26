@@ -37,7 +37,7 @@ pub enum Grab {
     Slide(Slide, Rect, bool),
     Text(Field, Slot, Option<WifiPrompt>),
     /// A captured independent body gutter, never a launch/control press.
-    Scrollbar { win:isize, slot:Slot, what:What, key:String, grip:f32 },
+    Scrollbar { win:isize, slot:Slot, what:What, key:crate::views::Key, grip:f32 },
     /// Drag the centre of Settings, keeping the point originally under the pointer.
     Settings(f32, f32),
     /// An app being moved along the bar.
@@ -333,12 +333,13 @@ impl App {
         // Whoever has just called the bar is still looking for something, not pointing at it.
         let calling = self.revealed.is_some() && self.screens.iter().any(|s| self.depth(s).is_some_and(|d| d <= 3));
         let rest = if calling { 450 } else { 285 };
-        let windows = match &spot {
-            Some((Act::App(id), _)) if matches!(hit, Some((_, Slot::Bar(_), _))) => self.st.tasks.iter().find(|t| t.id == *id).filter(|t| !t.windows.is_empty()).map(|t| t.id.clone()),
+        let windows = match (&spot, hit) {
+            (Some((Act::App(id), _)), Some((w, Slot::Bar(_), _))) => self.index(w)
+                .filter(|&n| !self.st.windows_on(id, self.screens[n].m.id).is_empty()).map(|_| id.clone()),
             _ => None,
         };
         if self.soft {
-            let over_it = matches!(hit, Some((_, s, _)) if s == Slot::Pop || s == Slot::Menu || matches!(s, Slot::Bar(i) if self.shown.panel.as_ref().is_some_and(|p| crate::overlay::grows_from(&p.what) == Some(i))));
+            let over_it = matches!(hit, Some((_, s, _)) if s == Slot::Pop || s == Slot::Menu || matches!(s, Slot::Bar(i) if self.shown.panel.as_ref().is_some_and(|p| crate::overlay::grows_from(&self.st,&p.what) == Some(i))));
             match (&windows, self.panel()) {
                 (Some(a), Some(What::Windows(b))) if a == b => self.cancel(Tick::Unhover),
                 // From one app to the next without waiting.
@@ -377,7 +378,7 @@ impl App {
         let Some((s, r)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
         let mon = self.screens[n].m.id;
         if let (Act::App(id), Slot::Bar(_)) = (&s.act, slot) {
-            if self.st.tasks.iter().any(|t| t.id == *id && !t.windows.is_empty()) {
+            if !self.st.windows_on(id, mon).is_empty() {
                 if self.soft || self.shown.panel.is_none() {
                     self.open_soft(What::Windows(id.clone()), mon, r);
                 }
@@ -469,6 +470,14 @@ impl App {
             return;
         };
         let place = place.unwrap();
+        // A tray right-click hands focus over on release, after the click is confirmed.
+        if button != Button::Right || !matches!(spot.alt, Act::TrayMenu(_)) {
+            self.resume_tray_input(h);
+        }
+        // Using a panel that opened by itself makes it stay, and gives it the keyboard.
+        if self.soft && button == Button::Left && matches!(spot.act, Act::Field(_)) {
+            self.take_keyboard(h);
+        }
         win::capture(Some(h));
         self.grab = match (&spot.act, button) {
             (Act::SettingsGrip, Button::Left) => {
@@ -498,16 +507,16 @@ impl App {
         };
         self.watch_outside();
     }
-    fn drag_scrollbar(&mut self,n:usize,slot:Slot,what:&What,key:&str,y:f32,grip:f32)->bool {
-        if crate::views::key(&self.st,what)!=key {return false;}
+    fn drag_scrollbar(&mut self,n:usize,slot:Slot,what:&What,key:&crate::views::Key,y:f32,grip:f32)->bool {
+        if crate::views::key(&self.st,what)!=*key {return false;}
         if self.screens[n].surface(slot).is_none_or(|s| &s.what!=what) {return false;}
         self.screens[n].with(&self.st,self.motion,slot,|cx,s| {
             let local_y=y-s.rect.y;
             s.page.drag_scrollbar(cx,what,local_y,grip)
         }).is_some_and(|r|r.unwrap_or(false))
     }
-    fn end_scrollbar(&mut self,win:isize,slot:Slot,what:&What,key:&str) {
-        if crate::views::key(&self.st,what)!=key {return;}
+    fn end_scrollbar(&mut self,win:isize,slot:Slot,what:&What,key:&crate::views::Key) {
+        if crate::views::key(&self.st,what)!=*key {return;}
         if let Some(n)=self.index(win) {
             if let Some(s)=self.screens[n].surface(slot).filter(|s|&s.what==what) {let _=s.page.release_scrollbar();}
         }
@@ -585,6 +594,7 @@ impl App {
                         self.act(act, at);
                     }
                     Button::Middle => match spot.act {
+                        Act::App(id) if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.middle_click_closes => self.act(Act::CloseApp(id), at),
                         Act::App(id) => self.act(Act::NewWindow(id), at),
                         Act::Window(w) => self.act(Act::CloseWindow(w), at),
                         _ => {}
@@ -1092,6 +1102,8 @@ let _=self.to.media.send(cmd);
                 self.st.browsing = true;
                 self.reveal = true;
                 (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
+                crate::jobs::invalidate_files();
+                self.files_turn = None;
                 self.later(Tick::Files, 120);
                 self.dirty |= topic::SEARCH;
             }
@@ -1218,7 +1230,7 @@ let _=self.to.media.send(cmd);
         let p = self.shown.menu.as_ref().or(self.shown.panel.as_ref())?;
         let n = self.screens.iter().position(|s| s.m.id == p.monitor)?;
         let slot = [Slot::Menu, Slot::Sheet, Slot::Pop].into_iter().find(|s| self.screens[n].surface(*s).is_some());
-        Some((n, slot.or_else(|| crate::overlay::grows_from(&p.what).map(Slot::Bar))?))
+        Some((n, slot.or_else(|| crate::overlay::grows_from(&self.st, &p.what).map(Slot::Bar))?))
     }
     /// Move the focus along the reading order.
     fn step(&mut self, by: isize) {
@@ -1411,8 +1423,10 @@ let _=self.to.media.send(cmd);
                 self.focus_tray = true;
             }
             Key::App(n, new) => {
-                if let Some(id) = self.st.tasks.get(n).map(|t| t.id.clone()) {
-                    self.act(if new { Act::NewWindow(id) } else { Act::App(id) }, self.keyboard());
+                // Counted along the bar of the main screen, whatever the others show.
+                let at = At { monitor: self.st.main, ..self.keyboard() };
+                if let Some(id) = self.st.tasks_on(at.monitor).get(n).map(|t| t.id.clone()) {
+                    self.act(if new { Act::NewWindow(id) } else { Act::App(id) }, at);
                 }
             }
             Key::VolumeUp => self.volume(2),
@@ -1598,12 +1612,18 @@ let _=self.to.media.send(cmd);
     fn drag_window(&self,n:usize,x:f32,y:f32)->Option<crate::drop_policy::Target> {
         let s=&self.screens[n];let (slot,place)=s.hit(&self.st,x,y)?;
         let hwnd=match &s.spot(slot,place?)?.0.act {
-            Act::App(id)=>self.st.tasks.iter().find(|t|t.id==*id)?.windows.first().copied()?,
-            Act::Window(h)=>*h,
+            Act::App(id) => self.st.windows_on(id, s.m.id).first()?.hwnd,
+            Act::Window(h) => {
+                if let Some(What::Windows(id)) = s.surface(slot).map(|p| &p.what) {
+                    if !self.st.windows_on(id, s.m.id).iter().any(|w| w.hwnd == *h) { return None; }
+                }
+                *h
+            },
             _=>return None,
         };
         let listed=self.st.wins.iter().find(|w|w.hwnd==hwnd)?;
-        if !wins::matches_listed_pid(hwnd,listed.pid){return None;}
+        if !wins::matches_listed_pid(hwnd, listed.pid)
+            || (self.st.own_only(s.m.id) && !wins::on_monitor(hwnd, s.m.id)) { return None; }
         let pid=wins::pid(util::hwnd(hwnd));
         (pid!=0).then_some(crate::drop_policy::Target{hwnd,pid})
     }
@@ -1697,13 +1717,12 @@ let _=self.to.media.send(cmd);
     }
 
     /// Beside the pointer, far enough for its shadow not to change the colour being picked.
-    pub fn cursor_tip(&mut self, text: String) {
-        let (x, y) = util::cursor();
+    pub fn cursor_tip(&mut self, text: String, x: i32, y: i32) {
         let id = util::monitor_at(x, y);
         let Some(s) = self.screens.iter().find(|s| s.m.id == id) else { return };
         let (ux, uy) = s.point(x - s.m.x, y - s.m.y);
         let side = if ux + 180.0 > s.ctx.w { -90.0 } else { 90.0 };
-        self.shown.tip = Some(Panel { what: What::Tip(text), monitor: id, from: rect(ux + side - 20.0, uy + 10.0, 40.0, 20.0) });
+        self.shown.picker = Some(Panel { what: What::Tip(text), monitor: id, from: rect(ux + side - 20.0, uy + 10.0, 40.0, 20.0) });
         self.dirty |= topic::VIEW;
     }
 }
@@ -1711,6 +1730,7 @@ let _=self.to.media.send(cmd);
 fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<Place> {
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -1723,4 +1743,6 @@ mod tests {
         let icons = [(Place::Chrome(1), &Act::Tray(3)), (Place::Chrome(2), &Act::Tray(6))];
         assert_eq!(first_tray(controls.into_iter().chain(icons)), Some(Place::Chrome(1)));
     }
+
+
 }

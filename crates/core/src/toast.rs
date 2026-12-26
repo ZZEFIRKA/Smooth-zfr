@@ -61,6 +61,27 @@ pub fn face(xml: &str) -> Option<Face> {
     None
 }
 
+/// Where a click on it leads, if that is an address anybody can open. Everything else in `launch` is
+/// for the program that sent it.
+pub fn link(xml: &str) -> Option<String> {
+    let rest = &xml[xml.find("<toast")? + 6..];
+    let tag = &rest[..end_of_tag(rest)?];
+    if !tag.starts_with(char::is_whitespace) || !attr(tag, "activationType")?.eq_ignore_ascii_case("protocol") {
+        return None;
+    }
+    attr(tag, "launch").filter(|l| safe_link(l))
+}
+/// Permit ordinary web URLs on an explicit click, never custom Windows program handlers.
+pub fn safe_link(s: &str) -> bool {
+    if !s.is_ascii() || s.len() > 2048 || s.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'\\' | b'<' | b'>' | b'"')) {
+        return false;
+    }
+    let Some((scheme, rest)) = s.split_once("://") else { return false };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") { return false; }
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty() && host.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'-' | b':' | b'[' | b']'))
+}
+
 fn attr(tag: &str, name: &str) -> Option<String> {
     let mut at = 0;
     loop {
@@ -145,6 +166,39 @@ mod tests {
         assert_eq!(face(r#"<toast><image placement="hero" src="C:\a.png"/><image placement="appLogoOverride" hint-crop="circle" src="C:\b &amp; c.png"/></toast>"#), f(r"C:\b & c.png", true));
         assert_eq!(face("<image src='file:///C%3A%5CTemp%5Cz%C4%85b.png' placement = 'appLogoOverride'/>"), f(r"C:\Temp\ząb.png", false));
         assert_eq!(face(r#"<image id="1" placement="appLogoOverride" src="C:\Temp/x"/>"#), f(r"C:\Temp\x", false));
+    }
+    #[test]
+    fn finds_where_a_click_leads() {
+        let to = |l: &str| Some(l.to_string());
+        assert_eq!(link(r#"<toast activationType="protocol" launch="ms-settings:printers"><visual/></toast>"#), None);
+        assert_eq!(link("<?xml version='1.0'?><toast launch='https://example.com/?a=1&amp;b=2' scenario='reminder' activationType = 'Protocol'/>"), to("https://example.com/?a=1&b=2"));
+        for x in [
+            "",
+            "<toast",
+            "<toast>",
+            "<toasts activationType=\"protocol\" launch=\"a-b:c\"/>",
+            // Only the program itself knows what this means.
+            r#"<toast launch="ms-settings:printers"/>"#,
+            r#"<toast activationType="foreground" launch="ms-settings:printers"/>"#,
+            r#"<toast activationType="protocol"/>"#,
+            // A button leads somewhere else than the notification.
+            r#"<toast><actions><action activationType="protocol" launch="ms-settings:printers"/></actions></toast>"#,
+            // Nothing that would start a program or open a file.
+            r#"<toast activationType="protocol" launch=""/>"#,
+            r#"<toast activationType="protocol" launch="calc.exe"/>"#,
+            r#"<toast activationType="protocol" launch="C:\Windows\notepad.exe"/>"#,
+            r#"<toast activationType="protocol" launch="\\server\a.exe"/>"#,
+            r#"<toast activationType="protocol" launch="File:///C:/Windows/notepad.exe"/>"#,
+            r#"<toast activationType="protocol" launch="shell:AppsFolder\x"/>"#,
+            r#"<toast activationType="protocol" launch=" ms-settings:printers"/>"#,
+            r#"<toast activationType="protocol" launch="1a:b"/>"#,
+            r#"<toast activationType="protocol" launch="app-handler:command"/>"#,
+            r#"<toast activationType="protocol" launch="https://alice@example.com"/>"#,
+            r#"<toast activationType="protocol" launch="https://exa%00mple.com"/>"#,
+            r#"<toast activationType="protocol" launch="https:///empty"/>"#,
+        ] {
+            assert_eq!(link(x), None, "{x}");
+        }
     }
     #[test]
     fn leaves_the_rest_alone() {

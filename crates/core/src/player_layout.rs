@@ -1,7 +1,9 @@
 //! One geometry model for the Spotify popover's paint and wheel hit regions.
 //! Keep the familiar wide footer; on narrow displays give volume/progress
 //! their own usable rows instead of allocating a percentage of zero space.
-use crate::{rect, Rect};
+use crate::Rect;
+#[cfg(test)]
+use crate::rect;
 
 const WIDE_W: f32 = 728.0;
 const WIDE_H: f32 = 460.0;

@@ -77,7 +77,8 @@ pub fn show(v: f64) -> String {
         return format!("{}", v as i64);
     }
     let s = format!("{v:.10}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0" } else { s }.to_owned()
 }
 
 struct P {
@@ -215,6 +216,8 @@ mod tests {
         ok("15% of 80", "12");
         ok("1,5 * 2", "3");
         ok("0.1+0.2", "0.3");
+        ok("1-0.9-0.1", "0");
+        ok("-sin(pi)", "0");
         ok("sqrt(2)*10", "14.1421356237");
         ok("2(3)", "6");
         for bad in ["42", "disc", "3+", "1/0", "c++", "2026-", "x64"] {

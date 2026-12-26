@@ -8,6 +8,9 @@ use smooth_core::layout::{anchored_row, fit_apps, grow, Item, Placed};
 use smooth_core::{rect, Rect};
 use std::cmp::Ordering;
 
+#[path = "layout_popover.rs"]
+mod popover_geometry;
+
 pub const MARGIN: f32 = 8.0;
 /// The strip kept free for the bar.
 pub fn strip(st: &State) -> f32 {
@@ -26,7 +29,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         .filter(|i| !matches!(i.kind, Island::TrayGroup(_) | Island::Status) || i.w > 0.0)
         .collect();
     // The apps take what the others leave.
-    let n = st.tasks.len();
+    let n = st.tasks_on(ctx.monitor).len();
     loop {
         let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + spacing).sum();
         let (least, room) = (10.0 + bar::SLOT, ctx.w - MARGIN * 2.0 - others);
@@ -67,6 +70,30 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         (p.kind, rect(p.x, if bottom { line + rest / 2.0 - h } else { line - rest / 2.0 }, p.w, h))
     };
     placed.into_iter().map(place).collect()
+}
+
+/// Content-side clearance for a bar-owned floating panel. The normal row
+/// keeps the fork's existing 16-DIP total safety margin. An expanded pill or
+/// a larger configured gap can require more room than the work-area strip.
+fn popover_bounds(st: &State, ctx: Ctx) -> Rect {
+    let edge = f32::from(st.cfg.bar.edge_offset);
+    let visual_gap: f32 = if st.cfg.bar.magnify { 13.0 } else { 10.0 };
+    let gap = visual_gap.max(f32::from(st.cfg.bar.panel_gap));
+    let inward = (strip(st) + MARGIN).max(edge + bar::pill_height(st) + gap);
+    popover_geometry::bounds(ctx.w, ctx.h, inward, st.cfg.bar.edge == Edge::Bottom, MARGIN)
+}
+
+/// Existing view measurement expects to receive the panel room before its
+/// safety margins are subtracted. Use the same envelope as actual placement.
+pub fn popover_room(st: &State, ctx: Ctx) -> Ctx {
+    let room = popover_bounds(st, ctx);
+    Ctx { h: (room.h + 2.0 * MARGIN).min(ctx.h), ..ctx }
+}
+
+/// Keep the whole row clear on both edges, including when a toast makes the
+/// pill taller. The anchor chooses the x-position, never a conflicting y.
+pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
+    popover_geometry::place(popover_bounds(st, ctx), from.cx(), size, st.cfg.bar.edge == Edge::Bottom)
 }
 
 /// The strip under and between the islands; not an input target when the bar hides.
@@ -200,7 +227,7 @@ mod tests {
                 st.cfg.bar.edge = edge;
                 let original = islands(&st, &sh, &mut ctx, None);
                 for what in [What::Music, What::Calendar, What::Start, What::Clips, What::Quick(crate::state::Quick::Main)] {
-                    assert_eq!(grows_from(&what), None);
+                    assert_eq!(grows_from(&st, &what), None);
                     let mut available = ctx;
                     available.h -= strip(&st);
                     let size = views::size(&st, &sh, available, &what);
@@ -209,6 +236,29 @@ mod tests {
                     for (_, b) in &original {
                         assert!(r.bottom() <= b.y || r.y >= b.bottom(), "{what:?} {r:?} {b:?}");
                     }
+                }
+            }
+        }
+    }
+    #[test]
+    fn floating_panel_uses_the_same_safe_room_for_measurement_and_placement() {
+        for (w, h) in [(1920.0, 1080.0), (457.14, 257.14), (540.0, 960.0)] {
+            let (ctx, mut st) = screen(w, h);
+            st.cfg.bar.edge_offset = 36;
+            st.cfg.bar.panel_gap = 8;
+            let source = rect(w - 18.0, 0.0, 20.0, 32.0);
+            for edge in [Edge::Top, Edge::Bottom] {
+                st.cfg.bar.edge = edge;
+                let measured = popover_room(&st, ctx);
+                assert!((measured.h - (ctx.h - strip(&st))).abs() < 0.01);
+                let r = popover(&st, ctx, source, (w, h));
+                assert!(r.x >= MARGIN - 0.01 && r.right() <= w - MARGIN + 0.01);
+                assert!(r.y >= MARGIN - 0.01 && r.bottom() <= h - MARGIN + 0.01);
+                assert!((r.h - (measured.h - 2.0 * MARGIN)).abs() < 0.01);
+                if edge == Edge::Top {
+                    assert!(r.y >= strip(&st) + MARGIN - 0.01);
+                } else {
+                    assert!(r.bottom() <= h - strip(&st) - MARGIN + 0.01);
                 }
             }
         }

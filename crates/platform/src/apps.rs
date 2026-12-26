@@ -210,16 +210,37 @@ pub fn uninstall(r: &Remove) -> std::result::Result<bool, String> {
 }
 
 const STEAM: &str = "steam://rungameid/";
+// The watcher deliberately ignores libraries on network or removable drives.
+fn steam_libs(fixed_only: bool) -> Vec<PathBuf> {
+    use smooth_core::feeds::vdf;
+    use std::io::Read;
+    let Some(root) = reg_text(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath") else { return vec![] };
+    if fixed_only && !crate::files::fixed_local_path(&root) { return vec![]; }
+    let mut libs = vec![PathBuf::from(&root)];
+    let at = PathBuf::from(&root).join("steamapps/libraryfolders.vdf");
+    let list = if fixed_only {
+        const MAX_VDF: u64 = 256 * 1024;
+        let mut text = String::new();
+        std::fs::File::open(at).and_then(|f| f.take(MAX_VDF + 1).read_to_string(&mut text)).ok()
+            .filter(|&n| n <= MAX_VDF as usize).map(|_| text)
+    } else {
+        std::fs::read_to_string(at).ok()
+    };
+    if let Some(t) = list {
+        libs.extend(vdf(&t, "path").into_iter().map(|p| PathBuf::from(p.replace("\\\\", "\\"))));
+    }
+    let mut seen = std::collections::HashSet::new();
+    libs.retain(|p| {
+        let path = p.to_string_lossy();
+        (!fixed_only || crate::files::fixed_local_path(&path)) && seen.insert(path.replace('/', "\\").trim_end_matches('\\').to_lowercase())
+    });
+    libs
+}
 /// Installed Steam games.
 pub fn steam() -> Vec<App> {
     use smooth_core::feeds::vdf;
-    let Some(root) = reg_text(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath") else { return vec![] };
-    let mut libs = vec![PathBuf::from(&root)];
-    if let Ok(t) = std::fs::read_to_string(PathBuf::from(&root).join("steamapps/libraryfolders.vdf")) {
-        libs.extend(vdf(&t, "path").into_iter().map(|p| PathBuf::from(p.replace("\\\\", "\\"))));
-    }
     let mut out: Vec<App> = vec![];
-    for l in libs {
+    for l in steam_libs(false) {
         for f in std::fs::read_dir(l.join("steamapps")).into_iter().flatten().flatten() {
             let n = f.file_name().to_string_lossy().into_owned();
             if !(n.starts_with("appmanifest_") && n.ends_with(".acf")) {
@@ -611,6 +632,15 @@ pub fn write_link(at: &Path, exe: &str, args: &str, about: &str) -> Result<()> {
         l.SetDescription(&HSTRING::from(about))?;
         l.cast::<IPersistFile>()?.Save(&HSTRING::from(at.as_os_str()), true)
     }
+}
+
+#[path = "apps_watch.rs"]
+mod change;
+pub use change::Watch;
+
+/// Read-only, coalesced hints to refresh the catalogue on its regular worker.
+pub fn watch(post: crate::Post<()>) -> Option<Watch> {
+    change::watch(post)
 }
 
 #[cfg(test)]

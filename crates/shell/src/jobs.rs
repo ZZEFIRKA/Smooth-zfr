@@ -23,6 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Everything that arrives from other threads.
 pub enum Msg {
+    ProjectPicked(Result<Option<String>, ()>),
+    ProjectUnavailable(crate::projects::Target),
     SpotifyLogin(crate::spotify_web::Ticket,std::result::Result<(),String>),
     Spotify(u64,crate::spotify::Snapshot),
     SpotifyLocalVolume(u64,Option<os::audio::SpotifySessionReading>),
@@ -32,6 +34,7 @@ pub enum Msg {
     Launched(u64, bool),
     Track(Option<os::media::Track>),
     Levels(u64, Instant, [f32; os::audio::BANDS]),
+    Players(Vec<os::media::Player>),
     Sound(os::audio::Sound),
     Net(os::net::Net),
     RadioDevices(crate::headsetcontrol::Snapshot),
@@ -41,7 +44,7 @@ pub enum Msg {
     Notes(os::notify::Event),
     Tray(os::tray::Event),
     Windows(os::wins::Change),
-    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
+    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>, Option<u64>),
     Copied(Capture),
     PictureEdit(Result<(), &'static str>),
     /// The pointer moves with something dragged out of the stash.
@@ -51,13 +54,14 @@ pub enum Msg {
     Icon(String, Option<Pixels>, Option<u64>),
     /// The id and the name of an app that is gone, or what went wrong.
     Uninstalled(String, String, Result<(), String>),
-    Apps(Vec<os::apps::App>),
+    Apps(u64, Vec<os::apps::App>),
+    AppsChanged,
     /// What is pinned to the taskbar: the id and the program.
     Pins(Vec<(String, String)>, smooth_core::pins::ReadStatus),
     NativeStart(Option<smooth_core::pins::NativeStart>, smooth_core::pins::ReadStatus),
     Name(String, String),
     Recent(Vec<(String, String)>),
-    Files(String, Vec<os::files::Hit>),
+    Files(u64, String, Vec<os::files::Hit>),
     Weather(Option<Weather>),
     Towns(Vec<Town>),
     Events(u64, Option<Vec<(String, Option<Vec<Event>>)>>),
@@ -273,18 +277,31 @@ impl PreparedPicture {
     }
 }
 
-/// Measures the computer when asked: `Some(true)` also lists what takes the most memory, `Some(false)` processor.
-pub fn stats(link: &Link) -> Sender<Option<bool>> {
-    let (tx, rx) = channel::<Option<bool>>();
+pub enum StatsRequest {
+    Sample { top: Option<bool>, activity: Option<u64> },
+    ClearActivity,
+}
+
+/// Measure only when asked. Activity carries the current visibility lease.
+pub fn stats(link: &Link) -> Sender<StatsRequest> {
+    let (tx, rx) = channel();
     let link = link.clone();
     thread("stats", move || {
         let mut s = os::stats::Sampler::default();
-        while let Ok(mut top) = rx.recv() {
-            while let Ok(t) = rx.try_recv() {
-                top = t;
+        while let Ok(first) = rx.recv() {
+            let mut selected = None;
+            for request in std::iter::once(first).chain(rx.try_iter()) {
+                match request {
+                    StatsRequest::Sample { top, activity } => selected = Some((top, activity)),
+                    StatsRequest::ClearActivity => {
+                        s.clear_disk_activity();
+                        if let Some((_, activity)) = &mut selected { *activity = None; }
+                    }
+                }
             }
-            let now = s.sample();
-            link.send(Msg::Stats(now, top.map(|m| s.top(6, m))));
+            let Some((top, activity)) = selected else { continue };
+            let now = s.sample_with_disk_activity(activity.is_some());
+            link.send(Msg::Stats(now, top.map(|m| s.top(6, m)), activity));
         }
     });
     tx
@@ -306,7 +323,7 @@ pub fn refresh_start_snapshot(link: &Link) {
     });
 }
 
-pub fn apps(link: &Link) {
+pub fn apps(link: &Link, generation: u64) {
     let link = link.clone();
     thread("apps", move || {
         let mut v = os::apps::installed();
@@ -320,7 +337,7 @@ pub fn apps(link: &Link) {
         for app in &mut v {
             app.installed_at = os::apps::install_time(app);
         }
-        link.send(Msg::Apps(v));
+        link.send(Msg::Apps(generation, v));
     });
 }
 /// Remove an app, and tell when it is gone. An uninstaller asks questions and starts others to do the
@@ -368,16 +385,29 @@ pub fn wallpapers(link: &Link) {
 }
 
 static QUERY: AtomicU64 = AtomicU64::new(0);
-pub fn files(link: &Link, query: String) {
+pub fn invalidate_files() {
+    QUERY.fetch_add(1, SeqCst);
+}
+
+pub fn files(link: &Link, query: String) -> u64 {
     let link = link.clone();
-    let turn = QUERY.fetch_add(1, SeqCst) + 1;
+    let turn = QUERY.fetch_add(1, SeqCst).wrapping_add(1);
     thread("files", move || {
-        let hits = os::files::search(&query, 8).unwrap_or_default();
-        // Something else was typed in the meantime.
-        if QUERY.load(SeqCst) == turn {
-            link.send(Msg::Files(query, hits));
+        const MAX: usize = 8;
+        let current = || QUERY.load(SeqCst) == turn;
+        if !current() { return; }
+        let mut hits = os::files::search(&query, MAX as u32).unwrap_or_default();
+        if !current() { return; }
+        link.send(Msg::Files(turn, query.clone(), hits.clone()));
+        if hits.len() < MAX {
+            let more = os::files::elsewhere(&query, MAX - hits.len(), &hits, current);
+            if !more.is_empty() && current() {
+                hits.extend(more);
+                link.send(Msg::Files(turn, query, hits));
+            }
         }
     });
+    turn
 }
 
 pub fn weather(link: &Link, t: &Town) {

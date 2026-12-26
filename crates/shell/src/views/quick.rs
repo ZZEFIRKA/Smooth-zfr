@@ -229,7 +229,11 @@ wide(ui,row[1],if st.sound.devices.iter().any(|d|d.id==st.sound.device && d.head
         a.cut_top(10.0);
     }
     if !st.cfg.bar.split_controls {
-        ui.slider(a.cut_top(38.0), if st.sound.muted { 0.0 } else { st.sound.volume }, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
+        let mut line = a.cut_top(38.0);
+        let next = line.cut_right(36.0).center(32.0, 32.0);
+        line.cut_right(5.0);
+        ui.slider(line, if st.sound.muted { 0.0 } else { st.sound.volume }, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
+        ui.icon_button(next, g::RIGHT, tr("Volume mixer"), Act::Open(What::Quick(Quick::Sound)));
         a.cut_top(10.0);
     }
 
