@@ -16,7 +16,7 @@ pub const W: f32 = 880.0;
 pub const H: f32 = 620.0;
 const NAV: f32 = 216.0;
 
-fn page(p: Page) -> (char, &'static str) {
+pub(crate) fn page(p: Page) -> (char, &'static str) {
     match p {
         Page::General => (g::SETTINGS, tr("General")),
         Page::Look => (g::BRUSH, tr("Appearance")),
@@ -99,11 +99,19 @@ fn navigation_item(ui: &mut Ui, r: Rect, x: Page, selected: Page, compact: bool)
     }
 }
 
+fn search_box(ui: &mut Ui, mut r: Rect) {
+    if !ui.st.draft(Field::SettingsSearch).is_empty() {
+        let clear = r.cut_right(32.).center(28.,28.);
+        ui.icon_button(clear, g::CLOSE, tr("Clear search"), Act::ClearSettingsSearch);
+    }
+    ui.field(r, Field::SettingsSearch, tr("Search settings"), None, 13.0);
+}
+
 fn settings_heading(ui: &mut Ui, p: Page, mut head: Rect, small: bool) {
     ui.icon_button(head.cut_right(34.0).center(32.0, 32.0), g::CLOSE, tr("Close"), Act::Close);
     if !small {
         let search = head.cut_right((head.w * 0.43).min(243.0)).inset(6.0, 4.0);
-        ui.field(search, Field::SettingsSearch, tr("Search settings"), None, 13.0);
+        search_box(ui, search);
     }
     let grab_area = head;
     let dots = head.cut_right(24.0);
@@ -152,13 +160,13 @@ pub fn draw(ui: &mut Ui, p: Page) {
     settings_heading(ui, p, a.cut_top(if narrow { 36.0 } else { 42.0 }), narrow);
     if narrow {
         let search = a.cut_top(34.0).inset(0.0, 2.0);
-        ui.field(search, Field::SettingsSearch, tr("Search settings"), None, 13.0);
+        search_box(ui, search);
     }
     a.cut_top(8.0);
     // Measure the page by laying it out without painting.
     let h = {
         let query=ui.st.draft(Field::SettingsSearch).trim().to_lowercase();
-        let mut l = List { ui,query, a: rect(0.0, 0.0, a.w, 1e5), dry: true };
+        let mut l = List { heading: None, ui,query, a: rect(0.0, 0.0, a.w, 1e5), dry: true };
         rows(&mut l, p);
         1e5 - l.a.h
     };
@@ -168,7 +176,7 @@ pub fn draw(ui: &mut Ui, p: Page) {
 pub fn body(ui: &mut Ui, p: Page) {
     let a = ui.p.area();
     let query=ui.st.draft(Field::SettingsSearch).trim().to_lowercase();
-    rows(&mut List { ui, a, dry: false,query }, p);
+    rows(&mut List { heading: None, ui, a, dry: false,query }, p);
 }
 
 fn wrapped_height(sh: &smooth_compose::painter::Shared, text: &str, size: f32, width: f32) -> f32 {
@@ -195,6 +203,7 @@ struct List<'u, 'a, 'p> {
     a: Rect,
     dry: bool,
     query:String,
+    heading: Option<Page>,
 }
 
 type Pick<'x> = (&'x str, bool, Change);
@@ -214,6 +223,14 @@ impl List<'_, '_, '_> {
             self.ui.text(s, r.inset(4.0, 0.0), 12.5, 600, self.ui.c.dim);
         }
     }
+    fn group_heading(&mut self) {
+        if let Some(p) = self.heading.take() {
+            let r = self.a.cut_top(32.).inset(5., 0.);
+            if !self.dry {
+                self.ui.text(page(p).1, r, 12.5, 600, self.ui.c.dim);
+            }
+        }
+    }
     fn control_width(&self, desired: f32) -> f32 {
         desired.min((self.a.w - 32.0).max(1.0)).max(0.0)
     }
@@ -222,6 +239,7 @@ impl List<'_, '_, '_> {
     /// scrollable height during the measure and paint passes.
     fn row(&mut self, title: &str, sub: &str, ctl: f32) -> Option<Rect> {
         if !self.matches(title,sub){return None;}
+        self.group_heading();
         let ctl = self.control_width(ctl);
         let available = self.control_width(f32::MAX);
         let beside = (available - ctl - if ctl > 0.0 { 14.0 } else { 0.0 }).max(1.0);
@@ -321,6 +339,7 @@ impl List<'_, '_, '_> {
     }
     fn note(&mut self, s: &str) {
         if !self.matches(s,""){return;}
+        self.group_heading();
         let w = self.a.w - 8.0;
         let h = self.ui.p.shared().measure(s, 12.5, 400, Some(w)).1;
         let r = self.a.cut_top(h + 12.0);
@@ -431,7 +450,10 @@ fn spotify(l: &mut List, cfg: &Config) {
 fn rows(l:&mut List,p:Page) {
     if l.ui.st.draft(Field::SettingsSearch).trim().is_empty(){ page_rows(l,p); return; }
     let top=l.a.y;
-    for page in Page::ALL {page_rows(l,page);}
+    for page in Page::ALL {
+        l.heading = Some(page);
+        page_rows(l,page);
+    }
     if top==l.a.y && !l.dry {l.ui.center(tr("No results"),l.a.cut_top(60.),14.,400,l.ui.c.dim);}
 }
 
@@ -506,6 +528,7 @@ fn page_rows(l: &mut List, p: Page) {
         }
         Page::Look => {
             themes(l);
+            palette_share(l);
             l.section(tr("Colours"));
             colour(l,tr("Panel colour"),tr("Clock, player and app buttons"),ColourSetting::Panel);
             colour(l,tr("Taskbar background colour"),tr("Full width behind the panels"),ColourSetting::Bar);
@@ -561,6 +584,8 @@ fn page_rows(l: &mut List, p: Page) {
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
             l.section(tr("Taskbar appearance"));
+            l.slider(tr("Panel spacing"), "", SettingSlider::PanelGap);
+            l.slider(tr("Corner radius"), "", SettingSlider::PanelRadius);
             l.toggle(tr("Slim bar"), tr("Keep app icons at full size"), cfg.look.compact, |c| c.look.compact ^= true);
             let solid=cfg.bar.background_opacity==100 && !cfg.bar.background_fade;
             l.pick(tr("Taskbar background"),tr("Full width behind the panels"),&[
@@ -602,6 +627,7 @@ fn page_rows(l: &mut List, p: Page) {
             if show || !st.draft(Field::SettingsSearch).trim().is_empty(){native_pin_review(l);}
         }
         Page::Panels => {
+            workspaces(l);
             l.section(tr("Clock and status"));
             l.note(tr("Drag a control to detach it. Drop it on a panel to group it."));
             for (key,title) in [
@@ -701,7 +727,21 @@ fn page_rows(l: &mut List, p: Page) {
             l.section(tr("Start"));
             l.toggle(tr("Show recent files"), "", cfg.search.recent, |c| c.search.recent ^= true);
             l.note(tr("Click search to sort apps. Most opened counts new app windows on this PC. Newest uses the installation date or local file creation date."));
+            let expanded = st.settings_choice == Some(SettingsChoice::Integrations);
+            l.button(tr("Search shortcuts"), tr("Open a service only when you choose its result"),
+                if expanded { tr("Hide") } else { tr("Choose") }, Act::SettingsChoice(SettingsChoice::Integrations));
+            if expanded || !l.query.is_empty() {
+                for &(id, label, _) in smooth_core::search::SHORTCUTS {
+                    let enabled = !cfg.search.disabled_shortcuts.iter().any(|k| k == id);
+                    l.switch(label, &format!("{id}  ·  {}", tr("Search term")), enabled, Act::Set(Rc::new(move |c| {
+                        let keys = &mut c.search.disabled_shortcuts;
+                        if keys.iter().any(|k| k == id) { keys.retain(|k| k != id); }
+                        else { keys.push(id.into()); }
+                    })));
+                }
+            }
             l.section(tr("Good to know"));
+            l.note(tr("Type > in Start to switch panel profiles or open a settings page."));
             l.note(tr("Type a sum to calculate it, “timer 10” to start a timer, “yt”, “gh”, “wiki” or “maps” and a few words to search there."));
         }
         Page::Alerts => {
@@ -896,12 +936,82 @@ fn page_rows(l: &mut List, p: Page) {
 /// Limits from anywhere, in the format of `usage::own`.
 const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
 
+fn workspaces(l: &mut List) {
+    use smooth_core::workspace::Workspace;
+    let st = l.ui.st;
+    let cfg = &st.cfg;
+    let expanded = st.settings_choice == Some(SettingsChoice::Workspaces);
+    let current = Workspace::capture(cfg);
+    let selected = cfg.workspaces.iter().find(|(_, w)| **w == current)
+        .map_or(tr("Custom"), |(name, _)| name.as_str());
+    l.button(tr("Panel profiles"), selected, if expanded { tr("Hide") } else { tr("Choose") },
+        Act::SettingsChoice(SettingsChoice::Workspaces));
+    if expanded || !l.query.is_empty() {
+        l.field(tr("Profile name"), tr("Layout and appearance only"), Field::WorkspaceName, tr("My profile"));
+        l.button(tr("Save panel profile"), tr("Use the same name to update it"), tr("Save"), Act::SaveWorkspace);
+        if cfg.previous_workspace.is_some() {
+            l.button(tr("Restore previous layout"), "", tr("Undo"), Act::Set(Rc::new(Config::undo_workspace)));
+        }
+        for (name, w) in &cfg.workspaces {
+            let sub = if *w == current { tr("Current profile") } else { tr("Panel profile") };
+            if let Some(mut q) = l.row(name, sub, 174.) {
+                let key = name.clone();
+                l.ui.icon_button(q.cut_right(36.), g::CLOSE, tr("Delete"), Act::Set(Rc::new(move |c| {
+                    c.workspaces.remove(&key);
+                }))).detail = name.clone();
+                let key = name.clone();
+                let apply = Act::Set(Rc::new(move |c| c.switch_workspace(&key)));
+                let width = 86.0_f32.min(q.w);
+                let button = q.cut_right(width).center(width, 32.);
+                l.ui.button(button, None, tr("Apply"), Kind::Normal, apply).detail = name.clone();
+                if let Some(col) = Color::parse(&w.appearance.look.accent).filter(|_| q.w >= 24.) {
+                    l.ui.p.circle(q.right()-13.,q.cy(),8.,col);
+                }
+            }
+        }
+    }
+}
+
+fn palette_share(l: &mut List) {
+    use smooth_core::palette_code::PaletteCode;
+    let st = l.ui.st;
+    let open = st.settings_choice == Some(SettingsChoice::PaletteShare);
+    l.button(tr("Share colours"), tr("Six colours and theme mode"), if open {tr("Hide")} else {tr("Show")},
+        Act::SettingsChoice(SettingsChoice::PaletteShare));
+    if !open && l.query.is_empty() { return; }
+    l.button(tr("Copy palette code"), "", tr("Copy"), Act::CopyPalette);
+    l.field(tr("Import palette"), "", Field::PaletteCode, "SZ1-…");
+    let raw = st.draft(Field::PaletteCode);
+    if let Some(code) = PaletteCode::parse(raw) {
+        let mode = match code.theme {
+            Theme::Auto => tr("Like Windows"), Theme::Dark => tr("Dark"), Theme::Light => tr("Light"),
+        };
+        if let Some(mut q) = l.row(tr("Palette preview"), mode, 244.) {
+            let width = 90.0_f32.min(q.w * 0.53);
+            l.ui.button(q.cut_right(width).center(width,32.), None, tr("Apply"), Kind::Normal, Act::ApplyPalette);
+            let step = (q.w / 6.).min(24.);
+            for hex in code.colours.iter().rev() {
+                let r = q.cut_right(step);
+                let radius = (step * 0.39).min(9.);
+                l.ui.p.circle(r.cx(), r.cy(), radius, Color::parse(hex).unwrap_or(l.ui.c.track));
+                l.ui.p.stroke(r.center(radius*2.,radius*2.),radius,1.,l.ui.c.line);
+                if hex.is_empty() { l.ui.center("A",r,10.,600,l.ui.c.dim); }
+            }
+        }
+    } else if !raw.trim().is_empty() {
+        l.note(tr("Check the palette code"));
+    }
+    if st.previous_palette.is_some() {
+        l.button(tr("Restore previous colours"), "", tr("Undo"), Act::UndoPalette);
+    }
+}
+
 fn themes(l:&mut List) {
     let st=l.ui.st;
     let current=Appearance::capture(&st.cfg);
     let open=st.settings_choice==Some(SettingsChoice::Themes);
     let searching=!st.draft(Field::SettingsSearch).trim().is_empty();
-    let names=[tr("Default"),tr("Midnight"),tr("Paper"),tr("Graphite"),tr("Porcelain"),tr("Espresso"),tr("Linen")];
+    let names=[tr("Default"),tr("Midnight"),tr("Paper"),tr("Graphite"),tr("Porcelain"),tr("Espresso"),tr("Linen"),tr("Fjord"),tr("Plum"),tr("Glacier")];
     let selected=names.iter().enumerate().find(|(i,_)|Appearance::preset(*i)==current).map(|(_,s)|*s)
         .or_else(||st.cfg.saved_themes.iter().find(|(_,a)|**a==current).map(|(name,_)|name.as_str())).unwrap_or(tr("Custom"));
     l.button(tr("Themes"),selected,if open{tr("Hide")}else{tr("Choose")},Act::SettingsChoice(SettingsChoice::Themes));
@@ -1083,7 +1193,7 @@ mod tests {
                         assert!(area.w > 0.0 && area.h > 0.0);
                         p.inner(rect(0.0, 0.0, area.w, total), |p| {
                             let mut ui = Ui::new(p, &st, ctx);
-                            let mut list = List { ui: &mut ui, a: rect(0.0, 0.0, area.w, total), dry: false, query: String::new() };
+                            let mut list = List { heading: None, ui: &mut ui, a: rect(0.0, 0.0, area.w, total), dry: false, query: String::new() };
                             rows(&mut list, page);
                             assert!((list.a.y + 12.0 - total).abs() < 1.0, "measure/paint mismatch {language:?} {w}x{h} {page:?}");
                             for spot in &list.ui.out.spots {
@@ -1185,7 +1295,12 @@ mod tests {
             let mut st = State::new(Config::default(), SystemLook { dark, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::En });
             st.pal = smooth_core::color::Palette::new(dark, st.accent, st.cfg.look.tint);
             let ctx = Ctx { apps: 0, monitor: 0, w: 960.0, h: 720.0 };
+            st.cfg.save_workspace("Desk".into());
+            st.drafts.insert(Field::PaletteCode, smooth_core::edit::TextBox::new("SZ1-D-abcdef-_-_-_-_-_"));
             for (page, choice, label) in [
+                (Page::Look, SettingsChoice::PaletteShare, "Apply"),
+                (Page::Panels, SettingsChoice::Workspaces, "Apply"),
+                (Page::Search, SettingsChoice::Integrations, "Steam"),
                 (Page::Look, SettingsChoice::Themes, "Apply"),
                 (Page::General, SettingsChoice::Language, "Polski"),
                 (Page::Look, SettingsChoice::Colour(ColourSetting::Glass), "Saturation"),

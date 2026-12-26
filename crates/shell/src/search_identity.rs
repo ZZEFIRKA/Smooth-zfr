@@ -5,7 +5,7 @@ use smooth_core::{pins::NativePin, removal::Remove, result_binding::{self, Bindi
 
 #[derive(Clone, Debug, PartialEq)]
 enum ActionKey {
-    Launch(String), Admin(String), Url(String), Copy(String), Reveal(String),
+    Profile(String), Launch(String), Admin(String), Url(String), Copy(String), Reveal(String),
     Timer(i64), Focus, ColorPicker, Open(What), Session(Session), Window(isize),
     Pin(String), Unpin(String), StartPin(String, bool), Uninstall(String),
     NameFolder(String, bool), MoveTo(String, Option<String>), Noop, CancelMenu, Unsupported,
@@ -13,6 +13,7 @@ enum ActionKey {
 impl ActionKey {
     fn of(act: &Act) -> Option<Self> {
         Some(match act {
+            Act::ApplyWorkspace(name) => Self::Profile(name.clone()),
             Act::Launch(v) => Self::Launch(v.clone()),
             Act::Admin(v) => Self::Admin(v.clone()),
             Act::Url(v) => Self::Url(v.clone()),
@@ -57,32 +58,41 @@ impl Guard {
 /// time. Store it on the Hit, so rendering hundreds of results does not
 /// re-enumerate the application catalogue or inspect real files.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Target {
+pub struct Target(std::sync::Arc<TargetData>);
+
+// The row, actions, mouse capture and accessibility callback all refer to
+// the same immutable identity. Arc equality still compares the full value.
+#[derive(Debug, PartialEq)]
+struct TargetData {
     primary: ActionKey,
     guard: Guard,
 }
 impl Target {
+    fn new(primary: ActionKey, guard: Guard) -> Self {
+        Self(std::sync::Arc::new(TargetData { primary, guard }))
+    }
     pub fn plain(act: &Act) -> Option<Self> {
         let primary = ActionKey::of(act)?;
         // Apps and windows always have a catalogue identity. Never create
         // an unguarded launcher from an action alone.
-        if !matches!(primary, ActionKey::Url(_) | ActionKey::Copy(_) | ActionKey::Timer(_) |
+        if !matches!(primary, ActionKey::Profile(_) | ActionKey::Url(_) | ActionKey::Copy(_) | ActionKey::Timer(_) |
             ActionKey::Focus | ActionKey::ColorPicker | ActionKey::Open(_) | ActionKey::Session(_)) {
             return None;
         }
-        Some(Self { primary, guard: Guard::Plain })
+        Some(Self::new(primary, Guard::Plain))
     }
     pub fn app(app: &smooth_platform::apps::App) -> Self {
-        Self { primary: ActionKey::Launch(app.id.clone()), guard: Guard::app(app) }
+        Self::new(ActionKey::Launch(app.id.clone()), Guard::app(app))
     }
     pub fn window(window: &smooth_platform::wins::Win, raw_pid: u32) -> Option<Self> {
-        (raw_pid != 0 && window.pid != 0).then(|| Self { primary: ActionKey::Window(window.hwnd), guard: Guard::window(window, raw_pid) })
+        (raw_pid != 0 && window.pid != 0).then(|| Self::new(ActionKey::Window(window.hwnd), Guard::window(window, raw_pid)))
     }
     fn live(&self, st: &State) -> bool {
-        match (&self.primary, &self.guard) {
-            (ActionKey::Launch(id), Guard::App { .. }) => st.app(id).is_some_and(|app| Guard::app(app) == self.guard),
-            (ActionKey::Window(hwnd), Guard::Window { raw_pid, .. }) => st.wins.iter().find(|w| w.hwnd == *hwnd).is_some_and(|w| Guard::window(w, *raw_pid) == self.guard),
+        match (&self.0.primary, &self.0.guard) {
+            (ActionKey::Launch(id), Guard::App { .. }) => st.app(id).is_some_and(|app| Guard::app(app) == self.0.guard),
+            (ActionKey::Window(hwnd), Guard::Window { raw_pid, .. }) => st.wins.iter().find(|w| w.hwnd == *hwnd).is_some_and(|w| Guard::window(w, *raw_pid) == self.0.guard),
             (ActionKey::Launch(_) | ActionKey::Window(_), _) => false,
+            (ActionKey::Profile(name), Guard::Plain) => st.cfg.workspaces.contains_key(name),
             (_, Guard::Plain) => true,
             _ => false,
         }
@@ -90,7 +100,7 @@ impl Target {
 }
 fn target(h: &Hit) -> Option<&Target> {
     let t = h.identity.as_ref()?;
-    (ActionKey::of(&h.act).as_ref() == Some(&t.primary)).then_some(t)
+    (ActionKey::of(&h.act).as_ref() == Some(&t.0.primary)).then_some(t)
 }
 pub fn active(st: &State) -> bool {
     st.browsing || !st.draft(Field::Search).trim().is_empty()
@@ -120,7 +130,7 @@ impl Invocation {
     /// recheck both hosted-window listed PID and raw HWND owning PID.
     pub fn window_target(&self) -> Option<(isize, u32, u32)> {
         if !self.is_primary() { return None; }
-        match (&self.binding.key.primary, &self.binding.key.guard) {
+        match (&self.binding.key.0.primary, &self.binding.key.0.guard) {
             (ActionKey::Window(hwnd), Guard::Window { pid, raw_pid, .. }) => Some((*hwnd, *pid, *raw_pid)),
             _ => None,
         }
@@ -170,7 +180,7 @@ fn same_scope(st: &State, invocation: &Invocation) -> bool {
 pub fn takes_foreground(st: &State, invocation: &Invocation) -> bool {
     if !same_scope(st, invocation) { return false; }
     let key = match &invocation.command {
-        Command::Primary => &invocation.binding.key.primary,
+        Command::Primary => &invocation.binding.key.0.primary,
         Command::Secondary(key) => key,
         Command::Context(_) => return false,
     };
@@ -214,7 +224,7 @@ impl MenuGuard {
     pub fn menu(&self) -> &Menu { &self.menu }
     pub fn valid(&self, st: &State) -> bool { resolve(st, &self.origin).is_some() }
     pub fn transfer(&self, menu: &Menu) -> Option<Self> {
-        match (&self.origin.binding.key.primary, menu) {
+        match (&self.origin.binding.key.0.primary, menu) {
             (ActionKey::Launch(id), Menu::Uninstall(other) | Menu::MoveTo(other)) if id == other =>
                 Some(Self { origin: self.origin.clone(), menu: menu.clone() }),
             _ => None,
@@ -230,7 +240,7 @@ impl MenuGuard {
         let Some(key) = ActionKey::of(action) else { return false; };
         if matches!(key,ActionKey::Noop|ActionKey::CancelMenu) {return true;}
         let offered = || crate::search::actions(st, h).iter().any(|(_, _, a)| ActionKey::of(a).as_ref() == Some(&key));
-        match (&self.menu, &self.origin.binding.key.primary) {
+        match (&self.menu, &self.origin.binding.key.0.primary) {
             (Menu::StartApp(id), ActionKey::Launch(target)) if id == target => {
                 if key == ActionKey::Launch(id.clone()) { return true; }
                 if key == ActionKey::Open(What::Menu(Menu::MoveTo(id.clone()))) {

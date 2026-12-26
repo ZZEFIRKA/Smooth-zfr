@@ -46,6 +46,17 @@ pub fn run(args: &[String]) -> Result<()> {
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
         st.cfg.general.language = language;
         if has("language-menu") { st.settings_choice = Some(SettingsChoice::Language); }
+        if has("palette") {
+            st.settings_choice = Some(SettingsChoice::PaletteShare);
+            st.drafts.insert(Field::PaletteCode, TextBox::new("SZ1-D-8cd7ca-142127-081013-142127-_-_"));
+        }
+        if has("profiles") {
+            st.settings_choice = Some(SettingsChoice::Workspaces);
+            st.cfg.save_workspace("Studio".into());
+            st.cfg.bar.order.reverse();
+            st.cfg.look.accent = "#8FC5E8".into();
+            st.cfg.save_workspace("Focus".into());
+        }
         let name = args.first().map_or("bar", |s| s.as_str());
         if has("headset-battery") {
             st.cfg.bar.headset_battery = Some("Headphones".into());
@@ -416,7 +427,7 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
                 sprites.push(serde_json::json!({ "key": s.key, "at": four(s.r), "file": name }));
             }
             let view = serde_json::json!({
-                "file": file(""), "at": four(r), "radius": views::radius(&what, r.h), "sprites": sprites,
+                "file": file(""), "at": four(r), "radius": views::radius(&st, &what, r.h), "sprites": sprites,
                 "ring": out.ring.map(|(r, q)| serde_json::json!([r.x, r.y, r.w, r.h, q])),
                 "wave": out.wave.map(|(r, c)| serde_json::json!({ "at": four(r), "colour": hex(c) })),
                 "caret": out.caret.map(four),
@@ -531,14 +542,14 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f
                 for (i, r) in all {
                     let r = r.offset(0.0, h - ctx.h);
                     let what = What::Island(i);
-                    p.fill(r, views::radius(&what, r.h), Color::BLACK);
-                    p.stroke(r, views::radius(&what, r.h), 1.0, Color::WHITE.alpha(0.13));
+                    p.fill(r, views::radius(st, &what, r.h), Color::BLACK);
+                    p.stroke(r, views::radius(st, &what, r.h), 1.0, Color::WHITE.alpha(0.13));
                     view(p, st, ctx, &what, r);
                 }
             }
             Some(x) => {
                 let r = rect(40.0, 40.0, w - 80.0, h - 80.0);
-                glass(p, st, r, views::radius(x, r.h));
+                glass(p, st, r, views::radius(st, x, r.h));
                 view(p, st, ctx, x, r);
             }
         }

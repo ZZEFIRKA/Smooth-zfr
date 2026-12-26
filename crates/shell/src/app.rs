@@ -1138,7 +1138,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Tick::Switcher => self.open_switcher(),
             Tick::Files => {
                 let q = self.st.draft(Field::Search).trim().to_string();
-                if self.st.rank == Rank::Relevant && self.st.cfg.search.files && q.chars().count() >= 2 {
+                if self.st.rank == Rank::Relevant && self.st.cfg.search.files && !q.starts_with('>') && q.chars().nth(1).is_some() {
                     jobs::files(&self.link, q);
                 }
             }
@@ -1955,7 +1955,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.dirty |= topic::SEARCH;
             }
             Msg::Files(q, v) => {
-                if st.rank == Rank::Relevant && st.draft(Field::Search).trim() == q {
+                if st.cfg.search.files && !q.starts_with('>') && st.rank == Rank::Relevant && st.draft(Field::Search).trim() == q {
                     let previous = st.selected;
                     let chosen = search_open.then(|| crate::search_identity::selected_target(st)).flatten();
                     st.results.retain(|h| !matches!(h.icon, IconRef::File(_)));
@@ -3542,7 +3542,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             // after the last slider update, not continuously while dragging.
             self.later(Tick::Restyle, 95);
         }
-        if was.general.interface_percent() != now.general.interface_percent() || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
+        let rebuild = was.general.interface_percent() != now.general.interface_percent()
+            || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens;
+        if rebuild {
             let open = self.shown.panel.clone();
             let keyboard = self.has_keyboard();
 self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|s|matches!(s.what,What::Settings(_))).map(|s|s.page.offset_y());
@@ -3551,18 +3553,24 @@ self.settings_y=self.screens.iter().filter_map(|s|s.surface(Slot::Sheet)).find(|
             if let Some(p) = open {
                 self.open_with_keyboard(p.what, Some(p.monitor), None, keyboard);
             }
-        } else if (was.bar.edge_offset, was.look.compact) != (now.bar.edge_offset, now.look.compact) {
-            self.reserve();
-            self.look_around();
         }
-        let g = |c: &Config| {
+        let keys = |c: &Config| {
             let g = &c.general;
-            (g.replace_taskbar, g.win_key, g.elevated_input, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.bar.reserve_space, c.bar.hide)
+            (g.win_key, g.elevated_input, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard)
         };
-        if g(&was) != g(&now) {
-            if was.general.elevated_input != now.general.elevated_input { self.elevated_checked_pid = 0; }
+        let strip = |c: &Config| (c.bar.edge_offset, c.look.compact, c.bar.reserve_space, c.bar.hide);
+        if was.general.elevated_input != now.general.elevated_input { self.elevated_checked_pid = 0; }
+        // Only a change of shell ownership needs an Explorer handover. Adjusting
+        // shortcuts or restoring an auto-hide profile should not wait on Explorer.
+        if was.general.replace_taskbar != now.general.replace_taskbar {
             self.take_over();
             self.look_around();
+        } else {
+            if keys(&was) != keys(&now) { self.take_keys(); }
+            if strip(&was) != strip(&now) {
+                if !rebuild { self.reserve(); }
+                self.look_around();
+            }
         }
         if was.weather.town != now.weather.town {
             self.st.weather = None;

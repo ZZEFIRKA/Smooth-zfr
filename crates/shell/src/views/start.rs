@@ -337,7 +337,11 @@ fn results(ui: &mut Ui, mut a: Rect) {
         ui.icon_button(sort.cut_left(36.0), g::LEFT, tr("Back to pins"), Act::Folder(st.folder.clone())).tip = Some(tr("Back to pins").into());
         sort.cut_left(10.0);
     }
-    rank_selector(ui, sort, compact);
+    if st.draft(Field::Search).trim_start().starts_with('>') {
+        ui.text(tr("Profiles and settings"), sort.inset(6.,0.), 13., 600, c.dim);
+    } else {
+        rank_selector(ui, sort, compact);
+    }
     a.cut_top(12.0);
     // On a very short work area, results take precedence over decorative
     // keyboard hints. All keyboard shortcuts keep their original behavior.

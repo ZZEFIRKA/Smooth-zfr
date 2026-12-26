@@ -569,6 +569,47 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
             }
             Act::TrayMenu(i) => self.tray_icon(i, at, tray::Click::Right),
             Act::SwitchLayout=>{util::cycle_layout();self.after(Tick::KeyboardLayout,60);}
+            Act::ClearSettingsSearch => {
+                self.st.drafts.insert(Field::SettingsSearch, TextBox::default());
+                self.st.settings_choice = None;
+                self.settings_y = Some(0.);
+                self.set_field(Some(Field::SettingsSearch));
+                self.dirty |= topic::VIEW;
+            }
+            Act::CopyPalette => {
+                let code = smooth_core::palette_code::PaletteCode::capture(&self.st.cfg).encode();
+                let ok = self.copy(&code);
+                self.say(if ok { tr("Palette copied") } else { tr("Could not copy palette") }, "");
+            }
+            Act::ApplyPalette => {
+                use smooth_core::palette_code::PaletteCode;
+                if let Some(next) = PaletteCode::parse(self.st.draft(Field::PaletteCode)) {
+                    self.set_field(None);
+                    let old = PaletteCode::capture(&self.st.cfg);
+                    if old != next {
+                        self.st.previous_palette = Some(old);
+                        self.set(|c| next.apply(c));
+                    }
+                    self.st.drafts.remove(&Field::Background);
+                    self.st.drafts.remove(&Field::PaletteCode);
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::UndoPalette => {
+                if let Some(old) = self.st.previous_palette.take() {
+                    self.set_field(None);
+                    self.set(|c| old.apply(c));
+                    self.st.drafts.remove(&Field::Background);
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::ApplyWorkspace(name) => {
+                if self.st.cfg.workspaces.contains_key(&name) {
+                    self.close(true);
+                    self.set(|c| c.switch_workspace(&name));
+                }
+            }
+            Act::SaveWorkspace => self.save_workspace(),
             Act::SaveTheme=>self.save_theme(),
             Act::AdvancedLook=>{self.st.advanced_look^=true;self.dirty|=topic::VIEW;}
             Act::TrayPin(key) => {
@@ -874,6 +915,8 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             a.dirty |= topic::EDIT;
         };
         match f {
+            Field::PaletteCode => self.set_field(None),
+            Field::WorkspaceName => self.save_workspace(),
             Field::ThemeName=>self.save_theme(),
             Field::SettingsSearch => self.set_field(None),
             Field::FolderName => {
@@ -981,6 +1024,19 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             }
             Field::Background | Field::Name | Field::Font | Field::Github => self.set_field(None),
         }
+    }
+    fn save_workspace(&mut self) {
+        let name = self.st.draft(Field::WorkspaceName).trim().to_owned();
+        if !smooth_core::workspace::valid_name(&name) {
+            self.set_field(Some(Field::WorkspaceName));
+            self.say(tr("Use a name of 1–40 characters"), "");
+            return;
+        }
+        self.set_field(None);
+        self.set(|c| { c.save_workspace(name); });
+        self.st.drafts.remove(&Field::WorkspaceName);
+        self.st.settings_choice = Some(SettingsChoice::Workspaces);
+        self.dirty |= topic::VIEW;
     }
     fn save_theme(&mut self){
         let name:String=self.st.draft(Field::ThemeName).trim().chars().take(40).collect();

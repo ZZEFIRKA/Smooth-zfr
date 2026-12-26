@@ -1096,6 +1096,7 @@ let _=self.to.media.send(cmd);
                 self.st.settings_choice=None;
                 self.dirty |= topic::VIEW;
             }
+            Field::PaletteCode => self.dirty |= topic::VIEW,
             Field::Town => self.later(Tick::Towns, 350),
             Field::MusicFilter => {
                 self.st.music_offset = [0; 3];

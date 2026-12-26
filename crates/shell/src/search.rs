@@ -137,6 +137,27 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
 }
 fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) -> Vec<Hit> {
     let q = query.trim();
+    // A local command never falls through to a browser or Windows file search.
+    if let Some(filter) = q.strip_prefix('>') {
+        let filter = filter.trim();
+        let mut hits = Vec::new();
+        let score = |name: &str| if filter.is_empty() { Some(0) } else { search::score(filter, name) };
+        for name in st.cfg.workspaces.keys() {
+            if let Some(s) = score(name) {
+                hits.push(hit(name, tr("Panel profile"), IconRef::Glyph(g::BRUSH), tr("Command"),
+                    Act::ApplyWorkspace(name.clone()), s + 5));
+            }
+        }
+        for page in Page::ALL {
+            let (glyph, name) = crate::views::settings::page(page);
+            if let Some(s) = score(name).or_else(|| score(&format!("{page:?}"))) {
+                hits.push(hit(name, tr("Settings"), IconRef::Glyph(glyph), tr("Settings"),
+                    Act::Open(What::Settings(page)), s));
+            }
+        }
+        sort(&mut hits);
+        return hits;
+    }
     if st.browsing && (q.is_empty() || st.rank != Rank::Relevant) {
         let pins = crate::views::start::pinned(st);
         let mut apps: Vec<_> = st
@@ -193,7 +214,7 @@ fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) ->
             v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::date::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
         }
     }
-    if let Some((name, url)) = search::shortcut(q) {
+    if let Some((name, url)) = search::shortcut_enabled(q, &st.cfg.search.disabled_shortcuts) {
         v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }
     for a in &st.apps {
@@ -231,8 +252,8 @@ fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) ->
             v.push(hit(tr(name), tr("Windows settings"), IconRef::Glyph(*glyph), tr("Settings"), Act::Url(url.to_string()), s - 45));
         }
     }
-    for w in &st.wins {
-        if q.chars().count() >= 3 {
+    if q.chars().nth(2).is_some() {
+        for w in &st.wins {
             if let Some(s) = search::score(q, &w.title).filter(|s| *s > 100) {
                 let id = st.owner.get(&w.hwnd).cloned().unwrap_or_default();
                 let mut h = hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70);
@@ -280,6 +301,18 @@ mod tests {
             }
         }
         println!("{} apps, 210 queries in {:?}",st.apps.len(),start.elapsed());
+    }
+    #[test]
+    fn local_commands_override_app_sort_and_never_go_online() {
+        let mut st = state();
+        st.browsing = true;
+        st.rank = Rank::Newest;
+        st.cfg.save_workspace("Studio".into());
+        let all = results(&st, ">");
+        assert_eq!(all.len(), Page::ALL.len()+1);
+        assert!(all.iter().all(|h| h.identity.is_some() && matches!(h.act, Act::Open(What::Settings(_)) | Act::ApplyWorkspace(_))));
+        assert!(matches!(&results(&st, ">studio")[0].act, Act::ApplyWorkspace(n) if n=="Studio"));
+        assert!(results(&st, ">xyzxyzxyz").is_empty());
     }
     #[test]
     fn private_search_sorts_and_filters() {
@@ -440,7 +473,13 @@ mod tests {
                     walk(&f.path(), out);
                 } else if f.path().extension().is_some_and(|e| e == "rs") {
                     let s = std::fs::read_to_string(f.path()).unwrap();
-                    out.extend(s.split("tr(\"").skip(1).filter_map(|t| Some(t[..t.find("\")")?].to_string())));
+                    // Match function calls, not write_str("...") or another suffix.
+                    for (at, prefix) in s.match_indices("tr(\"") {
+                        if s[..at].chars().next_back().is_some_and(|c| c == '_' || c.is_alphanumeric()) { continue; }
+                        if let Some((key, _)) = s[at + prefix.len()..].split_once("\")") {
+                            out.push(key.to_owned());
+                        }
+                    }
                 }
             }
         }
