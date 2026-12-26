@@ -306,12 +306,15 @@ impl App {
             Act::Spotify(cmd,provider) => {
                 use crate::spotify::Command as Sp;
                 if provider!=self.st.spotify.provider || (provider.is_none()&&!matches!(cmd,Sp::Read)){
-                    crate::spotify::request(&self.link,Sp::Read);return;
+                    self.st.spotify.status=tr("Working…").into();
+                    self.dirty|=topic::MEDIA;
+                    if provider.is_some(){crate::spotify::request(&self.link,Sp::Read);}
+                    return;
                 }
 if self.st.spotify.web{
 let q=&mut self.st.spotify;
 q.status=tr("Working…").into();
-match &cmd{Sp::Like=>q.liked^=true,Sp::Shuffle=>q.shuffle^=true,Sp::Repeat=>q.repeat^=true,Sp::Queue=>q.history=false,Sp::History=>q.history=true,Sp::Transport(media::Cmd::Toggle)=>q.playing^=true,_=>{}}
+match &cmd{Sp::Like=>q.liked^=true,Sp::Shuffle=>q.shuffle^=true,Sp::Repeat=>q.repeat^=true,Sp::Queue=>q.history=false,Sp::History=>q.history=true,Sp::Device(media::Cmd::Toggle,_)|Sp::Transport(media::Cmd::Toggle)=>q.playing^=true,_=>{}}
 self.dirty|=topic::MEDIA;
 }
 if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {

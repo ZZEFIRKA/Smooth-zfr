@@ -20,6 +20,7 @@ type Element = IUIAutomationElement;
 pub enum Command {
     Read,
     Transport(smooth_platform::media::Cmd),
+    Device(smooth_platform::media::Cmd, String),
     Select(usize,usize,String),
     Queue,
     Shuffle,
@@ -54,6 +55,8 @@ pub web:bool,pub playing:bool,pub ids:std::collections::HashMap<(usize,usize),St
     pub local_volume_allowed:bool,
     pub provider:Option<ProviderKey>,
     pub auth:Option<crate::spotify_web::Ticket>,
+    pub desktop_device:Option<String>,
+    pub desktop_name:String,
 }
 fn window() -> Option<HWND> {
     unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
@@ -383,7 +386,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<Option<(u64,Option<ProviderK
             let mut web=crate::spotify_web::Library::default();
             let mut last_connection=None;let mut revision=0u64;
             for job in rx {
-                let Some((epoch,expected,cmd))=job else{
+                let Some((epoch,expected,cmd)):Option<(u64,Option<ProviderKey>,Command)>=job else{
                     let req=VOLUME.lock().unwrap().take();
                     if let Some((id,source,percent))=req {
                         let result=match (&source,last_connection.flatten()){
@@ -406,6 +409,13 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<Option<(u64,Option<ProviderK
                     CONTROL.set(Mode::Off,true);
                 }
                 let provider=ProviderKey{web:connection.is_some(),view:epoch,revision};
+                // Rebind a previously rendered library only after the worker
+                // verifies the same account. Do not wait for every playlist page.
+                if expected.is_none() && matches!(cmd,Command::Queue) {
+                    if let Some(ticket)=connection {
+                        link.send(crate::jobs::Msg::SpotifyReady(provider,ticket));
+                    }
+                }
                 // A queued command belongs to the provider actually rendered at
                 // the user's click, never a provider selected later by a file.
                 let moved=crate::spotify_volume::provider_moved(expected,provider);
@@ -429,7 +439,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<Option<(u64,Option<ProviderK
                     (snap.volume.is_none() && CONTROL.current()&3==Mode::Web as u64){
                     CONTROL.set(Mode::Off,true);
                 }
-                if snap.local_volume_allowed && snap.read_only_volume.is_none() {
+                if !snap.web && snap.local_volume_allowed && snap.read_only_volume.is_none() {
                     snap.read_only_volume=desktop_range().as_ref().and_then(volume_value);
                 }
                 if view_epoch()==epoch&&crate::spotify_web::connection()==connection{link.send(crate::jobs::Msg::Spotify(epoch,snap));}

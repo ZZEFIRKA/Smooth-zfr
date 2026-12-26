@@ -2580,6 +2580,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     }
                 }
             }
+            Msg::SpotifyReady(key,ticket)=>{
+                if music_open && !st.external_media() && key.view==crate::spotify::view_epoch()
+                    && st.spotify.web && st.spotify.auth==Some(ticket) && crate::spotify_web::connection()==Some(ticket) {
+                    st.spotify.provider=Some(key);
+                    self.dirty|=topic::MEDIA;
+                }
+            }
             Msg::Spotify(epoch,mut snapshot)=>{
                 if music_open && !st.external_media() && epoch==crate::spotify::view_epoch() && snapshot.auth==crate::spotify_web::connection(){
                     // A refresh of the same Web device preserves the gesture key.
@@ -4283,6 +4290,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             What::Clips => self.open_clips(),
             What::Music => {
+                self.st.spotify.status=tr("Working…").into();
                 self.st.drafts.remove(&Field::MusicFilter);
                 self.st.music_offset = [0; 3];
                 if !self.st.external_media() {

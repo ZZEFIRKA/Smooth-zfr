@@ -494,8 +494,14 @@ pub fn music(ui: &mut Ui) {
     ui.p.icon(g::PLAY, rect(brand.x + 4.0, brand.cy() - 13.0, 26.0, 26.0), 11.0, rgb(0x101010));
     let mut brand_text=brand;
     if footer.compact {brand_text.cut_left(37.0);}else{brand_text=brand.inset(37.0,0.0);}
-    ui.text("Spotify", brand_text, 16.0, 700, c.text);
-    ui.spot(brand, tr("Open Spotify"), 10.0, Act::Url("spotify:".into()));
+    let connect=q.desktop_device.is_some() && q.web && q.provider.is_some_and(|p|p.web);
+    if connect {
+        let h=brand_text.h;
+        ui.text("Spotify",brand_text.cut_top(h*0.55),14.0,700,c.text);
+        ui.text(&q.desktop_name,brand_text,10.5,500,green);
+    } else {ui.text("Spotify", brand_text, 16.0, 700, c.text);}
+    let open=ui.spot(brand,tr("Open Spotify"),10.0,Act::Url("spotify:".into()));
+    if connect {open.tip=Some(format!("Spotify Connect · {}",q.desktop_name));}
     ui.icon_button(top.cut_right(34.0), g::RESTART, tr("Refresh"), command(Read));
     top.cut_right(8.0);
     ui.field(top, Field::MusicFilter, tr("Filter here or press Enter to search Spotify"), Some(g::SEARCH), 13.0);
@@ -596,9 +602,11 @@ pub fn music(ui: &mut Ui) {
     let title_h=20.0f32.min(title.h*0.55);
     ui.text(t.map_or("Spotify", |s| &s.title), title.cut_top(title_h), 12.0, 600, c.text);
     ui.text(t.map_or(tr("Not playing"), |s| &s.artist), title, 11.0, 400, c.dim);
-    let playback=crate::spotify::playback(t.map(|s|s.playing),q.web,q.playing);
+    let local=q.desktop_device.as_ref().filter(|_|connect
+        && t.is_none_or(|s|smooth_platform::media::spotify_source(&s.app)));
+    let playback=crate::spotify::playback(t.filter(|_|local.is_none()).map(|s|s.playing),q.web,q.playing);
     let playing=playback.playing();
-    let transport=|cmd|if matches!(playback,crate::spotify::Playback::Web(_)){command(Transport(cmd))}else{Act::Media(cmd.bind(st.media_source))};
+    let transport=|cmd|if let Some(id)=local{command(Device(cmd,id.clone()))}else if matches!(playback,crate::spotify::Playback::Web(_)){command(Transport(cmd))}else{Act::Media(cmd.bind(st.media_source))};
     for ((gl,label,act,on),k) in [
         ('\u{E8B1}', tr("Shuffle"), command(Shuffle), q.shuffle),
         (g::PREV, tr("Previous"), transport(Cmd::Prev), false),
@@ -706,8 +714,10 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
         st.spotify.items=(0..8).map(|i|(format!("Queue track {i}"),"Singer".into())).collect();
         st.spotify.ids.insert((2,0),"synthetic:queue:0".into());
         st.spotify.library_label="Save track".into();
-        for (mode,native_track) in [(Mode::Web,true),(Mode::Web,false),(Mode::Windows,true),(Mode::Off,true)]{
+        for (mode,native_track,verified) in [(Mode::Web,true,true),(Mode::Web,true,false),(Mode::Web,false,false),(Mode::Windows,true,false),(Mode::Off,true,false)]{
+            st.spotify.desktop_device=verified.then(||"synthetic-device".into());
             st.track=native_track.then(||track.clone());
+            if verified {st.track.as_mut().unwrap().app="Spotify.exe".into();}
             st.media_source=if native_track{42}else{0};
             let epoch=spotify::control_mode(mode,true);
             let provider=ProviderKey{web:mode==Mode::Web,view:42,revision:7};
@@ -758,7 +768,9 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
                         assert!(spots.iter().any(|s|matches!(&s.act,Act::Spotify(cmd,Some(key)) if *key==provider&&cmd==&wanted)));
                     }
                     for wanted in [Cmd::Prev,Cmd::Toggle,Cmd::Next] {
-                        assert!(spots.iter().any(|s|if mode==Mode::Web&&!native_track{
+                        assert!(spots.iter().any(|s|if verified{
+                            matches!(&s.act,Act::Spotify(Command::Device(cmd,id),Some(key)) if *cmd==wanted&&*key==provider&&id=="synthetic-device")
+                        }else if mode==Mode::Web&&!native_track{
                             matches!(&s.act,Act::Spotify(Command::Transport(cmd),Some(key)) if *cmd==wanted&&*key==provider)
                         }else{matches!(&s.act,Act::Media(cmd) if *cmd==wanted.bind(st.media_source))}));
                     }
@@ -766,7 +778,7 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
                     // The real renderer's clickable rectangles must stay
                     // visible and mutually exclusive across the dense footer.
                     let targets:Vec<_>=spots.iter().filter(|s|matches!(&s.act,
-                        Act::Spotify(Command::Like|Command::Shuffle|Command::Repeat|Command::Transport(_),_)|
+                        Act::Spotify(Command::Like|Command::Shuffle|Command::Repeat|Command::Transport(_)|Command::Device(..),_)|
                         Act::Media(Cmd::Bound(_, _))|Act::Slide(Slide::Seek(_)|Slide::SpotifyVolume(_))|Act::SpotifyVolume(_,_)
                     )).collect();
                     for (i,a) in targets.iter().enumerate(){

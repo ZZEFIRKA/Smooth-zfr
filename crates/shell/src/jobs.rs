@@ -26,6 +26,7 @@ pub enum Msg {
     ProjectPicked(Result<Option<String>, ()>),
     ProjectUnavailable(crate::projects::Target),
     SpotifyLogin(crate::spotify_web::Ticket,std::result::Result<(),String>),
+    SpotifyReady(crate::spotify_volume::ProviderKey,crate::spotify_web::Ticket),
     Spotify(u64,crate::spotify::Snapshot),
     SpotifyLocalVolume(u64,Option<os::audio::SpotifySessionReading>),
     SpotifyVolume(u64, crate::spotify_volume::Source, u8, Result<u8, String>),
