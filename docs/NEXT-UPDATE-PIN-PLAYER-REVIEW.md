@@ -9,3 +9,7 @@ This is a source-only review branch on released Smooth-zfr 1.3.0, `8bd81bc85d30b
 Independent component gates: runtime pin-save `a1deee1`, 220 portable tests and real permission-denial red→green retry; adaptive player `442a2b5`, three actual portable production-geometry tests; updater `26e291c`, five portable policy tests and two legacy red fixtures. These are component results, not a newly executed combined suite. Fresh merge review preserved both parents' intended changes, locale union (981 RU / 719 PL keys) and all remaining 1.3.0 files. Repeated cloud re-provisioning prevented a further merged portable build.
 
 At publication the combined Windows-native build/default tests and separate isolated synthetic player renderer probe are pending. Earlier native results belong to earlier checkpoints. No actual update, game, account, hardware or user desktop operation was performed. No release, installed binary, main or tag change.
+
+## Native compile follow-up
+
+The first isolated [Windows-native run](https://github.com/ZZEFIRKA/Smooth-zfr/actions/runs/51877470442) failed the all-targets compile with Rust E0308 in `update.rs:525`: an inner trailing semicolon converted the intended recovery error to `()`. The one-line successor returns the intended `Err(recovery_error())` value. Both default tests and the synthetic offscreen fixture were skipped on that run; a new independently reviewed isolated CI run is required. No live action or release was performed.
