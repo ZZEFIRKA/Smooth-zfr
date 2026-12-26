@@ -1045,7 +1045,7 @@ fn observed_windows_pins_survive_cold_restart_and_failed_export_without_reviving
     let path = std::env::temp_dir().join(format!("smooth-start-cache-fixture-{}.toml", std::process::id()));
     let roundtrip = |cfg: &Config| {
         cfg.save(&path).unwrap();
-        let result = Config::load(&path);
+        let result = Config::load(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         result
     };
@@ -1109,7 +1109,7 @@ fn v2_upgrade_restores_only_one_complete_native_import_and_protects_new_edits() 
     let path = std::env::temp_dir().join(format!("smooth-start-v2-restore-fixture-{}.toml", std::process::id()));
     let roundtrip = |cfg: &Config| {
         cfg.save(&path).unwrap();
-        let result = Config::load(&path);
+        let result = Config::load(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         result
     };
@@ -1265,7 +1265,7 @@ fn v2_restore_cannot_undo_post_upgrade_unpin_of_renamed_launcher_before_export()
     // this action. Its later launch evidence must not override that new unpin.
     let path = std::env::temp_dir().join(format!("smooth-start-restore-rename-{}.toml", std::process::id()));
     st.cfg.save(&path).unwrap();
-    let saved = Config::load(&path);
+    let saved = Config::load(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     let mut restarted = State::new(saved.clone(), look);
     restarted.apps = st.apps.clone();

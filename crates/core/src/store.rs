@@ -5,6 +5,97 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 
+/// A read failure is not evidence that an existing file is missing or corrupt.
+/// Keep the same short retry schedule for a temporarily busy file. A later
+/// NotFound after an access error is ambiguous rather than a new profile.
+fn retry_bytes(mut read: impl FnMut() -> std::io::Result<Vec<u8>>, mut wait: impl FnMut(u64)) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::ErrorKind;
+    let mut failure = None;
+    for delay in [0, 50, 150, 400, 900] {
+        wait(delay);
+        match read() {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound && failure.is_none() => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => {},
+            Err(e) => failure = Some(e),
+        }
+    }
+    Err(failure.unwrap_or_else(|| std::io::Error::other("Unresolved file read")))
+}
+
+pub(crate) struct ReadText {
+    pub text: String,
+    pub raw: Vec<u8>,
+    pub bad_encoding: bool,
+}
+
+/// Checked text read. Only a proven missing file produces None; no I/O error
+/// renames or backs up an unreadable original. Preserve the exact bytes for
+/// callers that can prove malformed input and explicitly need a recovery copy.
+pub(crate) fn read_checked(path: &Path) -> std::io::Result<Option<ReadText>> {
+    let Some(raw) = retry_bytes(|| match std::fs::read(path) {
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound => match std::fs::symlink_metadata(path) {
+            // An existing dangling link, inaccessible metadata or a racing
+            // newly created file is not a proven missing configuration.
+            Ok(_) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Existing settings path is unreadable")),
+            Err(meta) if meta.kind()==std::io::ErrorKind::NotFound => Err(e),
+            Err(meta) => Err(meta),
+        },
+        other => other,
+    }, |delay| std::thread::sleep(std::time::Duration::from_millis(delay)))? else { return Ok(None) };
+    Ok(Some(decode_text(raw)))
+}
+
+/// Decode the exact snapshot, also used by a caller holding a locked file.
+pub(crate) fn decode_text(raw: Vec<u8>) -> ReadText {
+    let (text, bad_encoding) = if let Some(b) = raw.strip_prefix(&[0xff, 0xfe]) {
+        let (pairs, tail) = b.as_chunks::<2>();
+        let words: Vec<_> = pairs.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        match String::from_utf16(&words) {
+            Ok(text) => (text, !tail.is_empty()),
+            Err(_) => (String::from_utf16_lossy(&words), true),
+        }
+    } else {
+        let b = raw.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&raw);
+        let bad = std::str::from_utf8(b).is_err();
+        (String::from_utf8_lossy(b).into_owned(), bad)
+    };
+    ReadText { text, raw, bad_encoding }
+}
+
+/// Preserve an exact, proven malformed original under a fresh name. Never
+/// truncate a previous recovery copy or treat an access error as corruption.
+/// Verify the flushed copy before the caller can use a default profile.
+pub(crate) fn backup_exact(path: &Path, extension: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let base = path.with_extension(extension);
+    let name = base.file_name().ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "Missing backup name"))?;
+    for i in 0..128 {
+        let candidate = if i == 0 { base.clone() } else {
+            let mut n = name.to_os_string();
+            n.push(format!(".{i}"));
+            base.with_file_name(n)
+        };
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut f) => {
+                let written = f.write_all(bytes).and_then(|_| f.sync_all());
+                drop(f);
+                if let Err(e) = written {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(e);
+                }
+                if std::fs::read(&candidate)? != bytes {
+                    return Err(std::io::Error::other("Recovery copy did not match"));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(ErrorKind::AlreadyExists, "No vacant recovery copy name"))
+}
+
 /// The text of a file, or `None` if there is no such file. What the program cannot read it would
 /// replace with the next save, so a file that is busy is tried again, and one that is not proper
 /// text is copied to `.bad` first.
@@ -44,17 +135,75 @@ pub fn save<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     write_atomic(path, serde_json::to_string_pretty(value)?.as_bytes())
 }
 
+/// A unique, create-only sibling avoids clobbering an old/unowned temp file
+/// or a concurrent writer's staging bytes. The existing destination is not
+/// touched until the completed data has been flushed and the rename succeeds.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    write_atomic_with(path, bytes, |tmp, dest| std::fs::rename(tmp, dest))
+}
+
+pub(crate) fn write_atomic_with(path: &Path, bytes: &[u8], replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    use std::{io::ErrorKind, sync::atomic::{AtomicU64, Ordering}};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+    let name = path.file_name().ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "Missing file name"))?;
+    let mut stage = None;
+    for _ in 0..128 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut tmp = name.to_os_string();
+        tmp.push(format!(".tmp-{}-{n}", std::process::id()));
+        let tmp = path.with_file_name(tmp);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => { stage = Some((tmp, f)); break; }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(bytes)?;
-    // Or a power cut could leave the new name with nothing behind it.
-    f.sync_all()?;
+    let (tmp, mut f) = stage.ok_or_else(|| std::io::Error::new(ErrorKind::AlreadyExists, "No vacant staging name"))?;
+    let written = f.write_all(bytes).and_then(|_| f.sync_all());
     drop(f);
-    std::fs::rename(&tmp, path)
+    let result = written.and_then(|_| replace(&tmp, path));
+    if result.is_err() { let _ = std::fs::remove_file(&tmp); }
+    result
+}
+
+#[cfg(test)]
+mod safe_io_tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    fn scratch() -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!("smooth-io-safety-{}-{}", std::process::id(), NEXT.fetch_add(1,Ordering::Relaxed)));
+        std::fs::create_dir(&p).unwrap(); p
+    }
+    #[test]
+    fn missing_is_distinct_from_persistent_or_transient_read_failure() {
+        assert_eq!(retry_bytes(|| Err(Error::from(ErrorKind::NotFound)), |_| {}).unwrap(), None);
+        assert_eq!(retry_bytes(|| Err(Error::from(ErrorKind::PermissionDenied)), |_| {}).unwrap_err().kind(), ErrorKind::PermissionDenied);
+        let mut calls = 0;
+        let result = retry_bytes(|| { calls+=1; if calls==1 {Err(Error::from(ErrorKind::PermissionDenied))} else {Err(Error::from(ErrorKind::NotFound))} }, |_| {});
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        let mut calls=0;
+        assert_eq!(retry_bytes(|| {calls+=1;if calls<3{Err(Error::from(ErrorKind::PermissionDenied))}else{Ok(vec![1,2,3])}}, |_| {}).unwrap(),Some(vec![1,2,3]));
+    }
+    #[test]
+    fn unique_recovery_copies_and_atomic_destination_preservation() {
+        let dir=scratch(); let p=dir.join("config.toml"); let old=b"old valid profile";
+        std::fs::write(&p,old).unwrap(); let legacy=p.with_extension("tmp");std::fs::write(&legacy,b"unowned temp").unwrap();
+        let original=p.with_extension("broken.toml");std::fs::write(&original,b"older backup").unwrap();
+        backup_exact(&p,"broken.toml",old).unwrap();
+        assert_eq!(std::fs::read(&original).unwrap(),b"older backup");
+        assert_eq!(std::fs::read(dir.join("config.broken.toml.1")).unwrap(),old);
+        assert!(write_atomic_with(&p,b"new profile",|tmp,dest| {
+            assert_eq!(std::fs::read(tmp).unwrap(),b"new profile");assert_eq!(dest,p);
+            Err(Error::from(ErrorKind::PermissionDenied))
+        }).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(),old);assert_eq!(std::fs::read(&legacy).unwrap(),b"unowned temp");
+        write_atomic(&p,b"new profile").unwrap();assert_eq!(std::fs::read(&p).unwrap(),b"new profile");
+        assert_eq!(std::fs::read(&legacy).unwrap(),b"unowned temp");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// A timer that outlives a restart of the program.
@@ -72,8 +221,8 @@ pub struct KeptTimer {
 impl KeptTimer {
     /// Milliseconds left now, if it still runs.
     pub fn now(&self, utc: i64) -> Option<i64> {
-        let gone = if self.paused { 0 } else { (utc - self.at).max(0) * 1000 };
-        Some(self.left - gone).filter(|l| self.total > 0 && *l > 0)
+        let gone = if self.paused { 0 } else { utc.saturating_sub(self.at).max(0).saturating_mul(1000) };
+        Some(self.left.saturating_sub(gone)).filter(|l| self.total > 0 && *l > 0)
     }
 }
 

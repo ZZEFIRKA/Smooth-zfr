@@ -736,6 +736,15 @@ impl Ai {
         }
     }
 }
+/// Only fresh or recovered settings need an extra first-write proof. Raw
+/// profile bytes are kept locally and never formatted or logged.
+pub struct ConfigStartup {
+    pub config: Config,
+    pub migrate_dock: bool,
+    pub first_write: Option<ConfigWriteLease>,
+}
+pub enum ConfigWriteLease { Missing, Recovered(Vec<u8>) }
+
 impl Config {
     /// One bad value must not throw away the whole file, so each section is read on its own.
     pub fn parse(text: &str) -> Config {
@@ -881,32 +890,93 @@ impl Config {
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
     }
-    pub fn load(path: &Path) -> Config {
-        Self::load_for_startup(path).0
+    fn fresh_profile() -> Config {
+        let mut c=Config::default();
+        if let Some(id)=c.bar.place_tray_icon("control:headset".into(),None,None) {
+            let group=Island::TrayGroup(id);
+            c.bar.set_anchor(group,IslandAnchor::Right);
+            c.bar.order.retain(|i|*i!=group);
+            let status=c.bar.order.iter().position(|i|*i==Island::Status).unwrap_or(c.bar.order.len());
+            c.bar.order.insert(status,group);
+        }
+        c
     }
-    /// Return whether a valid old profile still contains the retired dock key.
-    /// The real shell may save this migration; read-only callers just use load.
-    pub fn load_for_startup(path: &Path) -> (Config, bool) {
-        let Some(t) = crate::store::read(path) else {
-            let mut c=Config::default();
-            if let Some(id)=c.bar.place_tray_icon("control:headset".into(),None,None) {
-                let group=Island::TrayGroup(id);
-                c.bar.set_anchor(group,IslandAnchor::Right);
-                c.bar.order.retain(|i|*i!=group);
-                let status=c.bar.order.iter().position(|i|*i==Island::Status).unwrap_or(c.bar.order.len());
-                c.bar.order.insert(status,group);
-            }
-            return (c, false);
+    /// Read-only callers never rename or back up the actual profile. Existing
+    /// unreadable or malformed settings are an error, not a fresh install.
+    pub fn load(path: &Path) -> std::io::Result<Config> {
+        let Some(read)=crate::store::read_checked(path)? else {return Ok(Self::fresh_profile());};
+        if read.bad_encoding || read.text.parse::<toml::Table>().is_err() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Invalid settings text"));
+        }
+        Ok(Config::parse(&read.text))
+    }
+    /// Only the real startup may recover proven malformed data and migrate the
+    /// retired dock key. No read/access error can authorize a default profile.
+    pub fn load_for_startup(path: &Path) -> std::io::Result<ConfigStartup> {
+        let Some(read) = crate::store::read_checked(path)? else {
+            return Ok(ConfigStartup{config:Self::fresh_profile(),migrate_dock:false,first_write:Some(ConfigWriteLease::Missing)});
         };
-        let old_dock = match t.parse::<toml::Table>() {
-            Ok(table) => table.get("bar").and_then(|b| b.get("hidden_apps")).is_some(),
+        let (old_dock, recovery) = match read.text.parse::<toml::Table>() {
+            Ok(table) => {
+                if read.bad_encoding {
+                    crate::store::backup_exact(path,"bad",&read.raw)?;
+                    if std::fs::read(path)?!=read.raw {return Err(std::io::Error::other("Settings changed during recovery"));}
+                }
+                (table.get("bar").and_then(|b| b.get("hidden_apps")).is_some(),read.bad_encoding)
+            },
             Err(_) => {
-                // A slip made by hand would otherwise be lost for good with the next change.
-                let _ = std::fs::copy(path, path.with_extension("broken.toml"));
-                false
+                crate::store::backup_exact(path,"broken.toml",&read.raw)?;
+                if std::fs::read(path)?!=read.raw {return Err(std::io::Error::other("Settings changed during recovery"));}
+                (false,true)
             }
         };
-        (Config::parse(&t), old_dock)
+        Ok(ConfigStartup{config:Config::parse(&read.text),migrate_dock:old_dock,
+            first_write:recovery.then(||ConfigWriteLease::Recovered(read.raw))})
+    }
+    /// First write after a proven fresh/malformed profile. Check the original
+    /// immediately after flushing the staged candidate. A replaced/repaired
+    /// original is not permission to overwrite it with a stale new layout.
+    /// Returns false for a changed/missing identity; an I/O error also prevents
+    /// the write. Normal valid-profile saves retain their previous behavior.
+    pub fn save_first(&self,path:&Path,lease:&ConfigWriteLease)->std::io::Result<bool> {
+        use std::io::{Error,ErrorKind};
+        let text=toml::to_string_pretty(self).map_err(Error::other)?;
+        let mut changed=false;
+        let result=crate::store::write_atomic_with(path,text.as_bytes(),|tmp,dest| {
+            let conflict=||Error::other("Settings changed before the first save");
+            match lease {
+                ConfigWriteLease::Missing => {
+                    match std::fs::symlink_metadata(dest) {
+                        Ok(_)=>{changed=true;return Err(conflict());},
+                        Err(e) if e.kind()==ErrorKind::NotFound=>{},
+                        Err(e)=>return Err(e),
+                    }
+                    // A hard link of the flushed sibling creates the final
+                    // name without replacing a late-created file. Unsupported
+                    // filesystems fail closed; never fall back to a truncation.
+                    match std::fs::hard_link(tmp,dest) {
+                        Ok(())=>{let _=std::fs::remove_file(tmp);Ok(())},
+                        Err(e) if e.kind()==ErrorKind::AlreadyExists=>{changed=true;Err(conflict())},
+                        Err(e)=>Err(e),
+                    }
+                },
+                ConfigWriteLease::Recovered(expected) => {
+                    match std::fs::symlink_metadata(dest) {
+                        Ok(meta) if meta.file_type().is_file()=>{},
+                        Ok(_)=>{changed=true;return Err(conflict());},
+                        Err(e) if e.kind()==ErrorKind::NotFound=>{changed=true;return Err(conflict());},
+                        Err(e)=>return Err(e),
+                    }
+                    match std::fs::read(dest) {
+                        Ok(bytes) if &bytes==expected=>std::fs::rename(tmp,dest),
+                        Ok(_)=>{changed=true;Err(conflict())},
+                        Err(e) if e.kind()==ErrorKind::NotFound=>{changed=true;Err(conflict())},
+                        Err(e)=>Err(e),
+                    }
+                }
+            }
+        });
+        if changed {Ok(false)}else{result.map(|_|true)}
     }
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
@@ -945,11 +1015,12 @@ mod tests {
         // Only the running shell persists a migration, not a read-only caller.
         let p = std::env::temp_dir().join(format!("smooth-retired-dock-{}.toml", std::process::id()));
         std::fs::write(&p, text).unwrap();
-        let (loaded, needs_save) = Config::load_for_startup(&p);
-        assert!(needs_save);
+        let startup = Config::load_for_startup(&p).unwrap();
+        assert!(startup.migrate_dock);
+        assert!(startup.first_write.is_none());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
-        loaded.save(&p).unwrap();
-        assert!(!Config::load_for_startup(&p).1);
+        startup.config.save(&p).unwrap();
+        assert!(!Config::load_for_startup(&p).unwrap().migrate_dock);
         std::fs::remove_file(p).unwrap();
     }
 
@@ -1202,10 +1273,70 @@ mod tests {
     fn a_broken_file_is_kept() {
         let p = std::env::temp_dir().join(format!("smooth-{}.toml", std::process::id()));
         std::fs::write(&p, "[look\ntint = 0.5").unwrap();
-        assert_eq!(Config::load(&p), Config::default());
+        assert!(Config::load(&p).is_err(), "read-only caller does not recover a corrupt profile");
         let copy = p.with_extension("broken.toml");
+        assert!(!copy.exists());
+        assert_eq!(Config::load_for_startup(&p).unwrap().config, Config::default());
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "[look\ntint = 0.5");
         let _ = (std::fs::remove_file(p), std::fs::remove_file(copy));
+    }
+    #[test]
+    fn config_missing_corrupt_backup_failure_and_valid_unpins_are_distinct() {
+        let root=std::env::temp_dir().join(format!("smooth-config-safe-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();let p=root.join("config.toml");
+        let fresh=Config::load_for_startup(&p).unwrap();assert!(!fresh.migrate_dock);assert!(fresh.config.bar.start_local_hidden.is_empty());assert!(matches!(fresh.first_write,Some(ConfigWriteLease::Missing)));assert!(!p.exists());
+        let mut stored=Config::default();stored.bar.start_pins=Some(vec!["Kept".into()]);stored.bar.start_local_hidden=vec!["NativeUnpinned".into()];
+        stored.save(&p).unwrap();assert_eq!(Config::load_for_startup(&p).unwrap().config.bar.start_local_hidden,stored.bar.start_local_hidden);
+        let bad=b"[bar\n";std::fs::write(&p,bad).unwrap();
+        let backup=p.with_extension("broken.toml");std::fs::write(&backup,b"prior recovery").unwrap();
+        assert!(Config::load(&p).is_err());assert_eq!(std::fs::read(&backup).unwrap(),b"prior recovery");
+        assert_eq!(Config::load_for_startup(&p).unwrap().config,Config::default());
+        assert_eq!(std::fs::read(root.join("config.broken.toml.1")).unwrap(),bad);assert_eq!(std::fs::read(&p).unwrap(),bad);
+        for n in 2..128 {std::fs::write(root.join(format!("config.broken.toml.{n}")),b"existing").unwrap();}
+        assert!(Config::load_for_startup(&p).is_err(),"without a safe backup, do not start defaults");assert_eq!(std::fs::read(&p).unwrap(),bad);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn late_valid_profile_and_repaired_profile_are_not_overwritten_by_first_save() {
+        let root=std::env::temp_dir().join(format!("smooth-config-first-write-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();let p=root.join("config.toml");
+        let fresh=Config::load_for_startup(&p).unwrap();let mut valid=Config::default();valid.bar.start_local_hidden=vec!["KeptUnpin".into()];
+        valid.save(&p).unwrap();let bytes=std::fs::read(&p).unwrap();
+        assert!(!fresh.config.save_first(&p,fresh.first_write.as_ref().unwrap()).unwrap());assert_eq!(std::fs::read(&p).unwrap(),bytes);
+        std::fs::write(&p,b"[bar\n").unwrap();let recovered=Config::load_for_startup(&p).unwrap();assert!(matches!(recovered.first_write.as_ref(),Some(ConfigWriteLease::Recovered(_))));
+        valid.save(&p).unwrap();let bytes=std::fs::read(&p).unwrap();
+        assert!(!recovered.config.save_first(&p,recovered.first_write.as_ref().unwrap()).unwrap());assert_eq!(std::fs::read(&p).unwrap(),bytes);
+        std::fs::write(&p,b"[bar\n").unwrap();let recovered=Config::load_for_startup(&p).unwrap();
+        assert!(recovered.config.save_first(&p,recovered.first_write.as_ref().unwrap()).unwrap());assert!(Config::load(&p).is_ok());
+        std::fs::remove_file(&p).unwrap();let fresh=Config::load_for_startup(&p).unwrap();
+        assert!(fresh.config.save_first(&p,fresh.first_write.as_ref().unwrap()).unwrap());assert!(Config::load(&p).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn dangling_existing_settings_link_is_not_a_missing_profile() {
+        use std::os::unix::fs::symlink;
+        let root=std::env::temp_dir().join(format!("smooth-config-dangling-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();let p=root.join("config.toml");symlink(root.join("absent.toml"),&p).unwrap();
+        assert!(Config::load_for_startup(&p).is_err());assert!(Config::load(&p).is_err());
+        assert!(std::fs::symlink_metadata(&p).unwrap().file_type().is_symlink());assert!(!p.with_extension("bad").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_valid_profile_is_not_renamed_or_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let root=std::env::temp_dir().join(format!("smooth-config-locked-{}",std::process::id()));
+        std::fs::create_dir(&root).unwrap();let p=root.join("config.toml");
+        let mut stored=Config::default();stored.bar.start_local_hidden=vec!["NativeUnpinned".into()];stored.save(&p).unwrap();
+        let bytes=std::fs::read(&p).unwrap();std::fs::set_permissions(&p,std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&p).is_err(){
+            assert!(Config::load_for_startup(&p).is_err());assert!(Config::load(&p).is_err());
+            assert!(p.exists());assert!(!p.with_extension("bad").exists());assert!(!p.with_extension("broken.toml").exists());
+        } // Some privileged test runners can read a mode-000 file; injected retry still covers the I/O path.
+        std::fs::set_permissions(&p,std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(),bytes);assert_eq!(Config::load(&p).unwrap().bar.start_local_hidden,stored.bar.start_local_hidden);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn values_are_clamped() {

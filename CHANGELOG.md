@@ -13,6 +13,7 @@ For full notes, see the linked releases and [revision handoff](docs/REVISION.md)
 - Keep Alt+Tab selection stable, check search targets before activation and restrict clipboard drops to Stash. Improve notification revocation, idle polling and update recovery.
 - Restore the settings page, scroll position and text selection across display changes. Reject stale keyboard events and refresh cached window identities after handle reuse.
 - Avoid network speed spikes on interface changes and prevent overlapping reads from slow wireless receivers.
+- Protect unreadable settings and local records from accidental replacement. Discard outdated Spotify responses when the account changes or disconnects.
 
 ## [1.2.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.2.0) - 2026-12-26
 
