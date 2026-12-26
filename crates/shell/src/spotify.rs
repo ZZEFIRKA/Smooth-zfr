@@ -545,7 +545,7 @@ fn bind_player(snap:&mut Snapshot,epoch:u64,connection:Option<crate::spotify_web
 fn worker(link:&crate::jobs::Link)->&'static Sender<(u64,Option<ProviderKey>,Command)> {
     static TX:OnceLock<Sender<(u64,Option<ProviderKey>,Command)>>=OnceLock::new();
     TX.get_or_init(||{
-        let(tx,rx)=channel();let link=link.clone();
+        let(tx,rx)=channel::<(u64,Option<ProviderKey>,Command)>();let link=link.clone();
         util::thread("spotify",move||{
             let mut web=crate::spotify_web::Library::default();
             let mut last_connection=None;let mut revision=0u64;let mut last_device:Option<(String,bool)>=None;
