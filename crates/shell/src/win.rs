@@ -314,10 +314,12 @@ fn tray_up(input:isize,button:Button,x:i32,y:i32)->Option<NativeTrayUp>{
 }
 
 fn activation_button(message: u32) -> Option<Button> {
+    // Generic WM_MOUSEACTIVATE cannot lend focus to any right-click.
+    // Native tray right-clicks use the separately proved actual
+    // WM_RBUTTONDOWN below, never the unproved pre-activation message.
     match message {
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => Some(Button::Left),
         WM_MBUTTONDOWN => Some(Button::Middle),
-        WM_RBUTTONDOWN => Some(Button::Right),
         _ => None,
     }
 }
@@ -367,6 +369,13 @@ mod click_activation_tests {
         let proof=RenderedTray::fixture(8);
         let down=NativeTrayDown{serial:9,input:10,button:Button::Left,rendered:proof,stamp:500};
         assert_eq!(matching_tray_up(down,10,Button::Left,Some(proof),Some(520),11).unwrap().down,down);
+        // Pre-activation rejects right; the actual current hardware-classified
+        // right gesture with its native rendered registration remains valid.
+        assert_eq!(activation_button(WM_RBUTTONDOWN),None);
+        assert_eq!(ClickPolicy::NativeTray.intent(Button::Right),Some(ClickIntent::Tray));
+        let right=NativeTrayDown{button:Button::Right,..down};
+        assert_eq!(matching_tray_up(right,10,Button::Right,Some(proof),Some(520),11).unwrap().down,right);
+        assert!(matching_tray_up(right,10,Button::Right,Some(proof),None,11).is_none());
         for (h,b,p,t,f) in [(11,Button::Left,Some(proof),Some(520),11),(10,Button::Right,Some(proof),Some(520),11),
             (10,Button::Left,Some(RenderedTray::fixture(9)),Some(520),11),(10,Button::Left,None,Some(520),11),
             (10,Button::Left,Some(proof),None,11),(10,Button::Left,Some(proof),Some(499),11),
