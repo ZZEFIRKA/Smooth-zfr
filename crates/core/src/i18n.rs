@@ -350,6 +350,7 @@ fn extra(lang:Lang,key:&str)->Option<&'static str>{
         "App only"=>("Значок","Ikona"),
         "Message"=>("Текст","Tekst"),
         "New activity"=>("Новая активность","Nowa aktywność"),
+        "Spotify Connect"=>("Spotify Connect","Spotify Connect"),
         _=>return None,
     };
     match lang {Lang::Ru=>Some(ru),Lang::Pl=>Some(pl),_=>None}
