@@ -611,6 +611,25 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     self.dirty |= topic::VIEW;
                 }
             }
+            Act::DiagnosticsReset => {
+                self.st.diagnostics.clear_counts();
+                self.dirty |= topic::VIEW;
+            }
+            Act::DiagnosticsRefresh => self.dirty |= topic::VIEW,
+            Act::ChooseProject => {
+                if self.run.hands_off || self.st.choosing_project { return; }
+                self.st.choosing_project = true;
+                self.dirty |= topic::VIEW;
+                let owner = self.screen(at.monitor).map_or(0, |s| s.input);
+                crate::projects::choose(&self.link, owner);
+            }
+            Act::OpenProject(path, target) => {
+                if !self.run.hands_off && self.st.cfg.search.project_folders.contains(&path) {
+                    self.expect();
+                    self.close(false);
+                    crate::projects::launch(&self.link, path, target);
+                }
+            }
             Act::ApplyWorkspace(name) => {
                 if self.st.cfg.workspaces.contains_key(&name) {
                     self.close(true);

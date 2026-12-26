@@ -2,6 +2,11 @@
 
 For full notes, see the linked releases and [revision handoff](docs/REVISION.md). Smooth-zfr is based on [Smooth 0.4.1](https://github.com/fursonek/smooth/releases/tag/v0.4.1) and [upstream fix be7aef9](https://github.com/fursonek/smooth/commit/be7aef9).
 
+## Unreleased
+
+- Pin project folders under **Start and search**. Type `>dir`, `>code` or `>wt` followed by a space and a folder name to open a project with Explorer, VS Code or Windows Terminal.
+- View local UI refresh times, graphics errors, recovery counts and data age under **About → Local diagnostics**.
+
 ## [1.3.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.3.0) - 2026-12-26
 
 - Save panel profiles, switch with `>` in Start and undo the last switch. Adjust panel spacing and corner radius independently.

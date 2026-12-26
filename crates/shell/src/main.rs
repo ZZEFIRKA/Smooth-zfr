@@ -34,6 +34,8 @@ mod layout;
 mod level_feed;
 mod overlay;
 mod pick;
+mod projects;
+mod diagnostics;
 mod render;
 mod search;
 mod search_identity;

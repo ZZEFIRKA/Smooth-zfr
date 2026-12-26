@@ -915,7 +915,9 @@ impl App {
         if self.dirty != 0 {
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
+            let started = Instant::now();
             self.refresh(dirty);
+            self.st.diagnostics.record(started.elapsed());
         }
         let now = Instant::now();
         let mut next = None::<Instant>;
@@ -938,13 +940,17 @@ impl App {
             failed|=!ok;
         }
         // The graphics device can be taken away at any time: a driver update, a crash, sleep.
+        if failed { self.st.diagnostics.graphics_errors += 1; }
         if failed && self.gfx.recover() {
             self.restyle();
+            let mut restored = true;
             settings_composed=false;
             for s in &mut self.screens {
                 let ok=s.refresh(&self.st,self.motion,&self.shown,topic::ALL).is_ok();
+                restored &= ok;
                 if target==Some(s.m.id){settings_composed=ok;}
             }
+            if restored { self.st.diagnostics.graphics_restored += 1; }
         }
         if self.settings_restoring {
             self.restore_settings_scroll(settings_composed);
@@ -1820,6 +1826,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     }
                     if st.spotify.heading!=snapshot.heading{st.music_offset[1]=0;}
                     let changed=st.spotify!=snapshot;
+                    st.diagnostics.spotify = Some(Instant::now());
                     st.spotify=snapshot;
                     self.sync_spotify_control();
                     if changed{self.dirty|=topic::MEDIA;}
@@ -1900,6 +1907,23 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.set(|cfg| cfg.bar.headset_battery_id = Some(id));
                 }
             }
+            Msg::ProjectPicked(result) => {
+                if !st.choosing_project { return; }
+                st.choosing_project = false;
+                self.dirty |= topic::VIEW;
+                match result {
+                    Ok(Some(path)) => {
+                        if st.cfg.search.project_folders.iter().any(|p| p.to_lowercase() == path.to_lowercase()) {
+                            self.say(tr("Folder already pinned"), "");
+                        } else {
+                            self.set(|c| c.search.project_folders.push(path));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(()) => self.say(tr("Choose an existing folder on a local drive"), ""),
+                }
+            }
+            Msg::ProjectUnavailable(target) => self.say(tr("Could not open project folder"), target.label()),
             Msg::HeadsetControlPicked(picked) => {
                 if let Some(status) = self.headsetcontrol.picked(picked, st.cfg.bar.headsetcontrol.is_some()) {
                     st.headsetcontrol_status = status;
@@ -1993,6 +2017,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.dirty |= topic::ICONS;
             }
             Msg::Apps(v) => {
+                if !v.is_empty() { st.diagnostics.apps = Some(Instant::now()); }
                 let previous = st.selected;
                 let chosen = search_open.then(|| crate::search_identity::selected_target(st)).flatten();
                 // A failed catalog enumeration cannot replace established launcher
@@ -2109,6 +2134,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Msg::Weather(w) => match w {
                 Some(w) => {
+                    st.diagnostics.weather = Some(Instant::now());
                     st.weather = Some(w);
                     self.dirty |= topic::WEATHER;
                 }
@@ -2122,6 +2148,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Msg::Events(id, v) => match self.calendar_refresh.finish(id) {
                 smooth_core::calendar_sync::Finished::Accept => {
                     if let Some(results) = v {
+                        if !results.is_empty() && results.iter().all(|(_,events)| events.is_some()) {
+                            st.diagnostics.calendar = Some(Instant::now());
+                        }
                         self.calendar_snapshot.reconcile(&st.cfg.feeds.calendars, results);
                         st.events = self.calendar_snapshot.events().cloned().collect();
                         st.events.sort_by(|a,b| (a.start,&a.title).cmp(&(b.start,&b.title)));
@@ -3877,11 +3906,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
         }
         if was.weather.town != now.weather.town {
+            self.st.diagnostics.weather = None;
             self.st.weather = None;
             self.st.towns.clear();
             self.later(Tick::Weather, 0);
         }
         if was.feeds.calendars != now.feeds.calendars {
+            self.st.diagnostics.calendar = None;
             self.calendar_refresh.invalidate();
             self.calendar_snapshot.retain(&now.feeds.calendars);
             self.st.events = self.calendar_snapshot.events().cloned().collect();

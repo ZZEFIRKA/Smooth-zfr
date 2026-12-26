@@ -41,3 +41,16 @@ Before the first launch, `.\Import-Start.ps1` can optionally seed a local layout
 Settings and locally cached data are stored under `%LOCALAPPDATA%\Smooth-zfr`. Keep that folder private. Calendar URLs are stored locally; Spotify credentials use Windows account encryption (DPAPI). Disconnect to remove the saved Spotify session, and revoke access in Spotify's account settings if needed.
 
 The original shell is by fursonek and Smooth contributors. The motion, shapes and compose crates retain their MIT or Apache-2.0 licenses. Weather data by [Open-Meteo](https://open-meteo.com), CC BY 4.0. Smooth-zfr is independent of Microsoft, Spotify and Google.
+## Project folders and diagnostics (development builds after 1.3.0)
+
+In **Start and search → Project folders**, choose **Browse** and pick a folder with a drive-letter path. The path stays in your local settings. Unpinning removes the shortcut only. In Start, enter `>` to browse saved folders alongside profiles and settings. The following commands also work on compact displays.
+
+| Query | Open the selected folder in |
+| --- | --- |
+| `>dir Studio` | File Explorer |
+| `>code Studio` | A new VS Code window |
+| `>wt Studio` | Windows Terminal |
+
+These commands use standard install locations. Windows Terminal needs its app execution alias enabled. Paths containing a semicolon are unavailable in Terminal. A missing folder or program produces a local notification. Smooth never installs a missing editor.
+
+Under **About → Local diagnostics**, Refresh updates the readings without contacting services. P50 is the median time spent updating the shell UI. P95 is the time within which 95% of the sampled updates completed. Both use up to 120 recent updates and exclude time waiting for the next screen refresh. Reset clears timings and graphics counters. Service ages measure the time since data reached this process, including cached data. No samples means the source has not provided a reading in this session.

@@ -316,6 +316,7 @@ pub struct WeatherCfg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchCfg {
+    pub project_folders: Vec<String>,
     pub disabled_shortcuts: Vec<String>,
     pub engine: Engine,
     pub files: bool,
@@ -703,7 +704,7 @@ impl Default for WeatherCfg {
 }
 impl Default for SearchCfg {
     fn default() -> Self {
-        Self { disabled_shortcuts: vec![], engine: Engine::Google, files: true, recent: false }
+        Self { project_folders: vec![], disabled_shortcuts: vec![], engine: Engine::Google, files: true, recent: false }
     }
 }
 impl Default for Alerts {
@@ -824,6 +825,8 @@ impl Config {
         c
     }
     pub fn repair(&mut self) {
+        let mut seen_folders = std::collections::HashSet::new();
+        self.search.project_folders.retain(|p| !p.is_empty() && seen_folders.insert(p.to_lowercase()));
         self.workspaces.retain(|name, _| crate::workspace::valid_name(name));
         if self.bar.start_restore_v2_once.is_none() {
             self.bar.start_restore_v2_edits.clear();

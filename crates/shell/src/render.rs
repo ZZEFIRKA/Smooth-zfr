@@ -50,6 +50,13 @@ pub fn run(args: &[String]) -> Result<()> {
             st.settings_choice = Some(SettingsChoice::PaletteShare);
             st.drafts.insert(Field::PaletteCode, TextBox::new("SZ1-D-8cd7ca-142127-081013-142127-_-_"));
         }
+        if has("projects") {
+            st.settings_choice = Some(SettingsChoice::Projects);
+            st.cfg.search.project_folders = vec![r"D:\Studio\Film".into(),r"D:\Code\Sample".into()];
+        }
+        if has("diagnostics") {
+            st.settings_choice = Some(SettingsChoice::Diagnostics);
+        }
         if has("profiles") {
             st.settings_choice = Some(SettingsChoice::Workspaces);
             st.cfg.save_workspace("Studio".into());

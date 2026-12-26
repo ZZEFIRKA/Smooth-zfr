@@ -338,7 +338,7 @@ fn results(ui: &mut Ui, mut a: Rect) {
         sort.cut_left(10.0);
     }
     if st.draft(Field::Search).trim_start().starts_with('>') {
-        ui.text(tr("Profiles and settings"), sort.inset(6.,0.), 13., 600, c.dim);
+        ui.text(tr("Projects, profiles and settings"), sort.inset(6.,0.), 13., 600, c.dim);
     } else {
         rank_selector(ui, sort, compact);
     }
@@ -382,7 +382,8 @@ fn results(ui: &mut Ui, mut a: Rect) {
     ui.center(&h.title, side.cut_top(24.0), 16.0, 600, c.text);
     ui.center(if h.sub.is_empty() { h.kind } else { &h.sub }, side.cut_top(20.0), 12.0, 400, c.dim);
     side.cut_top(12.0);
-    ui.button(side.cut_top(36.0), None, tr("Open"), Kind::Primary, crate::search_identity::primary(st, st.selected, true));
+    let label = if let Act::OpenProject(_, target) = &h.act { target.label() } else { tr("Open") };
+    ui.button(side.cut_top(36.0), None, label, Kind::Primary, crate::search_identity::primary(st, st.selected, true));
     for (gl, l, act) in crate::search::actions(st,h).iter() {
         if side.h < LINE { break; }
         side.cut_top(2.0);

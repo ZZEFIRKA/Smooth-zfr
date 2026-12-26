@@ -138,10 +138,29 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
 fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) -> Vec<Hit> {
     let q = query.trim();
     // A local command never falls through to a browser or Windows file search.
-    if let Some(filter) = q.strip_prefix('>') {
+    if let Some(filter) = query.trim_start().strip_prefix('>') {
+        use crate::projects::{self, Target};
+        let (target, filter, projects_only) = Target::parse(filter.trim_start());
         let filter = filter.trim();
         let mut hits = Vec::new();
         let score = |name: &str| if filter.is_empty() { Some(0) } else { search::score(filter, name) };
+        for path in &st.cfg.search.project_folders {
+            let name = projects::title(path);
+            if let Some(s) = score(name).or_else(|| score(path)) {
+                let mut h = hit(name, path, IconRef::Glyph(g::FOLDER), target.label(),
+                    Act::OpenProject(path.clone(), target), s + 3);
+                for (other, icon) in [(Target::Explorer, g::FOLDER), (Target::Code, g::CODE), (Target::Terminal, g::KEYBOARD)] {
+                    if other != target {
+                        h.more.push((icon, other.label(), Act::OpenProject(path.clone(), other)));
+                    }
+                }
+                hits.push(h);
+            }
+        }
+        if projects_only {
+            sort(&mut hits);
+            return hits;
+        }
         for name in st.cfg.workspaces.keys() {
             if let Some(s) = score(name) {
                 hits.push(hit(name, tr("Panel profile"), IconRef::Glyph(g::BRUSH), tr("Command"),
@@ -301,6 +320,28 @@ mod tests {
             }
         }
         println!("{} apps, 210 queries in {:?}",st.apps.len(),start.elapsed());
+    }
+    #[test]
+    fn project_actions_keep_their_path_and_stop_after_unpin() {
+        use crate::projects::Target;
+        use crate::search_identity::{primary, resolve, secondary};
+        let mut st = state();
+        let path = r"D:\Work\Studio".to_string();
+        st.cfg.search.project_folders.push(path.clone());
+        let q = ">code studio";
+        st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new(q));
+        st.results = results(&st, q);
+        assert_eq!(st.results.len(), 1);
+        let Act::Result(open) = primary(&st, 0, true) else { panic!() };
+        let term = Act::OpenProject(path.clone(), Target::Terminal);
+        let Act::Result(alt) = secondary(&st, 0, &term) else { panic!() };
+        assert!(matches!(resolve(&st, &open), Some((0, Act::OpenProject(p, Target::Code))) if p==path));
+        assert!(matches!(resolve(&st, &alt), Some((0, Act::OpenProject(p, Target::Terminal))) if p==path));
+        assert_eq!(results(&st, ">wt ").len(), 1);
+        st.cfg.search.project_folders.clear();
+        assert!(resolve(&st, &open).is_none());
+        assert!(resolve(&st, &alt).is_none());
+        assert!(results(&st, ">dir studio").is_empty());
     }
     #[test]
     fn local_commands_override_app_sort_and_never_go_online() {

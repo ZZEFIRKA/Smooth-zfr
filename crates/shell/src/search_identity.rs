@@ -5,6 +5,7 @@ use smooth_core::{pins::NativePin, removal::Remove, result_binding::{self, Bindi
 
 #[derive(Clone, Debug, PartialEq)]
 enum ActionKey {
+    Project(String, crate::projects::Target),
     Profile(String), Launch(String), Admin(String), Url(String), Copy(String), Reveal(String),
     Timer(i64), Focus, ColorPicker, Open(What), Session(Session), Window(isize),
     Pin(String), Unpin(String), StartPin(String, bool), Uninstall(String),
@@ -13,6 +14,7 @@ enum ActionKey {
 impl ActionKey {
     fn of(act: &Act) -> Option<Self> {
         Some(match act {
+            Act::OpenProject(path, target) => Self::Project(path.clone(), *target),
             Act::ApplyWorkspace(name) => Self::Profile(name.clone()),
             Act::Launch(v) => Self::Launch(v.clone()),
             Act::Admin(v) => Self::Admin(v.clone()),
@@ -75,7 +77,7 @@ impl Target {
         let primary = ActionKey::of(act)?;
         // Apps and windows always have a catalogue identity. Never create
         // an unguarded launcher from an action alone.
-        if !matches!(primary, ActionKey::Profile(_) | ActionKey::Url(_) | ActionKey::Copy(_) | ActionKey::Timer(_) |
+        if !matches!(primary, ActionKey::Project(..) | ActionKey::Profile(_) | ActionKey::Url(_) | ActionKey::Copy(_) | ActionKey::Timer(_) |
             ActionKey::Focus | ActionKey::ColorPicker | ActionKey::Open(_) | ActionKey::Session(_)) {
             return None;
         }
@@ -92,6 +94,7 @@ impl Target {
             (ActionKey::Launch(id), Guard::App { .. }) => st.app(id).is_some_and(|app| Guard::app(app) == self.0.guard),
             (ActionKey::Window(hwnd), Guard::Window { raw_pid, .. }) => st.wins.iter().find(|w| w.hwnd == *hwnd).is_some_and(|w| Guard::window(w, *raw_pid) == self.0.guard),
             (ActionKey::Launch(_) | ActionKey::Window(_), _) => false,
+            (ActionKey::Project(path, _), Guard::Plain) => st.cfg.search.project_folders.contains(path),
             (ActionKey::Profile(name), Guard::Plain) => st.cfg.workspaces.contains_key(name),
             (_, Guard::Plain) => true,
             _ => false,

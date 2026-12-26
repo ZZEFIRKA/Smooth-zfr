@@ -694,6 +694,20 @@ fn page_rows(l: &mut List, p: Page) {
             l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
         }
         Page::Search => {
+            let open = st.settings_choice == Some(SettingsChoice::Projects);
+            l.button(tr("Project folders"), tr("Type > in Start to open a pinned folder"),
+                if open { tr("Hide") } else { tr("Show") }, Act::SettingsChoice(SettingsChoice::Projects));
+            if open || !l.query.is_empty() {
+                l.button(tr("Choose a project folder"), tr("Unpinning keeps the folder on disk"),
+                    if st.choosing_project { "…" } else { tr("Browse") }, Act::ChooseProject);
+                l.note(tr("Use >dir for Explorer, >code for VS Code or >wt for Windows Terminal, followed by a space and the folder name."));
+                for path in &cfg.search.project_folders {
+                    let key = path.clone();
+                    l.button(crate::projects::title(path), path, tr("Unpin"), Act::Set(Rc::new(move |c| {
+                        c.search.project_folders.retain(|p| p != &key);
+                    })));
+                }
+            }
             let fallback = st.start_layout().pins;
             l.switch(tr("Follow Windows Start pins"), tr("Use the native Start app order"), st.cfg.bar.native_start_pins, Act::Set(Rc::new(move |c| {
                 c.bar.native_start_pins ^= true;
@@ -925,6 +939,7 @@ fn page_rows(l: &mut List, p: Page) {
                 (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("No newer version at last check"), last()), tr("Look again"), Act::LookForUpdate),
                 (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
             }
+            diagnostics(l);
             l.note(tr("Updates come from ZZEFIRKA/Smooth-zfr on GitHub."));
             l.toggle(tr("Automatic updates"), tr("Install new Smooth-zfr releases from GitHub"), cfg.general.updates, |c| c.general.updates ^= true);
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
@@ -935,6 +950,31 @@ fn page_rows(l: &mut List, p: Page) {
 
 /// Limits from anywhere, in the format of `usage::own`.
 const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
+
+fn diagnostics(l: &mut List) {
+    let st = l.ui.st;
+    let open = st.settings_choice == Some(SettingsChoice::Diagnostics);
+    l.button(tr("Local diagnostics"), tr("In memory only"), if open {tr("Hide")} else {tr("Show")},
+        Act::SettingsChoice(SettingsChoice::Diagnostics));
+    if !open && l.query.is_empty() { return; }
+    let d = &st.diagnostics;
+    let timings = d.timings().map_or_else(|| tr("No samples").to_owned(), |(n, median, high)| {
+        format!("P50  {median:.1} {}    P95  {high:.1} {}    n = {n}",tr("ms"),tr("ms"))
+    });
+    l.button(tr("UI refresh time"), &timings, tr("Refresh"), Act::DiagnosticsRefresh);
+    l.button(tr("Graphics errors / recoveries"), &format!("{} / {}",d.graphics_errors,d.graphics_restored),
+        tr("Reset"), Act::DiagnosticsReset);
+    l.section(tr("Time since last data"));
+    for (name, sample) in [(tr("App catalogue"),d.apps), (tr("Weather"),d.weather),
+        (tr("Calendar"),d.calendar), ("Spotify",d.spotify)] {
+        let age = sample.map_or_else(||tr("No samples").to_owned(), |at| match at.elapsed().as_secs() {
+            0..=59 => tr("now").to_owned(),
+            s @ 60..=3599 => format!("{} {}",s/60,tr("min")),
+            s => format!("{} {}",s/3600,tr("h")),
+        });
+        let _ = l.row(name,&age,0.);
+    }
+}
 
 fn workspaces(l: &mut List) {
     use smooth_core::workspace::Workspace;
@@ -1299,10 +1339,13 @@ mod tests {
             let mut st = State::new(Config::default(), SystemLook { dark, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::En });
             st.pal = smooth_core::color::Palette::new(dark, st.accent, st.cfg.look.tint);
             let ctx = Ctx { apps: 0, monitor: 0, w: 960.0, h: 720.0 };
+            st.cfg.search.project_folders.push(r"D:\Work\Studio".to_owned());
             st.cfg.save_workspace("Desk".into());
             st.drafts.insert(Field::PaletteCode, smooth_core::edit::TextBox::new("SZ1-D-abcdef-_-_-_-_-_"));
             for (page, choice, label) in [
                 (Page::Look, SettingsChoice::PaletteShare, "Apply"),
+                (Page::About, SettingsChoice::Diagnostics, "Refresh"),
+                (Page::Search, SettingsChoice::Projects, "Unpin"),
                 (Page::Panels, SettingsChoice::Workspaces, "Apply"),
                 (Page::Search, SettingsChoice::Integrations, "Steam"),
                 (Page::Look, SettingsChoice::Themes, "Apply"),
