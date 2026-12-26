@@ -768,3 +768,5 @@ Windows blocked this tray action. Open the app directly. = Windows zablokował t
 The tray app did not accept the complete click. = Aplikacja w zasobniku nie przyjęła całego kliknięcia.
 Could not verify this tray icon. Open the app directly. = Nie można zweryfikować tej ikony w zasobniku. Otwórz aplikację bezpośrednio.
 Local Windows app volume = Głośność Spotify w Windows
+Show per-app audio routing = Pokaż wyjścia dźwięku aplikacji
+Existing Windows output assignments are kept. = Dotychczasowe przypisania wyjść w Windows pozostają bez zmian.

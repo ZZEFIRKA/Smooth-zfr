@@ -21,6 +21,14 @@ mod route;
 #[path = "audio_spotify_session.rs"] mod spotify_session;
 pub use spotify_session::{SpotifySessionMixer,SpotifySessionReading,SpotifySessionError};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndpointKind { Output, Input }
+impl EndpointKind {
+    fn flow(self) -> EDataFlow {
+        match self { Self::Output => eRender, Self::Input => eCapture }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Device {
     pub id: String,
@@ -53,7 +61,24 @@ pub struct Sound {
     /// Report a failed user action once, even if the surrounding snapshot is delayed.
     pub route_error: Option<(u64, String)>,
 }
+/// Names are presentation only; an empty or ambiguous endpoint ID never
+/// identifies a selectable endpoint.
+pub fn unique_device<'a>(devices: &'a [Device], id: &str) -> Option<&'a Device> {
+    if id.is_empty() { return None; }
+    let mut matching = devices.iter().filter(|d| d.id == id);
+    let device = matching.next()?;
+    matching.next().is_none().then_some(device)
+}
 impl Sound {
+    pub fn endpoints(&self, kind: EndpointKind) -> &[Device] {
+        match kind { EndpointKind::Output => &self.devices, EndpointKind::Input => &self.inputs }
+    }
+    pub fn selected_endpoint(&self, kind: EndpointKind) -> &str {
+        match kind { EndpointKind::Output => &self.device, EndpointKind::Input => &self.input }
+    }
+    pub fn endpoint(&self, kind: EndpointKind, id: &str) -> Option<&Device> {
+        unique_device(self.endpoints(kind), id)
+    }
     /// Notice delivery is independent of a slider's locally owned volume value.
     /// Preserve the last route serial even when the rest of the incoming snapshot
     /// must be deferred during dragging, and show a repeated failure only once per
@@ -73,7 +98,7 @@ pub enum Cmd {
     /// Change by hundredths.
     Step(i32),
     ToggleMute,
-    Device(String),
+    Device(EndpointKind, String),
     Session(String, f32),
     SessionMute(String, bool),
     Route(String, Option<String>),
@@ -288,12 +313,21 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 }
             }
             match &next {
-                Cmd::Device(id) => {
+                Cmd::Device(kind, id) => {
+                    // Policy acquisition and earlier role writes may block.
+                    // Reprove the exact active flow/ID immediately before
+                    // each existing role setter; never substitute a name or
+                    // another endpoint after disappearance.
                     if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
-                        let id = HSTRING::from(id);
+                        let native_id = HSTRING::from(id);
                         for role in [eConsole, eMultimedia, eCommunications] {
-                            let _ = p.SetDefaultEndpoint(PCWSTR(id.as_ptr()), role).ok();
+                            if !devices(&e, kind.flow()).ok().is_some_and(|live| unique_device(&live, id).is_some()) {
+                                break;
+                            }
+                            let _ = p.SetDefaultEndpoint(PCWSTR(native_id.as_ptr()), role).ok();
                         }
+                        // The normal refresh callback will read the actual
+                        // default; never optimistically claim a different one.
                     }
                 }
                 Cmd::Session(exe, x) => {
@@ -525,6 +559,22 @@ fn capture(me:u64,post:&Post<[f32;BANDS]>,flat:&mut bool)->Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn endpoint_choice_is_exact_unique_and_flow_bound() {
+        let d = |id: &str| Device { id: id.into(), name: "same friendly name".into(), headphones: false };
+        let mut sound = Sound { devices: vec![d("speaker-a"), d("speaker-b")], inputs: vec![d("mic-a")],
+            device: "speaker-b".into(), input: "mic-a".into(), ..Default::default() };
+        assert_eq!(sound.selected_endpoint(EndpointKind::Output), "speaker-b");
+        assert_eq!(sound.endpoint(EndpointKind::Output, "speaker-a").map(|d|d.id.as_str()), Some("speaker-a"));
+        assert!(sound.endpoint(EndpointKind::Input, "speaker-a").is_none());
+        assert!(sound.endpoint(EndpointKind::Output, "same friendly name").is_none());
+        assert!(sound.endpoint(EndpointKind::Output, "").is_none());
+        sound.devices.push(d("speaker-a"));
+        assert!(sound.endpoint(EndpointKind::Output, "speaker-a").is_none());
+        assert!(sound.endpoint(EndpointKind::Output, "speaker-b").is_some());
+        sound.inputs.clear();
+        assert!(sound.endpoint(EndpointKind::Input, "mic-a").is_none());
+    }
     #[test]
     #[ignore = "read-only Windows 11 probe; requires at least one application with an audio session"]
     fn live_policy_reads_without_changing_routing() {

@@ -19,6 +19,9 @@ type Element = IUIAutomationElement;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Read,
+    /// Existing configured account, player proof only. Never a library/UIA
+    /// command or rendered mutation.
+    Player(crate::spotify_web::Ticket),
     Transport(smooth_platform::media::Cmd),
     Device(ConnectAction, String),
     Select(usize,usize,String),
@@ -95,6 +98,9 @@ pub web:bool,pub playing:bool,pub ids:std::collections::HashMap<(usize,usize),St
     pub transient_player:bool,
 }
 impl Snapshot {
+    pub fn fresh_player(&self,now:std::time::Instant)->bool{
+        self.web&&self.player_observed_at.is_some_and(|seen|fresh_observation(seen,now,Duration::from_secs(20)))
+    }
     pub fn transient_deadline(&self)->Option<std::time::Instant>{
         if self.transient_player{self.player_observed_at.map(|seen|seen+Duration::from_secs(20))}else{None}
     }
@@ -487,9 +493,25 @@ pub fn current_volume_proof(s:&Snapshot)->bool{
         (!s.web||view!=view_epoch()||s.volume_failure_serial==serial)
 }
 static READING:AtomicBool=AtomicBool::new(false);
+static PLAYER_READING:AtomicBool=AtomicBool::new(false);
+struct PlayerSlot;
+impl Drop for PlayerSlot{fn drop(&mut self){PLAYER_READING.store(false,SeqCst);}}
+// Only the local worker may preserve the native mixer object across an exact
+// warm view transfer; it independently checks its currently bound ticket.
+static LOCAL_HANDOFF:Mutex<Option<(u64,u64,u64)>>=Mutex::new(None);
 pub fn view_epoch()->u64 {VIEW.load(SeqCst)}
-pub fn reset_view() {
-    VIEW.fetch_add(1,SeqCst); CONTROL.set(Mode::Off,true); READING.store(false,SeqCst);
+pub fn reset_view() {let _=rotate_view(None);}
+pub fn rotate_view(source:Option<&Source>)->(u64,Option<Source>){
+    let mut handoff=LOCAL_HANDOFF.lock().unwrap();
+    let view=VIEW.fetch_add(1,SeqCst)+1;
+    let next=source.and_then(|s|CONTROL.remint(s));
+    if next.is_none(){CONTROL.set(Mode::Off,true);}
+    *handoff=match(source,&next){(Some(Source::Windows{epoch:old,ticket}),Some(Source::Windows{epoch:new,..}))=>Some((*old,*new,*ticket)),_=>None};
+    READING.store(false,SeqCst);
+    (view,next)
+}
+pub fn fresh_observation(seen:std::time::Instant,now:std::time::Instant,max:Duration)->bool{
+    now.checked_duration_since(seen).is_some_and(|age|age<max)
 }
 pub fn control_mode(mode:Mode,reset:bool)->u64 {CONTROL.set(mode,reset)}
 pub fn accepts(source:&Source)->bool {CONTROL.accepts(source)}
@@ -552,8 +574,13 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<(u64,Option<ProviderKey>,Com
             let mut recent:Option<RecentPlayer>=None;let mut remote_block=false;
             for (epoch,expected,cmd) in rx {
                 if matches!(cmd,Command::Read){READING.store(false,SeqCst);}
+                let player_only=matches!(cmd,Command::Player(_));
+                // Hold the single slot for the entire actual call, even when
+                // visible demand revokes it or a library command runs first.
+                let _player_slot=player_only.then(||PlayerSlot);
                 if view_epoch()!=epoch {continue;}
                 let connection=crate::spotify_web::connection();
+                if let Command::Player(ticket)=&cmd{if connection!=Some(*ticket)||crate::spotify_web::login_pending(){continue;}}
                 if last_connection!=Some(connection){
                     let changed=last_connection.is_some();
                     revision=revision.saturating_add(1);last_connection=Some(connection);
@@ -577,10 +604,11 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<(u64,Option<ProviderKey>,Com
                 let moved=crate::spotify_volume::provider_moved(expected,provider);
                 let cmd=if moved{Command::Read}else{cmd};
                 let failure=volume_failure();
-                let read_only=matches!(cmd,Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..));
+                let read_only=matches!(cmd,Command::Player(_)|Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..));
                 let mut snap=if let Some(ticket)=connection{
                     if matches!(cmd,Command::Page(..)){continue;}
-                    web.snapshot(ticket,&cmd,||view_epoch()==epoch&&crate::spotify_web::connection()==Some(ticket),|mut proof|{
+                    if player_only{web.player_only(ticket,||view_epoch()==epoch&&crate::spotify_web::connection()==Some(ticket))}
+                    else{web.snapshot(ticket,&cmd,||view_epoch()==epoch&&crate::spotify_web::connection()==Some(ticket),|mut proof|{
                         if view_epoch()!=epoch||crate::spotify_web::connection()!=Some(ticket)||volume_failure()!=failure{return;}
                         let Some(seen)=proof.player_observed_at else{return;};
                         proof.volume_failure_serial=failure.1;
@@ -588,7 +616,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<(u64,Option<ProviderKey>,Com
                         recent=Some(RecentPlayer::capture(epoch,ticket,failure.1,seen,&proof));
                         bind_player(&mut proof,epoch,Some(ticket),&mut revision,&mut last_device);
                         link.send(crate::jobs::Msg::SpotifyEarly(epoch,proof));
-                    })
+                    })}
                 }else{
                     web=Default::default();
                     let mut native=read(&cmd).unwrap_or_else(|_|Snapshot {status:tr("Spotify did not respond. Refresh to retry.").into(),..Default::default()});
@@ -628,7 +656,9 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<(u64,Option<ProviderKey>,Com
                 if !snap.web && snap.local_volume_allowed && snap.read_only_volume.is_none() {
                     snap.read_only_volume=desktop_range().as_ref().and_then(volume_value);
                 }
-                if view_epoch()==epoch&&crate::spotify_web::connection()==connection{link.send(crate::jobs::Msg::Spotify(epoch,snap));}
+                if view_epoch()==epoch&&crate::spotify_web::connection()==connection{
+                    link.send(if player_only{crate::jobs::Msg::SpotifyPlayer(epoch,snap)}else{crate::jobs::Msg::Spotify(epoch,snap)});
+                }
             }
         });
         tx
@@ -637,6 +667,19 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<(u64,Option<ProviderKey>,Com
 enum LocalJob {Probe,Write}
 static LOCAL_READING:AtomicBool=AtomicBool::new(false);
 static LOCAL_VOLUME:Mutex<Latest<VolumeRequest>>=Mutex::new(Latest::new());
+fn matches_local_handoff(handoff:Option<(u64,u64,u64)>,old:Option<u64>,new:Option<u64>,ticket:Option<u64>)->bool{
+    handoff.is_some_and(|(from,to,exact)|old==Some(from)&&new==Some(to)&&ticket==Some(exact))
+}
+fn local_worker_epoch(mixer:&mut SpotifySessionMixer,last:&mut Option<u64>)->Option<u64>{
+    let mut handoff=LOCAL_HANDOFF.lock().unwrap();
+    let epoch=local_epoch();
+    if epoch!=*last{
+        let keep=matches_local_handoff(handoff.take(),*last,epoch,mixer.current_ticket());
+        if !keep{mixer.clear();}
+        *last=epoch;
+    }
+    epoch
+}
 fn local_worker(link:&crate::jobs::Link)->&'static Sender<LocalJob> {
     static TX:OnceLock<Sender<LocalJob>>=OnceLock::new();
     TX.get_or_init(||{
@@ -646,11 +689,10 @@ fn local_worker(link:&crate::jobs::Link)->&'static Sender<LocalJob> {
             for job in rx {
                 if matches!(job,LocalJob::Probe){
                     LOCAL_READING.store(false,SeqCst);
-                    let epoch=local_epoch();
-                    if epoch!=last{mixer.clear();last=epoch;}
-                    if let Some(epoch)=epoch {
-                        let reading=mixer.read();
-                        if local_epoch()==Some(epoch){link.send(crate::jobs::Msg::SpotifyLocalVolume(epoch,reading));}
+                    let view=view_epoch();
+                    if let Some(epoch)=local_worker_epoch(&mut mixer,&mut last) {
+                        let reading=mixer.read();let observed=std::time::Instant::now();
+                        if view_epoch()==view&&local_epoch()==Some(epoch){link.send(crate::jobs::Msg::SpotifyLocalVolume(view,epoch,reading,observed));}
                     }
                     continue;
                 }
@@ -659,8 +701,7 @@ fn local_worker(link:&crate::jobs::Link)->&'static Sender<LocalJob> {
                 loop {
                     let req=LOCAL_VOLUME.lock().unwrap().take();
                     let Some(req)=req else{break;};
-                    let epoch=local_epoch();
-                    if epoch!=last{mixer.clear();last=epoch;}
+                    let epoch=local_worker_epoch(&mut mixer,&mut last);
                     let exact_ticket=matches!(&req.source,Source::Windows{epoch:expected,ticket} if epoch==Some(*expected)&&mixer.current_ticket()==Some(*ticket));
                     let result=match &req.source{
                         Source::Windows{ticket,..} if exact_ticket&&req.current()=>{
@@ -676,14 +717,19 @@ fn local_worker(link:&crate::jobs::Link)->&'static Sender<LocalJob> {
                         if req.current(){
                             // The setter already returned actual measured readback.
                             // Avoid a second expensive full session enumeration.
-                            link.send(crate::jobs::Msg::SpotifyLocalVolume(epoch,Some(*reading)));
+                            link.send(crate::jobs::Msg::SpotifyLocalVolume(req.view,epoch,Some(*reading),std::time::Instant::now()));
                         }
                     }else if exact_ticket&&req.current(){CONTROL.revoke(&req.source);mixer.clear();}
-                    link.send(crate::jobs::Msg::SpotifyVolume(req.id,req.source,req.percent,result.map(|r|r.percent),std::time::Instant::now()));
+                    link.send(crate::jobs::Msg::SpotifyVolume(req.view,req.id,req.source,req.percent,result.map(|r|r.percent),std::time::Instant::now()));
                 }
             }
         });tx
     })
+}
+pub fn request_player(link:&crate::jobs::Link){
+    let Some(ticket)=crate::spotify_web::connection() else{return;};
+    if crate::spotify_web::login_pending()||PLAYER_READING.swap(true,SeqCst){return;}
+    if worker(link).send((view_epoch(),None,Command::Player(ticket))).is_err(){PLAYER_READING.store(false,SeqCst);}
 }
 pub fn request_local(link:&crate::jobs::Link) {
     if local_epoch().is_none() || LOCAL_READING.swap(true,SeqCst){return;}
@@ -730,7 +776,7 @@ fn web_volume_worker(link:&crate::jobs::Link)->&'static Sender<()>{
                         }
                     }
                     let observed=result.as_ref().map(|(_,seen)|*seen).unwrap_or_else(|_|std::time::Instant::now());
-                    link.send(crate::jobs::Msg::SpotifyVolume(req.id,req.source,req.percent,result.map(|(v,_)|v),observed));
+                    link.send(crate::jobs::Msg::SpotifyVolume(req.view,req.id,req.source,req.percent,result.map(|(v,_)|v),observed));
                 }
             }
         });tx
@@ -746,7 +792,7 @@ pub fn request_volume(link:&crate::jobs::Link,source:Source,percent:u8,view:u64,
         let wake=WEB_VOLUME.lock().unwrap().submit(req);
         if wake&&web_volume_worker(link).send(()).is_err(){WEB_VOLUME.lock().unwrap().failed_wake();true}else{false}
     };
-    if failed{CONTROL.revoke(&source);link.send(crate::jobs::Msg::SpotifyVolume(id,source,percent,Err(tr("Playback moved to another device. Try again.").into()),std::time::Instant::now()));}
+    if failed{CONTROL.revoke(&source);link.send(crate::jobs::Msg::SpotifyVolume(view,id,source,percent,Err(tr("Playback moved to another device. Try again.").into()),std::time::Instant::now()));}
     id
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -849,4 +895,33 @@ fn live_queue() {
     }
     println!("{} library, {} tracks, {} rows, status {}", q.library.len(), q.tracks.len(), q.items.len(), q.status);
     assert!(q.ready && !q.items.is_empty());
+}
+
+#[test]
+fn exact_warm_observation_and_local_handoff_are_bounded(){
+    let t=std::time::Instant::now();let limit=Duration::from_secs(4);
+    assert!(fresh_observation(t,t+Duration::from_secs(3),limit));
+    assert!(!fresh_observation(t,t+limit,limit));
+    assert!(!fresh_observation(t+limit,t,limit));
+    assert!(matches_local_handoff(Some((10,14,7)),Some(10),Some(14),Some(7)));
+    for (old,new,ticket) in [(Some(6),Some(14),Some(7)),(Some(10),Some(18),Some(7)),(Some(10),Some(14),Some(8)),(None,Some(14),Some(7))]{
+        assert!(!matches_local_handoff(Some((10,14,7)),old,new,ticket));
+    }
+}
+#[test]
+fn warm_snapshot_keeps_measured_player_but_not_old_library_actions(){
+    let t=std::time::Instant::now();
+    let mut previous=Snapshot{web:true,player_observed_at:Some(t),volume_observed_at:Some(t),
+        provider:Some(ProviderKey{web:true,view:7,revision:9}),volume:Some((Source::Web("exact-device".into(),5),32)),
+        library:vec![("Old collection".into(),String::new())],collection:Some("old-collection".into()),ready:true,
+        connect:Some(ConnectPlayer{id:"exact-device".into(),name:"Player".into(),computer:true,title:"Song".into(),artist:"Artist".into(),uri:Some("spotify:track:one".into()),playing:true,liked:None,progress:None}),
+        ..Default::default()};
+    previous.ids.insert((1,0),"spotify:track:other".into());
+    assert!(previous.fresh_player(t+Duration::from_secs(19)));
+    assert!(!previous.fresh_player(t+Duration::from_secs(20)));
+    let mut warm=Snapshot::default();warm.apply_player(previous);
+    assert_eq!(warm.connect.as_ref().map(|d|d.title.as_str()),Some("Song"));
+    assert_eq!(warm.volume.as_ref().map(|(_,v)|*v),Some(32));
+    assert_eq!(warm.player_observed_at,Some(t));
+    assert!(warm.library.is_empty()&&warm.ids.is_empty()&&warm.collection.is_none()&&!warm.ready);
 }

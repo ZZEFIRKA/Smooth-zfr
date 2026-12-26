@@ -192,7 +192,7 @@ fn media(ui: &mut Ui, r: Rect) {
     }
     use smooth_platform::media::Cmd;
     let source=st.media_source;
-    transport_keys(ui, keys, t.playing, t.can_prev.then_some(Cmd::Prev.bind(source)), Some(Cmd::Toggle.bind(source)), t.can_next.then_some(Cmd::Next.bind(source)));
+    transport_keys(ui, keys, t.playing, t.can_prev.then_some(Cmd::Prev.bind(source)), t.can_toggle.then_some(Cmd::Toggle.bind(source)), t.can_next.then_some(Cmd::Next.bind(source)));
 }
 
 pub(super) fn transport_keys(
@@ -624,7 +624,7 @@ pub fn music(ui: &mut Ui) {
     let playback=crate::spotify::playback(t.filter(|_|selected.is_none()).map(|t|t.playing),selected.is_some(),selected.is_some_and(|d|d.playing));
     let playing=playback.playing();
     let transport=|cmd|if selected.is_some(){command(Transport(cmd))}
-        else if native{Act::Media(cmd.bind(st.media_source))}
+        else if t.is_some_and(|t|match cmd{Cmd::Prev=>t.can_prev,Cmd::Toggle=>t.can_toggle,Cmd::Next=>t.can_next,_=>false}){Act::Media(cmd.bind(st.media_source))}
         else{Act::None};
     for ((gl,label,act,on),k) in [
         ('\u{E8B1}', tr("Shuffle"), command(Shuffle), q.shuffle),
@@ -671,7 +671,8 @@ pub fn music(ui: &mut Ui) {
         let (now,seek,end)=footer.progress_parts();
         ui.center(&countdown(t.now() as i64),now,10.5,400,c.dim);
         ui.center(&countdown(t.duration as i64),end,10.5,400,c.dim);
-        player_line(ui,seek,(t.now()/t.duration) as f32,Slide::Seek(st.media_source),tr("Seek"));
+        if t.can_seek{player_line(ui,seek,(t.now()/t.duration) as f32,Slide::Seek(st.media_source),tr("Seek"));}
+        else{let b=seek.center(seek.w,3.0);ui.p.fill(b,1.5,c.track);ui.p.fill(rect(b.x,b.y,b.w*(t.now()/t.duration) as f32,b.h),1.5,c.dim);}
     }
     use crate::spotify_volume::Display;
     let reported=q.read_only_volume.filter(|_|crate::spotify::current_volume_proof(q)&&(!q.web||selected.is_some()));
@@ -737,7 +738,7 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
         let track=Track{
             app:"synthetic Spotify".into(),title:"A longer song".into(),artist:"Artist".into(),
             cover:None,playing:true,position:60.0,duration:300.0,at:Instant::now(),
-            can_next:true,can_prev:true,can_seek:true,sources:2,
+            can_next:true,can_prev:true,can_toggle:true,can_seek:true,sources:2,
         };
         st.spotify.ready=true;
         st.spotify.playing=true;
@@ -764,7 +765,7 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
                 }
                 Mode::Windows=>{
                     let source=Source::Windows{epoch,ticket:23};
-                    st.spotify.local_volume_allowed=true;st.spotify_local_volume=Some((source.clone(),37));Some(source)
+                    st.spotify.local_volume_allowed=true;st.spotify_local_volume=Some((source.clone(),37));st.spotify_local_observed_at=Some(std::time::Instant::now());Some(source)
                 }
                 Mode::Off|Mode::Web=>{st.spotify.read_only_volume=Some(37);None}
             };

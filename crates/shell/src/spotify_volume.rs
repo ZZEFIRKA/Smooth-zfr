@@ -43,6 +43,17 @@ impl Scope {
         let next=(old&!3).checked_add(4).unwrap_or(u64::MAX&!3);
         self.0.compare_exchange(old,next,SeqCst,SeqCst).is_ok()
     }
+    /// Change the rendered action identity without granting a different
+    /// device. An exact continuous source can keep its measured proof, but
+    /// no old slider/queued request retains its epoch across a panel change.
+    pub fn remint(&self,source:&Source)->Option<Source>{
+        use std::sync::atomic::Ordering::SeqCst;
+        let old=source.epoch();
+        if !self.accepts(source){return None;}
+        let next=old.checked_add(4)?;
+        self.0.compare_exchange(old,next,SeqCst,SeqCst).ok()?;
+        Some(match source{Source::Web(id,_)=>Source::Web(id.clone(),next),Source::Windows{ticket,..}=>Source::Windows{epoch:next,ticket:*ticket}})
+    }
     pub fn current(&self)->u64 { self.0.load(std::sync::atomic::Ordering::SeqCst) }
     pub fn accepts(&self,source:&Source)->bool {
         let current=self.current();
@@ -299,4 +310,18 @@ mod tests {
         assert!(edit.finished(2));
         assert_eq!(edit.shown(&device, 0), 0);
     }
+}
+
+#[test]
+fn exact_warm_remint_retires_old_activation_epoch(){
+    let scope=Scope::new();let epoch=scope.set(Mode::Windows,true);
+    let old=Source::Windows{epoch,ticket:7};
+    let next=scope.remint(&old).unwrap();
+    assert!(matches!(&next,Source::Windows{ticket:7,..}));
+    assert!(!scope.accepts(&old)&&scope.accepts(&next));
+    assert!(scope.remint(&old).is_none());
+    let old=Source::Web("exact-device".into(),scope.set(Mode::Web,true));
+    let next=scope.remint(&old).unwrap();
+    assert!(matches!(&next,Source::Web(id,_) if id=="exact-device"));
+    assert!(!scope.accepts(&old)&&scope.accepts(&next));
 }

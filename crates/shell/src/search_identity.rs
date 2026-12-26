@@ -426,6 +426,7 @@ enum TypedControl {
     Hue(crate::state::ColourSetting),
     Page(crate::state::Page),
     Autostart(bool),
+    ShowAppAudioRouting(bool),
 }
 impl TypedControl{
     fn of(act:&Act)->Option<Self>{
@@ -444,6 +445,7 @@ impl TypedControl{
             Act::SettingsHue(k)=>Self::Hue(*k),
             Act::Open(What::Settings(p))=>Self::Page(*p),
             Act::Autostart(on)=>Self::Autostart(*on),
+            Act::ShowAppAudioRouting(on)=>Self::ShowAppAudioRouting(*on),
             _=>return None,
         })
     }
@@ -457,6 +459,7 @@ enum Activation {
     Wifi(WifiCommand),
     Brightness(smooth_platform::power::Target),
     SpotifyVolume(crate::spotify_volume::Source,Option<u8>),
+    SoundControl(crate::state::SoundEdit),
     SpotifyCommand(SpotifyCommandKey),
     MediaPreview(u64, smooth_platform::media::Button),
     MediaTrack(u64, smooth_platform::media::TransportAction),
@@ -465,6 +468,7 @@ enum Activation {
     Calendar(smooth_core::calendar_sync::CalendarTarget),
     TrayGroup(TrayAccess),
     DisplayProfile(smooth_core::display_profiles::Edit),
+    BatteryPin(crate::views::device_battery::Edit),
     TypedControl(TypedControl),
     RawTray {monitor:isize,slot:crate::overlay::Slot,proof:crate::app::tray_popup::RenderedTray,menu:bool},
 }
@@ -514,6 +518,10 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::SpotifyVolume(source.clone(),None)))
     } else if let Act::SpotifyVolume(source,percent)=act {
         Some(ActivationKey(Activation::SpotifyVolume(source.clone(),Some(*percent))))
+    } else if let Act::SoundControl(edit)=act {
+        Some(ActivationKey(Activation::SoundControl(edit.clone())))
+    } else if let Act::BatteryPin(edit)=act {
+        Some(ActivationKey(Activation::BatteryPin(edit.clone())))
     } else if let Act::DisplayProfile(edit)=act {
         Some(ActivationKey(Activation::DisplayProfile(edit.clone())))
     } else if let Act::CalendarRemove(target)=act {

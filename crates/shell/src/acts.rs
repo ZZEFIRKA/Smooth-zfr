@@ -71,6 +71,46 @@ impl App {
             Err(e)=>{self.say(tr("Spotify login"),&e);false}
         }
     }
+    fn sound_control(&mut self, edit: SoundEdit, at: At) {
+        if self.run.hands_off || self.run.trial || self.shown.menu.is_some()
+            || !self.st.sound_control_current(&edit) ||
+            !self.shown.panel.as_ref().is_some_and(|p|p.what==What::Quick(Quick::Sound)&&p.monitor==at.monitor) {
+            return;
+        }
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone) else{return;};
+        if self.st.display_profiles.pending() || matches!(at.slot,Slot::Bar(i) if !screen.side.shows(i)){return;}
+        let visible=|h|unsafe{
+            windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(util::hwnd(h)).as_bool()
+        };
+        if !visible(screen.show)||!visible(screen.input){return;}
+        let Some(surface)=screen.surface(at.slot).filter(|s|s.what==What::Quick(Quick::Sound)) else{return;};
+        // Every pointer, keyboard, and UIA action must still be the same
+        // visible rendered choice on this mixer, not a retiring body row.
+        let rendered=surface.page.order().into_iter().any(|place|{
+            let Some(spot)=surface.page.spot(place) else{return false;};
+            let Some(r)=surface.page.place(place) else{return false;};
+            matches!(&spot.act,Act::SoundControl(current) if current==&edit) &&
+                (!matches!(place,crate::surface::Place::Body(_))||surface.page.in_view(r)) &&
+                r.offset(surface.rect.x,surface.rect.y)==at.from
+        });
+        if !rendered{return;}
+        self.st.retire_sound_controls();
+        match edit.choice {
+            SoundChoice::EndpointMenu(kind,true)=>self.st.sound_endpoint_menu=Some(kind),
+            SoundChoice::EndpointMenu(_,false)|SoundChoice::AppMenu(_,false)=>{},
+            SoundChoice::Endpoint(kind,id)=>{
+                // Choosing the selected Windows default only closes the list.
+                if self.st.sound.selected_endpoint(kind)!=id.as_str(){
+                    let _=self.to.audio.send(audio::Cmd::Device(kind,id));
+                }
+            }
+            SoundChoice::AppMenu(exe,true)=>self.st.app_output_menu=Some(exe),
+            SoundChoice::AppRoute(exe,output)=>{
+                let _=self.to.audio.send(audio::Cmd::Route(exe,output));
+            }
+        }
+        self.dirty|=topic::SOUND;
+    }
     pub fn act(&mut self, a: Act, at: At) {
         // A retiring island or the hidden Start control is not a target,
         // even before the next composition rebuilds pointer/UIA maps.
@@ -307,7 +347,7 @@ impl App {
             Act::SpotifyVolume(source, percent) => self.set_spotify_volume(source, percent),
             Act::Spotify(cmd,provider) => {
                 use crate::spotify::Command as Sp;
-                if self.panel()!=Some(&What::Music) || self.st.external_media() || self.run.hands_off || self.run.trial{return;}
+                if self.panel()!=Some(&What::Music) || self.st.external_media() || self.run.hands_off || self.run.trial||!self.spotify_controls_current(){return;}
                 if provider!=self.st.spotify.provider || provider.is_some_and(|p|p.view!=crate::spotify::view_epoch())
                     || (provider.is_none()&&!matches!(cmd,Sp::Read))
                     || (self.st.spotify.web && self.st.spotify.auth!=crate::spotify_web::connection())
@@ -346,12 +386,12 @@ impl App {
                 if let media::Cmd::Bound(source,action)=c {
                     if !media::transport_source(source,self.st.media_source,true){return;}
                     if at.slot==Slot::Pop && self.panel()==Some(&What::Music) && self.st.spotify.connect_selected(self.st.track.is_some()).is_some(){return;}
-                    if action==media::TransportAction::Toggle {
-                        if let Some(t)=&mut self.st.track {
-                            (t.position,t.at,t.playing)=(t.now(),Instant::now(),!t.playing);
-                            self.dirty|=topic::MEDIA;
-                        }
-                    }
+                    if !self.st.track.as_ref().is_some_and(|t|match action{
+                        media::TransportAction::Toggle=>t.can_toggle,media::TransportAction::Next=>t.can_next,
+                        media::TransportAction::Prev=>t.can_prev,media::TransportAction::Seek(_)=>t.can_seek,
+                    }){return;}
+                    // Do not display a changed playback state until the same
+                    // native session actually reports it.
                     // Native rendered commands stay native and exact; never
                     // reroute a stale control into the Web provider.
                     let _=self.to.media.send(c);
@@ -582,6 +622,7 @@ impl App {
                 self.dirty |= topic::NET;
             }
             Act::Bluetooth(on) => {
+                if self.st.net.bluetooth!=Some(on){self.retire_battery_edits();}
                 self.st.net.bluetooth = Some(on);
                 let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
                 self.dirty |= topic::NET;
@@ -604,18 +645,11 @@ impl App {
             Act::MuteMic => {
                 let _ = self.to.audio.send(audio::Cmd::ToggleMic);
             }
-            Act::AppOutputMenu(exe) => {
-                self.st.app_output_menu = if self.st.app_output_menu.as_ref() == Some(&exe) { None } else { Some(exe) };
-                self.dirty |= topic::SOUND;
-            }
-            Act::AppOutput(exe, output) => {
-                self.st.app_output_menu = None;
-                let _ = self.to.audio.send(audio::Cmd::Route(exe, output));
-                self.dirty |= topic::SOUND;
-            }
-            Act::Output(id) => {
-                let _ = self.to.audio.send(audio::Cmd::Device(id));
-                self.dirty |= topic::SOUND;
+            Act::SoundControl(edit) => self.sound_control(edit,at),
+            Act::ShowAppAudioRouting(on) => {
+                if self.st.cfg.general.show_app_audio_routing != on {
+                    self.set(|c|c.general.show_app_audio_routing=on);
+                }
             }
             Act::Mute => {
                 self.st.sound.muted ^= true;
@@ -797,6 +831,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             }
             Act::Set(f) => self.set(|c| f(c)),
             Act::DisplayProfile(edit) => self.edit_display_profile(edit,at),
+            Act::BatteryPin(edit) => self.edit_battery_pin(edit,at),
             Act::Autostart(on) => {
                 if let Err(e) = crate::install::set_autostart(on) {
                     self.say(tr("That did not work"), &e.message());
@@ -1081,6 +1116,20 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             a.dirty |= topic::EDIT;
         };
         match f {
+            Field::CustomShortcut(action)=>{
+                if self.st.field!=Some(f)||!self.custom_shortcut_field_current(f){return;}
+                use smooth_core::custom_shortcuts::BindError;
+                let mut next=self.st.cfg.general.shortcuts.clone();
+                match next.set(action,&text){
+                    Ok(())=>{
+                        self.set(|c|c.general.shortcuts=next);
+                        self.set_field(None);
+                        self.dirty|=topic::VIEW|topic::EDIT;
+                    },
+                    Err(BindError::Invalid)=>self.say(tr("Invalid extra shortcut"),tr("Use Ctrl+Shift with a letter, digit or F1–F12.")),
+                    Err(BindError::Duplicate)=>self.say(tr("Shortcut already assigned"),tr("Choose a different combination.")),
+                }
+            },
             Field::PaletteCode => self.set_field(None),
             Field::WorkspaceName => self.save_workspace(),
             Field::ThemeName=>self.save_theme(),
@@ -1218,6 +1267,11 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         if f==Field::WifiPassword{return;}
         let t = self.st.draft(f).trim().to_string();
         match f {
+            // Saving is explicit with Enter. Leaving an unfinished or
+            // invalid edit restores the last accepted binding.
+            Field::CustomShortcut(action)=>{
+                self.st.drafts.insert(f,TextBox::new(self.st.cfg.general.shortcuts.text(action)));
+            },
             Field::Background => {
                 if t.is_empty() || smooth_core::color::Color::parse(&t).is_some() {
                     self.set(|c| c.look.background = t)

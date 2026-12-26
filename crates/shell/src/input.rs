@@ -230,7 +230,8 @@ impl App {
             }
             Grab::Text(f,slot,prompt) => {
                 let (f,slot)=(*f,*slot);
-                if f==Field::WifiPassword && !prompt.as_ref().is_some_and(|p|self.st.wifi_prompt_current(p)) {
+                if (f==Field::WifiPassword && !prompt.as_ref().is_some_and(|p|self.st.wifi_prompt_current(p)))
+                    || !self.custom_field_interaction_current(n,slot,f) {
                     win::capture(None);self.let_go();
                 }else{self.place_caret(n,slot,f,x,true);}
             }
@@ -545,8 +546,8 @@ impl App {
                 let f=self.st.field_for_action(act).unwrap();
                 let prompt=match act{Act::WifiPasswordField(p)=>Some(p.clone()),_=>None};
                 if f==Field::Search && !self.st.browsing {self.st.browsing=true;self.edited(Field::Search);}
-                self.set_field(Some(f));
-                if self.st.field_for_action(act)==Some(f){self.place_caret(n,slot,f,x,win::held(VK_SHIFT));Grab::Text(f,slot,prompt)}
+                if self.custom_field_source_current(n,slot,f){self.set_field(Some(f));}
+                if self.st.field_for_action(act)==Some(f)&&self.custom_field_interaction_current(n,slot,f){self.place_caret(n,slot,f,x,win::held(VK_SHIFT));Grab::Text(f,slot,prompt)}
                 else{Grab::None}
             }
             _ => {
@@ -909,7 +910,7 @@ impl App {
             Slide::Seek(source) => {
                 if self.panel()==Some(&What::Music) && self.st.spotify.connect_selected(self.st.track.is_some()).is_some(){return;}
                 if !smooth_platform::media::transport_source(*source,self.st.media_source,true){return;}
-                if let Some(t) = &mut self.st.track {
+                if let Some(t)=self.st.track.as_mut().filter(|t|t.can_seek&&t.duration>0.0){
                     (t.position, t.at) = (t.duration * v as f64, Instant::now());
                     self.dirty |= topic::MEDIA;
                 }
@@ -952,7 +953,7 @@ impl App {
         // A song is moved once, when the finger lifts.
         if let (Slide::Seek(source), Some(t)) = (s, &self.st.track) {
             if self.panel()==Some(&What::Music) && self.st.spotify.connect_selected(self.st.track.is_some()).is_some(){return;}
-            if smooth_platform::media::transport_source(*source,self.st.media_source,true){
+            if t.can_seek&&t.duration>0.0&&smooth_platform::media::transport_source(*source,self.st.media_source,true){
                 let cmd=smooth_platform::media::Cmd::Seek(t.position).bind(*source);
                 let _=self.to.media.send(cmd);
             }
@@ -961,7 +962,7 @@ impl App {
 
     pub fn set_spotify_volume(&mut self, source: crate::spotify_volume::Source, percent: u8) {
         self.dirty |= topic::MEDIA;
-        if self.run.hands_off || self.panel() != Some(&What::Music)
+        if self.run.hands_off || self.panel() != Some(&What::Music) || !self.spotify_controls_current()
             || self.st.spotify.auth != crate::spotify_web::connection() || crate::spotify_web::login_pending() { return; }
         let Some((current, actual)) = self.st.spotify_control().cloned() else { return };
         if current != source {
@@ -1193,7 +1194,45 @@ impl App {
             _ => None,
         }
     }
+    /// Saving an extra globally intercepted chord is a persistent policy
+    /// change, not an ordinary draft edit. A search result on any Settings
+    /// page is valid, but a retiring or clipped field is not.
+    pub(crate) fn custom_shortcut_field_current(&self,f:Field)->bool{
+        if !matches!(f,Field::CustomShortcut(_))||self.run.hands_off||self.run.trial
+            ||self.shown.menu.is_some()||!win::display_inputs_current()||self.st.display_profiles.pending()
+            ||!matches!(self.panel(),Some(What::Settings(_))){return false;}
+        let Some((n,Slot::Sheet))=self.front()else{return false;};
+        let screen=&self.screens[n];
+        if !screen.profile_inputs_ready(){return false;}
+        let visible=|h|unsafe{
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic,IsWindowVisible};
+            IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()
+        };
+        if !visible(screen.show)||!visible(screen.input){return false;}
+        let Some(surface)=screen.surface(Slot::Sheet).filter(|s|Some(&s.what)==self.panel())else{return false;};
+        if surface.page.edit(f).is_none(){return false;}
+        surface.page.order().into_iter().any(|place|{
+            let Some((spot,r))=screen.spot(Slot::Sheet,place)else{return false;};
+            matches!(spot.act,Act::Field(current) if current==f)&&surface.rect.contains(r.cx(),r.cy())
+                &&screen.hit(&self.st,r.cx(),r.cy())==Some((Slot::Sheet,Some(place)))
+        })
+    }
+    /// A queued field request may still match the old action while the
+    /// setting itself is no longer the current field on this surface.
+    fn custom_field_source_current(&self,n:usize,slot:Slot,f:Field)->bool{
+        !matches!(f,Field::CustomShortcut(_))||self.front()==Some((n,slot))
+    }
+    fn custom_field_interaction_current(&self,n:usize,slot:Slot,f:Field)->bool{
+        !matches!(f,Field::CustomShortcut(_))||self.st.field==Some(f)
+            &&self.custom_field_source_current(n,slot,f)&&self.custom_shortcut_field_current(f)
+    }
     pub fn set_field(&mut self, f: Option<Field>) {
+        if let Some(field@Field::CustomShortcut(_))=f{
+            if !self.custom_shortcut_field_current(field){
+                if self.st.field==Some(field){self.set_field(None);}
+                return;
+            }
+        }
         if f.is_some() {
             // A passive popup only borrows the keyboard once the user chooses to type.
             if let Some(h) = self.shown.panel.as_ref().and_then(|p| self.screen(p.monitor)).map(|s| s.input) {
@@ -1504,7 +1543,10 @@ impl App {
             crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,spot,self.search_menu_for(slot)).is_none(){return;}
         let act=spot.act.clone();
         if let Some(f)=self.st.field_for_action(&act) {
-            self.show_focus(None);self.set_field(Some(f));self.reveal=false;
+            if !self.custom_field_source_current(n,slot,f){return;}
+            self.show_focus(None);self.set_field(Some(f));
+            if !self.custom_field_interaction_current(n,slot,f){return;}
+            self.reveal=false;
             if let Some(n)=self.index(win).filter(|&n|self.screens[n].spot(slot,p)
                 .is_some_and(|(s,_)|self.st.field_for_action(&s.act)==Some(f))) {
                 let _=self.screens[n].with(&self.st,self.motion,slot,|cx,s|{
@@ -1632,9 +1674,21 @@ impl App {
     // Keys pressed anywhere, from the hook.
 
     pub fn key(&mut self, k: keys::Key) {
+        use keys::Key;
+        // Never reinterpret a stale or privileged Custom event as a built-in
+        // Win shortcut. These actions run in the same medium UI only.
+        let k=match k{
+            Key::Custom(e)=>{
+                if self.hook_policy().custom.get(e.action)!=Some(e.chord)||!keys::custom_current(e)
+                    ||!win::display_inputs_current()||self.st.display_profiles.pending(){return;}
+                use smooth_core::custom_shortcuts::Action::*;
+                match e.action{Start=>Key::Search,Quick=>Key::Quick,Tray=>Key::Tray,Clips=>Key::Clips,
+                    Notifications=>Key::Notifications,Sound=>Key::Sound}
+            },
+            other=>other,
+        };
         self.cancel_pending_tray_toggle();
         self.cancel_tray_loan();
-        use keys::Key;
         let toggle = |a: &mut App, w: What, any: bool| {
             let here = a.here();
             let open = a.shown.panel.as_ref().filter(|_| !a.soft).map(|p| (&p.what, p.monitor));
@@ -1645,6 +1699,7 @@ impl App {
             }
         };
         match k {
+            Key::Custom(_)=>return, // handled before dispatch
             Key::Win | Key::CtrlEsc(..) => {
                 if let Key::CtrlEsc(h,pid)=k {
                     if !keys::ctrl_escape_current(h,pid) {return;}
@@ -1994,8 +2049,9 @@ impl App {
             }
             (Ask::Text(_,t),act)=>{
                 let Some(f)=self.st.field_for_action(act) else{return;};
+                if !self.custom_field_source_current(n,slot,f){return;}
                 self.set_field(Some(f));
-                if self.st.field_for_action(act)!=Some(f){return;}
+                if self.st.field_for_action(act)!=Some(f)||!self.custom_field_interaction_current(n,slot,f){return;}
                 let value=t.into_string();
                 if f==Field::WifiPassword && value.len()>64{smooth_platform::net::discard_wifi_password(Some(value));return;}
                 let caret=value.chars().count();

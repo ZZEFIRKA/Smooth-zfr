@@ -114,6 +114,7 @@ pub enum Rank {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
     SettingsSearch,
+    CustomShortcut(smooth_core::custom_shortcuts::Action),
     PaletteCode,
     WorkspaceName,
     ThemeName,
@@ -329,6 +330,29 @@ impl WifiPrompt {
     pub fn matches(&self,net:&os::net::Net)->bool{net.wifi==Some(true)&&net.wifi_adapter==Some(self.adapter)&&net.networks.iter().any(|w|w.ssid==self.ssid&&!w.connected)}
 }
 
+/// A Sound choice is bound to the current visible mixer generation, not
+/// supplied by a row index/friendly name or an earlier expanded dropdown.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SoundChoice {
+    EndpointMenu(os::audio::EndpointKind, bool),
+    Endpoint(os::audio::EndpointKind, String),
+    AppMenu(String, bool),
+    AppRoute(String, Option<String>),
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct SoundEdit { pub generation: u64, pub choice: SoundChoice }
+impl std::fmt::Debug for SoundEdit {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        let kind=match &self.choice {
+            SoundChoice::EndpointMenu(..)=>"endpoint menu",
+            SoundChoice::Endpoint(..)=>"endpoint",
+            SoundChoice::AppMenu(..)=>"app menu",
+            SoundChoice::AppRoute(..)=>"app route",
+        };
+        f.debug_struct("SoundEdit").field("generation",&self.generation).field("kind",&kind).finish()
+    }
+}
+
 /// What happens when something is clicked.
 #[derive(Clone)]
 pub enum Act {
@@ -354,6 +378,7 @@ pub enum Act {
     SpotifyDisconnect,
     Spotify(crate::spotify::Command,Option<crate::spotify_volume::ProviderKey>),
     SpotifyVolume(crate::spotify_volume::Source, u8),
+    BatteryPin(crate::views::device_battery::Edit),
     StartPin(String, bool),
     Folder(Option<String>),
     NameFolder(String, bool),
@@ -417,9 +442,8 @@ pub enum Act {
     Connect(u64, String, bool),
     Disconnect(u64, String),
     MuteMic,
-    Output(String),
-    AppOutputMenu(String),
-    AppOutput(String, Option<String>),
+    SoundControl(SoundEdit),
+    ShowAppAudioRouting(bool),
     Mute,
     MuteApp(String, bool),
     Mode(os::power::Mode),
@@ -710,6 +734,7 @@ pub struct State {
     pub spotify: crate::spotify::Snapshot,
     pub spotify_volume: crate::spotify_volume::Edit,
     pub spotify_local_volume:Option<(crate::spotify_volume::Source,u8)>,
+    pub spotify_local_observed_at:Option<Instant>,
     pub spotify_local_muted:bool,
     pub track: Option<os::media::Track>,
     /// Ephemeral exact selected native media session, never saved.
@@ -718,10 +743,15 @@ pub struct State {
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
+    pub sound_endpoint_menu: Option<os::audio::EndpointKind>,
     pub app_output_menu: Option<String>,
+    /// Transient mixer control generation; never persisted.
+    pub sound_control_generation: u64,
     pub net: os::net::Net,
     /// None until the first receiver scan (or after its readings expire).
     pub radio_devices: Option<Vec<os::radio_battery::Device>>,
+    /// Ephemeral generation for rendered device-pin edits, never persisted.
+    pub(crate) battery_edit_generation:u64,
     pub headsetcontrol_status: crate::headsetcontrol::Status,
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
@@ -811,6 +841,9 @@ fn cached_native_start(bar: &smooth_core::config::Bar) -> Option<smooth_core::pi
 }
 
 impl State {
+    pub(crate) fn retire_battery_edits(&mut self){
+        self.battery_edit_generation=self.battery_edit_generation.saturating_add(1);
+    }
     pub fn bar_colour_default(&self) -> Color {
         use smooth_core::color::rgb;
         if self.pal.dark { Color::BLACK } else { rgb(0xe8eaf3) }
@@ -881,16 +914,19 @@ impl State {
             music_offset: [0; 3],
             spotify: Default::default(),
             spotify_volume: Default::default(),
-            spotify_local_volume:None,spotify_local_muted:false,
+            spotify_local_volume:None,spotify_local_observed_at:None,spotify_local_muted:false,
             track: None,
             media_source: 0,
             players: vec![],
             cover: None,
             levels: Default::default(),
             sound: Default::default(),
+            sound_endpoint_menu: None,
             app_output_menu: None,
+            sound_control_generation: 1,
             net: Default::default(),
             radio_devices: None,
+            battery_edit_generation:1,
             headsetcontrol_status: Default::default(),
             battery: None,
             screens: vec![],
@@ -1417,11 +1453,70 @@ impl State {
         !self.external_media()&&self.spotify.local_volume_allowed&&crate::spotify::current_volume_proof(&self.spotify)&&
             (self.spotify.auth.is_none()||self.track.as_ref().is_some_and(|t|os::media::spotify_source(&t.app)))
     }
+    pub fn app_audio_routing(&self) -> bool {
+        self.cfg.general.show_app_audio_routing && self.sound.routing
+    }
+    pub fn sound_edit(&self, choice: SoundChoice) -> Act {
+        Act::SoundControl(SoundEdit { generation: self.sound_control_generation, choice })
+    }
+    pub fn sound_session(&self, exe: &str) -> Option<&os::audio::Session> {
+        if exe.is_empty() { return None; }
+        let mut rows=self.sound.sessions.iter().filter(|s|s.exe.eq_ignore_ascii_case(exe));
+        let row=rows.next()?;
+        (rows.next().is_none() && row.exe == exe).then_some(row)
+    }
+    pub fn sound_control_current(&self, edit: &SoundEdit) -> bool {
+        if edit.generation != self.sound_control_generation || edit.generation == u64::MAX { return false; }
+        match &edit.choice {
+            SoundChoice::EndpointMenu(kind, open) =>
+                *open != (self.sound_endpoint_menu == Some(*kind)) &&
+                self.sound.endpoints(*kind).iter().any(|d|self.sound.endpoint(*kind,&d.id).is_some()),
+            SoundChoice::Endpoint(kind,id) =>
+                self.sound_endpoint_menu == Some(*kind) && self.sound.endpoint(*kind,id).is_some(),
+            SoundChoice::AppMenu(exe,open) =>
+                self.app_audio_routing() && self.sound_session(exe).is_some() &&
+                    *open != (self.app_output_menu.as_ref() == Some(exe)),
+            SoundChoice::AppRoute(exe,output) => self.app_audio_routing() &&
+                self.sound_session(exe).is_some_and(|s| s.output.as_ref() != output.as_ref()) &&
+                match output {
+                    None => true, // explicit reset button, even if old device is disconnected
+                    Some(id) => self.app_output_menu.as_ref() == Some(exe) &&
+                        self.sound.endpoint(os::audio::EndpointKind::Output,id).is_some(),
+                },
+        }
+    }
+    pub fn retire_sound_controls(&mut self) {
+        self.sound_control_generation = self.sound_control_generation.saturating_add(1);
+        self.sound_endpoint_menu = None;
+        self.app_output_menu = None;
+    }
+    /// Ignore scalar/mute refreshes for control identity; changes to actual
+    /// endpoint lists/defaults and visible app-route rows retire old actions.
+    pub fn sound_controls_changed(&self, next: &os::audio::Sound) -> bool {
+        self.sound.devices != next.devices || self.sound.inputs != next.inputs ||
+            self.sound.device != next.device || self.sound.input != next.input ||
+            self.cfg.general.show_app_audio_routing &&
+                (self.sound.routing != next.routing ||
+                 !self.sound.sessions.iter().map(|s|(&s.exe,&s.output))
+                     .eq(next.sessions.iter().map(|s|(&s.exe,&s.output))))
+    }
+
+    pub fn fresh_spotify_local(&self,now:Instant)->bool{
+        self.spotify_local_observed_at.is_some_and(|seen|crate::spotify::fresh_observation(seen,now,std::time::Duration::from_secs(4)))
+    }
+    /// A closed pill may show actual configured Connect metadata when GSMTC
+    /// is absent. This is not a fabricated native track or seek target.
+    pub fn pill_connect(&self)->Option<&crate::spotify::ConnectPlayer>{
+        if self.track.is_some()||self.spotify.control_view!=crate::spotify::view_epoch()||!self.spotify.fresh_player(Instant::now()){
+            return None;
+        }
+        self.spotify.connect_selected(false).filter(|d|!d.title.trim().is_empty())
+    }
     pub fn spotify_control(&self)->Option<&(crate::spotify_volume::Source,u8)>{
         if self.external_media()||self.spotify.control_view!=crate::spotify::view_epoch()||!crate::spotify::current_volume_proof(&self.spotify){return None;}
         let web=self.spotify.connect_selected(self.track.is_some());
         self.spotify.volume.as_ref().filter(|(source,_)|matches!(source,crate::spotify_volume::Source::Web(id,_) if web.is_some_and(|d|d.id==*id)))
-            .or_else(||self.spotify_local_fallback().then_some(self.spotify_local_volume.as_ref()).flatten())
+            .or_else(||(self.spotify_local_fallback()&&self.fresh_spotify_local(Instant::now())).then_some(self.spotify_local_volume.as_ref()).flatten())
             .filter(|(source,_)|crate::spotify::accepts(source))
     }
     pub fn external_media(&self) -> bool {
@@ -1469,7 +1564,7 @@ impl State {
             Pill::Code
         } else if self.timer.is_some() {
             Pill::Timer
-        } else if self.track.is_some() {
+        } else if self.track.is_some()||self.pill_connect().is_some() {
             Pill::Media
         } else if let Some(i) = self.next_event() {
             Pill::Next(i)
@@ -1570,6 +1665,51 @@ pub struct AgendaEvent<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixer_actions_bind_exact_flow_id_generation_and_explicit_routing_opt_in(){
+        use os::audio::{Device,EndpointKind,Session};
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let d=|id:&str|Device{id:id.into(),name:"same name".into(),headphones:false};
+        st.sound.devices=vec![d("speaker-a"),d("speaker-b")];
+        st.sound.inputs=vec![d("mic-a")];
+        st.sound.device="speaker-b".into();st.sound.input="mic-a".into();
+        st.sound.routing=true;
+        st.sound.sessions=vec![Session{exe:"app.exe".into(),volume:0.5,muted:false,playing:true,output:Some("speaker-b".into())}];
+        let edit=|st:&State,choice|match st.sound_edit(choice){Act::SoundControl(e)=>e,_=>unreachable!()};
+        let menu=edit(&st,SoundChoice::EndpointMenu(EndpointKind::Output,true));
+        let route=edit(&st,SoundChoice::AppMenu("app.exe".into(),true));
+        assert!(st.sound_control_current(&menu));
+        assert!(!st.sound_control_current(&route));
+        assert_eq!(st.sound.sessions[0].output.as_deref(),Some("speaker-b"));
+        st.retire_sound_controls();st.sound_endpoint_menu=Some(EndpointKind::Output);
+        assert!(!st.sound_control_current(&menu));
+        let a=edit(&st,SoundChoice::Endpoint(EndpointKind::Output,"speaker-a".into()));
+        let b=edit(&st,SoundChoice::Endpoint(EndpointKind::Output,"speaker-b".into()));
+        let wrong=edit(&st,SoundChoice::Endpoint(EndpointKind::Input,"speaker-a".into()));
+        assert!(st.sound_control_current(&a)&&st.sound_control_current(&b));
+        assert!(!st.sound_control_current(&wrong));
+        let key=|e:SoundEdit|crate::search_identity::activation_key(&Act::SoundControl(e),None);
+        assert_ne!(key(a.clone()),key(b));
+        let mut incoming=st.sound.clone();incoming.volume=0.25;incoming.sessions[0].muted=true;
+        assert!(!st.sound_controls_changed(&incoming));
+        incoming.devices[0].id="replacement".into();
+        assert!(st.sound_controls_changed(&incoming));
+        st.retire_sound_controls();st.sound=incoming;
+        st.sound_endpoint_menu=Some(EndpointKind::Output);
+        assert!(!st.sound_control_current(&a));
+        let replacement=edit(&st,SoundChoice::Endpoint(EndpointKind::Output,"replacement".into()));
+        assert!(st.sound_control_current(&replacement));
+        assert_ne!(key(a),key(replacement));
+        st.cfg.general.show_app_audio_routing=true;st.retire_sound_controls();
+        let route=edit(&st,SoundChoice::AppMenu("app.exe".into(),true));
+        assert!(st.sound_control_current(&route));
+        st.retire_sound_controls();st.app_output_menu=Some("app.exe".into());
+        let target=edit(&st,SoundChoice::AppRoute("app.exe".into(),Some("replacement".into())));
+        assert!(st.sound_control_current(&target));
+        st.cfg.general.show_app_audio_routing=false;st.retire_sound_controls();
+        assert!(!st.sound_control_current(&target));
+        assert_eq!(st.sound.sessions[0].output.as_deref(),Some("speaker-b"));
+    }
     #[test]
     fn cached_pin_cannot_launch_a_known_duplicate_omitted_from_cold_partial_catalogue(){
         let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});

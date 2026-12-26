@@ -239,6 +239,14 @@ fn decode_success(method: &str, bytes: &[u8]) -> Result<Value> {
     }
     serde_json::from_slice(bytes).map_err(|_| tr("Spotify response error").into())
 }
+/// Cancellation cannot undo an already-started HTTP call, but it can stop
+/// that result and every next library page from occupying the old view.
+fn scoped_read<T>(allowed:&impl Fn()->bool,read:impl FnOnce()->Result<T>)->Result<T>{
+    if !allowed(){return Err(changed());}
+    let value=read();
+    if !allowed(){return Err(changed());}
+    value
+}
 struct Api(String,Ticket);
 impl Api {
     fn new(ticket:Ticket)->Result<Self>{Ok(Self(token(ticket)?,ticket))}
@@ -254,10 +262,13 @@ impl Api {
     fn get(&self, path: &str) -> Result<Value> {
         self.send(path, "GET", "")
     }
-    fn pages(&self, path: &str, kind: &str) -> Result<Vec<Row>> {
+    fn get_scoped(&self,path:&str,allowed:&impl Fn()->bool)->Result<Value>{
+        scoped_read(allowed,||self.get(path))
+    }
+    fn pages(&self, path: &str, kind: &str,allowed:&impl Fn()->bool) -> Result<Vec<Row>> {
         let mut rows = vec![];
         for offset in (0..10000).step_by(50) {
-            let v = self.get(&format!("{path}?limit=50&offset={offset}"))?;
+            let v = self.get_scoped(&format!("{path}?limit=50&offset={offset}"),allowed)?;
             let items = v["items"].as_array().ok_or(tr("Missing Spotify items"))?;
             for item in items {
                 let v = item.get("item").or_else(|| item.get("track")).or_else(|| item.get("album").filter(|_| item.get("uri").is_none())).unwrap_or(item);
@@ -481,12 +492,12 @@ impl Library {
     }
 
     fn run(&mut self,ticket:Ticket,cmd:&Command,player_proof:&mut Option<(Value,Instant)>,allowed:impl Fn()->bool,mut early:impl FnMut(Snapshot))->Result<RunOutcome> {
-        let api=Api::new(ticket)?;
+        let api=scoped_read(&allowed,||Api::new(ticket))?;
         // Obtain the player/device before unrelated playlist/queue reads. An
         // error in a library endpoint cannot erase an authoritative remote
         // device result and accidentally enable native fallback.
         let prefetched=if matches!(cmd,Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..)) {
-            let player=api.get("me/player")?;
+            let player=api.get_scoped("me/player",&allowed)?;
             let proof=(player,Instant::now());
             *player_proof=Some(proof.clone());
             // The very same actual GET can make volume available while
@@ -498,7 +509,7 @@ impl Library {
             return accepted_then_refresh(
                 self,
                 |lib| {
-                    let player=api.get("me/player")?;
+                    let player=api.get_scoped("me/player",&allowed)?;
                     *player_proof=Some((player.clone(),Instant::now()));
                     let (verb,path,body,device_write)=match action {
                         ConnectAction::Transport(control)=>{
@@ -545,30 +556,29 @@ impl Library {
                 },
                 |copy| {
                     std::thread::sleep(Duration::from_millis(220));
-                    copy.refresh_snapshot(&api, &Command::Read,None)
+                    copy.refresh_snapshot(&api,&Command::Read,None,&allowed)
                 },
             );
         }
         if !matches!(cmd,Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..)){
             return Err(tr("Playback moved to another device. Try again.").into());
         }
-        if matches!(cmd, Command::Read) {
-            // A background retry may fail again midway through reading the library. Keep the
-            // last complete snapshot, not a partially cleared/reloaded set of rows.
-            let mut copy = self.clone();
-            copy.refresh_snapshot(&api, cmd,prefetched)?;
-            *self = copy;
-        } else {
-            self.refresh_snapshot(&api, cmd,prefetched)?;
-        }
+        // An old explicit navigation can be cancelled midway through a page
+        // sequence just like a periodic Read. Do not retain partial rows or
+        // a new collection selection from that retired view.
+        let mut copy=self.clone();
+        copy.refresh_snapshot(&api,cmd,prefetched,&allowed)?;
+        if !allowed(){return Err(changed());}
+        *self=copy;
         Ok(RunOutcome::Fresh)
     }
 
-    fn refresh_snapshot(&mut self, api: &Api, cmd: &Command, prefetched:Option<(Value,Instant)>) -> Result<()> {
+    fn refresh_snapshot(&mut self, api: &Api, cmd: &Command, prefetched:Option<(Value,Instant)>,allowed:&impl Fn()->bool) -> Result<()> {
+        if !allowed(){return Err(changed());}
         if self.refresh <= util::now() {
             let mut lists = vec![Row { label: "Liked Songs".into(), artist: "Library".into(), ..Row::default() }];
-            lists.extend(api.pages("me/playlists", tr("Playlist"))?);
-            lists.extend(api.pages("me/albums", tr("Album"))?);
+            lists.extend(api.pages("me/playlists",tr("Playlist"),allowed)?);
+            lists.extend(api.pages("me/albums",tr("Album"),allowed)?);
             self.selected = self.lists.get(self.selected).and_then(|old| lists.iter().position(|l| l.uri == old.uri)).unwrap_or_default();
             self.lists = lists;
             self.refresh = util::now() + 300;
@@ -595,23 +605,23 @@ impl Library {
             } else {
                 format!("albums/{id}/tracks")
             };
-            self.tracks = api.pages(&path, tr("Track"))?;
+            self.tracks = api.pages(&path,tr("Track"),allowed)?;
             for r in &mut self.tracks {
                 if r.image.is_empty() {
                     r.image.clone_from(&list.image);
                 }
             }
         }
-        let (player,seen)=match prefetched{Some(proof)=>proof,None=>(api.get("me/player")?,Instant::now())};
-        let current=api.get("me/player/queue")?;
+        let (player,seen)=match prefetched{Some(proof)=>proof,None=>(api.get_scoped("me/player",allowed)?,Instant::now())};
+        let current=api.get_scoped("me/player/queue",allowed)?;
         // Never splice a later queue item into this device's earlier player proof.
         if self.player["item"]["uri"] != player["item"]["uri"] || self.liked.is_none() {
-            self.liked = player["item"]["uri"].as_str().and_then(|uri|api.get(&format!("me/library/contains?uris={}", encode(uri))).ok()?.get(0)?.as_bool());
+            self.liked = player["item"]["uri"].as_str().and_then(|uri|api.get_scoped(&format!("me/library/contains?uris={}",encode(uri)),allowed).ok()?.get(0)?.as_bool());
         }
         self.player = player;self.player_seen=Some(seen);
-        let (queue,key)=if self.history{(api.get("me/player/recently-played?limit=50")?,"items")}else{(current,"queue")};
+        let (queue,key)=if self.history{(api.get_scoped("me/player/recently-played?limit=50",allowed)?,"items")}else{(current,"queue")};
         self.queue = queue[key].as_array().into_iter().flatten().filter_map(|v| Row::from(v.get("track").unwrap_or(v), tr("Track"))).collect();
-        Ok(())
+        if allowed(){Ok(())}else{Err(changed())}
     }
     fn outcome_status(&mut self, cmd: &Command, outcome: Result<RunOutcome>, now: i64) -> String {
         match outcome {
@@ -660,6 +670,18 @@ impl Library {
             repeat:player.is_some_and(|p|matches!(p["repeat_state"].as_str(),Some("context"|"track"))),
             ..Default::default()
         }
+    }
+    /// One actual configured-player GET, without any playlist, collection,
+    /// queue, history or native-window accessibility reads. Share the same
+    /// provider worker and existing backoff/device proof, not another account.
+    pub fn player_only(&mut self,ticket:Ticket,allowed:impl Fn()->bool)->Snapshot{
+        let result=if self.backoff>util::now(){Err(tr("Spotify rate limit. Retry later.").into())}
+            else if !allowed(){Err(changed())}
+            else{scoped_read(&allowed,||Api::new(ticket)).and_then(|api|api.get_scoped("me/player",&allowed).map(|p|(p,Instant::now())))};
+        if result.as_ref().is_err_and(|e|e.contains("429")){self.backoff=util::now()+120;}
+        let mut q=self.player_snapshot(result.as_ref().ok().map(|(p,seen)|(p,*seen)),true,result.is_err());
+        if let Err(e)=result{q.status=e;}
+        q
     }
     pub fn snapshot(&mut self,ticket:Ticket,cmd:&Command,allowed:impl Fn()->bool,early:impl FnMut(Snapshot))->Snapshot {
         let mut player_proof=None;
@@ -808,4 +830,17 @@ fn queued_track_cannot_retarget_a_different_collection_or_history_tab() {
     assert!(lib.selected_playback(&queue,0,"spotify:track:same").is_ok());
     lib.history=true;
     assert!(lib.selected_playback(&queue,0,"spotify:track:same").is_err());
+}
+
+#[test]
+fn retired_library_view_stops_before_next_page_even_when_first_call_finished(){
+    use std::cell::Cell;
+    let live=Cell::new(true);let calls=Cell::new(0);
+    let allowed=||live.get();
+    let first=scoped_read(&allowed,||{calls.set(calls.get()+1);live.set(false);Ok(17)});
+    assert!(first.is_err());
+    let second=scoped_read(&allowed,||{calls.set(calls.get()+1);Ok(18)});
+    assert!(second.is_err());assert_eq!(calls.get(),1);
+    live.set(true);
+    assert_eq!(scoped_read(&allowed,||Ok(19)).unwrap(),19);
 }

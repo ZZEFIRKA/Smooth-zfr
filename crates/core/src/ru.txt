@@ -1027,3 +1027,5 @@ Windows blocked this tray action. Open the app directly. = Windows заблок�
 The tray app did not accept the complete click. = Приложение в трее не приняло нажатие полностью.
 Could not verify this tray icon. Open the app directly. = Не удалось проверить значок в трее. Откройте приложение напрямую.
 Local Windows app volume = Громкость Spotify в Windows
+Show per-app audio routing = Показывать вывод звука по приложениям
+Existing Windows output assignments are kept. = Текущие назначения устройств в Windows сохраняются.

@@ -15,6 +15,7 @@ type Manager = GlobalSystemMediaTransportControlsSessionManager;
 #[path = "media_refresh.rs"]
 mod refresh;
 pub use refresh::{Consumer, RefreshGate, RefreshLease, RefreshTarget, transient_previous, transport_source, visible_consumer};
+use refresh::{ToggleMode,toggle_mode};
 
 /// The selected session serial is independent from the display demand lease.
 /// It allows the UI to distinguish a same-session transient from replacement.
@@ -48,6 +49,7 @@ pub struct Track {
     pub at: Instant,
     pub can_next: bool,
     pub can_prev: bool,
+    pub can_toggle:bool,
     pub can_seek: bool,
     /// How many apps offer something to play.
     pub sources: usize,
@@ -69,8 +71,8 @@ impl PartialEq for Track {
             (a, b) => a.is_none() && b.is_none(),
         };
         same_cover
-            && (&self.app, &self.title, &self.artist, self.playing, self.duration, self.can_next, self.can_prev, self.can_seek, self.sources)
-                == (&o.app, &o.title, &o.artist, o.playing, o.duration, o.can_next, o.can_prev, o.can_seek, o.sources)
+            && (&self.app, &self.title, &self.artist, self.playing, self.duration, self.can_next, self.can_prev, self.can_toggle,self.can_seek, self.sources)
+                == (&o.app, &o.title, &o.artist, o.playing, o.duration, o.can_next, o.can_prev,o.can_toggle,o.can_seek, o.sources)
             && (self.now() - o.now()).abs() < 1.5
     }
 }
@@ -314,14 +316,19 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usiz
     require()?;
     let c = i.Controls()?;
     require()?;
-    let t = s.GetTimelineProperties()?;
-    require()?;
     let playing = i.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-    let end = t.EndTime()?.Duration as f64 / TICKS - t.StartTime()?.Duration as f64 / TICKS;
-    // The position is as old as its timestamp says.
-    let stamp = t.LastUpdatedTime()?.UniversalTime as f64 / TICKS - 11_644_473_600.0;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-    let age = if playing && stamp > 1e9 { (now - stamp).clamp(0.0, 6.0 * 3600.0) } else { 0.0 };
+    // Some desktop providers expose metadata/transport before publishing a
+    // timeline (especially when minimized). Missing optional timing must not
+    // suppress the actual title and controls; no timeline means no seek bar.
+    let timeline=(||->Result<(f64,f64)> {
+        let t=s.GetTimelineProperties()?;
+        let duration=(t.EndTime()?.Duration as f64 / TICKS-t.StartTime()?.Duration as f64 / TICKS).max(0.0);
+        let stamp=t.LastUpdatedTime()?.UniversalTime as f64/TICKS-11_644_473_600.0;
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0,|d|d.as_secs_f64());
+        let age=if playing&&stamp>1e9{(now-stamp).clamp(0.0,6.0*3600.0)}else{0.0};
+        Ok(((t.Position()?.Duration as f64/TICKS+age).max(0.0),duration))
+    })().ok();
+    let (position,duration)=timeline.unwrap_or((0.0,0.0));
     require()?;
     let app=s.SourceAppUserModelId()?.to_string();
     require()?;
@@ -331,12 +338,12 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usiz
         artist: song.1.clone(),
         cover: song.2.clone(),
         playing,
-        position: (t.Position()?.Duration as f64 / TICKS + age).max(0.0),
-        duration: end.max(0.0),
+        position,duration,
         at: Instant::now(),
-        can_next: c.IsNextEnabled()?,
-        can_prev: c.IsPreviousEnabled()?,
-        can_seek: c.IsPlaybackPositionEnabled()? && end > 0.0,
+        can_next: c.IsNextEnabled().unwrap_or(false),
+        can_prev: c.IsPreviousEnabled().unwrap_or(false),
+        can_toggle:toggle_mode(playing,c.IsPlayPauseToggleEnabled().unwrap_or(false),c.IsPlayEnabled().unwrap_or(false),c.IsPauseEnabled().unwrap_or(false)).is_some(),
+        can_seek: timeline.is_some() && duration > 0.0 && c.IsPlaybackPositionEnabled().unwrap_or(false),
         sources,
     })
 }
@@ -415,6 +422,7 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
             // Supplemental reads have a distinct, read-only path. Never
             // enter preview/transport handling or schedule a Web/provider read.
             if let Some(l)=lease {
+                let mut manager_failed=false;
                 if current() {
                     subscribe_manager(m,&mut manager_tokens,&own,&current);
                     let result=(|| {
@@ -423,6 +431,7 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                             Ok(v)=>v.into_iter().collect(),
                             Err(_)=>{
                                 if !current(){return None;}
+                                manager_failed=true;
                                 song=Default::default(); song_lease=None; last=None;
                                 return Some(Update::missing(source,false));
                             }
@@ -456,7 +465,11 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                         // current session cannot retain the previous title.
                         let again:Vec<Session>=match m.GetSessions() {
                             Ok(v)=>v.into_iter().collect(),
-                            Err(_)=>{song=Default::default(); song_lease=None; last=None;return Some(Update::missing(source,false));}
+                            Err(_)=>{
+                                if !current(){return None;}
+                                manager_failed=true;song=Default::default(); song_lease=None; last=None;
+                                return Some(Update::missing(source,false));
+                            }
                         };
                         if !current(){return None;}
                         let all=eligible(again,l.spotify_only());
@@ -477,6 +490,20 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                         Some(Update{source,track,transient})
                     })();
                     if let Some(update)=result.filter(|_|current()){post(MediaEvent::Refreshed(l,update));}
+                }
+                if manager_failed&&current(){
+                    // A previously successful manager can disconnect after
+                    // sleep/provider restart. Retire only our own callbacks
+                    // and let the next coalesced visible tick reacquire it.
+                    if let Some(t)=manager_tokens[0].take(){let _=m.RemoveCurrentSessionChanged(t);}
+                    if let Some(t)=manager_tokens[1].take(){let _=m.RemoveSessionsChanged(t);}
+                    watch=None;transports.clear();
+                    // Callback removal/Drop can block. Retire our disconnected
+                    // manager, but do not publish a player clear for a lease
+                    // that expired meanwhile. Retain the last published list
+                    // so the next successful Sessions event will reconcile it.
+                    if current()&&!players.is_empty(){players.clear();post_players(Vec::new());}
+                    manager=None;
                 }
                 gate.finish(l);
                 continue;
@@ -545,6 +572,7 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                 let s = &w.session;
                 // Bound controls may have waited behind a native refresh.
                 // Recheck the exact selected object is still eligible now.
+                let expected=if let Cmd::Bound(expected,_)=cmd{Some(expected)}else{None};
                 let cmd=match cmd {
                     Cmd::Bound(expected,action) if transport_source(expected,source,all.iter().any(|a|a==s))
                         && SPOTIFY_ONLY.load(Ordering::Relaxed)==spotify_only =>
@@ -552,16 +580,44 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                             TransportAction::Prev=>Cmd::Prev,TransportAction::Seek(t)=>Cmd::Seek(t)},
                     other=>other,
                 };
-                let _ = match cmd {
-                    Cmd::Toggle => s.TryTogglePlayPauseAsync().and_then(|a|a.join()).map(|_| ()),
-                    Cmd::Next => s.TrySkipNextAsync().and_then(|a|a.join()).map(|_| ()),
-                    Cmd::Prev => s.TrySkipPreviousAsync().and_then(|a|a.join()).map(|_| ()),
-                    Cmd::Seek(t) => s.TryChangePlaybackPositionAsync((t * TICKS) as i64).and_then(|a|a.join()).map(|_| ()),
-                    _ => Ok(()),
-                };
-                if cmd == Cmd::Song {
+                // Some actual providers support only explicit Play/Pause
+                // (the preview path already handles these). Check the same
+                // selected session's current capabilities; never inject an
+                // OS key or route to a different player on refusal.
+                let _=(||->Result<()> {
+                    if !matches!(cmd,Cmd::Toggle|Cmd::Next|Cmd::Prev|Cmd::Seek(_)){return Ok(());}
+                    let info=s.GetPlaybackInfo()?;let c=info.Controls()?;
+                    let playing=info.PlaybackStatus()?==GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+                    let action_current=||{
+                        if SPOTIFY_ONLY.load(Ordering::Relaxed)!=spotify_only{return false;}
+                        let Ok(sessions)=m.GetSessions()else{return false;};
+                        let all=eligible(sessions.into_iter().collect(),spotify_only);
+                        let exact=selected(m,&all,picked.as_deref(),spotify_only).as_ref()==Some(s);
+                        exact&&expected.is_none_or(|id|transport_source(id,source,true))&&SPOTIFY_ONLY.load(Ordering::Relaxed)==spotify_only
+                    };
+                    match cmd{
+                        Cmd::Toggle=>match toggle_mode(playing,c.IsPlayPauseToggleEnabled().unwrap_or(false),c.IsPlayEnabled().unwrap_or(false),c.IsPauseEnabled().unwrap_or(false)){
+                            Some(ToggleMode::Toggle) if action_current()=>s.TryTogglePlayPauseAsync()?.join().map(|_|()),
+                            Some(ToggleMode::Play) if action_current()=>s.TryPlayAsync()?.join().map(|_|()),
+                            Some(ToggleMode::Pause) if action_current()=>s.TryPauseAsync()?.join().map(|_|()),
+                            _=>Ok(()),
+                        },
+                        Cmd::Next if c.IsNextEnabled()?&&action_current()=>s.TrySkipNextAsync()?.join().map(|_|()),
+                        Cmd::Prev if c.IsPreviousEnabled()?&&action_current()=>s.TrySkipPreviousAsync()?.join().map(|_|()),
+                        Cmd::Seek(t) if t.is_finite()&&t>=0.0&&c.IsPlaybackPositionEnabled()?=>{
+                            let time=s.GetTimelineProperties()?;
+                            let duration=(time.EndTime()?.Duration as f64-time.StartTime()?.Duration as f64)/TICKS;
+                            if duration>0.0&&t<=duration&&action_current(){s.TryChangePlaybackPositionAsync((t*TICKS) as i64)?.join().map(|_|())}else{Ok(())}
+                        }
+                        _=>Ok(()),
+                    }
+                })();
+                if matches!(cmd,Cmd::Song|Cmd::Sessions){
+                    // A SessionsChanged event can be the only signal from an
+                    // existing background session. Re-read its actual title,
+                    // without decoding unchanged art on each manager event.
                     song_lease=None;
-                    if !sample_song(s,&mut song,true,||true) {song=Default::default();}
+                    if !sample_song(s,&mut song,cmd==Cmd::Song,||true){song=Default::default();}
                 }
             } else {
                 song=Default::default(); song_lease=None;
