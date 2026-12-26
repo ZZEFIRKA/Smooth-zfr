@@ -816,6 +816,7 @@ let _=self.to.media.send(cmd);
         let pins: Vec<String> = self.st.order.iter().filter(|o| self.st.pins().contains(o)).cloned().collect();
         if pins != self.st.pins() {
             self.set(|c| c.bar.pins = Some(pins));
+            self.persist_pin_settings();
         }
     }
     fn start_island_drag(&mut self, n: usize, i: Island, down_x: f32, x: f32) {
@@ -948,17 +949,12 @@ let _=self.to.media.send(cmd);
         let (x, y) = self.screens[n].point(x, y);
         let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
         if let Some(s) = self.screens[n].surface(slot).filter(|s| s.what == What::Music) {
-            let r = s.rect;
-            let rel = (x - r.x - 12.0) / (r.w - 24.0);
-            let col = if rel < 0.27 {
-                0
-            } else if rel < 0.68 {
-                1
-            } else {
-                2
-            };
-            let total = crate::views::home::music_rows(&self.st, col).len();
-            let cap = crate::views::home::capacity(r.h, col);
+            if self.st.external_media(){return;}
+            let r=s.rect;
+            let layout=smooth_core::player_layout::Player::new(smooth_core::rect(0.0,0.0,r.w,r.h));
+            let Some(col)=layout.column_at(x-r.x,y-r.y) else {return;};
+            let total=crate::views::home::music_rows(&self.st,col).len();
+            let cap=layout.columns[col].capacity();
             let off = &mut self.st.music_offset[col];
             let next = off.saturating_add_signed(-2 * delta.signum() as isize).min(total.saturating_sub(cap));
             if next == *off && col < 2 && total >= cap && self.st.draft(Field::MusicFilter).is_empty() {

@@ -293,6 +293,9 @@ fn settings_rebuild_keeps_uncommitted_draft_caret_and_cancels_provisional_scale(
     assert_eq!(st.cfg,cfg);
 }
 
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum ConfigFlush { Scheduled, Explicit, Final }
+
 /// What must be written to disk.
 #[derive(Default)]
 pub struct Unsaved {
@@ -403,6 +406,7 @@ pub struct App {
     pub unsaved: Unsaved,
     config_first_write: Option<smooth_core::config::ConfigWriteLease>,
     config_save_blocked: bool,
+    config_retry: smooth_core::config_persistence::Retry,
     lister: wins::Lister,
     walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
@@ -736,7 +740,7 @@ impl App {
             dirty: topic::ALL,
             timers: vec![],
             unsaved: Unsaved { config: migrate_dock && !run.trial && !run.hands_off, stash: migrate_codes, ..Default::default() },
-            config_first_write:first_write,config_save_blocked:false,
+            config_first_write:first_write,config_save_blocked:false,config_retry:Default::default(),
             lister: wins::Lister::default(),
             walls: HashMap::new(),
             used_up: HashMap::new(),
@@ -2035,6 +2039,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 // Its shortcut may go a moment later, so Start has another look when it opens.
                 self.apps_at = None;
                 self.say(&tr("{} is uninstalled").replace("{}", &name), "");
+                self.persist_pin_settings();
             }
             Msg::Pins(v, status) => {
                 self.pins_pending = false;
@@ -3657,6 +3662,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             } else { self.check_update(true); }
             return;
         }
+        // Do not begin a new binary replacement while the latest settings
+        // (including explicit unpins) are still only in memory.
+        if self.config_save_blocked || self.unsaved.config && !self.flush_config(ConfigFlush::Explicit) {return;}
         self.st.update.stage = Stage::Fetching(0.0);
         // The scoped high-input process must exit normally before any binary
         // replacement; never force-kill it or obtain elevation for an update.
@@ -3931,45 +3939,69 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.dirty = topic::ALL;
     }
 
-    pub fn save(&mut self) {
-        let mut u = std::mem::take(&mut self.unsaved);
-        let st = &self.st;
-        let mut ok = true;
-        if u.config {
-            if self.config_save_blocked {u.config=false;}
-            else if let Some(lease)=self.config_first_write.as_ref() {
-                match st.cfg.save_first(&file("config.toml"),lease) {
-                    Ok(true)=>self.config_first_write=None,
-                    _=>{
-                        // The fresh/recovered profile cannot safely replace
-                        // what is now on disk. Never retry stale defaults on
-                        // shutdown or after another transient file change.
-                        self.config_save_blocked=true;self.config_first_write=None;u.config=false;
-                        self.quit=true;
+    /// Explicit user pin/group changes should try to persist the whole latest
+    /// config now, not wait for an unrelated 400ms settings save.
+    pub(crate) fn persist_pin_settings(&mut self) {
+        if !self.run.hands_off {self.flush_config(ConfigFlush::Explicit);}
+    }
+
+    fn flush_config(&mut self,mode:ConfigFlush)->bool {
+        use smooth_core::config_persistence::Attempt;
+        if self.config_save_blocked {self.unsaved.config=false;return false;}
+        if !self.unsaved.config{return true;}
+        if let Some(lease)=self.config_first_write.as_ref(){
+            match self.st.cfg.save_first(&file("config.toml"),lease){
+                Ok(true)=>{self.config_first_write=None;self.unsaved.config=false;return true;}
+                _=>{
+                    // Preserve the fifth checkpoint's fail-closed first-write
+                    // lease; never retry stale fresh/recovered settings.
+                    self.config_save_blocked=true;self.config_first_write=None;self.unsaved.config=false;self.quit=true;
+                    return false;
+                }
+            }
+        }
+        let cfg=&self.st.cfg;let path=file("config.toml");
+        let outcome=self.config_retry.attempt(&mut self.unsaved.config,Instant::now(),mode!=ConfigFlush::Scheduled,||cfg.save(&path).is_ok());
+        let pending=self.config_retry.pending();
+        if self.st.config_save_pending!=pending{
+            self.st.config_save_pending=pending;self.dirty|=topic::VIEW|topic::SEARCH;
+        }
+        match outcome{
+            Attempt::Clean=>true,
+            Attempt::Saved{recovered}=>{
+                if recovered&&mode!=ConfigFlush::Final&&!self.run.hands_off{self.say(tr("Settings saved"),"");}
+                true
+            },
+            Attempt::Deferred(delay_ms)=>{self.after(Tick::Save,delay_ms);false},
+            Attempt::Failed{announce,delay_ms}=>{
+                if mode!=ConfigFlush::Final{
+                    self.after(Tick::Save,delay_ms);
+                    if announce&&!self.run.hands_off{
+                        self.say(tr("Settings not saved"),tr("Smooth will retry. Keep it open until the changes are saved."));
                     }
                 }
-            }else{ok&=st.cfg.save(&file("config.toml")).is_ok();}
+                false
+            }
         }
-        if u.todos {
-            ok &= store::save(&file("todos.json"), &st.todos).is_ok();
-        }
-        if u.own {
-            ok &= store::save(&file("events.json"), &st.own).is_ok();
-        }
-        if u.stash {
-            ok &= store::save(&file("stash.json"), &st.stash).is_ok();
-        }
-        if u.opens {
-            ok &= store::save(&file("opens.json"), &st.opens).is_ok();
-        }
-        if u.screen {
-            ok &= store::save(&file("screen.json"), &st.screen).is_ok();
-        }
-        if !ok {
-            // The disk may be full or busy; what is not written yet is not forgotten.
-            self.unsaved = u;
-            self.later(Tick::Save, 30_000);
-        }
+    }
+
+    pub fn save(&mut self) {
+        self.flush_config(ConfigFlush::Scheduled);
+        self.save_other_stores();
+    }
+    fn save_other_stores(&mut self){
+        // Save failures for other files must never mark an already committed
+        // config dirty again, or cancel an earlier config retry appointment.
+        let u=std::mem::take(&mut self.unsaved);
+        let st=&self.st;
+        let mut ok=true;
+        if u.todos {ok&=store::save(&file("todos.json"),&st.todos).is_ok();}
+        if u.own {ok&=store::save(&file("events.json"),&st.own).is_ok();}
+        if u.stash {ok&=store::save(&file("stash.json"),&st.stash).is_ok();}
+        if u.opens {ok&=store::save(&file("opens.json"),&st.opens).is_ok();}
+        if u.screen {ok&=store::save(&file("screen.json"),&st.screen).is_ok();}
+        if !ok{self.unsaved=u;self.after(Tick::Save,30_000);}
+        else{self.unsaved.config=u.config;}
     }
 
     pub fn quit(&mut self) {
@@ -3978,7 +4010,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn leave(&mut self) {
         self.to.clips.set_enabled(false);
         self.screen_time();
-        self.save();
+        // During Fetching the worker may already have committed the binary
+        // before the UI receives Ready. Never delay a possible handover with
+        // retry sleeps or a modal error; the explicit edit already warned.
+        let handover=self.st.update.installing();
+        if !self.flush_config(ConfigFlush::Final){
+            for &delay in smooth_core::config_persistence::exit_delays(!handover&&!self.run.hands_off){
+                if self.config_save_blocked{break;}
+                std::thread::sleep(Duration::from_millis(delay));
+                if self.flush_config(ConfigFlush::Final){break;}
+            }
+        }
+        self.save_other_stores();
         audio::stop_listening();
         self.stop_elevated_input();
         keys::stop();
@@ -3987,9 +4030,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if !self.run.trial {
             taskbar::give_back(Duration::from_secs(2));
         }
-        if self.config_save_blocked {
-            crate::install::failed(&windows::core::Error::new(windows::Win32::Foundation::E_FAIL,
-                tr("Smooth closed to protect your settings because the first save was not safe. Check file access and free space, then reopen Smooth.")));
+        if !handover {
+            if self.config_save_blocked {
+                crate::install::failed(&windows::core::Error::new(windows::Win32::Foundation::E_FAIL,
+                    tr("Smooth closed to protect your settings because the first save was not safe. Check file access and free space, then reopen Smooth.")));
+            }else if self.unsaved.config {
+                crate::install::failed(&windows::core::Error::new(windows::Win32::Foundation::E_FAIL,
+                    tr("Recent settings changes could not be saved. Check file access and free space, then reopen Smooth and repeat the changes.")));
+            }
         }
     }
 

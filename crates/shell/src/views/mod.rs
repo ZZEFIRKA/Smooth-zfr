@@ -141,7 +141,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
     match w {
         What::Island(i) => bar::size(st, sh, ctx, *i),
         What::Music if st.external_media() => (460.0f32.min(ctx.w - 24.), 144.),
-        What::Music => (728.0f32.min(ctx.w - 24.0), 460.0f32.min(ctx.h - 84.0)),
+        What::Music => smooth_core::player_layout::size(ctx.w,ctx.h),
         What::Calendar => home::date_size(st, ctx),
         What::Home => home::size(st, ctx),
         What::Start => start::size(st, ctx),

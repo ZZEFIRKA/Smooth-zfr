@@ -443,9 +443,6 @@ pub fn music_rows(st: &State, col: usize) -> Vec<(usize, &(String, String))> {
     let text = st.draft(Field::MusicFilter).trim().to_lowercase();
     [&q.library, &q.tracks, &q.items][col].iter().enumerate().filter(|(_, v)| text.is_empty() || v.0.to_lowercase().contains(&text) || v.1.to_lowercase().contains(&text)).collect()
 }
-pub fn capacity(h: f32, col: usize) -> usize {
-    ((h - 24.0 - 42.0 - 74.0 - if col == 2 { 74.0 } else { 40.0 }) / 39.0).floor().max(1.0) as usize
-}
 fn player_line(ui: &mut Ui, r: Rect, v: f32, slide: Slide, label: &str) {
     let v = v.clamp(0.0, 1.0);
     let b = r.center(r.w, 3.0);
@@ -468,47 +465,43 @@ pub fn music(ui: &mut Ui) {
     let green = rgb(0x1ed760);
     let q = &st.spotify;
     let command=|cmd|Act::Spotify(cmd,q.provider);
-    let h = ui.p.area().h;
-    let mut a = ui.p.area().inset(12.0, 12.0);
-    let mut top = a.cut_top(34.0);
-    let mut bottom = a.cut_bottom(66.0);
-    a.cut_bottom(8.0);
-    a.cut_top(8.0);
+    let layout=smooth_core::player_layout::Player::new(ui.p.area());
+    let footer=layout.footer;
+    let mut top=layout.header;
     if st.track.as_ref().is_some_and(|t| t.sources > 1) {
         ui.icon_button(top.cut_right(34.), g::CAST, tr("Another player"), Act::Media(Cmd::Other));
     }
-    let brand = top.cut_left(a.w * 0.27);
+    let brand = top.cut_left(layout.content_w * 0.27);
     ui.p.circle(brand.x + 17.0, brand.cy(), 13.0, green);
-    ui.p.icon(g::PLAY, rect(brand.x + 4.0, brand.y + 4.0, 26.0, 26.0), 11.0, rgb(0x101010));
-    ui.text("Spotify", brand.inset(37.0, 0.0), 16.0, 700, c.text);
+    ui.p.icon(g::PLAY, rect(brand.x + 4.0, brand.cy() - 13.0, 26.0, 26.0), 11.0, rgb(0x101010));
+    let mut brand_text=brand;
+    if footer.compact {brand_text.cut_left(37.0);}else{brand_text=brand.inset(37.0,0.0);}
+    ui.text("Spotify", brand_text, 16.0, 700, c.text);
     ui.spot(brand, tr("Open Spotify"), 10.0, Act::Url("spotify:".into()));
     ui.icon_button(top.cut_right(34.0), g::RESTART, tr("Refresh"), command(Read));
     top.cut_right(8.0);
     ui.field(top, Field::MusicFilter, tr("Filter here or press Enter to search Spotify"), Some(g::SEARCH), 13.0);
-    let mut mid = a;
-    let left = mid.cut_left(a.w * 0.27 - 5.0);
-    let right = mid.cut_right(a.w * 0.32 - 5.0);
-    mid = mid.inset(2.0, 0.0);
-    for (col, area) in [left, mid, right].into_iter().enumerate() {
+    for (col, column) in layout.columns.into_iter().enumerate() {
+        let area=column.area;
         ui.p.fill(area, 12.0, if c.dark { rgb(0x111113).alpha(0.92) } else { c.card });
         if col == 1 {
             ui.p.fill_gradient(area, 12.0, &[(0.0, rgb(0x7052cb).alpha(0.52)), (0.70, rgb(0x38205a).alpha(0.0))], false);
         }
-        let mut list = area.inset(6.0, 0.0);
-        let head = list.cut_top(38.0).inset(6.0, 0.0);
+        let mut list=column.rows;
+        let head=column.head;
         if col == 2 {
-            let mut head = head;
-            for (label, cmd, on, w) in [(tr("Queue"), Queue, !q.history, 58.0), (tr("Recently played"), History, q.history, 115.0)] {
-                let tab = head.cut_left(w);
-                ui.text(label, tab, 11.5, 600, if on { c.text } else { c.dim });
+            for ((label, cmd, on),tab) in [(tr("Queue"), Queue, !q.history), (tr("Recently played"), History, q.history)].into_iter().zip(column.tabs) {
+                if tab.w<=0.0||tab.h<=0.0{continue;}
+                let measured=ui.p.measure(label,11.5,600);
+                let font=if !footer.compact&&column.head.w>=173.0{11.5}else{11.5*(tab.w/measured.max(1.0)).clamp(0.78,1.0)};
+                ui.text(label, tab, font, 600, if on { c.text } else { c.dim });
                 if on {
-                    ui.p.fill(rect(tab.x, tab.bottom() - 4.0, w - 18.0, 2.0), 1.0, green);
+                    ui.p.fill(rect(tab.x, tab.bottom() - 4.0, (tab.w - 18.0).max(2.0), 2.0), 1.0, green);
                 }
-                ui.spot(tab, label, 8.0, command(cmd));
+                ui.spot(tab, label, 8.0, command(cmd)).tip=Some(label.into());
             }
-            let row = list.cut_top(34.0).inset(6.0, 0.0);
             let status=if !q.status.is_empty(){q.status.as_str()}else if q.history{tr("History")}else{tr("Up next")};
-ui.text(status,row,11.5,600,if q.status.is_empty(){c.dim}else{c.warn});
+            ui.text(status,column.status,11.5,600,if q.status.is_empty(){c.dim}else{c.warn});
         } else {
             ui.text(
                 if col == 0 {
@@ -525,14 +518,14 @@ ui.text(status,row,11.5,600,if q.status.is_empty(){c.dim}else{c.warn});
             );
         }
         let rows = music_rows(st, col);
-        let cap = capacity(h, col);
+        let cap=column.capacity();
         let off = st.music_offset[col].min(rows.len().saturating_sub(cap));
-        if rows.len() > cap {
-            let span = cap as f32 * 39.0;
+        if cap>0 && rows.len() > cap {
+            let span = cap as f32 * column.row_height;
             let unit = span / rows.len() as f32;
             ui.p.fill(rect(area.right() - 4.0, list.y + off as f32 * unit, 2.0, cap as f32 * unit), 1.0, c.faint);
         }
-        if rows.is_empty() {
+        if rows.is_empty() && list.h>=22.0 {
             if col == 1 && !q.ready {
                 ui.button(list.cut_top(34.0), None, tr("Open Spotify"), Kind::Normal, Act::Url("spotify:".into()));
             } else if col == 2 && !q.status.is_empty() {
@@ -542,7 +535,7 @@ ui.text(status,row,11.5,600,if q.status.is_empty(){c.dim}else{c.warn});
             }
         }
         for (i, (name, artist)) in rows.into_iter().skip(off).take(cap) {
-            let mut row = list.cut_top(39.0).inset(0.0, 1.0);
+            let mut row = list.cut_top(column.row_height).inset(0.0, 1.0);
             let selected = if col == 0 { *name == q.heading } else { st.track.as_ref().is_some_and(|t| t.title == *name) };
             if selected {
                 ui.p.fill(row, 7.0, c.track);
@@ -553,7 +546,8 @@ ui.text(status,row,11.5,600,if q.status.is_empty(){c.dim}else{c.warn});
                 _ => Play(i, name.clone()),}
             };
             ui.spot(row, name, 8.0, command(act)).tip = Some(name.clone());
-            let tile = row.cut_left(38.0).center(29.0, 29.0);
+            let cell=row.cut_left(38.0f32.min(column.row_height));
+            let tile=cell.center(29.0f32.min(cell.w).min(cell.h),29.0f32.min(cell.w).min(cell.h));
             let cover = if selected && col != 0 { st.cover.as_ref().map(|k| k.1.clone()) } else { None };
             if let Some(image) = cover.or_else(|| q.art.get(&(col, i)).and_then(|key| st.icon(key))) {
                 ui.p.image(&image, tile, 4.0, 1.0);
@@ -563,45 +557,40 @@ ui.text(status,row,11.5,600,if q.status.is_empty(){c.dim}else{c.warn});
             }
             row.cut_left(2.0);
             row.cut_right(4.0);
-            let title = if artist.is_empty() { row } else { row.cut_top(20.0) };
-            ui.text(name, title, 12.0, 600, if selected { green } else { c.text });
-            if !artist.is_empty() {
-                ui.text(artist, row, 10.8, 400, c.dim);
+            let title=if artist.is_empty(){row}else{let h=20.0f32.min(row.h*0.56);row.cut_top(h)};
+            ui.text(name,title,12.0f32.min((title.h-1.0).max(8.0)),600,if selected{green}else{c.text});
+            if !artist.is_empty(){
+                ui.text(artist,row,10.8f32.min((row.h-1.0).max(8.0)),400,c.dim);
             }
         }
     }
-    let mut left = bottom.cut_left(a.w * 0.30);
-    let mut right = bottom.cut_right(a.w * 0.23);
-    let art = left.cut_left(54.0).center(46.0, 46.0);
+    let (art,mut title,like)=footer.track_parts();
     if let Some(k) = &st.cover {
         ui.p.image(&k.1, art, 7.0, 1.0);
     } else {
         ui.p.fill(art, 7.0, c.track);
         ui.p.icon(g::PLAY, art, 15.0, c.dim);
     }
-    let like = left.cut_right(34.0).center(34.0, 36.0);
     ui.p.circle(like.cx(), like.cy(), 9.0, if q.liked { green } else { c.track });
     ui.p.icon(if q.liked { g::CHECK } else { g::ADD }, like, 11.0, if q.liked { rgb(0x111111) } else { c.text });
     ui.spot(like, tr("Save to library"), 14.0, command(Like)).tip = Some(q.library_label.clone());
     let t = st.track.as_ref();
-    let mut title = left.center(left.w, 38.0);
-    ui.text(t.map_or("Spotify", |s| &s.title), title.cut_top(20.0), 12.0, 600, c.text);
+    let title_h=20.0f32.min(title.h*0.55);
+    ui.text(t.map_or("Spotify", |s| &s.title), title.cut_top(title_h), 12.0, 600, c.text);
     ui.text(t.map_or(tr("Not playing"), |s| &s.artist), title, 11.0, 400, c.dim);
     let playback=crate::spotify::playback(t.map(|s|s.playing),q.web,q.playing);
     let playing=playback.playing();
     let transport=|cmd|if matches!(playback,crate::spotify::Playback::Web(_)){command(Transport(cmd))}else{Act::Media(cmd)};
-let mut keys = bottom.cut_top(40.0).center(195.0, 40.0);
-    for (gl, label, act, on) in [
+    for ((gl,label,act,on),k) in [
         ('\u{E8B1}', tr("Shuffle"), command(Shuffle), q.shuffle),
         (g::PREV, tr("Previous"), transport(Cmd::Prev), false),
         (if playing { g::PAUSE } else { g::PLAY }, tr("Play / Pause"), transport(Cmd::Toggle), false),
         (g::NEXT, tr("Next"), transport(Cmd::Next), false),
         ('\u{E8EE}', tr("Repeat"), command(Repeat), q.repeat),
-    ] {
-        let k = keys.cut_left(39.0);
+    ].into_iter().zip(footer.key_cells()) {
         let main = gl == g::PLAY || gl == g::PAUSE;
         if main {
-            ui.p.circle(k.cx(), k.cy(), 16.0, c.text);
+            ui.p.circle(k.cx(), k.cy(), 16.0f32.min((k.w.min(k.h)/2.0-1.0).max(1.0)), c.text);
         }
         ui.p.icon(
             gl,
@@ -621,33 +610,34 @@ let mut keys = bottom.cut_top(40.0).center(195.0, 40.0);
         );
         if on {ui.p.circle(k.cx(),k.bottom()-3.,2.,green);}ui.spot(k, label, 17.0, act).tip = Some(label.into());
     }
-    if let Some(t) = t.filter(|t| t.duration > 0.0) {
-        ui.center(&countdown(t.now() as i64), bottom.cut_left(41.0), 10.5, 400, c.dim);
-        ui.center(&countdown(t.duration as i64), bottom.cut_right(41.0), 10.5, 400, c.dim);
-        player_line(ui, bottom, (t.now() / t.duration) as f32, Slide::Seek, tr("Seek"));
+    if let Some(t)=t.filter(|t|t.duration>0.0) {
+        let (now,seek,end)=footer.progress_parts();
+        ui.center(&countdown(t.now() as i64),now,10.5,400,c.dim);
+        ui.center(&countdown(t.duration as i64),end,10.5,400,c.dim);
+        player_line(ui,seek,(t.now()/t.duration) as f32,Slide::Seek,tr("Seek"));
     }
-    right.cut_left(14.0);
     use crate::spotify_volume::Display;
     if let Display::Adjustable(source, actual) = crate::spotify_volume::display(st.spotify_control(), q.read_only_volume) {
         let percent = st.spotify_volume.shown(source, actual);
         let v = f32::from(percent) / 100.0;
+        let volume=footer.volume_parts(source.is_windows());
         if source.is_windows(){
             // The Windows scalar is distinct from Spotify's playback/Connect
             // control, and changing it never clears an independent mute.
-            ui.p.icon(if st.spotify_local_muted{g::MUTE}else{g::VOLUME[(v*3.0).ceil() as usize]},right.cut_left(28.0),14.0,c.dim);
+            ui.p.icon(if st.spotify_local_muted{g::MUTE}else{g::VOLUME[(v*3.0).ceil() as usize]},volume.icon,14.0,c.dim);
             let text=if st.spotify_local_muted{tr("Windows app muted")}else{tr("Windows app volume")};
-            let mut top=right.cut_top(18.0);
-            ui.right(&format!("{percent}%"),top.cut_right(34.0),11.0,500,c.dim);
-            ui.text(text,top,10.5,400,c.dim);
-            player_line(ui,right.inset(5.0,3.0),v,Slide::SpotifyVolume(source.clone()),tr("Spotify Windows app volume"));
+            ui.right(&format!("{percent}%"),volume.percent,11.0,500,c.dim);
+            ui.text(text,volume.name,10.5,400,c.dim);
+            player_line(ui,volume.slider,v,Slide::SpotifyVolume(source.clone()),tr("Spotify Windows app volume"));
         }else{
-        let (glyph, label, target) =
-            if percent == 0 { (g::MUTE, tr("Unmute Spotify"), st.spotify_volume.unmute(source)) } else { (g::VOLUME[(v * 3.0).ceil() as usize], tr("Mute Spotify"), 0) };
-        ui.icon_button(right.cut_left(32.0).center(30.0, 30.0), glyph, label, Act::SpotifyVolume(source.clone(), target));
-        ui.right(&format!("{percent}%"), right.cut_right(35.0), 11.0, 500, c.dim);
-        player_line(ui, right.inset(7.0, 23.0), v, Slide::SpotifyVolume(source.clone()), tr("Spotify player volume"));
+            let (glyph,label,target)=
+                if percent==0{(g::MUTE,tr("Unmute Spotify"),st.spotify_volume.unmute(source))}else{(g::VOLUME[(v*3.0).ceil() as usize],tr("Mute Spotify"),0)};
+            ui.icon_button(volume.icon,glyph,label,Act::SpotifyVolume(source.clone(),target));
+            ui.right(&format!("{percent}%"),volume.percent,11.0,500,c.dim);
+            player_line(ui,volume.slider,v,Slide::SpotifyVolume(source.clone()),tr("Spotify player volume"));
         }
     } else {
+        let mut right=footer.volume;right.cut_left(if footer.compact{4.0}else{14.0});
         ui.p.icon(g::VOLUME[0], right.cut_left(32.0), 14.0, c.dim);
         match crate::spotify_volume::display(st.spotify_control(), q.read_only_volume) {
             Display::ReadOnly(value) => {
@@ -657,4 +647,121 @@ let mut keys = bottom.cut_top(40.0).center(195.0, 40.0);
             _ => ui.text(tr("Volume unavailable"), right, 10.5, 400, c.dim),
         }
     }
+}
+
+#[test]
+#[ignore = "requires isolated Windows offscreen rendering; synthetic provider only"]
+fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> windows::core::Result<()> {
+    use crate::spotify::{self,Command};
+    use crate::spotify_volume::{Mode,ProviderKey,Source};
+    use smooth_core::config::{Config,Lang};
+    use smooth_platform::{media::{Cmd,Track},util::SystemLook};
+    use std::time::Instant;
+    use windows::Win32::System::WinRT::*;
+    unsafe {RoInitialize(RO_INIT_SINGLETHREADED)?;}
+    let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{
+        dwSize:size_of::<DispatcherQueueOptions>() as u32,
+        threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA,
+    })?};
+    let gfx=smooth_compose::Gfx::new()?;
+    // Only the in-memory render scope is changed. Never start the Spotify
+    // worker, touch credentials, open another app or execute any spot.
+    struct Reset;
+    impl Drop for Reset {fn drop(&mut self){spotify::reset_view();smooth_core::i18n::set_language(Lang::En);}}
+    let _reset=Reset;
+    for lang in [Lang::En,Lang::Ru,Lang::Pl] {
+        smooth_core::i18n::set_language(lang);
+        let mut st=State::new(Config::default(),SystemLook{
+            dark:true,transparency:true,animations:false,h24:true,language:lang,
+        });
+        st.cfg.general.language=lang;
+        st.cfg.bar.spotify_only=true;
+        let track=Track{
+            app:"synthetic Spotify".into(),title:"A longer song".into(),artist:"Artist".into(),
+            cover:None,playing:true,position:60.0,duration:300.0,at:Instant::now(),
+            can_next:true,can_prev:true,can_seek:true,sources:2,
+        };
+        st.spotify.ready=true;
+        st.spotify.playing=true;
+        st.spotify.library=vec![("Album".into(),"Artist".into())];
+        st.spotify.tracks=vec![("Track".into(),"Singer".into())];
+        st.spotify.items=(0..8).map(|i|(format!("Queue track {i}"),"Singer".into())).collect();
+        st.spotify.ids.insert((2,0),"synthetic:queue:0".into());
+        st.spotify.library_label="Save track".into();
+        for (mode,native_track) in [(Mode::Web,true),(Mode::Web,false),(Mode::Windows,true),(Mode::Off,true)]{
+            st.track=native_track.then(||track.clone());
+            let epoch=spotify::control_mode(mode,true);
+            let provider=ProviderKey{web:mode==Mode::Web,view:42,revision:7};
+            st.spotify.web=mode==Mode::Web;st.spotify.provider=Some(provider);
+            st.spotify.volume=None;st.spotify.local_volume_allowed=false;st.spotify_local_volume=None;
+            st.spotify.read_only_volume=None;
+            let source=match mode{
+                Mode::Web=>{
+                    let source=Source::Web("synthetic-device".into(),epoch);
+                    st.spotify.volume=Some((source.clone(),37));Some(source)
+                }
+                Mode::Windows=>{
+                    let source=Source::Windows{epoch,ticket:23};
+                    st.spotify.local_volume_allowed=true;st.spotify_local_volume=Some((source.clone(),37));Some(source)
+                }
+                Mode::Off=>{st.spotify.read_only_volume=Some(37);None}
+            };
+            for (physical_w,physical_h,scale,edge_offset) in [(1920.0,1080.0,1.25,5),(1280.0,720.0,2.0,5),(768.0,1366.0,2.0,5),
+                (1080.0,1920.0,2.5,5),(1366.0,768.0,2.8,5),(1280.0,720.0,2.8,5),(1280.0,720.0,2.8,36)] {
+                st.cfg.bar.edge_offset=edge_offset;
+                let(ctx_w,ctx_h)=(physical_w/scale,physical_h/scale);
+                let ctx=Ctx{apps:0,monitor:1,w:ctx_w,h:ctx_h};
+                let(w,h)=smooth_core::player_layout::size(ctx_w,ctx_h-crate::layout::strip(&st));
+                gfx.offscreen((w*scale).ceil() as u32,(h*scale).ceil() as u32,scale,|p|{
+                    let panel=p.area();let layout=smooth_core::player_layout::Player::new(panel);
+                    let mut ui=Ui::new(p,&st,ctx);
+                    music(&mut ui);
+                    let spots=&ui.out.spots;
+                    let volume:Vec<_>=spots.iter().filter(|s|matches!(&s.act,Act::Slide(Slide::SpotifyVolume(_)))).collect();
+                    match &source {
+                        Some(expected)=>{
+                            assert_eq!(volume.len(),1);
+                            let s=volume[0];
+                            assert!(matches!(&s.act,Act::Slide(Slide::SpotifyVolume(actual)) if actual==expected));
+                            assert_eq!(s.role,Role::Slider);
+                            assert_eq!(s.r,layout.footer.volume_parts(expected.is_windows()).slider);
+                            assert_eq!(s.label,tr(if expected.is_windows(){"Spotify Windows app volume"}else{"Spotify player volume"}));
+                            assert!(s.r.w>=30.0&&s.r.h>=12.0&&(s.value-0.37).abs()<0.01,"{:?}",s.r);
+                        }
+                        None=>assert!(volume.is_empty()),
+                    }
+                    let mute=spots.iter().filter(|s|matches!(&s.act,Act::SpotifyVolume(_, _))).collect::<Vec<_>>();
+                    if let Some(expected)=source.as_ref().filter(|s|!s.is_windows()){
+                        assert_eq!(mute.len(),1);
+                        assert!(matches!(&mute[0].act,Act::SpotifyVolume(actual,0) if actual==expected));
+                    }else{assert!(mute.is_empty());}
+                    for wanted in [Command::Like,Command::Shuffle,Command::Repeat,Command::Queue,Command::History] {
+                        assert!(spots.iter().any(|s|matches!(&s.act,Act::Spotify(cmd,Some(key)) if *key==provider&&cmd==&wanted)));
+                    }
+                    for wanted in [Cmd::Prev,Cmd::Toggle,Cmd::Next] {
+                        assert!(spots.iter().any(|s|if mode==Mode::Web&&!native_track{
+                            matches!(&s.act,Act::Spotify(Command::Transport(cmd),Some(key)) if *cmd==wanted&&*key==provider)
+                        }else{matches!(&s.act,Act::Media(cmd) if *cmd==wanted)}));
+                    }
+                    assert!(spots.iter().any(|s|matches!(&s.act,Act::Spotify(Command::Select(2,0,id),Some(key)) if id=="synthetic:queue:0"&&*key==provider)));
+                    // The real renderer's clickable rectangles must stay
+                    // visible and mutually exclusive across the dense footer.
+                    let targets:Vec<_>=spots.iter().filter(|s|matches!(&s.act,
+                        Act::Spotify(Command::Like|Command::Shuffle|Command::Repeat|Command::Transport(_),_)|
+                        Act::Media(Cmd::Prev|Cmd::Toggle|Cmd::Next)|Act::Slide(Slide::Seek|Slide::SpotifyVolume(_))|Act::SpotifyVolume(_,_)
+                    )).collect();
+                    for (i,a) in targets.iter().enumerate(){
+                        let r=a.r;
+                        assert!(r.w>0.0&&r.h>0.0&&r.x>=panel.x&&r.y>=panel.y&&r.right()<=panel.right()+0.1&&r.bottom()<=panel.bottom()+0.1,"{lang:?} {mode:?} {panel:?} {r:?}");
+                        assert!(r.contains(r.cx(),r.cy()));
+                        for b in targets.iter().skip(i+1){
+                            let t=b.r;
+                            assert!(r.right()<=t.x+0.01||t.right()<=r.x+0.01||r.bottom()<=t.y+0.01||t.bottom()<=r.y+0.01,"{lang:?} {mode:?} {panel:?} {r:?} {t:?}");
+                        }
+                    }
+                })?;
+            }
+        }
+    }
+    Ok(())
 }

@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Threading::{CreateMutexW, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS};
+#[path="update_displaced.rs"] mod displaced;
 
 /// What came of looking for a new version.
 pub struct Answer {
@@ -65,8 +66,13 @@ fn path_key(path: &Path) -> Vec<u16> { path.as_os_str().encode_wide().collect() 
 pub fn clean() {
     if !normal_runtime(false) || !smooth_platform::elevated_input::medium_process() { return; }
     let path = exe();
-    let record: UpdateArtifacts = store::load(&artifacts_file());
-    clean_owned(&path, &record, release::Version::own());
+    // A background cleanup must never quarantine or default the same
+    // record the still-running updater may need for recovery.
+    let Ok(Some((ledger,record)))=read_recovery_record(&artifacts_file())else{return;};
+    // Advisory precheck only. Never keep this read lock while waiting for
+    // a claim: it could otherwise block a concurrent handover's ledger write.
+    drop(ledger);
+    clean_owned(&path,&artifacts_file(),&record,release::Version::own());
 }
 
 pub fn look(link: &Link, mut cache: CheckCache) {
@@ -91,17 +97,22 @@ pub fn fetch(link: &Link, r: Release, trial: bool) {
         let done = if !normal_runtime(trial) || !smooth_platform::elevated_input::medium_process() {
             Err(tr("Restart Smooth normally to install an update.").into())
         } else {
-            bytes(&link, &r).and_then(|b| {
-                let at = Instant::now();
-                // App requested normal broker shutdown before fetching. Do not
-                // write anything while the high-integrity process/UAC launch
-                // is active. Wait on this worker only, and never end it forcibly.
-                while smooth_platform::elevated_input::broker_active() && at.elapsed() < Duration::from_secs(10) {
+            let path=exe();
+            let wait_helper=||{
+                let at=Instant::now();
+                while smooth_platform::elevated_input::broker_active()&&at.elapsed()<Duration::from_secs(10){
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                if smooth_platform::elevated_input::broker_active() {
-                    Err(tr("The elevated input helper is still closing. Try again after it exits.").into())
-                } else { replace(&exe(), &b, &r, trial) }
+                if smooth_platform::elevated_input::broker_active(){
+                    Err(tr("The elevated input helper is still closing. Try again after it exits.").to_owned())
+                }else{Ok(())}
+            };
+            // Repair a vacated installation name before an unrelated download
+            // failure, but never move files while an elevated helper remains.
+            let recovered=if vacant(&path){wait_helper().and_then(|_|repair_displaced_self(&path))}else{Ok(())};
+            recovered.and_then(|_|bytes(&link,&r)).and_then(|b|{
+                // Existing normal update closes its helper before replacement.
+                wait_helper().and_then(|_|replace(&path,&b,&r,trial))
             })
         };
         link.send(Msg::Updated(done));
@@ -220,17 +231,25 @@ fn delete_owned(path: &Path, identity: &ArtifactIdentity) -> bool {
     read_artifact(path, true).is_some_and(|(locked, proof)| proof == *identity && delete_handle(&locked))
 }
 
-fn clean_owned(exe: &Path, record: &UpdateArtifacts, own: release::Version) {
-    if record.executable != path_key(exe) { return; }
-    let Some((_, current)) = read_artifact(exe, false) else { return };
-    let booted_previous = current == record.previous && release::Version::parse(&record.previous_version) == Some(own);
-    let booted_candidate = current == record.candidate && release::Version::parse(&record.candidate_version) == Some(own);
-    if !booted_previous && !booted_candidate { return; }
-    // A still-running handover may need its backup for startup rollback.
-    let Some(_claim) = HandoverClaim::lock(record) else { return };
-    // These path->identity checks cannot remove an unknown reserved sibling.
-    let _ = delete_owned(&old(exe), &record.previous);
-    let _ = delete_owned(&new(exe), &record.candidate);
+fn running_exact(exe_identity:&ArtifactIdentity,record:&UpdateArtifacts,own:release::Version)->bool{
+    (exe_identity==&record.previous&&release::Version::parse(&record.previous_version)==Some(own))
+        ||(exe_identity==&record.candidate&&release::Version::parse(&record.candidate_version)==Some(own))
+}
+fn clean_owned(exe:&Path,ledger_file:&Path,record:&UpdateArtifacts,own:release::Version){
+    if record.executable!=path_key(exe){return;}
+    // Cheap precheck only, not authorization. Another transaction can move
+    // the canonical file between this observation and the claim.
+    let Some((_,before))=read_artifact(exe,false)else{return;};
+    if !running_exact(&before,record,own){return;}
+    let Some(_claim)=HandoverClaim::lock(record)else{return;};
+    let Ok(Some((_ledger,recheck)))=read_recovery_record(ledger_file)else{return;};
+    let Some((_running,current))=read_artifact(exe,false)else{return;};
+    // The exact ledger and canonical image are locked and rechecked under
+    // the same claim used for swapping/handover. Hold both read handles
+    // through owned sibling deletion; a delayed cleanup cannot strand a swap.
+    if !displaced::cleanup_allowed(true,&recheck==record,running_exact(&current,record,own)){return;}
+    let _=delete_owned(&old(exe),&record.previous);
+    let _=delete_owned(&new(exe),&record.candidate);
 }
 
 /// Refuse a reparse point and keep the verified staged executable locked
@@ -248,10 +267,18 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
     if r.version <= release::Version::own() || !verified_bytes(bytes, r) {
         return Err(tr("What arrived is not what was published").into());
     }
+    // An earlier try may have moved the running image out of its name and
+    // failed to move either file back while a sharing lock was transiently
+    // held. Do not clean staging or install anything until the exact original
+    // is restored and its identity/version confirmed.
+    repair_displaced_self(exe)?;
     let parent_created = guard::current_creation().ok_or_else(|| tr("Smooth cannot verify its running process").to_owned())?;
     let (new, old) = (new(exe), old(exe));
-    let earlier: UpdateArtifacts = store::load(&artifacts_file());
-    clean_owned(exe, &earlier, release::Version::own());
+    let earlier=match read_recovery_record(&artifacts_file()).map_err(|_|recovery_error())?{
+        Some((_,record))=>record,
+        None=>UpdateArtifacts::default(),
+    };
+    clean_owned(exe,&artifacts_file(),&earlier,release::Version::own());
     if !vacant(&new) || !vacant(&old) {
         return Err(tr("An existing update staging or backup file was left untouched.").into());
     }
@@ -271,6 +298,12 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
     let record = UpdateArtifacts { executable: path_key(exe), previous_version: release::Version::own().to_string(),
         candidate_version: r.version.to_string(), parent_pid: std::process::id(), parent_created,
         handover_started: false, previous, candidate };
+    // Serialize the short ownership commit and both renames, not download
+    // or candidate version testing. Cleanup uses the exact same claim.
+    let Some(swap_claim)=HandoverClaim::lock(&record)else{
+        let _=delete_owned(&new,&record.candidate);
+        return Err(tr("Another update transaction is busy. Retry in Settings.").into());
+    };
     if let Err(e) = store::save(&artifacts_file(), &record) {
         let _ = delete_owned(&new, &record.candidate);
         return Err(format!("{} {e}", tr("Smooth cannot change its own file:")));
@@ -282,11 +315,16 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
     // no overwrite or deletion of an unexpected file even in a race.
     move_owned(exe, &old, &record.previous).map_err(|e| format!("{} {e}", tr("Smooth cannot change its own file:")))?;
     if !artifact_matches(&old, &record.previous) {
-        let _ = move_owned(&old, exe, &record.previous);
+        drop(swap_claim);
+        repair_displaced_self(exe)?;
         return Err(tr("Smooth cannot verify its own file").into());
     }
     if let Err(e) = move_owned(&new, exe, &record.candidate) {
-        if artifact_matches(&old, &record.previous) { let _ = move_owned(&old, exe, &record.previous); }
+        // A temporary second failure must not strand the canonical name
+        // indefinitely. Repair only this still-running transaction, then show
+        // the actual failed update; the candidate is left in place.
+        drop(swap_claim);
+        repair_displaced_self(exe)?;
         return Err(format!("{} {e}", tr("Smooth cannot change its own file:")));
     }
     // The stage was unlocked for rename: validate the exact now-installed
@@ -314,10 +352,17 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
     c.args(["--handover", &std::process::id().to_string(), &parent_created.to_string(), &r.version.to_string()]);
     let child = c.creation_flags(CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0).spawn();
     drop(backup_lock); drop(installed_lock);
-    child.map(drop).map_err(|e| {
-        let _ = restore_previous(exe, &old, &record);
-        e.to_string()
-    })
+    match child{
+        Ok(child)=>{
+            // The helper may already be running, but it obtains its one-shot
+            // handover claim only after our completed swap releases it.
+            drop(swap_claim);drop(child);Ok(())
+        }
+        Err(e)=>{
+            let _=restore_previous(exe,&old,&record);
+            drop(swap_claim);Err(e.to_string())
+        }
+    }
 }
 
 /// Stop only the child we own, and bound even the final wait.
@@ -391,6 +436,14 @@ impl HandoverClaim {
             None
         } else { Some(Self(h)) }
     }
+    fn after_swap(record:&UpdateArtifacts)->Option<Self>{
+        let until=Instant::now()+Duration::from_secs(5);
+        loop{
+            if let Some(claim)=Self::lock(record){return Some(claim);}
+            if Instant::now()>=until{return None;}
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 impl Drop for HandoverClaim {
     fn drop(&mut self) { let _ = unsafe { CloseHandle(self.0) }; }
@@ -403,6 +456,88 @@ fn matches_handover(record: &UpdateArtifacts, exe: &Path, pid: u32, created: u64
         && release::Version::parse(version).is_some_and(|v| v > release::Version::own())
 }
 
+fn recovery_error()->String {
+    tr("Update interrupted. Smooth could not restore its verified previous executable. Keep the running copy open and retry in Settings.").into()
+}
+fn verify_restored_previous(exe:&Path,record:&UpdateArtifacts)->bool{
+    let Some((lock,proof))=read_artifact(exe,false)else{return false;};
+    // Keep the exact restored object locked while its bounded --version
+    // probe runs. The candidate and every unrelated file are untouched.
+    let okay=proof==record.previous
+        && release::Version::parse(&record.previous_version)==Some(release::Version::own())
+        && says(exe).as_deref()==Some(&format!("{} {}",smooth_core::APP,release::Version::own()));
+    drop(lock);okay
+}
+/// Ownership evidence must never be renamed, backed up or defaulted just
+/// because a read/parse failed. An ordinary store::load may do that. Read a
+/// bounded regular non-reparse ledger and retain its actual handle when used
+/// under the handover claim, denying writes/deletion until repair finishes.
+fn read_recovery_record(path:&Path)->std::io::Result<Option<(std::fs::File,UpdateArtifacts)>>{
+    use std::io::{Read,ErrorKind};
+    const MAX_LEDGER:u64=256*1024;
+    let mut f=match std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path){
+        Ok(file)=>file,
+        Err(e) if e.kind()==ErrorKind::NotFound&&vacant(path)=>return Ok(None),
+        Err(e)=>return Err(e),
+    };
+    let meta=f.metadata()?;
+    if !meta.is_file()||meta.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT.0!=0||!(1..=MAX_LEDGER).contains(&meta.len()){
+        return Err(std::io::Error::new(ErrorKind::InvalidData,"Invalid update ownership record"));
+    }
+    let mut raw=Vec::with_capacity(meta.len()as usize);
+    (&mut f).take(MAX_LEDGER+1).read_to_end(&mut raw)?;
+    if raw.len()as u64!=meta.len(){return Err(std::io::Error::new(ErrorKind::InvalidData,"Changed update ownership record"));}
+    let record=smooth_core::owned_data::parse_snapshot(raw)?;
+    Ok(Some((f,record)))
+}
+
+/// Only the still-running previous parent can recover its vacated executable
+/// after an interrupted pair of renames. No recovery/guessing for a crashed
+/// parent, legacy updater, unknown record, or an active claimed handover.
+fn repair_displaced_self(exe:&Path)->Result<(),String>{
+    if !normal_runtime(false)||!smooth_platform::elevated_input::medium_process()||smooth_platform::elevated_input::broker_active(){
+        return Err(recovery_error());
+    }
+    let absent=vacant(exe);
+    let file=artifacts_file();
+    let initial=match read_recovery_record(&file).map_err(|_|recovery_error())?{
+        Some((_,record))=>record,
+        None=>return if absent{Err(recovery_error())}else{Ok(())},
+    };
+    let Some(created)=guard::current_creation()else{return Err(recovery_error());};
+    let pid=std::process::id();
+    if initial.parent_pid!=pid||initial.parent_created!=created{
+        return if absent{Err(recovery_error())}else{Ok(())};
+    }
+    let matches=|record:&UpdateArtifacts|matches_handover(record,exe,pid,created,&record.candidate_version)
+        && record.previous!=record.candidate;
+    // A record from this exact still-running parent with a different path,
+    // version or one-shot claim state is not an unrelated historical record.
+    if !matches(&initial){return Err(recovery_error());}
+    let Some(_claim)=HandoverClaim::lock(&initial)else{return Err(recovery_error());};
+    let Some((_ledger,record))=read_recovery_record(&file).map_err(|_|recovery_error())?else{return Err(recovery_error());};
+    if record!=initial||!matches(&record){return Err(recovery_error());}
+    // The restore might already have returned the exact image before a
+    // transient verification error. Retry its identity/version proof before
+    // cleaning the owned stage or replacing anything on a new attempt.
+    if !absent{
+        return if vacant(&old(exe))&&verify_restored_previous(exe,&record){Ok(())}else{Err(recovery_error());};
+    }
+    let backup=old(exe);
+    match displaced::repair(
+        ||vacant(exe),true,
+        ||move_owned(&backup,exe,&record.previous).is_ok(),
+        ||verify_restored_previous(exe,&record),
+        ||std::thread::sleep(Duration::from_millis(250)),
+    ){
+        displaced::Outcome::Restored=>Ok(()),
+        // A competing destination that appeared must not be touched, even
+        // if the backup/record is still ours.
+        _=>Err(recovery_error()),
+    }
+}
+
 /// The old program, started under its new name: wait for the running copy to end, start the new one,
 /// and take its place again if it ends badly or never gets anywhere.
 pub fn hand_over(pid: u32, parent_created: u64, version: &str, args: &[String]) {
@@ -413,14 +548,19 @@ pub fn hand_over(pid: u32, parent_created: u64, version: &str, args: &[String]) 
     let exe = me.with_extension("").with_extension("exe");
     if exe == me || me != old(&exe) { return; }
     let file = artifacts_file();
-    let initial: UpdateArtifacts = store::load(&file);
+    let Ok(Some((_,initial)))=read_recovery_record(&file)else{return;};
     if !matches_handover(&initial, &exe, pid, parent_created, version)
         || !artifact_matches(&me, &initial.previous) { return; }
-    let Some(_claim) = HandoverClaim::lock(&initial) else { return };
+    // A freshly launched helper may run before its parent has released the
+    // completed swap claim. Bounded wait, then re-read the one-shot record.
+    let Some(_claim)=HandoverClaim::after_swap(&initial)else{return;};
     // Re-read after the exclusive claim. Never accept a superseded marker.
-    let mut record: UpdateArtifacts = store::load(&file);
+    let Ok(Some((ledger,mut record)))=read_recovery_record(&file)else{return;};
     if record != initial || !matches_handover(&record, &exe, pid, parent_created, version)
         || !artifact_matches(&me, &record.previous) { return; }
+    // The one-shot claim remains held. Release the read-only file lock
+    // before the atomic record replacement, rather than fighting our own handle.
+    drop(ledger);
     record.handover_started = true;
     if store::save(&file, &record).is_err() { return; }
     if !guard::ended_exact(pid, Some(parent_created), Duration::from_secs(30)) {
@@ -527,6 +667,62 @@ mod tests {
         assert_eq!(new(exe), Path::new(r"C:\Some.folder\smooth.update-owned-new.exe"));
         assert_eq!(old(exe).with_extension("").with_extension("exe"), exe);
     }
+    #[test]
+    fn recovery_ledger_errors_never_rename_or_default_ownership_evidence(){
+        let suffix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("smooth-ledger-fixture-{}-{suffix}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let ledger=dir.join("update-artifacts.json");let prior=ledger.with_extension("bad");
+        assert!(read_recovery_record(&ledger).unwrap().is_none());
+        std::fs::write(&prior,b"previous recovery copy").unwrap();
+        for invalid in [b"not JSON".to_vec(),vec![b'x';256*1024+1]]{
+            std::fs::write(&ledger,&invalid).unwrap();
+            assert!(read_recovery_record(&ledger).is_err());
+            assert_eq!(std::fs::read(&ledger).unwrap(),invalid);
+            assert_eq!(std::fs::read(&prior).unwrap(),b"previous recovery copy");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(),2);
+        }
+        let record=UpdateArtifacts::default();std::fs::write(&ledger,serde_json::to_vec(&record).unwrap()).unwrap();
+        let (lock,actual)=read_recovery_record(&ledger).unwrap().unwrap();
+        assert_eq!(actual,record);
+        assert!(std::fs::OpenOptions::new().write(true).open(&ledger).is_err());
+        drop(lock);
+        // An advisory reader must release its handle before claiming; a
+        // subsequent transaction can then open the same ledger for writing.
+        assert!(std::fs::OpenOptions::new().write(true).open(&ledger).is_ok());
+        std::fs::remove_file(&ledger).unwrap();std::fs::remove_file(&prior).unwrap();std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn displaced_owned_previous_recovers_after_transient_sharing_lock_without_executing(){
+        let suffix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("smooth-displaced-fixture-{}-{suffix}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe=dir.join("smooth.exe");let backup=old(&exe);let stage=new(&exe);
+        std::fs::write(&exe,b"synthetic previous").unwrap();
+        std::fs::write(&stage,b"synthetic next").unwrap();
+        let previous=read_artifact(&exe,false).unwrap().1;
+        let candidate=read_artifact(&stage,false).unwrap().1;
+        move_owned(&exe,&backup,&previous).unwrap();
+        // This really denies DELETE on the exact backup, but no process
+        // or actual updater is launched and both files are synthetic.
+        let mut held=Some(read_artifact(&backup,false).unwrap().0);
+        let mut attempts=0;
+        assert_eq!(displaced::repair(
+            ||vacant(&exe),true,
+            ||{attempts+=1;move_owned(&backup,&exe,&previous).is_ok()},
+            ||artifact_matches(&exe,&previous),
+            ||{drop(held.take());},
+        ),displaced::Outcome::Restored);
+        assert_eq!(attempts,2);
+        assert!(artifact_matches(&exe,&previous));
+        assert!(artifact_matches(&stage,&candidate));
+        assert!(vacant(&backup));
+        assert_eq!(std::fs::read(&exe).unwrap(),b"synthetic previous");
+        assert_eq!(std::fs::read(&stage).unwrap(),b"synthetic next");
+        std::fs::remove_file(&stage).unwrap();std::fs::remove_file(&exe).unwrap();std::fs::remove_dir(&dir).unwrap();
+    }
+
     #[test]
     fn staging_file_is_create_only_and_digest_locked_without_executing_test_data() {
         let dir = std::env::temp_dir().join(format!("smooth-stage-fixture-{}", std::process::id()));
@@ -647,7 +843,7 @@ mod tests {
         std::fs::write(&exe, b"current").unwrap();
         std::fs::write(&legacy_old, b"legacy backup").unwrap();
         std::fs::write(&legacy_new, b"legacy stage").unwrap();
-        clean_owned(&exe, &UpdateArtifacts::default(), release::Version::own());
+        clean_owned(&exe,&dir.join("ownership.json"),&UpdateArtifacts::default(),release::Version::own());
         assert!(vacant(&old(&exe)) && vacant(&new(&exe)));
         let candidate = write_stage(&new(&exe), b"next").unwrap();
         let original = read_artifact(&exe, false).unwrap().1;
@@ -685,6 +881,39 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_cannot_cross_swap_claim_or_reuse_old_current_observation(){
+        let suffix=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("smooth-swap-cleanup-{}-{suffix}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let exe=dir.join("smooth.exe");let backup=old(&exe);let stage=new(&exe);let ledger=dir.join("ownership.json");
+        std::fs::write(&exe,b"synthetic previous").unwrap();std::fs::write(&stage,b"synthetic candidate").unwrap();
+        let previous=read_artifact(&exe,false).unwrap().1;let candidate=read_artifact(&stage,false).unwrap().1;
+        let next=release::Version(99,99,99);
+        let record=UpdateArtifacts{executable:path_key(&exe),previous_version:release::Version::own().to_string(),
+            candidate_version:next.to_string(),parent_pid:std::process::id(),
+            parent_created:guard::current_creation().unwrap().wrapping_add(4919),handover_started:false,previous,candidate};
+        let claim=HandoverClaim::lock(&record).unwrap();
+        std::fs::write(&ledger,serde_json::to_vec(&record).unwrap()).unwrap();
+        // Before and between moves the same transaction claim blocks
+        // cleanup even if its earlier observation was the previous image.
+        clean_owned(&exe,&ledger,&record,release::Version::own());
+        assert!(artifact_matches(&stage,&record.candidate));
+        move_owned(&exe,&backup,&record.previous).unwrap();
+        assert!(HandoverClaim::lock(&record).is_none());
+        clean_owned(&exe,&ledger,&record,release::Version::own());
+        assert!(artifact_matches(&backup,&record.previous)&&artifact_matches(&stage,&record.candidate));
+        move_owned(&stage,&exe,&record.candidate).unwrap();
+        drop(claim);
+        clean_owned(&exe,&ledger,&record,release::Version::own());
+        assert!(artifact_matches(&backup,&record.previous));
+        // Only the exact now-running version and saved unchanged record can
+        // remove the owned backup after the claim is released.
+        clean_owned(&exe,&ledger,&record,next);
+        assert!(vacant(&backup));assert!(artifact_matches(&exe,&record.candidate));
+        std::fs::remove_file(&ledger).unwrap();std::fs::remove_file(&exe).unwrap();std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
     fn cleanup_matches_file_objects_not_names_or_even_identical_content() {
         let dir = std::env::temp_dir().join(format!("smooth-owned-fixture-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -697,15 +926,17 @@ mod tests {
         std::fs::write(&other, b"previous").unwrap();
         std::fs::write(&stage, b"unknown stage").unwrap();
         let record = fixture_record(&exe, &backup, &exe);
+        let ledger=dir.join("ownership.json");
+        std::fs::write(&ledger,serde_json::to_vec(&record).unwrap()).unwrap();
         let replacement = read_artifact(&other, false).unwrap().1;
         assert_ne!(replacement.file_id, record.previous.file_id);
         assert_eq!(replacement.digest, record.previous.digest);
         // Exact owned backup not cleaned while current version is unknown.
-        clean_owned(&exe, &record, release::Version(99, 99, 99));
+        clean_owned(&exe,&ledger,&record,release::Version(99,99,99));
         assert!(backup.exists());
         std::fs::remove_file(&backup).unwrap();
         move_owned(&other, &backup, &replacement).unwrap();
-        clean_owned(&exe, &record, release::Version::own());
+        clean_owned(&exe,&ledger,&record,release::Version::own());
         assert_eq!(std::fs::read(&backup).unwrap(), b"previous");
         assert_eq!(std::fs::read(&stage).unwrap(), b"unknown stage");
         assert!(!delete_owned(&backup, &record.previous));
@@ -714,13 +945,15 @@ mod tests {
         assert!(vacant(&backup));
         std::fs::write(&backup, b"previous").unwrap();
         let record = fixture_record(&exe, &backup, &exe);
+        std::fs::write(&ledger,serde_json::to_vec(&record).unwrap()).unwrap();
         let claim = HandoverClaim::lock(&record).unwrap();
-        clean_owned(&exe, &record, release::Version::own());
+        clean_owned(&exe,&ledger,&record,release::Version::own());
         assert!(backup.exists(), "the handover can still need its backup");
         drop(claim);
-        clean_owned(&exe, &record, release::Version::own());
+        clean_owned(&exe,&ledger,&record,release::Version::own());
         assert!(vacant(&backup));
         assert_eq!(std::fs::read(&stage).unwrap(), b"unknown stage");
+        std::fs::remove_file(&ledger).unwrap();
         std::fs::remove_file(&stage).unwrap();
         std::fs::remove_file(&exe).unwrap();
         std::fs::remove_dir(dir).unwrap();

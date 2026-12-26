@@ -52,7 +52,7 @@ pub(crate) fn remove_start_group_edit(st: &State, name: &str) -> impl FnOnce(&mu
 impl App {
     fn dock_pin_action(&mut self, id: &str, on: bool) {
         let mut cfg = self.st.cfg.clone();
-        if self.st.change_dock_pin(&mut cfg, id, on) { self.set(|c| *c = cfg); }
+        if self.st.change_dock_pin(&mut cfg, id, on) { self.set(|c| *c = cfg);self.persist_pin_settings(); }
     }
 
     fn begin_spotify_login(&mut self,client:Option<&str>)->bool{
@@ -186,7 +186,7 @@ impl App {
             Act::RemoveGroup(name) => {
                 if !self.st.local_start_folders() { return; }
                 let edit = remove_start_group_edit(&self.st, &name);
-                self.set(edit);
+                self.set(edit);self.persist_pin_settings();
                 self.show_folder(None);
             }
             Act::Ungroup(name) => {
@@ -194,11 +194,11 @@ impl App {
                 self.set(|c| {
                     c.bar.folders.remove(&name);
                 });
-                self.show_folder(None);
+                self.persist_pin_settings();self.show_folder(None);
             }
             Act::StartPin(id, on) => {
                 let edit = start_pin_edit(&self.st, &id, on);
-                self.set(edit);
+                self.set(edit);self.persist_pin_settings();
                 self.dirty |= topic::VIEW | topic::SEARCH;
                 if self.st.folder.as_ref().is_some_and(|n| !self.st.cfg.bar.folders.contains_key(n)) {
                     self.show_folder(None);
@@ -855,7 +855,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                         c.bar.folders.insert(name, vec![other, id]);
                         c.bar.start_pins = Some(pins);
                     });
-                    self.show_folder(None);
+                    self.persist_pin_settings();self.show_folder(None);
                 }
                 _ => {}
             }
@@ -878,7 +878,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                     }
                     c.bar.start_pins = Some(pins);
                 });
-                self.show_folder(inside);
+                self.persist_pin_settings();self.show_folder(inside);
             }
             _ => {}
         }
@@ -899,7 +899,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 c.bar.folders.entry(n).or_default().push(id);
             }
         });
-        self.show_folder(None);
+        self.persist_pin_settings();self.show_folder(None);
     }
     /// Enter in a field, or the button next to it.
     pub fn submit(&mut self, f: Field) {
@@ -939,7 +939,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                             c.bar.folders.insert(text.clone(), v);
                         }
                     });
-                    self.show_folder(Some(text));
+                    self.persist_pin_settings();self.show_folder(Some(text));
                 } else {
                     self.move_pin(key, Some(text));
                 }

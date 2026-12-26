@@ -633,6 +633,8 @@ pub enum ElevatedInputStatus {
 
 pub struct State {
     pub cfg: Config,
+    /// Latest config is visible but a normal atomic write could not finish.
+    pub config_save_pending: bool,
     pub elevated_input_status: ElevatedInputStatus,
     pub layout_code:String,
     pub look: os::util::SystemLook,
@@ -797,6 +799,7 @@ impl State {
             layout_code:os::util::layout_code(),
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
+            config_save_pending:false,
             elevated_input_status: ElevatedInputStatus::Idle,
             look,
             accent,

@@ -163,6 +163,9 @@ pub fn draw(ui: &mut Ui, p: Page) {
         search_box(ui, search);
     }
     a.cut_top(8.0);
+    if ui.st.config_save_pending {
+        ui.text(tr("Settings not saved. Retrying…"),a.cut_top(22.0),12.0,600,c.warn);
+    }
     // Measure the page by laying it out without painting.
     let h = {
         let query=ui.st.draft(Field::SettingsSearch).trim().to_lowercase();

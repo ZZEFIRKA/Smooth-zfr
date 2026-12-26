@@ -92,18 +92,19 @@ fn searching(st: &State) -> bool {
 }
 
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
+    let pending=if st.config_save_pending{22.0}else{0.0};
     if searching(st) {
         // Keep the height steady while navigating or receiving async file
         // results. Compact search has a full-width scrollable result list.
         let list = if compact_search(ctx) { ROWS as f32 * ROW } else { CARD + 6.0 * LINE };
-        return (800.0f32.min(ctx.w - 24.0), (PAD + 48.0 + 12.0 + 46.0 + list + 12.0 + 20.0 + PAD).min(ctx.h - 24.0));
+        return (800.0f32.min(ctx.w - 24.0), (PAD + 48.0 + 12.0 + 46.0 + list + 12.0 + 20.0 + PAD + pending).min(ctx.h - 24.0));
     }
     let width = 692.0_f32.min(ctx.w - 24.0);
     let inner = (width - 2.0 * PAD).max(1.0);
     let pins = tiles(st).len().div_ceil(pin_columns(inner)).clamp(1, 5) as f32;
     let recent_rows = recent(st).div_ceil(recent_columns(inner)) as f32;
     let list = 30.0 + pins * TILE + if recent_rows > 0.0 { 34.0 + recent_rows * 48.0 } else { 0.0 };
-    (width, (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD).min(ctx.h - 24.0))
+    (width, (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD + pending).min(ctx.h - 24.0))
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -125,6 +126,9 @@ pub fn draw(ui: &mut Ui) {
         ui.field(top, Field::Search, tr("Search apps, files and the web"), Some(g::SEARCH), 15.0);
     }
     a.cut_top(12.0);
+    if st.config_save_pending {
+        ui.text(tr("Settings not saved. Retrying…"),a.cut_top(22.0),12.0,600,c.warn);
+    }
     if searching(st) {
         return results(ui, a);
     }
