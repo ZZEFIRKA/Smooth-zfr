@@ -1,12 +1,13 @@
 //! Work done away from the interface: files, network, pictures. Each job sends its result back.
 use smooth_core::agents::Agent;
 use smooth_core::color::Color;
+use smooth_core::calendar_sync::{self, CopyKind, Ticket};
 use smooth_core::date::{self, Date};
 use smooth_core::feeds::{self, Town, Weather};
 use smooth_core::i18n::tr;
 use smooth_core::ics::{self, Event};
 use smooth_core::removal::Remove;
-use smooth_core::stash::{is_shot, Picture, StashKind};
+use smooth_core::stash::{is_shot, picture_hash, store_prepared_picture, ClipboardConsent, Picture, StashKind};
 use smooth_core::usage::{self, Plan};
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
@@ -23,29 +24,31 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// Everything that arrives from other threads.
 pub enum Msg {
     SpotifyLogin(std::result::Result<(), String>),
-    Spotify(crate::spotify::Snapshot),
+    Spotify(u64,crate::spotify::Snapshot),
+    SpotifyLocalVolume(u64,Option<os::audio::SpotifySessionReading>),
     SpotifyVolume(u64, crate::spotify_volume::Source, u8, Result<u8, String>),
     Key(os::keys::Key),
     ElevatedInput(u64, os::elevated_input::Event),
     Launched(u64, bool),
     Track(Option<os::media::Track>),
-    Levels([f32; os::audio::BANDS]),
+    Levels(u64, Instant, [f32; os::audio::BANDS]),
     Sound(os::audio::Sound),
     Net(os::net::Net),
-    RadioDevices(Instant, Vec<os::radio_battery::Device>),
-    Screens(Vec<os::power::Screen>),
+    RadioDevices(crate::headsetcontrol::Snapshot),
+    HeadsetControlPicked(crate::headsetcontrol::Picked),
+    Screens(os::power::Snapshot),
     InUse(os::privacy::InUse),
     Notes(os::notify::Event),
     Tray(os::tray::Event),
     Windows(os::wins::Change),
     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
-    Copied(Copied),
+    Copied(Capture),
     PictureEdit(Result<(), &'static str>),
     /// The pointer moves with something dragged out of the stash.
     Dragged,
     /// It has been let go; `true` when somebody took it.
     Taken(bool),
-    Icon(String, Option<Pixels>),
+    Icon(String, Option<Pixels>, Option<u64>),
     /// The id and the name of an app that is gone, or what went wrong.
     Uninstalled(String, String, Result<(), String>),
     Apps(Vec<os::apps::App>),
@@ -57,7 +60,7 @@ pub enum Msg {
     Files(String, Vec<os::files::Hit>),
     Weather(Option<Weather>),
     Towns(Vec<Town>),
-    Events(Vec<Event>),
+    Events(u64, Option<Vec<(String, Option<Vec<Event>>)>>),
     Github(Vec<(Date, u8, u32)>),
     Limits(Vec<Plan>, Found),
     Release(crate::update::Answer),
@@ -108,23 +111,39 @@ impl Link {
 }
 
 /// Loads pictures. Windows takes some 35 ms for one icon of a store app, hence several threads.
-pub struct Loader(Sender<String>);
+pub struct Loader {
+    tx: Sender<(String, Option<u64>)>,
+    notification_lease: Arc<AtomicU64>,
+}
 impl Loader {
     pub fn new(link: &Link) -> Loader {
-        let (tx, rx) = channel::<String>();
+        let (tx, rx) = channel::<(String, Option<u64>)>();
         let rx = Arc::new(Mutex::new(rx));
+        let notification_lease = Arc::new(AtomicU64::new(0));
         for _ in 0..4 {
-            let (rx, link) = (rx.clone(), link.clone());
+            let (rx, link, current) = (rx.clone(), link.clone(), notification_lease.clone());
             thread("pictures", move || loop {
-                let Ok(key) = rx.lock().unwrap().recv() else { return };
+                let Ok((key, lease)) = rx.lock().unwrap().recv() else { return };
+                // Stale face requests must not read a private notification file
+                // after its grant is gone; drop an already-started result too.
+                if lease.is_some_and(|n| current.load(SeqCst) != n) { continue; }
                 let p = crate::icons::load(&key);
-                link.send(Msg::Icon(key, p));
+                if lease.is_some_and(|n| current.load(SeqCst) != n) { continue; }
+                link.send(Msg::Icon(key, p, lease));
             });
         }
-        Loader(tx)
+        Loader { tx, notification_lease }
+    }
+    pub fn set_notification_lease(&self, lease: Option<u64>) {
+        self.notification_lease.store(lease.unwrap_or(0), SeqCst);
     }
     pub fn load(&self, key: String) {
-        let _ = self.0.send(key);
+        let lease = if key.starts_with(crate::icons::FACE) {
+            let n = self.notification_lease.load(SeqCst);
+            if n == 0 { return; }
+            Some(n)
+        } else { None };
+        let _ = self.tx.send((key, lease));
     }
 }
 
@@ -135,35 +154,72 @@ pub struct Copied {
     pub small: Option<Pixels>,
 }
 
-/// Reads what was copied, when told that something was. Programs may take their time to hand it over,
-/// and a big picture takes a while to save.
-pub fn clips(link: &Link) -> Sender<()> {
-    let (tx, rx) = channel::<()>();
+/// A worker result contains only memory, never a permanent clipboard file.
+pub struct Capture {
+    generation: u64,
+    content: Captured,
+}
+enum Captured {
+    Plain(StashKind),
+    Picture(PreparedPicture),
+}
+struct PreparedPicture {
+    hash: u64,
+    name: String,
+    png: Vec<u8>,
+    picture: Picture,
+    small: Option<Pixels>,
+}
+pub struct ClipboardWorker {
+    tx: Sender<u64>,
+    consent: Arc<ClipboardConsent>,
+}
+impl ClipboardWorker {
+    pub fn request(&self) {
+        if let Some(g) = self.consent.generation() { let _ = self.tx.send(g); }
+    }
+    pub fn set_enabled(&self, enabled: bool) { self.consent.set_enabled(enabled); }
+    /// This is called on the same UI thread that owns set_enabled and the
+    /// remember setting, so consent cannot change during the accepted write.
+    pub fn accept(&self, captured: Capture) -> Option<Copied> {
+        self.consent.commit(captured.generation, || match captured.content {
+            Captured::Plain(kind) => Some(Copied { kind, picture: None, small: None }),
+            Captured::Picture(p) => p.store(),
+        }).flatten()
+    }
+}
+/// Reads and encodes what was copied away from the interface. A disabled or
+/// replaced consent generation cancels queued/in-flight work. No file is made
+/// until the UI has accepted the final, still-current generation.
+pub fn clips(link: &Link, enabled: bool) -> ClipboardWorker {
+    let (tx, rx) = channel::<u64>();
     let link = link.clone();
+    let consent = Arc::new(ClipboardConsent::new(enabled));
+    let gate = consent.clone();
     thread("clipboard", move || {
-        while rx.recv().is_ok() {
+        while let Ok(mut generation) = rx.recv() {
             // Of several in a row only the last is still there.
-            while rx.try_recv().is_ok() {}
-            // What we copied ourselves is already where it belongs.
-            if os::clipboard::owner() == link.host {
-                continue;
-            }
-            // Asked first: the program may be gone once its picture has been read.
+            while let Ok(g) = rx.try_recv() { generation = g; }
+            if !gate.accepts(generation) || os::clipboard::owner() == link.host { continue; }
+            // The program may be gone once its picture has been read.
             let from = os::clipboard::owner_program().unwrap_or_default();
-            let plain = |kind| Some(Copied { kind, picture: None, small: None });
-            let c = os::clipboard::read(0).and_then(|c| match c {
+            if !gate.accepts(generation) { continue; }
+            let copied = os::clipboard::read_if(0, &|| gate.accepts(generation));
+            if !gate.accepts(generation) { continue; }
+            let content = copied.and_then(|c| match c {
                 os::clipboard::Clip::Text(t) if t.trim().starts_with("https://calendar.google.com/calendar/ical/") && t.contains("/private-") => None,
-                os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
-                os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
-                os::clipboard::Clip::Image(p) => keep_picture(&p, None, &from),
-                os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), &from),
+                os::clipboard::Clip::Text(t) => Some(Captured::Plain(StashKind::Text(t))),
+                os::clipboard::Clip::Files(f) => Some(Captured::Plain(StashKind::Files(f))),
+                os::clipboard::Clip::Image(p) => prepare_picture(&p, None, &from).map(Captured::Picture),
+                os::clipboard::Clip::Png(b) if b.len() <= MAX_PREPARED_PNG => prepare_picture(&os::image::decode_bounded(&b, os::clipboard::MAX_PIXELS).ok()?, Some(b), &from).map(Captured::Picture),
+                os::clipboard::Clip::Png(_) => None,
             });
-            if let Some(c) = c {
-                link.send(Msg::Copied(c));
+            if let Some(content) = content.filter(|_| gate.accepts(generation)) {
+                link.send(Msg::Copied(Capture { generation, content }));
             }
         }
     });
-    tx
+    ClipboardWorker { tx, consent }
 }
 /// The editor works on a copy; the clipboard stash remains content-addressed and immutable.
 pub fn edit_picture(link: &Link, source: String) {
@@ -189,51 +245,32 @@ pub fn edit_picture(link: &Link, source: String) {
 
 /// The longer side of a picture that is looked at closely.
 pub const BIG: u32 = 720;
-/// Save a picture that was copied. It gets a name that says something wherever it is dragged to, in a
-/// folder of its own.
-fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
+const MAX_PREPARED_PNG: usize = os::clipboard::MAX_PNG_BYTES;
+/// Prepare a picture in memory. Encoding and thumbnail generation stay on the
+/// worker, while the bounded write (once consent is confirmed) is UI-owned.
+fn prepare_picture(p: &Pixels, png: Option<Vec<u8>>, from: &str) -> Option<PreparedPicture> {
+    if p.w == 0 || p.h == 0 || u64::from(p.w) * u64::from(p.h) > os::clipboard::MAX_PIXELS { return None; }
     let shot = is_shot(from, os::keys::since_snip());
-    let dir = data_dir().join("stash");
-    // The same picture gets the same name, so copying it twice keeps it once.
-    let sum = p.bgra.as_chunks::<8>().0.iter().fold(p.w as u64 * 31 + p.h as u64, |h, c| (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(0x517c_c1b7_2722_0a95));
-    let own = dir.join(format!("{sum:016x}"));
-    // Versions before 0.4 had no folders.
-    let old = own.with_extension("png");
-    let there = || std::fs::read_dir(&own).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "png"));
-    let path = match Some(old).filter(|o| o.exists()).or_else(there) {
-        Some(p) => p,
-        None => {
-            std::fs::create_dir_all(&own).ok()?;
-            let what = if shot { tr("Screenshot") } else { tr("Picture") };
-            let path = own.join(format!("{what} {}.png", date::stamp(os::util::local_now())));
-            match png {
-                Some(b) => smooth_core::store::write_atomic(&path, b).ok()?,
-                None => os::image::save_png(&path, p).ok()?,
-            }
-            path
-        }
-    };
+    let hash = picture_hash(p.w, p.h, &p.bgra)?;
+    let png = match png { Some(b) => b, None => os::image::png_bytes(p, MAX_PREPARED_PNG).ok()? };
+    if png.len() > MAX_PREPARED_PNG { return None; }
+    let what = if shot { tr("Screenshot") } else { tr("Picture") };
+    let name = format!("{what} {}.png", date::stamp(os::util::local_now()));
     let k = (BIG as f32 / p.w.max(p.h) as f32).min(1.0);
-    Some(Copied {
-        picture: Some(Picture { w: p.w, h: p.h, bytes: path.metadata().map_or(0, |m| m.len()), shot }),
+    Some(PreparedPicture {
+        hash, name,
+        picture: Picture { w: p.w, h: p.h, bytes: png.len() as u64, shot },
+        png,
         small: shot.then(|| p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
-        kind: StashKind::Image(path.to_string_lossy().into_owned()),
     })
 }
-
-/// USB receiver telemetry is separate from Bluetooth/Wi-Fi and never blocks either the UI
-/// or their worker. A scan in progress can accumulate at most one refresh request.
-pub fn radio_devices(link: &Link) -> std::sync::mpsc::SyncSender<()> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let link = link.clone();
-    thread("receiver batteries", move || {
-        while rx.recv().is_ok() {
-            while rx.try_recv().is_ok() {}
-            let started = Instant::now();
-            link.send(Msg::RadioDevices(started, os::radio_battery::scan()));
-        }
-    });
-    tx
+impl PreparedPicture {
+    fn store(self) -> Option<Copied> {
+        let path = store_prepared_picture(&data_dir().join("stash"), self.hash, &self.name, &self.png).ok()?;
+        let mut picture = self.picture;
+        picture.bytes = path.metadata().map_or(picture.bytes, |m| m.len());
+        Some(Copied { kind: StashKind::Image(path.to_string_lossy().into_owned()), picture: Some(picture), small: self.small })
+    }
 }
 
 /// Measures the computer when asked: `Some(true)` also lists what takes the most memory, `Some(false)` processor.
@@ -357,29 +394,63 @@ pub fn towns(link: &Link, name: &str) {
     let link = link.clone();
     thread("towns", move || link.send(Msg::Towns(os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));
 }
-/// Calendars from last year to next year; a calendar that cannot be fetched keeps its last copy.
-pub fn calendars(link: &Link, urls: Vec<String>) {
+/// A complete calendar or its last complete copy. At most one worker per
+/// app; an invalidated request stops at the next network/parse boundary.
+pub fn calendars(link: &Link, ticket: Ticket, urls: Vec<String>) {
+    let failed = link.clone();
+    let id = ticket.id();
     let link = link.clone();
-    thread("calendars", move || {
-        let today = Date::of(os::util::local_now());
-        let dir = data_dir().join("calendars");
-        let _ = std::fs::create_dir_all(&dir);
-        let mut all = vec![];
-        for u in &urls {
-            let source = hash(u);
-            let copy = dir.join(format!("{source:016x}.ics"));
-            let text = match os::web::get(u) {
-                Ok(t) if t.contains("BEGIN:VCALENDAR") => {
-                    let _ = smooth_core::store::write_atomic(&copy, t.as_bytes());
-                    t
+    let started = std::thread::Builder::new().name("calendars".into()).stack_size(512 * 1024).spawn(move || {
+        let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            use std::io::Read;
+            let today = Date::of(os::util::local_now());
+            let dir = data_dir().join("calendars");
+            let _ = std::fs::create_dir_all(&dir);
+            let mut results = vec![];
+            for u in calendar_sync::unique_urls(&urls) {
+                if !ticket.current() { return None; }
+                // Keep existing hidden-event identities, but never use that
+                // legacy FNV hash as ownership evidence for private disk data.
+                let source = hash(u);
+                let copy = calendar_sync::cache_filename(u, os::util::sha256).map(|name| dir.join(name));
+                let fresh = os::web::get(u).ok();
+                if !ticket.current() { return None; }
+                // Validate and fully expand before a cache write. A closed
+                // but resource-exhausting feed is not an empty calendar.
+                let selected = calendar_sync::choose_parsed(fresh.as_deref(), || {
+                    if !ticket.current() { return None; }
+                    std::fs::File::open(copy.as_ref()?).ok().and_then(|file| {
+                        let mut text = String::new();
+                        file.take(calendar_sync::MAX_BYTES as u64 + 1).read_to_string(&mut text).ok()?;
+                        (text.len() <= calendar_sync::MAX_BYTES).then_some(text)
+                    })
+                }, |text| ics::subscription_checked(text, source, today.add(-60), today.add(370), &to_local));
+                if !ticket.current() { return None; }
+                let Some((events,kind)) = selected else {
+                    results.push((u.to_owned(), None));
+                    continue;
+                };
+                if kind == CopyKind::Fresh {
+                    if let (Some(file),Some(text)) = (&copy,&fresh) { let _ = smooth_core::store::write_atomic(file, text.as_bytes()); }
                 }
-                _ => std::fs::read_to_string(&copy).unwrap_or_default(),
-            };
-            all.extend(ics::subscription(&text, source, today.add(-60), today.add(370), &to_local));
-        }
-        all.sort_by_key(|e| e.start);
-        link.send(Msg::Events(all));
+                results.push((u.to_owned(), Some(events)));
+            }
+            ticket.current().then_some(results)
+        })).ok().flatten();
+        link.send(Msg::Events(id, work));
     });
+    if started.is_err() { failed.send(Msg::Events(id, None)); }
+}
+#[test]
+fn calendar_disk_key_uses_real_sha256_of_exact_synthetic_url() {
+    let a="https://example.invalid/synthetic-a.ics?x=1";
+    let b="https://example.invalid/synthetic-a.ics?x=2";
+    let ka=calendar_sync::cache_filename(a,os::util::sha256).unwrap();
+    let kb=calendar_sync::cache_filename(b,os::util::sha256).unwrap();
+    assert_eq!(ka,"v2-ed20a49b4d1ede1eb051a25baa04a4ae57752888efb2b33bd48e36f9680c064c.ics");
+    assert_eq!(kb,"v2-47a16253e2c0ef14995716efbf3af59ca23f7428ffd0d37d2da2b0e72ae9092b.ics");
+    assert_ne!(ka,kb);
+    assert_ne!(ka,format!("{:016x}.ics",hash(a)));
 }
 fn hash(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))

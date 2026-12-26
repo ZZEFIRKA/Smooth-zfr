@@ -3,8 +3,12 @@ use crate::color::Color;
 use crate::i18n::tr;
 use crate::search::fold;
 use serde::{Deserialize, Serialize};
+use serde::ser::SerializeSeq;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum StashKind {
     Text(String),
     Files(Vec<String>),
@@ -14,6 +18,21 @@ pub enum StashKind {
         code: String,
         from: String,
     },
+}
+
+impl StashKind {
+    pub fn is_code(&self) -> bool { matches!(self, Self::Code { .. }) }
+}
+impl std::fmt::Debug for StashKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text(_) => f.debug_struct("Text").finish_non_exhaustive(),
+            Self::Files(_) => f.debug_struct("Files").finish_non_exhaustive(),
+            Self::Image(_) => f.debug_struct("Image").finish_non_exhaustive(),
+            // The source title can contain the digits as well.
+            Self::Code { .. } => f.debug_struct("Code").finish_non_exhaustive(),
+        }
+    }
 }
 
 /// What is known about a picture besides its name.
@@ -51,6 +70,7 @@ impl Sort {
 }
 
 impl StashItem {
+    pub fn can_keep(&self) -> bool { !self.kind.is_code() }
     /// The picture that stands for it: itself, or the first one among copied files.
     pub fn face(&self) -> Option<&str> {
         match &self.kind {
@@ -159,6 +179,125 @@ pub fn edit_copy(source: &std::path::Path, folder: &std::path::Path, now: i64) -
     Err(io::Error::new(ErrorKind::AlreadyExists, "too many edits with the same timestamp"))
 }
 
+pub const MAX_DROP_FILES: usize = 500;
+pub const MAX_PATH_UNITS: usize = 32_767;
+pub const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+/// Validate the DROPFILES header and complete bounded multistring before letting
+/// Shell interpret it. An invalid/truncated list must not produce a partial copy.
+pub fn file_list_count(b: &[u8]) -> Option<usize> {
+    let u32_at = |i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
+    let offset = u32_at(0)? as usize;
+    let wide = u32_at(16)? != 0;
+    if offset < 20 || (wide && offset % 2 != 0) {
+        return None;
+    }
+    let paths = b.get(offset..)?;
+    let mut count = 0;
+    let mut len = 0;
+    let mut add = |unit| {
+        if unit != 0 {
+            len += 1;
+            if len > MAX_PATH_UNITS {
+                return Some(None);
+            }
+        } else if len > 0 {
+            count += 1;
+            if count > MAX_DROP_FILES {
+                return Some(None);
+            }
+            len = 0;
+        } else {
+            return Some((count > 0).then_some(count));
+        }
+        None
+    };
+    if wide {
+        for unit in paths.chunks_exact(2) {
+            if let Some(result) = add(u16::from_le_bytes([unit[0], unit[1]])) {
+                return result;
+            }
+        }
+    } else {
+        for &unit in paths {
+            if let Some(result) = add(unit as u16) {
+                return result;
+            }
+        }
+    }
+    None
+}
+
+/// Existing even-sized image hashes remain unchanged; the final pixel of an
+/// odd-size image must participate too, otherwise distinct screenshots can
+/// accidentally reuse one content-addressed file.
+pub fn picture_hash(w: u32, h: u32, bgra: &[u8]) -> Option<u64> {
+    if w == 0 || h == 0 || (w as usize).checked_mul(h as usize)?.checked_mul(4)? != bgra.len() { return None; }
+    let (words, tail) = bgra.as_chunks::<8>();
+    let step = |hash: u64, bytes: [u8; 8]| (hash.rotate_left(5) ^ u64::from_le_bytes(bytes)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    let mut hash = words.iter().fold(w as u64 * 31 + h as u64, |h, c| step(h, *c));
+    if !tail.is_empty() {
+        let mut last = [0; 8]; last[..tail.len()].copy_from_slice(tail);
+        hash = step(hash, last);
+    }
+    Some(hash)
+}
+
+/// Persist an already encoded, consent-checked picture. This is called only
+/// by the UI on an accepted capture, never by the clipboard worker. Reuse
+/// existing content-addressed files, and remove only a file this call created
+/// itself on a write failure (a previously kept picture is never deleted).
+pub fn store_prepared_picture(root: &std::path::Path, hash: u64, name: &str, png: &[u8]) -> std::io::Result<std::path::PathBuf> {
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, ErrorKind, Write};
+    use std::path::Path;
+    if Path::new(name).file_name().and_then(|p| p.to_str()) != Some(name) || !name.ends_with(".png") || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "invalid prepared picture"));
+    }
+    fn reparse(m: &fs::Metadata) -> bool {
+        #[cfg(windows)]
+        { use std::os::windows::fs::MetadataExt; m.file_attributes() & 0x400 != 0 || m.file_type().is_symlink() }
+        #[cfg(not(windows))]
+        { m.file_type().is_symlink() }
+    }
+    let checked_dir = |p: &Path| -> io::Result<()> {
+        let m = fs::symlink_metadata(p)?;
+        if !m.is_dir() || reparse(&m) { return Err(io::Error::new(ErrorKind::PermissionDenied, "unsafe picture folder")); }
+        Ok(())
+    };
+    match fs::symlink_metadata(root) {
+        Ok(_) => checked_dir(root)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => { fs::create_dir_all(root)?; checked_dir(root)?; }
+        Err(e) => return Err(e),
+    }
+    let canonical_root = fs::canonicalize(root)?;
+    let own = root.join(format!("{hash:016x}"));
+    let old = own.with_extension("png");
+    match fs::symlink_metadata(&old) {
+        Ok(m) if m.is_file() && !reparse(&m) => return Ok(old),
+        Ok(_) => return Err(io::Error::new(ErrorKind::PermissionDenied, "unsafe legacy picture")),
+        Err(e) if e.kind() == ErrorKind::NotFound => {},
+        Err(e) => return Err(e),
+    }
+    match fs::symlink_metadata(&own) {
+        Ok(_) => checked_dir(&own)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => { fs::create_dir(&own)?; checked_dir(&own)?; }
+        Err(e) => return Err(e),
+    }
+    if fs::canonicalize(&own)?.parent() != Some(canonical_root.as_path()) { return Err(io::Error::new(ErrorKind::PermissionDenied, "picture folder left stash")); }
+    if let Some(path) = fs::read_dir(&own)?.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "png") && fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !reparse(&m))) {
+        return Ok(path);
+    }
+    let path = own.join(name);
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&path)?;
+    let done = f.write_all(png).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(error) = done {
+        let _ = fs::remove_file(&path);
+        return Err(error);
+    }
+    Ok(path)
+}
+
 /// Did a picture on the clipboard come from a program that takes screenshots? Windows does some of it
 /// through helpers; for those `keys` counts, the seconds since the keys for a screenshot were pressed.
 pub fn is_shot(program: &str, keys: Option<u64>) -> bool {
@@ -186,10 +325,55 @@ pub fn is_shot(program: &str, keys: Option<u64>) -> bool {
     TAKERS.iter().any(|t| p.starts_with(t)) || HELPERS.contains(&p) && keys.is_some_and(|s| s <= 60)
 }
 
+/// The clipboard listener is asynchronous. Each opt-out invalidates all queued
+/// and in-flight work, even if the user switches the setting on again before
+/// a worker finishes. Only the UI thread may commit accepted prepared data.
+pub struct ClipboardConsent(AtomicU64);
+impl ClipboardConsent {
+    pub fn new(enabled: bool) -> Self { Self(AtomicU64::new(u64::from(enabled))) }
+    pub fn set_enabled(&self, enabled: bool) {
+        let mut old = self.0.load(Ordering::SeqCst);
+        loop {
+            if (old & 1 != 0) == enabled { return; }
+            match self.0.compare_exchange(old, old.wrapping_add(1), Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return,
+                Err(current) => old = current,
+            }
+        }
+    }
+    pub fn generation(&self) -> Option<u64> {
+        let n = self.0.load(Ordering::SeqCst);
+        (n & 1 != 0).then_some(n)
+    }
+    pub fn accepts(&self, generation: u64) -> bool { self.generation() == Some(generation) }
+    /// Call on the UI thread, which also owns setting changes, after worker
+    /// processing (the worker itself is forbidden to persist clipboard data).
+    pub fn commit<T>(&self, generation: u64, save: impl FnOnce() -> T) -> Option<T> {
+        self.accepts(generation).then(save)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Stash {
+    // Keep legacy Code deserialization for migration, but never emit one from
+    // any Stash serialization, including a previously pinned item.
+    #[serde(serialize_with = "persistent_items")]
     pub items: Vec<StashItem>,
     next: u64,
+    #[serde(skip)]
+    code_deadlines: HashMap<u64, CodeOffer>,
+}
+#[derive(Clone, Copy, Debug)]
+struct CodeOffer {
+    until: Instant,
+    native_note: bool,
+}
+fn persistent_items<S: serde::Serializer>(items: &[StashItem], serializer: S) -> Result<S::Ok, S::Error> {
+    let mut seq = serializer.serialize_seq(Some(items.iter().filter(|i| i.can_keep()).count()))?;
+    for item in items.iter().filter(|i| i.can_keep()) {
+        seq.serialize_element(item)?;
+    }
+    seq.end()
 }
 
 impl Stash {
@@ -199,9 +383,66 @@ impl Stash {
     /// How much all of them may take.
     const PICTURE_BYTES: u64 = 400_000_000;
     const TEXT_BYTES: u64 = 1_500_000;
+    pub const CODE_TTL: Duration = Duration::from_secs(600);
+    pub const CODES: usize = 8;
+
+    /// A code exists only during the running session, on a monotonic clock.
+    /// A legacy item never receives a deadline merely by being deserialized.
+    fn alive(&self, item: &StashItem, now: Instant) -> bool {
+        item.can_keep() || self.code_deadlines.get(&item.id).is_some_and(|c| c.until > now)
+    }
+    pub fn fresh(&self, id: u64, now: Instant) -> Option<&StashItem> {
+        self.get(id).filter(|i| self.alive(i, now))
+    }
+    /// A delayed Windows notification cannot reset the lifetime of an already
+    /// old code. Reject missing/implausibly future timestamps, and retain at
+    /// most the remaining part of the ten-minute monotonic session offer.
+    pub fn offer_notification_code(&mut self, code: String, from: String, arrived: i64, utc_now: i64, now: Instant, native_note: bool) -> Option<(u64, Instant)> {
+        if arrived <= 0 || arrived > utc_now.saturating_add(5) { return None; }
+        let age = Duration::from_secs(utc_now.saturating_sub(arrived).max(0) as u64);
+        let left = Self::CODE_TTL.checked_sub(age).filter(|t| !t.is_zero())?;
+        self.push_at(StashKind::Code { code, from }, arrived, None, now);
+        let id = self.items.first()?.id;
+        let until = now + left;
+        self.code_deadlines.insert(id, CodeOffer { until, native_note });
+        Some((id, until))
+    }
+    pub fn next_code_expiry(&self) -> Option<Instant> { self.code_deadlines.values().map(|c| c.until).min() }
+    pub fn expire_codes(&mut self, now: Instant) -> bool {
+        let before = self.items.len();
+        self.code_deadlines.retain(|_, c| c.until > now);
+        self.items.retain(|i| i.can_keep() || self.code_deadlines.contains_key(&i.id));
+        before != self.items.len()
+    }
+    /// Discard just legacy or session-only authentication codes, including
+    /// old pinned ones. The ordinary history and its ID sequence stay intact.
+    pub fn discard_codes(&mut self) -> bool {
+        let before = self.items.len();
+        self.items.retain(StashItem::can_keep);
+        self.code_deadlines.clear();
+        before != self.items.len()
+    }
+    /// OS notification permission was revoked. Preserve tray-derived session
+    /// offers and ordinary user clipboard history, neither of which is part of
+    /// that access grant. All provenance remains in memory only.
+    pub fn discard_native_codes(&mut self) -> bool {
+        let before = self.items.len();
+        self.code_deadlines.retain(|_, c| !c.native_note);
+        self.items.retain(|i| i.can_keep() || self.code_deadlines.contains_key(&i.id));
+        before != self.items.len()
+    }
+    pub fn contains_fresh_code(&self, text: &str, now: Instant) -> bool {
+        self.items.iter().any(|i| matches!(&i.kind, StashKind::Code { code, .. } if code == text) && self.alive(i, now))
+    }
 
     /// The same thing copied again moves up. Returns image files that fell out.
     pub fn push(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> Vec<String> {
+        self.push_at(kind, at, picture, Instant::now())
+    }
+    /// Only a fresh notification creates/renews a code offer. Copy and paste
+    /// callers must not re-push one as an ordinary history item.
+    pub fn push_at(&mut self, kind: StashKind, at: i64, picture: Option<Picture>, now: Instant) -> Vec<String> {
+        if kind.is_code() { self.expire_codes(now); }
         let mut new = match self.items.iter().position(|x| x.kind == kind) {
             Some(i) => self.items.remove(i),
             None => {
@@ -213,6 +454,22 @@ impl Stash {
         if let Some(p) = picture {
             new.picture = Some(Picture { shot: p.shot || new.shot(), ..p });
         }
+        if new.kind.is_code() {
+            new.pinned = false;
+            self.code_deadlines.insert(new.id, CodeOffer { until: now + Self::CODE_TTL, native_note: false });
+            self.items.insert(0, new);
+            let mut n = 0;
+            self.items.retain(|i| {
+                if i.can_keep() { return true; }
+                n += 1;
+                if n <= Self::CODES { return true; }
+                self.code_deadlines.remove(&i.id);
+                false
+            });
+            // Codes have a separate memory bound; they cannot evict a real
+            // non-code clipboard item to make room for themselves.
+            return vec![];
+        }
         let image = new.is_image();
         self.items.insert(0, new);
         self.trim(image)
@@ -222,7 +479,7 @@ impl Stash {
         let (most, bytes) = if image { (Self::PICTURES, Self::PICTURE_BYTES) } else { (Self::OTHERS, Self::TEXT_BYTES) };
         let mut gone = vec![];
         loop {
-            let of: Vec<usize> = (0..self.items.len()).filter(|&i| !self.items[i].pinned && self.items[i].is_image() == image).collect();
+            let of: Vec<usize> = (0..self.items.len()).filter(|&i| !self.items[i].pinned && self.items[i].can_keep() && self.items[i].is_image() == image).collect();
             let sum: u64 = of.iter().map(|&i| self.items[i].weight()).sum();
             match of.last() {
                 Some(&last) if of.len() > 1 && (of.len() > most || sum > bytes) => gone.push(self.items.remove(last)),
@@ -234,20 +491,23 @@ impl Stash {
         self.items.iter().find(|i| i.id == id)
     }
     pub fn remove(&mut self, id: u64) -> Vec<String> {
+        self.code_deadlines.remove(&id);
         let (gone, keep) = std::mem::take(&mut self.items).into_iter().partition(|i| i.id == id);
         self.items = keep;
         images(&gone)
     }
     /// Pinned things survive.
     pub fn clear(&mut self) -> Vec<String> {
-        let (keep, gone) = std::mem::take(&mut self.items).into_iter().partition(|i| i.pinned);
+        self.code_deadlines.clear();
+        let (keep, gone) = std::mem::take(&mut self.items).into_iter().partition(|i| i.pinned && i.can_keep());
         self.items = keep;
         images(&gone)
     }
     /// What fits a query, pinned ones first, then the newest. Every word has to be in there somewhere.
     pub fn find(&self, query: &str, sort: Sort) -> Vec<u64> {
         let words: Vec<String> = query.split_whitespace().map(|w| w.chars().map(fold).collect()).collect();
-        let mut v: Vec<&StashItem> = self.items.iter().filter(|i| i.is(sort)).collect();
+        let now = Instant::now();
+        let mut v: Vec<&StashItem> = self.items.iter().filter(|i| i.is(sort) && self.alive(i, now)).collect();
         if !words.is_empty() {
             v.retain(|i| {
                 let t = i.words();
@@ -271,6 +531,157 @@ fn images(v: &[StashItem]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notification_revocation_clears_only_native_ephemeral_codes() {
+        let now = Instant::now();
+        let mut st = Stash::default();
+        st.push(StashKind::Text("ordinary fixture".into()), 999, None);
+        let (native, _) = st.offer_notification_code("fixture-native".into(), "native".into(), 1000, 1000, now, true).unwrap();
+        let (tray, _) = st.offer_notification_code("fixture-tray".into(), "tray".into(), 1000, 1000, now, false).unwrap();
+        assert!(st.discard_native_codes());
+        assert!(st.fresh(native, now).is_none());
+        assert!(st.fresh(tray, now).is_some());
+        assert_eq!(st.items.iter().filter(|i| i.can_keep()).count(), 1);
+        assert!(!st.discard_native_codes());
+    }
+    #[test]
+    fn delayed_notification_only_gets_remaining_lifetime_and_invalid_age_is_not_offered() {
+        let now = Instant::now();
+        let mut st = Stash::default();
+        let offer = |s: &mut Stash, arrived| s.offer_notification_code("synthetic-auth".into(), "fixture".into(), arrived, 1000, now, true);
+        assert!(offer(&mut st, 400).is_none());
+        assert!(offer(&mut st, 0).is_none());
+        assert!(offer(&mut st, 1006).is_none());
+        assert!(st.items.is_empty());
+        let (id, until) = offer(&mut st, 410).unwrap();
+        assert_eq!(until, now + Duration::from_secs(10));
+        assert!(st.fresh(id, until).is_none());
+        assert!(st.fresh(id, until - Duration::from_millis(1)).is_some());
+    }
+    #[test]
+    fn session_codes_expire_monotonically_and_do_not_displace_real_history() {
+        let now = Instant::now();
+        let mut st = Stash::default();
+        for n in 0..Stash::OTHERS { st.push(StashKind::Text(format!("ordinary fixture {n}")), n as i64, None); }
+        let ordinary: Vec<_> = st.items.iter().map(|i| i.id).collect();
+        for n in 0..=Stash::CODES {
+            st.push_at(StashKind::Code { code: format!("synthetic{n}"), from: "fixture".into() }, -99, None, now);
+        }
+        assert_eq!(st.items.iter().filter(|i| !i.can_keep()).count(), Stash::CODES);
+        assert_eq!(st.items.iter().filter(|i| i.can_keep()).map(|i| i.id).collect::<Vec<_>>(), ordinary);
+        let id = st.items[0].id;
+        assert!(st.fresh(id, now + Stash::CODE_TTL - Duration::from_millis(1)).is_some());
+        assert!(st.fresh(id, now + Stash::CODE_TTL).is_none());
+        assert!(st.expire_codes(now + Stash::CODE_TTL));
+        assert_eq!(st.items.len(), Stash::OTHERS);
+        assert!(st.next_code_expiry().is_none());
+    }
+    #[test]
+    fn legacy_kept_codes_are_discarded_without_changing_ordinary_history_or_ids() {
+        let legacy = r#"{"items":[{"id":7,"at":100,"pinned":true,"kind":{"Code":{"code":"synthetic-auth","from":"fixture"}}},{"id":2,"at":99,"pinned":true,"kind":{"Text":"keep this ordinary fixture"}},{"id":4,"at":98,"pinned":false,"kind":{"Files":["synthetic.txt"]}}],"next":7}"#;
+        let mut st: Stash = serde_json::from_str(legacy).unwrap();
+        assert!(st.fresh(7, Instant::now()).is_none());
+        assert!(!format!("{st:?}").contains("synthetic-auth"));
+        let ordinary = st.items[1..].to_vec();
+        assert!(st.discard_codes());
+        assert_eq!(st.items, ordinary);
+        assert!(!st.discard_codes());
+        let saved = serde_json::to_string(&st).unwrap();
+        assert!(!saved.contains("synthetic-auth"));
+        assert_eq!(serde_json::from_str::<Stash>(&saved).unwrap().items, ordinary);
+        st.push(StashKind::Text("new fixture".into()), 101, None);
+        assert_eq!(st.items[0].id, 8);
+    }
+    #[test]
+    fn picture_hash_uses_the_last_odd_pixel_without_changing_even_legacy_hashes() {
+        let even = [1u8; 8];
+        let legacy = ((2u64 * 31 + 1).rotate_left(5) ^ u64::from_le_bytes(even)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        assert_eq!(picture_hash(2, 1, &even), Some(legacy));
+        assert_ne!(picture_hash(1, 1, &[0,0,0,0]), picture_hash(1, 1, &[1,0,0,0]));
+        assert!(picture_hash(1, 1, &[0,0,0]).is_none());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn prepared_picture_never_follows_a_linked_hash_folder() {
+        let base = std::env::temp_dir().join(format!("smooth-picture-links-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        let stash = base.join("stash"); let elsewhere = base.join("elsewhere");
+        std::fs::create_dir(&stash).unwrap(); std::fs::create_dir(&elsewhere).unwrap();
+        let link = stash.join(format!("{:016x}", 42));
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        assert!(store_prepared_picture(&stash, 42, "synthetic.png", b"\x89PNG\r\n\x1a\nfixture").is_err());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        std::fs::remove_file(link).unwrap(); std::fs::remove_dir(stash).unwrap(); std::fs::remove_dir(elsewhere).unwrap(); std::fs::remove_dir(base).unwrap();
+    }
+    #[test]
+    fn shared_dropfiles_parser_rejects_missing_terminators_and_unbounded_paths() {
+        let mut ansi = vec![0; 20];
+        ansi[0] = 20;
+        ansi.extend(b"synthetic.txt\0another.txt\0\0");
+        assert_eq!(file_list_count(&ansi), Some(2));
+        ansi.pop();
+        assert_eq!(file_list_count(&ansi), None);
+        let mut excessive = vec![0; 20]; excessive[0] = 20;
+        excessive.extend(std::iter::repeat_n(b'a', MAX_PATH_UNITS + 1));
+        excessive.extend([0,0]);
+        assert_eq!(file_list_count(&excessive), None);
+    }
+    #[test]
+    fn stale_picture_generation_never_creates_a_file_and_current_one_keeps_existing_picture() {
+        let root = std::env::temp_dir().join(format!("smooth-prepared-picture-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let gate = ClipboardConsent::new(true);
+        let old = gate.generation().unwrap();
+        gate.set_enabled(false);
+        gate.set_enabled(true);
+        let fresh = gate.generation().unwrap();
+        let bytes = b"\x89PNG\r\n\x1a\nsynthetic";
+        assert!(gate.commit(old, || store_prepared_picture(&root, 42, "fixture.png", bytes)).is_none());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let path = gate.commit(fresh, || store_prepared_picture(&root, 42, "fixture.png", bytes)).unwrap().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let reuse = gate.commit(fresh, || store_prepared_picture(&root, 42, "another.png", b"\x89PNG\r\n\x1a\nnot written")).unwrap().unwrap();
+        assert_eq!(reuse, path);
+        assert_eq!(std::fs::read(&reuse).unwrap(), bytes);
+        gate.set_enabled(false);
+        assert!(gate.commit(fresh, || store_prepared_picture(&root, 43, "new.png", bytes)).is_none());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn disabled_or_reenabled_clipboard_drops_old_queued_worker_results_before_persisting() {
+        let consent = ClipboardConsent::new(false);
+        assert_eq!(consent.generation(), None);
+        consent.set_enabled(true);
+        let old = consent.generation().unwrap();
+        consent.set_enabled(true);
+        assert_eq!(consent.generation(), Some(old), "unrelated settings are not a revocation");
+        let calls = std::cell::Cell::new(0);
+        consent.set_enabled(false);
+        assert!(!consent.accepts(old));
+        assert_eq!(consent.commit(old, || calls.set(1)), None);
+        consent.set_enabled(true);
+        let next = consent.generation().unwrap();
+        assert_ne!(old, next);
+        assert_eq!(consent.commit(old, || calls.set(1)), None, "reenable must not revive queued data");
+        assert_eq!(calls.get(), 0);
+        assert_eq!(consent.commit(next, || calls.set(1)), Some(()));
+        assert_eq!(calls.get(), 1);
+    }
+    #[test]
+    fn notification_codes_never_enter_the_persistent_stash_even_if_marked_kept() {
+        let mut st = Stash::default();
+        st.push(StashKind::Text("ordinary synthetic note".into()), 100, None);
+        st.push(StashKind::Code { code: "123456".into(), from: "synthetic auth fixture".into() }, 101, None);
+        st.items[0].pinned = true;
+        let saved = serde_json::to_string(&st).unwrap();
+        assert!(saved.contains("ordinary synthetic note"));
+        assert!(!saved.contains("123456"));
+        assert!(!saved.contains("synthetic auth fixture"));
+    }
+
     fn text(t: &str) -> StashKind {
         StashKind::Text(t.into())
     }

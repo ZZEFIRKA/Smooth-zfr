@@ -54,6 +54,7 @@ struct Body {
     focus: Option<Frame>,
     caret: Option<Caret>,
     thumb: SpriteVisual,
+    rail_width: f32,
     area: Rect,
     total: f32,
     scroll: f32,
@@ -61,24 +62,30 @@ struct Body {
 }
 
 impl Body {
-    fn new(cx: &Cx, host: &ContainerVisual, area: Rect, total: f32) -> Result<Body> {
+    fn new(cx: &Cx, host: &ContainerVisual, area: Rect, total: f32, rail_width: f32) -> Result<Body> {
         let c = &cx.gfx.compositor;
         let k = cx.scale;
         let a = px(area, k);
+        // Separate clip for content and thumb: the existing body retains its
+        // exact measure/paint width while the grab lives in the page margin.
         let clip = c.CreateContainerVisual()?;
         clip.SetOffset(Vector3 { X: a.x, Y: a.y, Z: 0.0 })?;
-        clip.SetSize(Vector2 { X: a.w, Y: a.h })?;
+        clip.SetSize(Vector2 { X: a.w + (rail_width*k).round(), Y: a.h })?;
         clip.SetClip(&c.CreateInsetClip()?)?;
+        let content = c.CreateContainerVisual()?;
+        content.SetSize(Vector2 {X:a.w,Y:a.h})?;
+        content.SetClip(&c.CreateInsetClip()?)?;
+        clip.Children()?.InsertAtTop(&content)?;
         let scroller = c.CreateContainerVisual()?;
-        clip.Children()?.InsertAtTop(&scroller)?;
+        content.Children()?.InsertAtTop(&scroller)?;
         let hover = Frame::new(cx.gfx, (a.w, total * k), 0.0, cx.st.pal.glow)?;
         scroller.Children()?.InsertAtTop(&hover.visual)?;
         let thumb = c.CreateSpriteVisual()?;
         thumb.SetBrush(&c.CreateColorBrushWithColor(smooth_compose::glass::ui_color(cx.st.pal.faint))?)?;
-        thumb.SetOpacity(0.0)?;
+        thumb.SetOpacity(if rail_width > 0.0 && crate::scrollbar::thumb(area.h,total,0.0).is_some() {0.45} else {0.0})?;
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, area, total, scroll: 0.0, out: Out::default() })
+        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, rail_width, area, total, scroll: 0.0, out: Out::default() })
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
         let k = cx.scale;
@@ -184,10 +191,14 @@ impl Body {
     }
     /// Put the mark on the right edge where the scrolling has got to.
     fn mark(&self, k: f32, spring: Option<Spring>) -> Result<()> {
-        let h = (self.area.h * self.area.h / self.total.max(1.0)).max(24.0);
-        let y = (self.area.h - h) * self.scroll / self.limit().max(1.0);
-        self.thumb.SetSize(Vector2 { X: (3.0 * k).round(), Y: h * k })?;
-        glide(&self.thumb, ((self.area.w - 4.0) * k).round(), y * k, spring)
+        let Some(thumb) = crate::scrollbar::thumb(self.area.h,self.total,self.scroll) else {
+            self.thumb.SetOpacity(0.0)?;
+            return self.thumb.SetSize(Vector2 {X:0.0,Y:0.0});
+        };
+        let width = if self.rail_width > 0.0 {4.0} else {3.0};
+        let x = if self.rail_width > 0.0 {self.area.w+(self.rail_width-width)/2.0} else {(self.area.w-4.0).max(0.0)};
+        self.thumb.SetSize(Vector2 { X: (width*k).round(), Y: thumb.height*k })?;
+        glide(&self.thumb,(x*k).round(),thumb.top*k,spring)
     }
     fn go(&mut self, cx: &Cx, w: &What, to: f32, spring: Option<Spring>) -> Result<()> {
         let to = to.clamp(0.0, self.limit());
@@ -199,8 +210,9 @@ impl Body {
         glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
         // Show for a moment where we are.
         self.mark(cx.scale, spring)?;
+        if cx.motion.reduced { return self.thumb.SetOpacity(if self.rail_width > 0.0 {0.45}else{0.0}); }
         let a = cx.gfx.compositor.CreateScalarKeyFrameAnimation()?;
-        for (t, v) in [(0.1, 1.0), (0.6, 1.0), (1.0, 0.0)] {
+        for (t, v) in [(0.1, 1.0), (0.6, 1.0), (1.0, if self.rail_width > 0.0 {0.45} else {0.0})] {
             a.InsertKeyFrame(t, v)?;
         }
         a.SetDuration(smooth_compose::glass::span(Duration::from_millis(900)))?;
@@ -211,7 +223,7 @@ impl Body {
 fn clip_selection(spots: &mut [Spot], selected: Option<u64>) -> Option<(Rect, f32)> {
     let mut ring = None;
     for s in spots {
-        if let Act::Paste(id) = s.act {
+        if let Act::Paste(id) | Act::StashCopy(id) = s.act {
             let on = selected == Some(id);
             s.role = Role::Radio(on);
             if on {
@@ -340,13 +352,14 @@ impl Page {
         self.sprites(cx, &sprite_palette)?;
         match self.out.body {
             Some((area, total)) => {
-                let rebuild = self.body.as_ref().is_none_or(|b| b.area != area || b.total != total);
+                let rail_width=crate::scrollbar::safe_rail_width(area,at.w,self.out.spots.iter().map(|s|s.r));
+                let rebuild = self.body.as_ref().is_none_or(|b| b.area != area || b.total != total || b.rail_width != rail_width);
                 if rebuild {
                     let was = self.body.take();
                     if let Some(b) = &was {
                         self.drop_part(&b.clip);
                     }
-                    let mut b = Body::new(cx, &self.root, area, total)?;
+                    let mut b = Body::new(cx, &self.root, area, total, rail_width)?;
                     if let Some(old) = was {
                         b.scroll = old.scroll.clamp(0.0, b.limit());
                         glide(&b.scroller, 0.0, -(b.scroll * k).round(), None)?;
@@ -642,13 +655,19 @@ impl Page {
     }
     /// Snapshot the same exact spot/body geometry used by hit(), including the scroll
     /// position and occluding passive spots. WndProc can read it without borrowing App.
-    pub(crate) fn click_page(&self, classify: impl Fn(&Act) -> crate::win::ClickPolicy) -> crate::win::ClickPage {
+    pub(crate) fn click_page(&self, classify: impl Fn(&Act) -> crate::win::ClickPolicy, drop:impl Fn(&Act)->crate::drop_policy::Policy, stash:Option<(Rect,crate::drop_policy::Policy)>) -> crate::win::ClickPage {
         use crate::win::{ClickBody, ClickPage, ClickSpot};
-        let spots = |out: &Out| out.spots.iter().map(|s| ClickSpot { rect: s.r, policy: classify(&s.act) }).collect();
+        let spots = |out: &Out| out.spots.iter().map(|s| ClickSpot { rect: s.r, policy: classify(&s.act), drop:drop(&s.act) }).collect();
         ClickPage {
             chrome: spots(&self.out),
             body: self.body.as_ref().map(|b| ClickBody { area: b.area, scroll: b.scroll, spots: spots(&b.out) }),
+            stash,
         }
+    }
+    /// Inspect actual composed controls without building an allocated reading-order list.
+    pub fn has_action(&self, accepts: impl Fn(&Act) -> bool) -> bool {
+        self.out.spots.iter().any(|s| accepts(&s.act)) ||
+            self.body.as_ref().is_some_and(|b| b.out.spots.iter().any(|s| accepts(&s.act)))
     }
     pub fn spot(&self, p: Place) -> Option<&Spot> {
         match p {
@@ -674,6 +693,10 @@ impl Page {
         let Some(b) = &self.body else { return chrome.collect() };
         let (top, bottom): (Vec<_>, Vec<_>) = chrome.partition(|p| matches!(p, Place::Chrome(i) if self.out.spots[*i].r.y < b.area.y));
         top.into_iter().chain((0..b.out.spots.len()).map(Place::Body)).chain(bottom).collect()
+    }
+    /// Retain context-only spots but exclude informational/drag-only targets.
+    pub fn focus_order(&self, st: &State) -> Vec<Place> {
+        self.order().into_iter().filter(|p|self.spot(*p).is_some_and(|s|s.navigation_role(st).focusable())).collect()
     }
     /// The place of a field's text on the page and the size of its letters.
     pub fn edit(&self, f: Field) -> Option<(Rect, f32)> {
@@ -765,6 +788,16 @@ impl Page {
         }
     }
 
+    /// Reveal an edit row without drawing a duplicate focus ring.
+    pub fn reveal_place(&mut self,cx:&Cx,w:&What,p:Place)->Result<()> {
+        if let Place::Body(_)=p {
+            if let Some(r)=self.spot(p).map(|s|s.r) {
+                if let Some(b)=&mut self.body {b.show(cx,w,r)?;}
+            }
+        }
+        Ok(())
+    }
+
     /// Bring what is selected in the scrolled part into view.
     pub fn reveal(&mut self, cx: &Cx, w: &What) -> Result<()> {
         match self.body.as_mut().and_then(|b| Some((b.out.ring?.0, b))) {
@@ -772,6 +805,32 @@ impl Page {
             None => Ok(()),
         }
     }
+    /// The independent rail never masks an actual content or chrome action.
+    pub fn scrollbar_at(&self,x:f32,y:f32)->Option<f32> {
+        if self.out.spots.iter().any(|s|s.r.contains(x,y)) {return None;}
+        let b=self.body.as_ref()?;
+        crate::scrollbar::grab(b.area,b.rail_width,b.total,b.scroll,x,y)
+    }
+    pub fn drag_scrollbar(&mut self,cx:&Cx,w:&What,y:f32,grip:f32)->Result<bool> {
+        let Some(b)=self.body.as_mut().filter(|b|b.rail_width>0.0) else {return Ok(false);};
+        let Some(to)=crate::scrollbar::offset(b.area,b.total,y,grip) else {return Ok(false);};
+        b.go(cx,w,to,None)?;
+        b.thumb.StopAnimation(h!("Opacity"))?;
+        b.thumb.SetOpacity(1.0)?;
+        Ok(true)
+    }
+    pub fn release_scrollbar(&self)->Result<()> {
+        if let Some(b)=self.body.as_ref().filter(|b|b.rail_width>0.0 && b.limit()>0.0) {
+            b.thumb.StopAnimation(h!("Opacity"))?;
+            b.thumb.SetOpacity(0.45)?;
+        }
+        Ok(())
+    }
+    pub fn page_scroll(&mut self,cx:&Cx,w:&What,down:bool)->Result<bool> {
+        let h=self.body.as_ref().map_or(0.0,|b|b.area.h);
+        self.scroll(cx,w,h*if down {0.9}else{-0.9})
+    }
+
     /// Returns whether there was anything to scroll. The pointer may be anywhere on the page.
     pub fn scroll(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
         let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
@@ -781,6 +840,7 @@ impl Page {
         }
     }
 
+    pub fn has_scroll_body(&self)->bool{self.body.is_some()}
     pub fn offset_y(&self)->f32{self.body.as_ref().map_or(0.,|b|b.scroll)}
 pub fn restore_y(&mut self,cx:&Cx,w:&What,y:f32)->Result<()>{if let Some(b)=self.body.as_mut(){b.go(cx,w,y,None)?;}Ok(())}
     fn leave(&self, time: Duration) -> Result<()> {
@@ -852,7 +912,7 @@ impl Surface {
         Ok(s)
     }
     fn shape(&self, cx: &Cx, r: Rect) -> Shape {
-        Shape { rect: px(r, cx.scale), radius: views::radius(&self.what, r.h) * cx.scale }
+        Shape { rect: px(r, cx.scale), radius: views::radius(cx.st, &self.what, r.h) * cx.scale }
     }
     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
     pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
@@ -889,8 +949,8 @@ impl Surface {
             let was = std::mem::replace(&mut self.page, next);
             was.leave(out)?;
             self.old.push((was, Instant::now() + out));
-        } else if sized || other || dirty & views::topics(what) != 0 {
-            let only_selection = matches!(what, What::Clips) && !sized && !other && dirty & views::topics(what) == views::topic::CLIP_SELECTION;
+        } else if sized || other || dirty & views::live_topics(cx.st, what) != 0 {
+            let only_selection = matches!(what, What::Clips) && !sized && !other && dirty & views::live_topics(cx.st, what) == views::topic::CLIP_SELECTION;
             self.page.paint_with_body(cx, &self.glass, what, r, !only_selection)?;
         }
         self.rect = r;
@@ -931,6 +991,148 @@ mod hover_tests {
     use super::*;
 
     #[test]
+    #[ignore = "Windows native offscreen compositor; synthetic focus/scroll only"]
+    fn keyboard_settings_field_reveal_and_confirmation_keep_real_controls()->Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(), "::keyboard_settings_field_reveal_and_confirmation_keep_real_controls")) { return Ok(()); }
+        use crate::state::{Menu,Page as SettingPage};
+        use smooth_core::config::{Config,Lang};
+        use smooth_platform::util::SystemLook;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;let lens=Lens::new(&gfx)?;
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);
+            let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:lang});
+            st.apps=vec![smooth_platform::apps::App{id:"mock-app".into(),name:"Synthetic".into(),
+                remove:smooth_core::removal::Remove::Package("Mock.Package".into()),..Default::default()}];
+            let ctx=Ctx{apps:0,monitor:42,w:440.,h:380.};
+            for scale in [1.0,1.5]{
+                let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx,scale,lens:&lens};
+                let style=GlassStyle::new(&gfx,smooth_compose::Backdrop::Solid,scale,1.0)?;
+                let what=What::Settings(SettingPage::Feeds);
+                let (w,h)=views::size(&st,&gfx.shared,ctx,&what);
+                let mut s=Surface::new(&cx,&style,(ctx.w*scale,ctx.h*scale),&what,rect(0.,0.,w,h),(0.5,0.5))?;
+                let all=s.page.order();let order=s.page.focus_order(&st);
+                assert!(all.iter().any(|&p|matches!(s.page.spot(p).unwrap().act,Act::SettingsGrip)));
+                assert!(order.iter().all(|&p|!matches!(s.page.spot(p).unwrap().act,Act::SettingsGrip)));
+                let search=order.iter().position(|&p|matches!(s.page.spot(p).unwrap().act,Act::Field(Field::SettingsSearch))).unwrap();
+                let prev=smooth_core::accessibility::step(order.len(),None,Some(search),true).unwrap();
+                assert!(matches!(s.page.spot(order[prev]).unwrap().act,Act::Close));
+                let field=order.iter().copied().find(|&p|matches!(s.page.spot(p).unwrap().act,Act::Field(Field::Github))).unwrap();
+                assert!(matches!(field,Place::Body(_)));
+                assert!(!s.page.in_view(s.page.place(field).unwrap()));
+                s.page.reveal_place(&cx,&what,field)?;
+                let r=s.page.place(field).unwrap();let area=s.page.body.as_ref().unwrap().area;
+                assert!(s.page.offset_y()>0.&&r.y>=area.y-0.1&&r.bottom()<=area.bottom()+0.1);
+                assert!(s.page.in_view(r));assert!(s.page.body.as_ref().unwrap().focus.is_none());
+                let menu=What::Menu(Menu::Uninstall("mock-app".into()));
+                let (mw,mh)=views::size(&st,&gfx.shared,ctx,&menu);
+                let m=Surface::new(&cx,&style,(ctx.w*scale,ctx.h*scale),&menu,rect(0.,0.,mw,mh),(0.,0.))?;
+                let actions:Vec<_>=m.page.focus_order(&st).into_iter().map(|p|&m.page.spot(p).unwrap().act).collect();
+                assert!(matches!(actions.as_slice(),[Act::Uninstall(id),Act::CancelMenu] if id=="mock-app"));
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Windows offscreen compositor; no desktop window or user input"]
+    fn start_scrollbar_drags_real_page_without_overlapping_tile_actions() -> Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::start_scrollbar_drags_real_page_without_overlapping_tile_actions")) { return Ok(()); }
+        use smooth_core::config::{Config,Lang};
+        use smooth_platform::util::SystemLook;
+        use windows::Win32::System::WinRT::*;
+        unsafe {RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe {CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;
+        let lens=Lens::new(&gfx)?;
+        let mut cfg=Config::default(); cfg.bar.native_start_pins=false;cfg.bar.folders_enabled=false;cfg.bar.all_apps=false;
+        cfg.bar.start_pins=Some((0..80).map(|i|format!("scroll-fixture-{i}")).collect());
+        let mut st=State::new(cfg,SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.apps=(0..80).map(|i|smooth_platform::apps::App{id:format!("scroll-fixture-{i}"),name:format!("Application {i}"),..Default::default()}).collect();
+        let what=What::Start;
+        let ctx=Ctx{apps:0,monitor:1,w:800.,h:500.};
+        let (w,h)=views::start::size(&st,ctx);
+        for scale in [1.0,1.5] {
+            let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx,scale,lens:&lens};
+            let style=GlassStyle::new(&gfx,smooth_compose::Backdrop::Solid,scale,1.0)?;
+            let mut s=Surface::new(&cx,&style,(ctx.w*scale,ctx.h*scale),&what,rect(0.,0.,w,h),(0.5,0.5))?;
+            let b=s.page.body.as_ref().expect("Start body");
+            let (area,total,rail)=(b.area,b.total,b.rail_width);
+            assert!(rail>=8.0 && b.limit()>0.0);
+            assert!((b.thumb.Opacity()? - 0.45).abs()<0.01,"visible before wheel input");
+            let thumb=crate::scrollbar::thumb(area.h,total,0.0).unwrap();
+            let x=area.right()+rail/2.; let y=area.y+thumb.height/2.;
+            let first=b.out.spots.iter().find(|sp|matches!(&sp.act,Act::Launch(id) if id=="scroll-fixture-0")).unwrap().r;
+            assert!(s.page.hit(first.cx()+area.x,first.cy()+area.y).is_some());
+            assert!(s.page.scrollbar_at(first.cx()+area.x,first.cy()+area.y).is_none());
+            assert!(s.page.hit(x,y).is_none(),"rail does not overlap a launch or chrome action");
+            let grip=s.page.scrollbar_at(x,y).expect("visible drag lane");
+            assert!(s.page.drag_scrollbar(&cx,&what,area.bottom()+100.,grip)?);
+            assert!((s.page.offset_y()-(total-area.h)).abs()<0.01);
+            let b=s.page.body.as_ref().unwrap();
+            let last=b.out.spots.iter().position(|sp|matches!(&sp.act,Act::Launch(id) if id=="scroll-fixture-79")).unwrap();
+            let r=s.page.place(Place::Body(last)).unwrap();
+            assert!(matches!(s.page.hit(r.cx(),r.cy()).and_then(|p|s.page.spot(p)).map(|sp|&sp.act),Some(Act::Launch(id)) if id=="scroll-fixture-79"));
+            assert!(s.page.drag_scrollbar(&cx,&what,area.y-100.,grip)?);
+            assert_eq!(s.page.offset_y(),0.0);
+            s.page.release_scrollbar()?;
+        }
+        // All Apps is the separate browsing result list with a detail card.
+        // Its rail belongs in the preexisting gap, not in either hit surface.
+        st.browsing=true;
+        st.results=crate::search::results(&st, "");
+        assert_eq!(st.results.len(),80);
+        let (w,h)=views::start::size(&st,ctx);
+        let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx,scale:1.5,lens:&lens};
+        let style=GlassStyle::new(&gfx,smooth_compose::Backdrop::Solid,1.5,1.0)?;
+        let mut s=Surface::new(&cx,&style,(ctx.w*1.5,ctx.h*1.5),&what,rect(0.,0.,w,h),(0.5,0.5))?;
+        let b=s.page.body.as_ref().unwrap();
+        let (area,total,rail)=(b.area,b.total,b.rail_width);
+        let t=crate::scrollbar::thumb(area.h,total,0.0).unwrap();
+        let x=area.right()+rail/2.;let y=area.y+t.height/2.;
+        assert!(s.page.hit(x,y).is_none(),"detail card and list do not own the rail");
+        let grip=s.page.scrollbar_at(x,y).expect("All Apps scrollbar grip");
+        assert!(s.page.drag_scrollbar(&cx,&what,area.bottom()+100.,grip)?);
+        let b=s.page.body.as_ref().unwrap();
+        let last=b.out.spots.iter().position(|sp|crate::search_identity::invocation(&sp.act).is_some_and(|a| a.is_primary() && a.index_hint() == 79)).unwrap();
+        let r=s.page.place(Place::Body(last)).unwrap();
+        assert!(matches!(s.page.hit(r.cx(),r.cy()).and_then(|p|s.page.spot(p)).map(|sp|&sp.act),Some(Act::Result(a)) if a.is_primary() && a.index_hint() == 79));
+        assert!(s.page.page_scroll(&cx,&what,false)?);
+        assert!(s.page.offset_y()<total-area.h);
+        s.page.release_scrollbar()?;
+        Ok(())
+    }
+    #[test]
+    #[ignore = "Windows offscreen graphics; synthetic empty Stash and Todo only, no drag or user data"]
+    fn explicit_empty_stash_has_a_drop_zone_but_todo_and_disabled_stash_do_not() -> Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::explicit_empty_stash_has_a_drop_zone_but_todo_and_disabled_stash_do_not")) { return Ok(()); }
+        use crate::state::Tab;
+        use smooth_core::config::{Config,Lang};
+        use smooth_platform::util::SystemLook;
+        use windows::Win32::System::WinRT::*;
+        unsafe {RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;let lens=Lens::new(&gfx)?;
+        let mut cfg=Config::default();cfg.home.stash=true;cfg.home.todo=true;
+        let mut st=State::new(cfg,SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        let ctx=Ctx{apps:0,monitor:1,w:1000.,h:800.};let what=What::Home;
+        let style=GlassStyle::new(&gfx,smooth_compose::Backdrop::Solid,1.0,1.0)?;
+        for (enabled,tab,want) in [(true,Tab::Stash,true),(true,Tab::Todo,false),(false,Tab::Stash,false)] {
+            st.cfg.home.stash=enabled;st.tab=tab;
+            let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx,scale:1.0,lens:&lens};
+            let (w,h)=views::home::size(&st,ctx);
+            let s=Surface::new(&cx,&style,(ctx.w,ctx.h),&what,rect(0.,0.,w,h),(0.5,0.5))?;
+            assert_eq!(s.page.out.stash_drop.is_some(),want);
+            if let Some(r)=s.page.out.stash_drop {
+                assert!(r.w>0. && r.h>0. && r.y>0. && r.right()<=w && r.bottom()<=h);
+                assert!(s.page.out.spots.iter().filter(|sp|matches!(sp.act,Act::Tab(_))).all(|sp|sp.r.bottom()<=r.y));
+            }
+        }
+        Ok(())
+    }
+    #[test]
     fn themed_sprite_cache_keys_change_with_the_actual_colours() {
         let (blue, red) = (smooth_core::color::rgb(0x7aa2f7), smooth_core::color::rgb(0xcf183e));
         let dark = smooth_core::color::Palette::new(true, blue, 0.7);
@@ -958,5 +1160,11 @@ mod hover_tests {
         assert_eq!(spots[1].role, Role::Radio(true));
         assert!(matches!(spots[1].act, Act::Paste(11)));
         assert_eq!(spots[1].take, Some(11));
+        spots[1].act = Act::StashCopy(11);
+        spots[1].take = None;
+        assert_eq!(clip_selection(&mut spots, Some(11)), Some((spots[1].r, 14.0)));
+        assert_eq!(spots[1].role, Role::Radio(true));
+        assert!(matches!(spots[1].act, Act::StashCopy(11)));
+        assert_eq!(spots[1].take, None);
     }
 }

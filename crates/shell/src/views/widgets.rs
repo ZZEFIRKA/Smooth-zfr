@@ -119,20 +119,20 @@ pub fn draw(ui: &mut Ui, w: &What) {
             let r = a.cut_top(138.0);
             a.cut_top(12.0);
             ui.card(r);
-            let peak = st.traffic.iter().flat_map(|t| [t.0, t.1]).fold(64.0 * 1024.0, f32::max);
-            for (k, col) in [(0, c.accent), (1, c.good)] {
-                let mut h: Vec<f32> = st.traffic.iter().map(|t| if k == 0 { t.0 } else { t.1 } / peak).collect();
-                while h.len() < 60 {
-                    h.insert(0, 0.0);
+            if st.traffic.len()>=2 {
+                let peak=st.traffic.iter().flat_map(|t|[t.0,t.1]).fold(64.0*1024.0,f32::max);
+                for (k,col) in [(0,c.accent),(1,c.good)] {
+                    let h:Vec<f32>=st.traffic.iter().map(|t|if k==0{t.0}else{t.1}/peak).collect();
+                    ui.p.chart(r.inset(12.0,16.0),&h,2.0,col,k==0);
                 }
-                ui.p.chart(r.inset(12.0, 16.0), &h, 2.0, col, k == 0);
-            }
-            ui.right(&speed(peak as f64), rect(r.x, r.y + 5.0, r.w - 10.0, 14.0), 10.5, 400, c.faint);
+                ui.right(&speed(peak as f64),rect(r.x,r.y+5.0,r.w-10.0,14.0),10.5,400,c.faint);
+            }else{ui.center(tr("Awaiting refresh"),r,12.0,400,c.dim);}
             for (r, (l, v, col)) in a.columns(2, 10.0).into_iter().zip([(tr("Download"), st.stats.down, c.accent), (tr("Upload"), st.stats.up, c.good)]) {
                 ui.card(r);
                 ui.p.circle(r.x + 17.0, r.y + 21.0, 4.0, col);
                 ui.text(l, rect(r.x + 28.0, r.y + 11.0, r.w - 34.0, 18.0), 12.0, 400, c.dim);
-                ui.text(&speed(v), rect(r.x + 14.0, r.y + 31.0, r.w - 20.0, 22.0), 15.0, 600, c.text);
+                let (value,size)=v.map(|v|(speed(v),15.0)).unwrap_or_else(||(tr("Awaiting refresh").into(),12.0));
+                ui.text(&value,rect(r.x+14.0,r.y+31.0,r.w-20.0,22.0),size,600,c.text);
             }
         }
         Island::Disk => {
@@ -349,27 +349,30 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
     }
     for w in &p.windows {
         let mut l = q.cut_top(LIMIT);
-        let w = w.current(now);
-        let v = w.used / 100.0;
-        let shown = st.cfg.ai.shown(v);
+        let v = w.measured(now).map(|used| used / 100.0);
+        let shown = v.map(|v| st.cfg.ai.shown(v));
         let mut t = l.cut_top(20.0);
-        ui.right(&percent(shown), t.cut_right(42.0), 13.0, 600, if v > 0.8 { load_color(&c, v) } else { c.text });
+        let value = shown.map(percent).unwrap_or_else(|| "—".into());
+        let colour = v.map_or(c.dim, |v| if v > 0.8 { load_color(&c, v) } else { c.text });
+        ui.right(&value, t.cut_right(42.0), 13.0, 600, colour);
         let left = w.resets_at - now;
-        let when = match left {
-            _ if w.resets_at == 0 => String::new(),
-            1.. => format!("{} {}", tr("resets in"), span(left)),
-            _ => tr("just reset").into(),
+        let when = if v.is_none() { tr("Awaiting refresh").into() } else {
+            match left {
+                _ if w.resets_at <= 0 => String::new(),
+                1.. => format!("{} {}", tr("resets in"), span(left)),
+                _ => String::new(),
+            }
         };
         let long = ui.p.measure(&when, 12.0, 400) + 6.0;
         ui.right(&when, t.cut_right(long), 12.0, 400, c.faint);
-        ui.text(&window_name(&w), t, 13.0, 400, c.dim);
+        ui.text(&window_name(w), t, 13.0, 400, c.dim);
         let bar = rect(l.x, l.y + 5.0, l.w, 7.0);
-        ui.p.fill(bar, 3.5, load_track(&c, v));
-        if shown > 0.0 {
+        ui.p.fill(bar, 3.5, v.map_or(c.track, |v| load_track(&c, v)));
+        if let (Some(v), Some(shown)) = (v, shown.filter(|s| *s > 0.0)) {
             ui.p.fill(rect(bar.x, bar.y, (bar.w * shown.min(1.0)).max(7.0), 7.0), 3.5, load_color(&c, v));
         }
-        // Where an even pace would be by now.
-        if let Some(g) = w.gone(now) {
+        // Only measured windows have a meaningful pace marker.
+        if let Some(g) = v.and_then(|_| w.gone(now)) {
             let x = bar.x + bar.w * st.cfg.ai.shown(g);
             ui.p.fill(rect(x.clamp(bar.x + 1.0, bar.right() - 3.0), bar.y - 2.0, 2.0, 11.0), 1.0, c.text.alpha(0.55));
         }

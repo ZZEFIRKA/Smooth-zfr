@@ -35,18 +35,51 @@ fn unpack(path: &str) -> &str {
     }
 }
 
-fn apply_change<T, E>(previous: &[(u32, ERole, T)], value: &T, mut set: impl FnMut(u32, ERole, &T) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+/// User-facing failure classification, intentionally no PID, endpoint ID, process
+/// path or raw Windows diagnostic text. An unsuccessful setter does not prove
+/// that every route is unchanged, and a failed restore must never be hidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChangeFailure {
+    SnapshotUnavailable,
+    RejectedRestored,
+    RestorationUncertain,
+}
+impl ChangeFailure {
+    pub(super) fn message_key(self) -> &'static str {
+        match self {
+            Self::SnapshotUnavailable => "Windows could not read the app's previous outputs. No changes were attempted.",
+            Self::RejectedRestored => "Windows rejected the app output change. Previous settings were restored.",
+            Self::RestorationUncertain => "Some app audio routes may still be changed. Check the app's output in Windows sound settings.",
+        }
+    }
+}
+fn apply_change<T: PartialEq, E>(
+    previous: &[(u32, ERole, T)],
+    value: &T,
+    mut set: impl FnMut(u32, ERole, &T) -> std::result::Result<(), E>,
+    mut read: impl FnMut(u32, ERole) -> std::result::Result<T, E>,
+) -> std::result::Result<(), ChangeFailure> {
     for (i, (pid, role, _)) in previous.iter().enumerate() {
-        if let Err(error) = set(*pid, *role, value) {
+        if set(*pid, *role, value).is_err() {
+            let mut uncertain = false;
+            // Restore only prior successful, previously read roles in reverse
+            // order; attempt all of them even when one restore is rejected.
             for (pid, role, old) in previous[..i].iter().rev() {
-                let _ = set(*pid, *role, old);
+                uncertain |= set(*pid, *role, old).is_err();
             }
-            return Err(error);
+            // A rejected setter or even a reported successful rollback is not
+            // proof of its final state. Read each touched role, including the
+            // rejected one. Do not perform any further speculative writes to it
+            // or to roles the user never requested. An unreadable/mismatched
+            // role or an explicit rollback error means restoration is uncertain.
+            for (pid, role, old) in &previous[..=i] {
+                uncertain |= !read(*pid, *role).is_ok_and(|actual| &actual == old);
+            }
+            return Err(if uncertain { ChangeFailure::RestorationUncertain } else { ChangeFailure::RejectedRestored });
         }
     }
     Ok(())
 }
-
 pub struct Policy(IAudioPolicyConfigFactory);
 impl Policy {
     pub fn open() -> Result<Self> {
@@ -78,15 +111,15 @@ impl Policy {
         Ok(None)
     }
 
-    pub fn change(&self, pids: &[u32], output: Option<&str>) -> Result<()> {
+    pub fn change(&self, pids: &[u32], output: Option<&str>) -> std::result::Result<(), ChangeFailure> {
         let value = output.map(pack).unwrap_or_default(); // Empty HSTRING resets the app to the Windows default.
         let mut previous = vec![];
         for &pid in pids {
             for role in ROLES {
-                previous.push((pid, role, self.get(pid, role)?));
+                previous.push((pid, role, self.get(pid, role).map_err(|_| ChangeFailure::SnapshotUnavailable)?));
             }
         }
-        apply_change(&previous, &value, |pid, role, endpoint| self.set(pid, role, endpoint))
+        apply_change(&previous, &value, |pid, role, endpoint| self.set(pid, role, endpoint), |pid, role| self.get(pid, role))
     }
 }
 
@@ -98,14 +131,121 @@ mod tests {
     fn a_rejected_role_restores_already_changed_routes() {
         let prior = [(1, eMultimedia, "a"), (1, eConsole, "b"), (2, eMultimedia, "c")];
         let mut calls = vec![];
-        let result = apply_change(&prior, &"new", |pid, role, endpoint| {
-            calls.push((pid, role, *endpoint));
-            if pid == 2 { Err("disappeared") } else { Ok(()) }
-        });
-        assert_eq!(result, Err("disappeared"));
+        let mut reads = vec![];
+        let result = apply_change(
+            &prior,
+            &"new",
+            |pid, role, endpoint| {
+                calls.push((pid, role, *endpoint));
+                if pid == 2 {
+                    Err("disappeared")
+                } else {
+                    Ok(())
+                }
+            },
+            |pid, role| {
+                reads.push((pid, role));
+                Ok(prior.iter().find(|(p, r, _)| *p == pid && *r == role).unwrap().2)
+            },
+        );
+        assert_eq!(result, Err(ChangeFailure::RejectedRestored));
         assert_eq!(calls, [(1, eMultimedia, "new"), (1, eConsole, "new"), (2, eMultimedia, "new"), (1, eConsole, "b"), (1, eMultimedia, "a")]);
+        assert_eq!(reads, [(1, eMultimedia), (1, eConsole), (2, eMultimedia)]);
     }
-
+    #[test]
+    fn failed_rollback_must_not_be_reported_as_plain_rejection() {
+        let prior = [(1, eMultimedia, "a"), (1, eConsole, "b"), (2, eMultimedia, "c")];
+        let state = std::cell::RefCell::new(prior);
+        let mut calls = vec![];
+        let result = apply_change(
+            &prior,
+            &"new",
+            |pid, role, endpoint| {
+                calls.push((pid, role, *endpoint));
+                if pid == 2 {
+                    Err("apply rejected")
+                } else if role == eConsole && *endpoint == "b" {
+                    Err("rollback rejected")
+                } else {
+                    state.borrow_mut().iter_mut().find(|(p, r, _)| *p == pid && *r == role).unwrap().2 = *endpoint;
+                    Ok(())
+                }
+            },
+            |pid, role| Ok(state.borrow().iter().find(|(p, r, _)| *p == pid && *r == role).unwrap().2),
+        );
+        assert_eq!(calls.last(), Some(&(1, eMultimedia, "a")), "attempt remaining restoration despite one failure");
+        assert_eq!(result, Err(ChangeFailure::RestorationUncertain));
+        assert_eq!(state.borrow()[0].2, "a");
+        assert_eq!(state.borrow()[1].2, "new");
+        assert_eq!(state.borrow()[2].2, "c");
+        assert!(ChangeFailure::RestorationUncertain.message_key().contains("may still be changed"));
+    }
+    #[test]
+    fn restore_return_codes_are_not_proof_of_final_state() {
+        let prior = [(1, eMultimedia, "a"), (2, eConsole, "b"), (3, eMultimedia, "untouched")];
+        let state = std::cell::RefCell::new(prior);
+        let mut calls = vec![];
+        let mut reads = vec![];
+        let result = apply_change(
+            &prior,
+            &"new",
+            |pid, role, value| {
+                calls.push((pid, role, *value));
+                // The first role's rollback appears to succeed but is ignored;
+                // the second role changes, then reports a failed setter.
+                if *value == "new" {
+                    state.borrow_mut().iter_mut().find(|(p, r, _)| *p == pid && *r == role).unwrap().2 = *value;
+                }
+                if pid == 2 {
+                    Err("partial rejection")
+                } else {
+                    Ok(())
+                }
+            },
+            |pid, role| {
+                reads.push((pid, role));
+                Ok(state.borrow().iter().find(|(p, r, _)| *p == pid && *r == role).unwrap().2)
+            },
+        );
+        assert_eq!(result, Err(ChangeFailure::RestorationUncertain));
+        assert_eq!(calls, [(1, eMultimedia, "new"), (2, eConsole, "new"), (1, eMultimedia, "a")]);
+        assert_eq!(reads, [(1, eMultimedia), (2, eConsole)]);
+        assert_eq!(state.borrow()[2].2, "untouched");
+    }
+    #[test]
+    fn readback_failure_and_explicit_restore_error_are_uncertain_even_with_other_old_values() {
+        let prior = [(1, eMultimedia, "a"), (2, eConsole, "b")];
+        let result = apply_change(&prior, &"new", |pid, _, _| if pid == 2 { Err("apply rejected") } else { Ok(()) }, |pid, _| if pid == 2 { Err("could not read") } else { Ok("a") });
+        assert_eq!(result, Err(ChangeFailure::RestorationUncertain));
+        let result = apply_change(&prior, &"new", |pid, _, endpoint| if pid == 2 || *endpoint == "a" { Err("setter rejected") } else { Ok(()) }, |pid, _| Ok(if pid == 1 { "a" } else { "b" }));
+        assert_eq!(result, Err(ChangeFailure::RestorationUncertain));
+    }
+    #[test]
+    fn successful_routing_keeps_existing_roles_and_does_not_read_back_or_rollback() {
+        let prior = [(1, eMultimedia, "a"), (1, eConsole, "b")];
+        let mut calls = vec![];
+        let result = apply_change(
+            &prior,
+            &"new",
+            |pid, role, v| {
+                calls.push((pid, role, *v));
+                Ok::<(), ()>(())
+            },
+            |_, _| panic!("success requires no rollback reads"),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, [(1, eMultimedia, "new"), (1, eConsole, "new")]);
+        assert_eq!(ROLES, [eMultimedia, eConsole]);
+    }
+    #[test]
+    fn route_failure_notices_have_russian_and_polish_translations() {
+        use smooth_core::config::Lang;
+        for failure in [ChangeFailure::SnapshotUnavailable, ChangeFailure::RejectedRestored, ChangeFailure::RestorationUncertain] {
+            for language in [Lang::Ru, Lang::Pl] {
+                assert!(smooth_core::i18n::known(language, failure.message_key()));
+            }
+        }
+    }
     #[test]
     fn packs_and_preserves_endpoint_identity() {
         let id = "{0.0.0.00000000}.{C4A7DEE2-3550-4DA9-8218-996901BE57A2}";

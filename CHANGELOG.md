@@ -2,6 +2,18 @@
 
 For full notes, see the linked releases and [revision handoff](docs/REVISION.md). Smooth-zfr is based on [Smooth 0.4.1](https://github.com/fursonek/smooth/releases/tag/v0.4.1) and [upstream fix be7aef9](https://github.com/fursonek/smooth/commit/be7aef9).
 
+## [1.3.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.3.0) - 2026-12-26
+
+- Save panel profiles, switch with `>` in Start and undo the last switch. Adjust panel spacing and corner radius independently.
+- Add Fjord, Plum and Glacier. Share a palette by code, preview it and undo imported colours.
+- Group settings search results by page. Add a clear button and individual search shortcuts for Spotify, Steam, YouTube Music, Gmail and Google Calendar.
+- Add optional clock seconds and opt-in HeadsetControl support. Improve tray keyboard navigation, compact Start actions and scrolling at high DPI.
+- Keep calendar entries on failed refreshes. Handle recurring events across daylight saving changes and distinguish midnight from all-day events.
+- Offer local Spotify volume when the Windows session can be identified. Improve audio route recovery and reject stale monitor or Wi-Fi targets.
+- Keep Alt+Tab selection stable, check search targets before activation and restrict clipboard drops to Stash. Improve notification revocation, idle polling and update recovery.
+- Restore the settings page, scroll position and text selection across display changes. Reject stale keyboard events and refresh cached window identities after handle reuse.
+- Avoid network speed spikes on interface changes and prevent overlapping reads from slow wireless receivers.
+
 ## [1.2.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.2.0) - 2026-12-26
 
 - Reversible Show Desktop from the thin right-hand taskbar corner; keep Smooth available after Win+D from fullscreen.

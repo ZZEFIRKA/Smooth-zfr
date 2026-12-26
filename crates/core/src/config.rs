@@ -125,6 +125,8 @@ impl Island {
 pub struct Config {
     pub general: General,
     pub look: Look,
+    pub workspaces: BTreeMap<String, crate::workspace::Workspace>,
+    pub previous_workspace: Option<crate::workspace::Workspace>,
     pub saved_themes: BTreeMap<String, Appearance>,
     pub bar: Bar,
     pub home: Home,
@@ -153,6 +155,8 @@ pub struct General {
     /// Win+V opens our list of copied things.
     pub clips_key: bool,
     pub clock: Clock,
+    /// Draw real seconds on current-time clocks, independently of agenda times.
+    pub clock_seconds: bool,
     pub week_starts_monday: bool,
     pub welcomed: bool,
     /// Ask GitHub for new versions.
@@ -197,6 +201,14 @@ pub struct TrayGroup {
 pub struct IslandPosition {
     pub island: Island,
     pub anchor: IslandAnchor,
+}
+
+/// Explicit consent for one reviewed local portable executable. An old profile
+/// has no approval; a path without its exact digest never enables the adapter.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadsetControlApproval {
+    pub path: String,
+    pub sha256: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -252,6 +264,7 @@ pub struct Bar {
     pub headset_battery: Option<String>,
     /// Stable Bluetooth or USB receiver identity. Old name-only selections only resolve to a unique Bluetooth device.
     pub headset_battery_id: Option<String>,
+    pub headsetcontrol: Option<HeadsetControlApproval>,
     pub folders_enabled: bool,
     pub rim_width:u16,pub rim_strength:u16,pub drag_delay:u64,pub player_width: u16,
     pub flat_bar: bool,
@@ -263,6 +276,8 @@ pub struct Bar {
     pub panel_color:String,
     /// How far the islands sit from their configured screen edge, in DIPs.
     pub edge_offset: u8,
+    pub panel_gap: u8,
+    pub panel_radius: u8,
     pub tray_order: Vec<String>,
     pub tray_groups: Vec<TrayGroup>,
     /// Missing entries keep the old centred layout.
@@ -301,6 +316,7 @@ pub struct WeatherCfg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchCfg {
+    pub disabled_shortcuts: Vec<String>,
     pub engine: Engine,
     pub files: bool,
     pub recent: bool,
@@ -364,6 +380,7 @@ impl Default for General {
             media_keys: true,
             clips_key: true,
             clock: Clock::Auto,
+            clock_seconds: false,
             week_starts_monday: true,
             welcomed: false,
             updates: true,
@@ -422,6 +439,9 @@ impl Appearance {
             4=>("#f6f8fa","#dce2e8","#375d83",true),
             5=>("#292623","#171513","#deb994",false),
             6=>("#f7f6ef","#deded0","#526447",true),
+            7=>("#142127","#081013","#8cd7ca",false),
+            8=>("#221d28","#100e13","#d1b4ee",false),
+            9=>("#eef3fa","#dce4ef","#255684",true),
             _=>return a,
         };
         a.look.theme=if light {Theme::Light} else {Theme::Dark};
@@ -444,7 +464,7 @@ mod theme_tests {
     use super::*;
     #[test]
     fn presets_keep_the_strip_opaque_and_unblurred(){
-        for index in 1..=6 {
+        for index in 1..=9 {
             let a=Appearance::preset(index);
             assert!(a.flat_bar && !a.fade);
             assert_eq!((a.opacity,a.blur),(100,0));
@@ -527,6 +547,7 @@ impl Default for Bar {
             spotify_only: false,
             headset_battery: None,
             headset_battery_id: None,
+            headsetcontrol: None,
             folders_enabled: true,
             rim_width:15,rim_strength:28,drag_delay:450,player_width: 254,
             flat_bar: true,
@@ -536,6 +557,8 @@ impl Default for Bar {
             background_fade: false,
             panel_color:String::new(),
             edge_offset: 5,
+            panel_gap: 8,
+            panel_radius: 24,
             tray_order: vec![],
             tray_groups: vec![],
             positions: vec![IslandPosition{island:Status,anchor:IslandAnchor::Right}],
@@ -680,7 +703,7 @@ impl Default for WeatherCfg {
 }
 impl Default for SearchCfg {
     fn default() -> Self {
-        Self { engine: Engine::Google, files: true, recent: false }
+        Self { disabled_shortcuts: vec![], engine: Engine::Google, files: true, recent: false }
     }
 }
 impl Default for Alerts {
@@ -736,6 +759,8 @@ impl Config {
         let mut c = Config {
             general: section(&t, "general"),
             look: section(&t, "look"),
+            workspaces:section(&t,"workspaces"),
+            previous_workspace:section(&t,"previous_workspace"),
             saved_themes:section(&t,"saved_themes"),
             bar: section(&t, "bar"),
             home: section(&t, "home"),
@@ -790,6 +815,7 @@ impl Config {
         c
     }
     pub fn repair(&mut self) {
+        self.workspaces.retain(|name, _| crate::workspace::valid_name(name));
         if self.bar.start_restore_v2_once.is_none() {
             self.bar.start_restore_v2_edits.clear();
         } else {
@@ -841,6 +867,8 @@ impl Config {
         self.bar.background_opacity = self.bar.background_opacity.min(100);
         self.bar.background_blur = self.bar.background_blur.min(30);
         self.bar.edge_offset = self.bar.edge_offset.min(36);
+        self.bar.panel_gap = self.bar.panel_gap.clamp(2, 24);
+        self.bar.panel_radius = self.bar.panel_radius.min(24);
         self.bar.rim_width=self.bar.rim_width.min(40);self.bar.rim_strength=self.bar.rim_strength.min(100);self.bar.drag_delay=self.bar.drag_delay.min(2000);self.bar.preview_ms = self.bar.preview_ms.clamp(40, 1000);
         self.bar.preview_size = self.bar.preview_size.clamp(120, 260);
         if let Some(pins) = &self.bar.start_pins {
@@ -934,6 +962,22 @@ mod tests {
         assert!(!Config::parse(&toml::to_string_pretty(&c).unwrap()).general.elevated_input);
     }
     #[test]
+    fn seconds_on_current_clock_is_opt_in_and_round_trips_without_changing_hour_format() {
+        assert!(!Config::default().general.clock_seconds);
+        for (choice, hour_format) in [("auto", Clock::Auto), ("h24", Clock::H24), ("h12", Clock::H12)] {
+            let old = Config::parse(&format!("[general]\nclock=\"{choice}\"\n"));
+            assert!(!old.general.clock_seconds);
+            assert_eq!(old.general.clock, hour_format);
+            let mut enabled = old;
+            enabled.general.clock_seconds = true;
+            let loaded = Config::parse(&toml::to_string_pretty(&enabled).unwrap());
+            assert!(loaded.general.clock_seconds);
+            assert_eq!(loaded.general.clock, hour_format);
+        }
+        assert!(!Config::parse("[general]\nclock_seconds=false\n").general.clock_seconds);
+        assert!(!Config::parse("[general]\nclock_seconds=\"invalid\"\n").general.clock_seconds);
+    }
+    #[test]
     fn headset_battery_selection_is_opt_in_and_persists() {
         assert_eq!(Config::parse("[bar]\n").bar.headset_battery, None);
         let mut config = Config::default();
@@ -945,6 +989,24 @@ mod tests {
         let parsed = Config::parse(&toml::to_string_pretty(&config).unwrap());
         assert_eq!(parsed.bar.headset_battery.as_deref(), Some("Headphones"));
         assert_eq!(parsed.bar.headset_battery_id.as_deref(), Some("container:sample"));
+    }
+
+    #[test]
+    fn headsetcontrol_approval_is_atomic_and_never_migrated_from_legacy() {
+        let old = Config::parse("[bar]\nheadset_battery='Headphones'\nwireless_icons=true\n");
+        assert_eq!(old.bar.headsetcontrol, None);
+        let malformed = Config::parse("[bar]\nheadset_battery='Headphones'\n[bar.headsetcontrol]\npath='C:/headsetcontrol.exe'\n");
+        assert_eq!(malformed.bar.headsetcontrol, None);
+        assert_eq!(malformed.bar.headset_battery.as_deref(), Some("Headphones"));
+        let mut cfg = old;
+        cfg.bar.headsetcontrol = Some(HeadsetControlApproval {
+            path: r"C:\Tools\headsetcontrol.exe".into(),
+            sha256: "7655c4f43206a7e53891e86134d5f5b54009c00ec98fd6d6d7095ed218399c96".into(),
+        });
+        let parsed = Config::parse(&toml::to_string_pretty(&cfg).unwrap());
+        assert_eq!(parsed.bar.headsetcontrol, cfg.bar.headsetcontrol);
+        cfg.bar.headsetcontrol = None;
+        assert!(Config::parse(&toml::to_string_pretty(&cfg).unwrap()).bar.headsetcontrol.is_none());
     }
 
     #[test]
@@ -1056,6 +1118,8 @@ mod tests {
         c.look.compact = !c.look.compact;
         c.look.shadow_opacity = 250;
         c.bar.edge_offset = 75;
+        c.bar.panel_gap = 0;
+        c.bar.panel_radius = 255;
         c.repair();
         let c = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert_eq!(c.general.interface_percent(), 125);
@@ -1063,6 +1127,7 @@ mod tests {
         assert_eq!(c.bar.background, "#365170");
         assert_eq!(c.look.shadow_opacity, 100);
         assert_eq!(c.bar.edge_offset, 36);
+        assert_eq!((c.bar.panel_gap, c.bar.panel_radius),(2,24));
     }
     #[test]
     fn language_choice_persists_and_auto_resolves() {

@@ -1,0 +1,703 @@
+//! Exact search and Stash action binding. A rendered row or detail button is a promise
+//! about one exact target and one allowed command, not about a mutable index.
+use crate::state::{Act, Field, Hit, IconRef, Menu, Rank, Session, State, What, WifiPrompt, Slide};
+use smooth_core::{pins::NativePin, removal::Remove, result_binding::{self, Binding}};
+
+#[derive(Clone, Debug, PartialEq)]
+enum ActionKey {
+    Profile(String), Launch(String), Admin(String), Url(String), Copy(String), Reveal(String),
+    Timer(i64), Focus, ColorPicker, Open(What), Session(Session), Window(isize),
+    Pin(String), Unpin(String), StartPin(String, bool), Uninstall(String),
+    NameFolder(String, bool), MoveTo(String, Option<String>), Noop, CancelMenu, Unsupported,
+}
+impl ActionKey {
+    fn of(act: &Act) -> Option<Self> {
+        Some(match act {
+            Act::ApplyWorkspace(name) => Self::Profile(name.clone()),
+            Act::Launch(v) => Self::Launch(v.clone()),
+            Act::Admin(v) => Self::Admin(v.clone()),
+            Act::Url(v) => Self::Url(v.clone()),
+            Act::Copy(v) => Self::Copy(v.clone()),
+            Act::Reveal(v) => Self::Reveal(v.clone()),
+            Act::Timer(v) => Self::Timer(*v),
+            Act::Focus => Self::Focus,
+            Act::ColorPicker => Self::ColorPicker,
+            Act::Open(v) => Self::Open(v.clone()),
+            Act::Session(v) => Self::Session(*v),
+            Act::Window(v) => Self::Window(*v),
+            Act::Pin(v) => Self::Pin(v.clone()),
+            Act::Unpin(v) => Self::Unpin(v.clone()),
+            Act::StartPin(v, on) => Self::StartPin(v.clone(), *on),
+            Act::Uninstall(v) => Self::Uninstall(v.clone()),
+            Act::NameFolder(v, rename) => Self::NameFolder(v.clone(), *rename),
+            Act::MoveTo(v, folder) => Self::MoveTo(v.clone(), folder.clone()),
+            Act::None => Self::Noop,
+            Act::CancelMenu => Self::CancelMenu,
+            // Unknown actions cannot accidentally become implicitly authorized
+            // search callbacks when another feature adds a new Act variant.
+            _ => return None,
+        })
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+enum Guard {
+    Plain,
+    App { launcher: NativePin, target: String, place: String, remove: Remove },
+    Window { pid: u32, raw_pid: u32, exe: String, aumid: String },
+}
+impl Guard {
+    fn app(app: &smooth_platform::apps::App) -> Self {
+        Self::App { launcher: app.pin_identity(), target: app.target.clone(), place: app.place.clone(), remove: app.remove.clone() }
+    }
+    fn window(window: &smooth_platform::wins::Win, raw_pid: u32) -> Self {
+        Self::Window { pid: window.pid, raw_pid, exe: window.exe.clone(), aumid: window.aumid.clone() }
+    }
+}
+
+/// The action and the immutable catalogue identity actually found at search
+/// time. Store it on the Hit, so rendering hundreds of results does not
+/// re-enumerate the application catalogue or inspect real files.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target(std::sync::Arc<TargetData>);
+
+// The row, actions, mouse capture and accessibility callback all refer to
+// the same immutable identity. Arc equality still compares the full value.
+#[derive(Debug, PartialEq)]
+struct TargetData {
+    primary: ActionKey,
+    guard: Guard,
+}
+impl Target {
+    fn new(primary: ActionKey, guard: Guard) -> Self {
+        Self(std::sync::Arc::new(TargetData { primary, guard }))
+    }
+    pub fn plain(act: &Act) -> Option<Self> {
+        let primary = ActionKey::of(act)?;
+        // Apps and windows always have a catalogue identity. Never create
+        // an unguarded launcher from an action alone.
+        if !matches!(primary, ActionKey::Profile(_) | ActionKey::Url(_) | ActionKey::Copy(_) | ActionKey::Timer(_) |
+            ActionKey::Focus | ActionKey::ColorPicker | ActionKey::Open(_) | ActionKey::Session(_)) {
+            return None;
+        }
+        Some(Self::new(primary, Guard::Plain))
+    }
+    pub fn app(app: &smooth_platform::apps::App) -> Self {
+        Self::new(ActionKey::Launch(app.id.clone()), Guard::app(app))
+    }
+    pub fn window(window: &smooth_platform::wins::Win, raw_pid: u32) -> Option<Self> {
+        (raw_pid != 0 && window.pid != 0).then(|| Self::new(ActionKey::Window(window.hwnd), Guard::window(window, raw_pid)))
+    }
+    fn live(&self, st: &State) -> bool {
+        match (&self.0.primary, &self.0.guard) {
+            (ActionKey::Launch(id), Guard::App { .. }) => st.app(id).is_some_and(|app| Guard::app(app) == self.0.guard),
+            (ActionKey::Window(hwnd), Guard::Window { raw_pid, .. }) => st.wins.iter().find(|w| w.hwnd == *hwnd).is_some_and(|w| Guard::window(w, *raw_pid) == self.0.guard),
+            (ActionKey::Launch(_) | ActionKey::Window(_), _) => false,
+            (ActionKey::Profile(name), Guard::Plain) => st.cfg.workspaces.contains_key(name),
+            (_, Guard::Plain) => true,
+            _ => false,
+        }
+    }
+}
+fn target(h: &Hit) -> Option<&Target> {
+    let t = h.identity.as_ref()?;
+    (ActionKey::of(&h.act).as_ref() == Some(&t.0.primary)).then_some(t)
+}
+pub fn active(st: &State) -> bool {
+    st.browsing || !st.draft(Field::Search).trim().is_empty()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Command {
+    Primary,
+    Secondary(ActionKey),
+    Context(Menu),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Invocation {
+    binding: Binding<Target>,
+    query: String,
+    generation: u64,
+    rank: Rank,
+    browsing: bool,
+    command: Command,
+}
+impl Invocation {
+    #[cfg(test)]
+    pub fn index_hint(&self) -> usize { self.binding.index }
+    pub fn is_primary(&self) -> bool { matches!(self.command, Command::Primary) }
+    pub fn is_context(&self) -> bool { matches!(self.command, Command::Context(_)) }
+    /// The actual activation path, unlike pure click-map construction, must
+    /// recheck both hosted-window listed PID and raw HWND owning PID.
+    pub fn window_target(&self) -> Option<(isize, u32, u32)> {
+        if !self.is_primary() { return None; }
+        match (&self.binding.key.0.primary, &self.binding.key.0.guard) {
+            (ActionKey::Window(hwnd), Guard::Window { pid, raw_pid, .. }) => Some((*hwnd, *pid, *raw_pid)),
+            _ => None,
+        }
+    }
+    pub fn matches_window_activation(&self, handle: isize, listed_matches: bool, raw_pid: u32) -> bool {
+        self.window_target().is_some_and(|(expected, _, pid)| handle == expected && listed_matches && raw_pid == pid)
+    }
+}
+fn bind(st: &State, index: usize, selected_only: bool, command: Command) -> Act {
+    let Some(key) = st.results.get(index).and_then(target).cloned() else { return Act::None; };
+    Act::Result(Invocation {
+        binding: Binding { index, key, selected_only },
+        query: st.draft(Field::Search).to_owned(), generation: st.search_generation,
+        rank: st.rank, browsing: st.browsing, command,
+    })
+}
+pub fn primary(st: &State, index: usize, selected_only: bool) -> Act {
+    bind(st, index, selected_only, Command::Primary)
+}
+pub fn secondary(st: &State, index: usize, action: &Act) -> Act {
+    ActionKey::of(action).map_or(Act::None, |key| bind(st, index, true, Command::Secondary(key)))
+}
+pub fn context(st: &State, index: usize, menu: &Menu) -> Act {
+    bind(st, index, false, Command::Context(menu.clone()))
+}
+pub fn menu_for_hit(h: &Hit) -> Option<Menu> {
+    match (&h.act, &h.icon) {
+        (Act::Launch(id), _) => Some(Menu::StartApp(id.clone())),
+        (_, IconRef::File(path)) => Some(Menu::File(path.clone())),
+        _ => None,
+    }
+}
+
+/// Resolve immediately before any action (pointer, keyboard, click-policy
+/// query or queued accessibility callback). Reordering alone can relocate a
+/// row; a changed query/generation, selected-card target, catalogue target,
+/// or offered secondary command must not perform any action.
+fn same_scope(st: &State, invocation: &Invocation) -> bool {
+    active(st) && invocation.generation == st.search_generation
+        && invocation.query == st.draft(Field::Search) && invocation.rank == st.rank
+        && invocation.browsing == st.browsing
+}
+
+/// This is only the cheap classification for borrowing foreground during a
+/// mouse click, not execution authorization. Avoid catalogue scans for every
+/// offscreen row. The callback resolves and validates the actual target.
+pub fn takes_foreground(st: &State, invocation: &Invocation) -> bool {
+    if !same_scope(st, invocation) { return false; }
+    let key = match &invocation.command {
+        Command::Primary => &invocation.binding.key.0.primary,
+        Command::Secondary(key) => key,
+        Command::Context(_) => return false,
+    };
+    matches!(key, ActionKey::Launch(_) | ActionKey::Window(_) | ActionKey::Admin(_) | ActionKey::Open(What::Start))
+}
+
+pub fn resolve(st: &State, invocation: &Invocation) -> Option<(usize, Act)> {
+    if !same_scope(st, invocation) { return None; }
+    let index = invocation.binding.resolve(st.results.len(), st.selected,
+        |i| st.results.get(i).and_then(target).cloned())?;
+    let h = st.results.get(index)?;
+    if !invocation.binding.key.live(st) { return None; }
+    let action = match &invocation.command {
+        Command::Primary => h.act.clone(),
+        Command::Secondary(key) => crate::search::actions(st, h).into_iter()
+            .find(|(_, _, act)| ActionKey::of(act).as_ref() == Some(key))?.2,
+        Command::Context(menu) => {
+            if menu_for_hit(h).as_ref() != Some(menu) { return None; }
+            Act::Open(What::Menu(menu.clone()))
+        }
+    };
+    Some((index, action))
+}
+
+pub fn invocation(act: &Act) -> Option<&Invocation> {
+    match act { Act::Result(v) => Some(v), _ => None }
+}
+/// Search-origin menus are still the existing StartApp/File/Uninstall/MoveTo
+/// menus. Their exact result identity survives nested confirmation and is
+/// checked again before any menu command is dispatched.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MenuGuard {
+    origin: Invocation,
+    menu: Menu,
+}
+impl MenuGuard {
+    pub fn opening(origin: &Invocation, action: &Act) -> Option<Self> {
+        let Act::Open(What::Menu(menu)) = action else { return None; };
+        Some(Self { origin: origin.clone(), menu: menu.clone() })
+    }
+    pub fn menu(&self) -> &Menu { &self.menu }
+    pub fn valid(&self, st: &State) -> bool { resolve(st, &self.origin).is_some() }
+    pub fn transfer(&self, menu: &Menu) -> Option<Self> {
+        match (&self.origin.binding.key.0.primary, menu) {
+            (ActionKey::Launch(id), Menu::Uninstall(other) | Menu::MoveTo(other)) if id == other =>
+                Some(Self { origin: self.origin.clone(), menu: menu.clone() }),
+            _ => None,
+        }
+    }
+    /// Recheck the actually available commands, not just the menu's display
+    /// label. In particular, a replaced launcher cannot be run or removed
+    /// using a confirmation that belonged to the old catalogue entry.
+    pub fn allows(&self, st: &State, current: Option<&Menu>, action: &Act) -> bool {
+        if current != Some(&self.menu) { return false; }
+        let Some((i, _)) = resolve(st, &self.origin) else { return false; };
+        let h = &st.results[i];
+        let Some(key) = ActionKey::of(action) else { return false; };
+        if matches!(key,ActionKey::Noop|ActionKey::CancelMenu) {return true;}
+        let offered = || crate::search::actions(st, h).iter().any(|(_, _, a)| ActionKey::of(a).as_ref() == Some(&key));
+        match (&self.menu, &self.origin.binding.key.0.primary) {
+            (Menu::StartApp(id), ActionKey::Launch(target)) if id == target => {
+                if key == ActionKey::Launch(id.clone()) { return true; }
+                if key == ActionKey::Open(What::Menu(Menu::MoveTo(id.clone()))) {
+                    return st.local_start_folders() && (!st.cfg.bar.native_start_pins ||
+                        st.start_layout().pins.iter().any(|p| p.eq_ignore_ascii_case(id)));
+                }
+                offered()
+            }
+            (Menu::File(path), ActionKey::Url(target)) if path == target =>
+                key == ActionKey::Url(path.clone()) || offered(),
+            (Menu::Uninstall(id), ActionKey::Launch(target)) if id == target =>
+                key == ActionKey::Uninstall(id.clone()) &&
+                crate::search::actions(st, h).iter().any(|(_, _, a)|
+                    matches!(a, Act::Open(What::Menu(Menu::Uninstall(candidate))) if candidate == id)),
+            (Menu::MoveTo(id), ActionKey::Launch(target)) if id == target && st.local_start_folders() =>
+                match key {
+                    ActionKey::NameFolder(candidate, false) => &candidate == id,
+                    ActionKey::MoveTo(candidate, destination) => &candidate == id &&
+                        match destination {
+                            Some(folder) => st.start_layout().folders.get(&folder).is_some_and(|ids| !ids.contains(id)),
+                            None => st.start_layout().folders.values().any(|ids| ids.contains(id)),
+                        },
+                    _ => false,
+                },
+            _ => false,
+        }
+    }
+}
+
+/// A clipboard slot can retain a generic label (Copy/Paste/Keep) even when
+/// it now refers to a completely different item. The ID and command, never
+/// the code digits, are the identity carried by press/focus and UIA snapshots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClipCommand {
+    CopyCode(u64), Copy(u64), Paste(u64), Pin(u64), Delete(u64), Menu(u64),
+}
+impl ClipCommand {
+    fn of(act: &Act) -> Option<Self> {
+        Some(match act {
+            Act::CopyCode(id) => Self::CopyCode(*id),
+            Act::StashCopy(id) => Self::Copy(*id),
+            Act::Paste(id) => Self::Paste(*id),
+            Act::StashPin(id) => Self::Pin(*id),
+            Act::StashDelete(id) => Self::Delete(*id),
+            Act::Open(What::Menu(Menu::Stash(id))) => Self::Menu(*id),
+            _ => return None,
+        })
+    }
+}
+/// A generic Wi-Fi row label can stay the same even if its adapter, command
+/// or password prompt has been replaced. Keep SSIDs out of diagnostic Debug.
+#[derive(Clone,PartialEq,Eq)]
+enum WifiCommand {Connect(u64,String,bool),Disconnect(u64,String),Field(WifiPrompt),Submit(WifiPrompt)}
+impl std::fmt::Debug for WifiCommand {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        match self {
+            Self::Connect(ticket,_,ask)=>f.debug_struct("WifiConnect").field("adapter",ticket).field("ask",ask).finish_non_exhaustive(),
+            Self::Disconnect(ticket,_)=>f.debug_struct("WifiDisconnect").field("adapter",ticket).finish_non_exhaustive(),
+            Self::Field(prompt)=>f.debug_tuple("WifiPasswordField").field(prompt).finish(),
+            Self::Submit(prompt)=>f.debug_tuple("WifiPasswordSubmit").field(prompt).finish(),
+        }
+    }
+}
+impl WifiCommand {
+    fn of(act:&Act)->Option<Self>{Some(match act {
+        Act::Connect(ticket,ssid,ask)=>Self::Connect(*ticket,ssid.clone(),*ask),
+        Act::Disconnect(ticket,ssid)=>Self::Disconnect(*ticket,ssid.clone()),
+        Act::WifiPasswordField(prompt)=>Self::Field(prompt.clone()),
+        Act::WifiPasswordSubmit(prompt)=>Self::Submit(prompt.clone()),
+        _=>return None,
+    })}
+}
+/// The same note ID, label or position may be reused after a new Windows
+/// grant. A queued pointer/keyboard/UIA action carries the exact old lease.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NoteCommand { Open(u32, Option<u64>), Dismiss(u32, Option<u64>), Clear(u64) }
+impl NoteCommand {
+    fn of(act: &Act) -> Option<Self> {
+        Some(match act {
+            Act::NoteOpen(id, lease) => Self::Open(*id, *lease),
+            Act::NoteDismiss(id, lease) => Self::Dismiss(*id, *lease),
+            Act::NotesClear(lease) => Self::Clear(*lease),
+            _ => return None,
+        })
+    }
+}
+#[derive(Clone,PartialEq)]
+struct SpotifyCommandKey(crate::spotify::Command,Option<crate::spotify_volume::ProviderKey>);
+impl std::fmt::Debug for SpotifyCommandKey{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_tuple("SpotifyCommand").field(&self.1).finish()}
+}
+/// Exact detached panel generation, monitor, membership and command.
+#[derive(Clone,PartialEq)]
+enum TrayCommand {
+    Surface, Passive, SwitchLayout, Open(What), Toggle(What),
+    Icon {hwnd:isize,uid:u32,key:Option<String>,menu:bool},
+}
+#[derive(Clone,PartialEq)]
+struct TrayAccess {
+    monitor:isize, group:u16, generation:u64, membership:Vec<String>, control:Option<String>, command:TrayCommand,
+}
+impl std::fmt::Debug for TrayAccess {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        // Saved tray keys can contain executable paths; never print them.
+        f.debug_struct("TrayAccess").field("monitor",&self.monitor).field("group",&self.group)
+            .field("generation",&self.generation).finish_non_exhaustive()
+    }
+}
+pub fn tray_access(st:&State,monitor:isize,group:u16,action:Option<&Act>,control:Option<&str>)->Option<ActivationKey>{
+    let saved=st.cfg.bar.tray_group(group)?;
+    let command=match action {
+        None=>TrayCommand::Surface,
+        Some(Act::None)=>TrayCommand::Passive,
+        Some(Act::SwitchLayout)=>TrayCommand::SwitchLayout,
+        Some(Act::Open(w))=>TrayCommand::Open(w.clone()),
+        Some(Act::Toggle(w))=>TrayCommand::Toggle(w.clone()),
+        Some(Act::Tray(n)|Act::TrayMenu(n))=>{
+            let icon=st.tray.get(*n)?;
+            TrayCommand::Icon{hwnd:icon.hwnd,uid:icon.uid,key:st.tray_keys.get(*n).cloned(),menu:matches!(action,Some(Act::TrayMenu(_)))}
+        }
+        _=>return None,
+    };
+    Some(ActivationKey(Activation::TrayGroup(TrayAccess{monitor,group,generation:st.tray_access_generation,
+        membership:saved.icons.clone(),control:control.map(str::to_owned),command})))
+}
+pub fn tray_runtime_scope(key:Option<&ActivationKey>)->Option<(isize,u64)> {
+    match key.map(|k|&k.0){Some(Activation::TrayGroup(access))=>Some((access.monitor,access.generation)),_=>None}
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Activation {
+    Search(Invocation),
+    Menu(MenuGuard, ActionKey),
+    Clipboard(ClipCommand),
+    Notification(NoteCommand),
+    Wifi(WifiCommand),
+    Brightness(smooth_platform::power::Target),
+    SpotifyVolume(crate::spotify_volume::Source,Option<u8>),
+    SpotifyCommand(SpotifyCommandKey),
+    Calendar(smooth_core::calendar_sync::CalendarTarget),
+    TrayGroup(TrayAccess),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivationKey(Activation);
+
+/// UIA snapshots and pointer/keyboard presses share the same immutable key.
+/// For a raw action inside a search-origin menu, include its origin and
+/// command too: a positional menu node may be reused for another app.
+pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<ActivationKey> {
+    if let Some(invocation) = invocation(act) {
+        Some(ActivationKey(Activation::Search(invocation.clone())))
+    } else if let Some(guard) = guard {
+        Some(ActivationKey(Activation::Menu(guard.clone(), ActionKey::of(act).unwrap_or(ActionKey::Unsupported))))
+    } else if let Some(command)=NoteCommand::of(act) {
+        Some(ActivationKey(Activation::Notification(command)))
+    } else if let Some(command)=WifiCommand::of(act) {
+        Some(ActivationKey(Activation::Wifi(command)))
+    } else if let Act::Spotify(cmd,provider)=act {
+        Some(ActivationKey(Activation::SpotifyCommand(SpotifyCommandKey(cmd.clone(),*provider))))
+    } else if let Act::Slide(Slide::SpotifyVolume(source))=act {
+        Some(ActivationKey(Activation::SpotifyVolume(source.clone(),None)))
+    } else if let Act::SpotifyVolume(source,percent)=act {
+        Some(ActivationKey(Activation::SpotifyVolume(source.clone(),Some(*percent))))
+    } else if let Act::CalendarRemove(target)=act {
+        Some(ActivationKey(Activation::Calendar(target.clone())))
+    } else if let Act::Slide(Slide::Brightness(target))=act {
+        Some(ActivationKey(Activation::Brightness(*target)))
+    } else {
+        ClipCommand::of(act).map(|command| ActivationKey(Activation::Clipboard(command)))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PressKey {
+    primary: Option<ActivationKey>,
+    alternate: Option<ActivationKey>,
+}
+/// The input layer keeps ordinary controls' existing label-based behavior.
+/// Bound search spots, their exact menus, and clipboard item commands opt into comparison.
+pub fn press_key(act: &Act, alt: &Act, guard: Option<&MenuGuard>) -> Option<PressKey> {
+    let primary = activation_key(act, guard);
+    let alternate = activation_key(alt, guard);
+    (primary.is_some() || alternate.is_some()).then_some(PressKey { primary, alternate })
+}
+/// Detached keyboard focus shares its group lease, without changing pointer hit/drag policy.
+pub fn keyboard_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crate::ui::Spot,guard:Option<&MenuGuard>)->Option<PressKey>{
+    if let crate::overlay::Slot::Bar(smooth_core::config::Island::TrayGroup(id))=slot{
+        let primary=tray_access(st,monitor,id,Some(&spot.act),spot.drag.as_deref());
+        let alternate=tray_access(st,monitor,id,Some(&spot.alt),spot.drag.as_deref());
+        if primary.is_none(){return None;}
+        Some(PressKey{primary,alternate})
+    }else{press_key(&spot.act,&spot.alt,guard)}
+}
+pub fn selected_target(st: &State) -> Option<Target> {
+    st.results.get(st.selected).and_then(target).cloned()
+}
+pub fn restore_selection(st: &mut State, previous: usize, key: Option<Target>) {
+    st.selected = result_binding::after_refresh(previous, key, st.results.len(),
+        |i| st.results.get(i).and_then(target).cloned());
+}
+pub fn advance(st: &mut State) {
+    st.search_generation = st.search_generation.wrapping_add(1);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smooth_core::config::{Config, Lang};
+    use smooth_platform::{apps::App, util::SystemLook};
+
+    #[test]
+    fn calendar_settings_remove_activation_binds_exact_private_source_not_host_or_row(){
+        let a="https://example.invalid/path?private=synthetic-a";let b="https://example.invalid/path?private=synthetic-b";
+        let target=|url:&str|smooth_core::calendar_sync::CalendarTarget::bind(url,smooth_platform::util::sha256).unwrap();
+        let left=Act::CalendarRemove(target(a));let right=Act::CalendarRemove(target(b));let key=activation_key(&left,None).unwrap();
+        assert_ne!(Some(key.clone()),activation_key(&right,None));assert_eq!(Some(key.clone()),activation_key(&Act::CalendarRemove(target(a)),None));
+        assert!(!format!("{key:?}").contains("synthetic-a"));assert!(!format!("{key:?}").contains("example.invalid"));
+        assert_ne!(press_key(&left,&Act::None,None),press_key(&right,&Act::None,None));
+        let queued=crate::uia::Ask::Press(Some(key),crate::ui::Role::Button);assert!(!queued.matches(&activation_key(&right,None),crate::ui::Role::Button));
+    }
+
+    fn state() -> State {
+        let mut cfg = Config::default();
+        cfg.bar.native_start_pins = false;
+        cfg.bar.native_taskbar_pins = false;
+        cfg.bar.start_pins = Some(vec![]);
+        let mut st = State::new(cfg, SystemLook { dark: true, transparency: true, animations: false, h24: true, language: Lang::En });
+        st.browsing = true;
+        st.search_generation = 7;
+        st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new("mock"));
+        st.apps = ["a", "b"].into_iter().map(|id| App {
+            id: id.into(), name: "Same name".into(), target: format!(r"C:\Preview\{id}.exe"),
+            remove: Remove::Package(format!("Package.{id}")), ..Default::default()
+        }).collect();
+        st.results = st.apps.iter().map(|app| Hit { title: app.name.clone(), sub: String::new(), icon: IconRef::App(app.id.clone()),
+            act: Act::Launch(app.id.clone()), identity: Some(Target::app(app)), kind: "App", more: vec![], score: 50 }).collect();
+        st
+    }
+    fn resolved(st: &State, act: &Act) -> Option<(usize, Act)> {
+        resolve(st, invocation(act)?)
+    }
+
+    #[test]
+    fn generic_clipboard_button_press_never_retargets_a_replacement_offer_or_item() {
+        let commands: [fn(u64) -> Act; 6] = [Act::CopyCode, Act::StashCopy, Act::Paste, Act::StashPin, Act::StashDelete,
+            |id| Act::Open(What::Menu(Menu::Stash(id)))];
+        for command in commands {
+            let (a,b) = (command(10), command(11));
+            // Same physical spot and label, as the actual input layer allows
+            // them only if this immutable PressKey also matches at release.
+            let old = press_key(&a, &Act::None, None);
+            assert!(old.is_some());
+            assert_eq!(old, press_key(&a, &Act::None, None));
+            assert_ne!(old, press_key(&b, &Act::None, None));
+            assert_ne!(old, press_key(&Act::None, &Act::None, None));
+            let old_context = press_key(&Act::None, &a, None);
+            assert_ne!(old_context, press_key(&Act::None, &b, None));
+            assert_ne!(activation_key(&a, None), activation_key(&b, None));
+        }
+        assert_ne!(activation_key(&Act::CopyCode(10), None), activation_key(&Act::StashCopy(10), None));
+        assert_ne!(activation_key(&Act::StashCopy(10), None), activation_key(&Act::StashDelete(10), None));
+        assert!(activation_key(&Act::StashClear, None).is_none()); // no positional item
+    }
+
+    #[test]
+    fn same_wifi_label_new_adapter_operation_ask_or_prompt_is_a_different_press(){
+        let row=Act::Connect(1,"fixture-private-ssid".into(),true);
+        let key=press_key(&row,&Act::None,None);assert!(key.is_some());
+        for replacement in [Act::Connect(2,"fixture-private-ssid".into(),true),Act::Connect(1,"another-ssid".into(),true),
+            Act::Connect(1,"fixture-private-ssid".into(),false),Act::Disconnect(1,"fixture-private-ssid".into())]{
+            assert_ne!(key,press_key(&replacement,&Act::None,None));
+        }
+        assert!(!format!("{key:?}").contains("fixture-private-ssid"));
+        let mut st=state();st.net.wifi=Some(true);st.net.wifi_adapter=Some(1);
+        st.net.networks=vec![smooth_platform::net::Wifi{ssid:"fixture-private-ssid".into(),secure:true,..Default::default()}];
+        let first=st.begin_wifi_prompt(1,"fixture-private-ssid".into()).unwrap();
+        let field=Act::WifiPasswordField(first.clone());let submit=Act::WifiPasswordSubmit(first.clone());
+        assert_eq!(st.field_for_action(&field),Some(Field::WifiPassword));
+        let second=st.begin_wifi_prompt(1,"fixture-private-ssid".into()).unwrap();assert_ne!(first,second);
+        assert!(!st.wifi_prompt_current(&first));assert!(st.wifi_prompt_current(&second));assert_eq!(st.field_for_action(&field),None);
+        assert_ne!(press_key(&field,&Act::None,None),press_key(&Act::WifiPasswordField(second.clone()),&Act::None,None));
+        assert_ne!(press_key(&submit,&Act::None,None),press_key(&Act::WifiPasswordSubmit(second.clone()),&Act::None,None));
+        st.net.wifi_adapter=Some(2);assert!(!st.wifi_prompt_current(&second));
+        assert_eq!(st.field_for_action(&Act::Field(Field::WifiPassword)),None);
+    }
+    #[test]
+    fn stale_rendered_row_never_runs_the_new_action_at_its_old_index() {
+        let mut st = state();
+        let rendered = primary(&st, 0, false);
+        st.results.insert(0, Hit { title: "Shutdown".into(), sub: String::new(), icon: IconRef::Glyph('x'),
+            act: Act::Session(Session::ShutDown), identity: Target::plain(&Act::Session(Session::ShutDown)), kind: "Command", more: vec![], score: 500 });
+        // No actual action is executed in the test. Even a very dangerous new
+        // result at exactly the original index cannot become that callback.
+        assert!(matches!(resolved(&st, &rendered), Some((1, Act::Launch(id))) if id == "a"));
+        st.results.remove(1);
+        assert!(resolved(&st, &rendered).is_none());
+    }
+
+    #[test]
+    fn wide_card_open_admin_and_uninstall_are_bound_to_original_selection() {
+        let mut st = state();
+        let old = primary(&st, 0, true);
+        let admin = secondary(&st, 0, &Act::Admin("a".into()));
+        let uninstall = secondary(&st, 0, &Act::Open(What::Menu(Menu::Uninstall("a".into()))));
+        assert!(matches!(resolved(&st, &admin), Some((0, Act::Admin(id))) if id == "a"));
+        st.results.swap(0, 1);
+        assert!(resolved(&st, &old).is_none());
+        assert!(resolved(&st, &admin).is_none());
+        assert!(resolved(&st, &uninstall).is_none());
+        let new = primary(&st, 0, true);
+        assert_ne!(press_key(&old, &Act::None, None), press_key(&new, &Act::None, None), "generic Open labels must not authorize a new target");
+        let new_admin = secondary(&st, 0, &Act::Admin("b".into()));
+        assert_ne!(press_key(&admin, &Act::None, None), press_key(&new_admin, &Act::None, None));
+        st.selected = 1;
+        assert!(matches!(resolved(&st, &old), Some((1, Act::Launch(id))) if id == "a"));
+        assert!(matches!(resolved(&st, &uninstall), Some((1, Act::Open(What::Menu(Menu::Uninstall(id))))) if id == "a"));
+    }
+
+    #[test]
+    fn stale_secondary_command_or_changed_launcher_is_refused() {
+        let mut st = state();
+        let pin = secondary(&st, 0, &Act::StartPin("a".into(), true));
+        assert!(matches!(resolved(&st, &pin), Some((0, Act::StartPin(id, true))) if id == "a"));
+        st.cfg.bar.start_pins = Some(vec!["a".into()]);
+        assert!(resolved(&st, &pin).is_none(), "old Pin action no longer offered");
+        let open = primary(&st, 0, false);
+        let admin = secondary(&st, 0, &Act::Admin("a".into()));
+        st.apps[0].target = r"C:\Other\a.exe".into();
+        assert!(resolved(&st, &open).is_none(), "same app id but changed executable");
+        assert!(resolved(&st, &admin).is_none());
+    }
+
+    #[test]
+    fn nested_search_menu_confirmation_cannot_outlive_its_launcher_or_command() {
+        let mut st = state();
+        let open = context(&st, 0, &Menu::StartApp("a".into()));
+        let (_, menu_act) = resolved(&st, &open).unwrap();
+        let guard = MenuGuard::opening(invocation(&open).unwrap(), &menu_act).unwrap();
+        let admin = Act::Admin("a".into());
+        assert!(guard.allows(&st, Some(guard.menu()), &admin));
+        assert!(!guard.allows(&st, Some(guard.menu()), &Act::Admin("b".into())));
+        let old_key = activation_key(&admin, Some(&guard));
+        let changed = context(&st, 1, &Menu::StartApp("b".into()));
+        let (_, other_menu) = resolved(&st, &changed).unwrap();
+        let other = MenuGuard::opening(invocation(&changed).unwrap(), &other_menu).unwrap();
+        assert_ne!(old_key, activation_key(&Act::Admin("b".into()), Some(&other)));
+        let pin = Act::StartPin("a".into(), true);
+        assert!(guard.allows(&st, Some(guard.menu()), &pin));
+        st.cfg.bar.start_pins = Some(vec!["a".into()]);
+        assert!(!guard.allows(&st, Some(guard.menu()), &pin));
+
+        let confirm = Menu::Uninstall("a".into());
+        assert!(guard.allows(&st, Some(guard.menu()), &Act::Open(What::Menu(confirm.clone()))));
+        let confirmation = guard.transfer(&confirm).unwrap();
+        assert!(confirmation.allows(&st, Some(&confirm), &Act::Uninstall("a".into())));
+        assert!(!confirmation.allows(&st, Some(&confirm), &Act::Uninstall("b".into())));
+        assert!(guard.transfer(&Menu::Uninstall("b".into())).is_none());
+        st.apps[0].remove = Remove::Package("Changed.Package".into());
+        assert!(!confirmation.valid(&st));
+        assert!(!confirmation.allows(&st, Some(&confirm), &Act::Uninstall("a".into())));
+        assert!(!guard.allows(&st, Some(guard.menu()), &admin));
+    }
+
+    #[test]
+    fn window_binding_rejects_changed_cached_or_observed_process_identity() {
+        let mut st = state();
+        let h = 123;
+        let w = smooth_platform::wins::Win { hwnd: h, title: "Same name".into(), aumid: "test.app".into(),
+            exe: r"C:\Preview\app.exe".into(), pid: 42, minimized: false, extent: (100, 100), monitor: 0 };
+        st.wins = vec![w.clone()];
+        st.results = vec![Hit { title: w.title.clone(), sub: String::new(), icon: IconRef::Glyph('x'),
+            act: Act::Window(h), identity: Target::window(&w, 77), kind: "Window", more: vec![], score: 50 }];
+        let old = primary(&st, 0, true);
+        let command = invocation(&old).unwrap();
+        assert!(matches!(resolved(&st, &old), Some((0, Act::Window(handle))) if handle == h));
+        assert_eq!(command.window_target(), Some((h, 42, 77)));
+        assert!(command.matches_window_activation(h, true, 77));
+        assert!(!command.matches_window_activation(h, false, 77));
+        assert!(!command.matches_window_activation(h, true, 999));
+        assert!(!command.matches_window_activation(999, true, 77));
+        st.wins[0].pid = 43; // reused HWND
+        assert!(resolved(&st, &old).is_none());
+        st.wins[0] = w;
+        st.wins[0].exe = r"C:\Other\app.exe".into();
+        assert!(resolved(&st, &old).is_none());
+        st.wins.clear();
+        assert!(resolved(&st, &old).is_none());
+    }
+
+    #[test]
+    fn generation_rank_and_query_prevent_late_callbacks_even_if_name_returns() {
+        let mut st = state();
+        let original = primary(&st, 0, false);
+        st.rank = Rank::Newest;
+        assert!(resolved(&st, &original).is_none());
+        st.rank = Rank::Relevant;
+        st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new("different"));
+        assert!(resolved(&st, &original).is_none());
+        st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new("mock"));
+        advance(&mut st); // even the same eventual query is a new interaction
+        assert!(resolved(&st, &original).is_none());
+        assert!(matches!(resolved(&st, &primary(&st, 0, true)), Some((0, Act::Launch(id))) if id == "a"));
+    }
+
+    #[test]
+    fn async_refresh_follows_selected_identity_and_file_context_keeps_exact_path() {
+        let mut st = state();
+        let previous = st.selected;
+        let chosen = selected_target(&st);
+        st.results.swap(0, 1);
+        restore_selection(&mut st, previous, chosen);
+        assert_eq!(st.selected, 1);
+        let path = r"C:\Preview\selected.txt";
+        let path2 = r"C:\Other\selected.txt";
+        st.results = vec![crate::search::file_hit(&smooth_platform::files::Hit { name: "Same filename".into(), path: path.into(), folder: false })];
+        st.selected = 0;
+        let file_menu = context(&st, 0, &Menu::File(path.into()));
+        let copy = secondary(&st, 0, &Act::Copy(path.into()));
+        assert!(matches!(resolved(&st, &file_menu), Some((0, Act::Open(What::Menu(Menu::File(p))))) if p == path));
+        assert!(matches!(resolved(&st, &copy), Some((0, Act::Copy(p))) if p == path));
+        let previous = st.selected;
+        let chosen = selected_target(&st);
+        st.results[0] = crate::search::file_hit(&smooth_platform::files::Hit { name: "Same filename".into(), path: path2.into(), folder: false });
+        restore_selection(&mut st, previous, chosen);
+        assert_eq!(st.selected, result_binding::NO_SELECTION);
+        assert!(resolved(&st, &file_menu).is_none());
+        assert!(resolved(&st, &copy).is_none());
+    }
+    #[test]
+    fn rendered_notification_open_dismiss_clear_match_exact_grant_and_operation() {
+        let old = [Act::NoteOpen(7, Some(1)), Act::NoteDismiss(7, Some(1)), Act::NotesClear(1)];
+        let new = [Act::NoteOpen(7, Some(2)), Act::NoteDismiss(7, Some(2)), Act::NotesClear(2)];
+        for (a, b) in old.iter().zip(new.iter()) {
+            assert!(activation_key(a, None).is_some());
+            assert_ne!(activation_key(a, None), activation_key(b, None));
+            assert_ne!(press_key(a, &Act::None, None), press_key(b, &Act::None, None));
+        }
+        assert_ne!(activation_key(&old[0], None), activation_key(&old[1], None));
+        assert_ne!(activation_key(&Act::NoteOpen(7, Some(1)), None), activation_key(&Act::NoteOpen(8, Some(1)), None));
+        assert_ne!(activation_key(&Act::NoteDismiss(7, Some(1)), None), activation_key(&Act::NoteDismiss(7, None), None));
+    }
+
+}
+
+
+#[test]
+fn spotify_volume_activation_cannot_retarget_same_position_or_provider() {
+    use crate::spotify_volume::Source;
+    let a=Source::Windows{epoch:6,ticket:1};
+    let b=Source::Windows{epoch:6,ticket:2};
+    let c=Source::Windows{epoch:10,ticket:1};
+    let web=Source::Web("synthetic-device".into(),5);
+    let slider=|source:Source|Act::Slide(Slide::SpotifyVolume(source));
+    let key=activation_key(&slider(a.clone()),None).unwrap();
+    for other in [b,c,web] {assert_ne!(Some(key.clone()),activation_key(&slider(other),None));}
+    let pressed=press_key(&slider(a.clone()),&Act::None,None).unwrap();
+    assert_eq!(Some(pressed),press_key(&slider(a.clone()),&Act::None,None));
+    assert_ne!(Some(key),activation_key(&Act::SpotifyVolume(a,0),None));
+}

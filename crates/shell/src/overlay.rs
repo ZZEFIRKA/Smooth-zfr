@@ -67,11 +67,11 @@ fn explicit_click_policy(act: &Act) -> win::ClickPolicy {
     }
 }
 fn click_policy(st: &State, act: &Act) -> win::ClickPolicy {
-    if let Act::Result(i) = act {
-        st.results.get(*i).map_or(win::ClickPolicy::Passive, |result| match explicit_click_policy(&result.act) {
-            win::ClickPolicy::Passive => win::ClickPolicy::Passive,
-            _ => win::ClickPolicy::Left, // Middle-click on Result doesn't perform the result action.
-        })
+    if let Act::Result(invocation) = act {
+        // Only the immutable intended action is classified here. Its actual
+        // authorization is checked at activation, not by a stale index.
+        if crate::search_identity::takes_foreground(st, invocation) { win::ClickPolicy::Left }
+        else { win::ClickPolicy::Passive }
     } else {
         explicit_click_policy(act)
     }
@@ -166,6 +166,9 @@ pub struct Overlay {
     carriers: Vec<(Island, Carrier)>,
     pop: Option<Surface>,
     sheet: Option<Surface>,
+    /// A failed Settings resume may have advanced logical scroll without
+    /// painting/attaching every strip. Do not trust that body on retry.
+    retry_settings_sheet: bool,
     menu: Option<Surface>,
     /// A context menu anywhere makes a click outside it dismiss-only.
     click_menu_open: bool,
@@ -262,6 +265,7 @@ impl Overlay {
             carriers: vec![],
             pop: None,
             sheet: None,
+            retry_settings_sheet:false,
             menu: None,
             click_menu_open: false,
             tip: None,
@@ -389,8 +393,20 @@ impl Overlay {
         self.strip = None;
     }
 
+    pub(crate) fn retry_settings_sheet(&mut self){self.retry_settings_sheet=true;}
+
     /// Bring everything on this screen in line with the state.
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
+        if self.retry_settings_sheet{
+            // Remove only the failed Settings visual. Keep the marker on
+            // failure so a later refresh cannot use a logically advanced,
+            // partially composed body as a successful scroll restoration.
+            if let Some(s)=self.sheet.as_ref().filter(|s|matches!(s.what,What::Settings(_))){
+                self.panels.Children()?.Remove(&s.glass.root)?;
+                self.sheet=None;
+            }
+            self.retry_settings_sheet=false;
+        }
         self.click_menu_open = shown.menu.is_some();
         let sh = self.gfx.shared.clone();
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
@@ -519,8 +535,13 @@ impl Overlay {
                     } else {
                         motion.popover()
                     };
-                    s.glass.pop_in((at.0 * self.scale, at.1 * self.scale), time)?;
-                    *slot = Some(s);
+                    if let Err(err)=s.glass.pop_in((at.0*self.scale,at.1*self.scale),time){
+                        // It was already inserted. Retain a failed Settings
+                        // visual so its scoped retry can remove it exactly.
+                        if matches!(p.what,What::Settings(_)){*slot=Some(s);}
+                        return Err(err);
+                    }
+                    *slot=Some(s);
                 }
                 (Some(_), None) => {
                     let s = slot.take().unwrap();
@@ -714,7 +735,7 @@ impl Overlay {
         }
         for s in self.bar.iter().filter(|b| self.side.shows(b.0)).map(|b| &b.1).chain([&self.pop, &self.sheet, &self.menu].into_iter().flatten()) {
             let r = px(s.rect, k);
-            v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(&s.what, s.rect.h) * k) as i32));
+            v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(st, &s.what, s.rect.h) * k) as i32));
         }
         if v != self.region {
             win::region(self.input, &v);
@@ -723,6 +744,16 @@ impl Overlay {
         self.publish_click_map(st);
     }
 
+    fn drop_policy(&self,st:&State,act:&Act)->crate::drop_policy::Policy {
+        use crate::drop_policy::Policy;
+        if self.kept_off || st.cfg.bar.drag_delay==0 {return Policy::Reject;}
+        let exists=match act {
+            Act::App(id)=>st.tasks.iter().any(|t|t.id==*id&&!t.windows.is_empty()),
+            Act::Window(h)=>st.wins.iter().any(|w|w.hwnd==*h),
+            _=>false,
+        };
+        if exists {Policy::Hover}else{Policy::Reject}
+    }
     fn publish_click_map(&self, st: &State) {
         let layers = self.hit_slots().into_iter()
             // A click *outside* an open menu only dismisses it, even if a lower
@@ -733,7 +764,13 @@ impl Overlay {
             Some(win::ClickLayer {
                 rect: f.rect,
                 edge: matches!(f.what, What::Island(_)).then(|| self.to_the_edge(st, f.rect)),
-                page: f.page.click_page(|act| click_policy(st, act)),
+                page: f.page.click_page(|act| click_policy(st, act),|act|self.drop_policy(st,act),
+                    if !self.kept_off && st.cfg.home.stash {
+                        use crate::drop_policy::Policy;
+                        if f.what==What::Island(Island::Pill) {Some((rect(0.0,0.0,f.rect.w,f.rect.h),Policy::Pill))}
+                        else if f.what==What::Home && st.tab==Tab::Stash {f.page.out.stash_drop.map(|r|(r,Policy::Stash))}
+                        else {None}
+                    } else {None}),
             })
         }).collect();
         let desktop = (!self.click_menu_open).then(|| self.desktop_corner(st)).flatten().map(|r| px(r, self.scale));

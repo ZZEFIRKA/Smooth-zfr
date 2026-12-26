@@ -16,7 +16,7 @@ pub const W: f32 = 880.0;
 pub const H: f32 = 620.0;
 const NAV: f32 = 216.0;
 
-fn page(p: Page) -> (char, &'static str) {
+pub(crate) fn page(p: Page) -> (char, &'static str) {
     match p {
         Page::General => (g::SETTINGS, tr("General")),
         Page::Look => (g::BRUSH, tr("Appearance")),
@@ -33,54 +33,140 @@ fn page(p: Page) -> (char, &'static str) {
     }
 }
 
-pub fn draw(ui: &mut Ui, p: Page) {
+#[derive(Clone, Copy)]
+struct Navigation {
+    width: f32,
+    columns: usize,
+    compact: bool,
+}
+
+fn navigation(w: f32, h: f32) -> Navigation {
+    let full_height = 28.0 + 46.0 + 6.0 + Page::ALL.len() as f32 * 36.0;
+    if w >= 680.0 && h >= full_height {
+        return Navigation { width: NAV.min(w * 0.30), columns: 1, compact: false };
+    }
+    // A small logical desktop (for example 150%-200% scaling on a secondary
+    // display) must still expose every page, rather than drawing rows outside.
+    let free = (h - 52.0).max(1.0);
+    let rows = (free / 32.0).floor().max(1.0) as usize;
+    let columns = Page::ALL.len().div_ceil(rows).clamp(1, 4);
+    let width = (columns as f32 * 40.0 + 12.0).min(w * 0.36).max(44.0_f32.min(w));
+    Navigation { width, columns, compact: true }
+}
+
+fn navigation_item(ui: &mut Ui, r: Rect, x: Page, selected: Page, compact: bool) {
     let c = ui.c;
-    let mut a = ui.p.area();
-    let nav_width = NAV.min(a.w * 0.30);
-    let mut nav = a.cut_left(nav_width).inset(12.0, 14.0);
-    let mut top = nav.cut_top(46.0);
-    top.cut_left(8.0);
-    mark(ui, top.cut_left(22.0).center(20.0, 20.0));
-    top.cut_left(10.0);
-    ui.text(smooth_core::APP, top, 15.0, 600, c.text);
-    nav.cut_top(6.0);
-    for x in Page::ALL {
-        let r = nav.cut_top(36.0).inset(0.0, 1.5);
-        let on = x == p;
-        let (gl, name) = page(x);
-        if on {
-            ui.out.ring = Some((r, 12.0));
+    let on = x == selected;
+    let (gl, name) = page(x);
+    if on {
+        ui.out.ring = Some((r, 12.0));
+    }
+    let spot = ui.spot(r, name, 12.0, Act::Open(What::Settings(x)));
+    spot.role = Role::Radio(on);
+    spot.tip = Some(name.into());
+    let updating = x == Page::About && ui.st.update.newer().is_some();
+    if compact {
+        ui.p.icon(gl, r, 16.0, if on { c.accent } else { c.dim });
+        if updating {
+            ui.p.circle(r.right() - 5.0, r.y + 5.0, 2.7, c.accent);
         }
-        ui.spot(r, name, 12.0, Act::Open(What::Settings(x))).role = Role::Radio(on);
+    } else {
         let mut q = r.inset(11.0, 0.0);
         ui.p.icon(gl, q.cut_left(18.0), 15.0, if on { c.accent } else { c.dim });
         q.cut_left(11.0);
-        ui.text(name, q, 13.0, if on { 600 } else { 400 }, c.text);
-        if x == Page::About && ui.st.update.newer().is_some() {
+        if updating {
+            q.cut_right(9.0);
+        }
+        let weight = if on { 600 } else { 400 };
+        if ui.p.measure(name, 13.0, weight) > q.w {
+            let mut size = 12.5;
+            let mut h = ui.p.height(name, size, weight, q.w).ceil() + 1.0;
+            // Leave enough vertical space for both lines rather than letting
+            // DirectWrite trim a long translated label on the second line.
+            while h > q.h && size > 11.5 {
+                size -= 0.5;
+                h = ui.p.height(name, size, weight, q.w).ceil() + 1.0;
+            }
+            let mut style = Ui::style(size, weight, c.text, smooth_compose::Align::Left);
+            style.wrap = true;
+            ui.p.text(name, rect(q.x, q.cy() - h.min(q.h) / 2.0, q.w, h.min(q.h)), style);
+        } else {
+            ui.text(name, q, 13.0, weight, c.text);
+        }
+        if updating {
             ui.p.circle(r.right() - 14.0, r.cy(), 3.5, c.accent);
         }
     }
-    ui.p.fill(rect(a.x, a.y + 16.0, 1.0, a.h - 32.0), 0.0, c.line);
-    let mut a = a.inset(26.0, 16.0);
-    let mut head = a.cut_top(42.0);
+}
+
+fn search_box(ui: &mut Ui, mut r: Rect) {
+    if !ui.st.draft(Field::SettingsSearch).is_empty() {
+        let clear = r.cut_right(32.).center(28.,28.);
+        ui.icon_button(clear, g::CLOSE, tr("Clear search"), Act::ClearSettingsSearch);
+    }
+    ui.field(r, Field::SettingsSearch, tr("Search settings"), None, 13.0);
+}
+
+fn settings_heading(ui: &mut Ui, p: Page, mut head: Rect, small: bool) {
     ui.icon_button(head.cut_right(34.0).center(32.0, 32.0), g::CLOSE, tr("Close"), Act::Close);
-    let search=head.cut_right((head.w*0.43).min(243.)).inset(6.,4.);
-    ui.field(search,Field::SettingsSearch,tr("Search settings"),None,13.);
+    if !small {
+        let search = head.cut_right((head.w * 0.43).min(243.0)).inset(6.0, 4.0);
+        search_box(ui, search);
+    }
     let grab_area = head;
     let dots = head.cut_right(24.0);
     for x in [-3.0, 3.0] {
         for y in [-5.0, 0.0, 5.0] {
-            ui.p.circle(dots.cx() + x, dots.cy() + y, 1.15, c.faint);
+            ui.p.circle(dots.cx() + x, dots.cy() + y, 1.15, ui.c.faint);
         }
     }
-    ui.text(page(p).1, head, 20.0, 600, c.text);
+    ui.text(page(p).1, head, if small { 17.0 } else { 20.0 }, 600, ui.c.text);
     let grip = ui.spot(grab_area, tr("Drag to move Settings"), 10.0, Act::SettingsGrip);
     grip.tip = Some(tr("Drag to move Settings").into());
+    grip.detail = page(p).1.into();
+}
+
+pub fn draw(ui: &mut Ui, p: Page) {
+    let c = ui.c;
+    let mut a = ui.p.area();
+    let plan = navigation(a.w, a.h);
+    let nav_area = a.cut_left(plan.width);
+    if plan.compact {
+        let mut nav = nav_area.inset(6.0, 9.0);
+        mark(ui, nav.cut_top(30.0).center(20.0, 20.0));
+        nav.cut_top(4.0);
+        let rows = Page::ALL.len().div_ceil(plan.columns);
+        let h = (nav.h / rows as f32).min(36.0);
+        for pages in Page::ALL.chunks(plan.columns) {
+            for (&x, r) in pages.iter().zip(nav.cut_top(h).columns(plan.columns, 2.0)) {
+                navigation_item(ui, r.inset(0.0, 1.0), x, p, true);
+            }
+        }
+    } else {
+        let mut nav = nav_area.inset(12.0, 14.0);
+        let mut top = nav.cut_top(46.0);
+        top.cut_left(8.0);
+        mark(ui, top.cut_left(22.0).center(20.0, 20.0));
+        top.cut_left(10.0);
+        ui.text(smooth_core::APP, top, 15.0, 600, c.text);
+        nav.cut_top(6.0);
+        for x in Page::ALL {
+            navigation_item(ui, nav.cut_top(36.0).inset(0.0, 1.5), x, p, false);
+        }
+    }
+    ui.p.fill(rect(a.x, a.y + 16.0, 1.0, (a.h - 32.0).max(0.0)), 0.0, c.line);
+    let narrow = a.w < 490.0;
+    let mut a = a.inset(if narrow { 14.0 } else { 26.0 }, if plan.compact { 12.0 } else { 16.0 });
+    settings_heading(ui, p, a.cut_top(if narrow { 36.0 } else { 42.0 }), narrow);
+    if narrow {
+        let search = a.cut_top(34.0).inset(0.0, 2.0);
+        search_box(ui, search);
+    }
     a.cut_top(8.0);
     // Measure the page by laying it out without painting.
     let h = {
         let query=ui.st.draft(Field::SettingsSearch).trim().to_lowercase();
-        let mut l = List { ui,query, a: rect(0.0, 0.0, a.w, 1e5), dry: true };
+        let mut l = List { heading: None, ui,query, a: rect(0.0, 0.0, a.w, 1e5), dry: true };
         rows(&mut l, p);
         1e5 - l.a.h
     };
@@ -90,7 +176,26 @@ pub fn draw(ui: &mut Ui, p: Page) {
 pub fn body(ui: &mut Ui, p: Page) {
     let a = ui.p.area();
     let query=ui.st.draft(Field::SettingsSearch).trim().to_lowercase();
-    rows(&mut List { ui, a, dry: false,query }, p);
+    rows(&mut List { heading: None, ui, a, dry: false,query }, p);
+}
+
+fn wrapped_height(sh: &smooth_compose::painter::Shared, text: &str, size: f32, width: f32) -> f32 {
+    let one = sh.measure(text, size, 400, None);
+    if one.0 <= width && !text.contains('\n') {
+        one.1.ceil() + 1.0
+    } else {
+        sh.measure(text, size, 400, Some(width.max(1.0))).1.ceil() + 1.0
+    }
+}
+
+fn wrapped_row_text(ui: &Ui, text: &str, r: Rect, size: f32, color: Color) {
+    if ui.p.measure(text, size, 400) <= r.w && !text.contains('\n') {
+        ui.text(text, r, size, 400, color);
+    } else {
+        let mut style = Ui::style(size, 400, color, smooth_compose::Align::Left);
+        style.wrap = true;
+        ui.p.text(text, r, style);
+    }
 }
 
 struct List<'u, 'a, 'p> {
@@ -98,6 +203,7 @@ struct List<'u, 'a, 'p> {
     a: Rect,
     dry: bool,
     query:String,
+    heading: Option<Page>,
 }
 
 type Pick<'x> = (&'x str, bool, Change);
@@ -117,24 +223,51 @@ impl List<'_, '_, '_> {
             self.ui.text(s, r.inset(4.0, 0.0), 12.5, 600, self.ui.c.dim);
         }
     }
-    /// The frame of one setting, with a control of width `ctl`; returns the place for it.
+    fn group_heading(&mut self) {
+        if let Some(p) = self.heading.take() {
+            let r = self.a.cut_top(32.).inset(5., 0.);
+            if !self.dry {
+                self.ui.text(page(p).1, r, 12.5, 600, self.ui.c.dim);
+            }
+        }
+    }
+    fn control_width(&self, desired: f32) -> f32 {
+        desired.min((self.a.w - 32.0).max(1.0)).max(0.0)
+    }
+
+    /// The frame of one setting. The exact same widths and wrapping determine its
+    /// scrollable height during the measure and paint passes.
     fn row(&mut self, title: &str, sub: &str, ctl: f32) -> Option<Rect> {
         if !self.matches(title,sub){return None;}
-        let r = self.a.cut_top(if sub.is_empty() { 50.0 } else { 62.0 }).inset(0.0, 3.0);
+        self.group_heading();
+        let ctl = self.control_width(ctl);
+        let available = self.control_width(f32::MAX);
+        let beside = (available - ctl - if ctl > 0.0 { 14.0 } else { 0.0 }).max(1.0);
+        let stacked = ctl > 0.0 && beside < 135.0;
+        let w = if stacked { available } else { beside };
+        let sh = self.ui.p.shared();
+        let title_h = wrapped_height(sh, title, 13.5, w).max(20.0);
+        let sub_h = if sub.is_empty() { 0.0 } else { wrapped_height(sh, sub, 12.0, w).max(18.0) };
+        let text_h = title_h + sub_h;
+        let card_h = if stacked {
+            text_h + 16.0 + 42.0
+        } else {
+            (text_h + 16.0).max(if sub.is_empty() { 44.0 } else { 56.0 })
+        };
+        let r = self.a.cut_top(card_h + 6.0).inset(0.0, 3.0);
         if self.dry {
             return None;
         }
         let c = self.ui.c;
         self.ui.p.fill(r, 14.0, c.card);
-        let q = r.inset(16.0, 0.0);
-        let w = q.w - ctl - 14.0;
-        if sub.is_empty() {
-            self.ui.text(title, rect(q.x, q.y, w, q.h), 13.5, 400, c.text);
-        } else {
-            self.ui.text(title, rect(q.x, q.y + 9.0, w, 20.0), 13.5, 400, c.text);
-            self.ui.text(sub, rect(q.x, q.y + 29.0, w, 18.0), 12.0, 400, c.faint);
+        let mut q = r.inset(16.0, 0.0);
+        let below = stacked.then(|| q.cut_bottom(42.0));
+        let y = q.cy() - text_h / 2.0;
+        wrapped_row_text(self.ui, title, rect(q.x, y, w, title_h), 13.5, c.text);
+        if sub_h > 0.0 {
+            wrapped_row_text(self.ui, sub, rect(q.x, y + title_h, w, sub_h), 12.0, c.faint);
         }
-        Some(q)
+        Some(below.unwrap_or(q))
     }
     fn toggle(&mut self, title: &str, sub: &str, on: bool, f: fn(&mut Config)) {
         self.switch(title, sub, on, Act::Set(Rc::new(f)));
@@ -145,10 +278,10 @@ impl List<'_, '_, '_> {
         }
     }
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
-        if self.dry {self.row(title,sub,0.);return;}
         if !self.matches(title,sub){return;}
         let w = items.iter().map(|i| self.ui.p.measure(i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
-        let w = (w * items.len() as f32).min((self.a.w - 32.0) * 0.62);
+        let available = self.control_width(f32::MAX);
+        let w = (w * items.len() as f32).min(if available < 400.0 { available } else { available * 0.62 });
         let Some(q) = self.row(title, sub, w) else { return };
         let r = rect(q.right() - w, q.cy() - 17.0, w, 34.0);
         let v: Vec<_> = items.iter().map(|(l, on, f)| (l.to_string(), *on, Act::Set(f.clone()))).collect();
@@ -173,11 +306,13 @@ impl List<'_, '_, '_> {
         self.display_slider(title, sub, f32::from(value.saturating_sub(lo)) / f32::from(hi - lo), &shown, Slide::Setting(k));
     }
     fn display_slider(&mut self, title: &str, sub: &str, value: f32, shown: &str, slide: Slide) {
-        let w = 228.0_f32.min((self.a.w - 32.0) * 0.57);
+        let available = self.control_width(f32::MAX);
+        let w = 228.0_f32.min(if available < 360.0 { available } else { available * 0.57 });
         if let Some(q) = self.row(title, sub, w) {
             let mut r = rect(q.right() - w, q.cy() - 15.0, w, 30.0);
-            self.ui.right(shown, r.cut_right(54.0), 12.5, 600, self.ui.c.text);
-            r.cut_right(6.0);
+            let shown_w = 54.0_f32.min(r.w * 0.4);
+            self.ui.right(shown, r.cut_right(shown_w), 12.5, 600, self.ui.c.text);
+            r.cut_right(6.0_f32.min(r.w * 0.1));
             self.ui.slider(r, value, None, title, slide);
             if let Some(s) = self.ui.out.spots.last_mut() {
                 s.detail = shown.into();
@@ -185,16 +320,16 @@ impl List<'_, '_, '_> {
         }
     }
     fn button(&mut self, title: &str, sub: &str, label: &str, act: Act) {
-        if self.dry {self.row(title,sub,0.);return;}
         if !self.matches(title,sub){return;}
-        let w = self.ui.p.measure(label, 13.0, 600) + 32.0;
+        let w = self.control_width(self.ui.p.measure(label, 13.0, 600) + 32.0);
         if let Some(q) = self.row(title, sub, w) {
             self.ui.button(rect(q.right() - w, q.cy() - 16.0, w, 32.0), None, label, Kind::Normal, act).detail =
                 [title, sub].iter().filter(|s| !s.is_empty()).map(|s| s.to_string()).collect::<Vec<_>>().join(", ");
         }
     }
     fn field(&mut self, title: &str, sub: &str, f: Field, hint: &str) {
-        let w = (self.a.w - 32.0) * 0.36;
+        let available = self.control_width(f32::MAX);
+        let w = if available < 360.0 { available.min(180.0) } else { available * 0.36 };
         if let Some(q) = self.row(title, sub, w) {
             self.ui.field(rect(q.right() - w, q.cy() - 17.0, w, 34.0), f, hint, None, 13.0);
             if let Some(s) = self.ui.out.spots.last_mut() {
@@ -204,6 +339,7 @@ impl List<'_, '_, '_> {
     }
     fn note(&mut self, s: &str) {
         if !self.matches(s,""){return;}
+        self.group_heading();
         let w = self.a.w - 8.0;
         let h = self.ui.p.shared().measure(s, 12.5, 400, Some(w)).1;
         let r = self.a.cut_top(h + 12.0);
@@ -314,8 +450,60 @@ fn spotify(l: &mut List, cfg: &Config) {
 fn rows(l:&mut List,p:Page) {
     if l.ui.st.draft(Field::SettingsSearch).trim().is_empty(){ page_rows(l,p); return; }
     let top=l.a.y;
-    for page in Page::ALL {page_rows(l,page);}
+    for page in Page::ALL {
+        l.heading = Some(page);
+        page_rows(l,page);
+    }
     if top==l.a.y && !l.dry {l.ui.center(tr("No results"),l.a.cut_top(60.),14.,400,l.ui.c.dim);}
+}
+
+fn headsetcontrol(l: &mut List) {
+    use crate::headsetcontrol::Status;
+    let st = l.ui.st;
+    let title = tr("HeadsetControl adapter");
+    l.section(tr("Optional USB headset batteries"));
+    if st.headsetcontrol_status == Status::PreviewDisabled {
+        l.note(tr("HeadsetControl is disabled in preview mode."));
+        return;
+    }
+    if st.cfg.bar.headsetcontrol.is_some() {
+        let status = match &st.headsetcontrol_status {
+            Status::Verified { version } => tr("Verified release {version}").replace("{version}", version),
+            Status::Invalid => tr("File unavailable or no longer verified").into(),
+            _ => tr("Checking approved file").into(),
+        };
+        l.button(title, &status, tr("Disable adapter"), Act::RemoveHeadsetControl);
+        if let Some(cfg) = &st.cfg.bar.headsetcontrol {
+            l.note(&format!("HeadsetControl: {}", cfg.path));
+        }
+        l.note(tr("HeadsetControl only queries battery levels for supported connected devices. Verified does not mean a device is reporting a level. Disabling removes approval, not the file."));
+        l.note(tr("Smooth requests HeadsetControl battery reads only while the wireless devices panel is open or a receiver battery is pinned."));
+        if matches!(st.headsetcontrol_status, Status::Invalid) {
+            l.note(tr("HeadsetControl requires a normal, non-administrator Smooth process. To select another file, remove this approval first."));
+        }
+        return;
+    }
+    match &st.headsetcontrol_status {
+        Status::PreviewDisabled => {},
+        Status::Choosing => l.note(tr("Choose the official portable HeadsetControl executable in the Windows file picker.")),
+        Status::Candidate { version, path } => {
+            l.note(&tr("HeadsetControl {version}: verified official portable file. Allow Smooth to run this file periodically only to read battery levels?").replace("{version}", version));
+            l.note(&format!("HeadsetControl: {path}"));
+            l.note(tr("Smooth requests HeadsetControl battery reads only while the wireless devices panel is open or a receiver battery is pinned."));
+            l.button(title, "", tr("Enable battery queries"), Act::ApproveHeadsetControl);
+            l.button(tr("HeadsetControl selection"), "", tr("Cancel"), Act::RemoveHeadsetControl);
+        }
+        Status::Invalid | Status::PickerFailed | Status::Disabled | Status::Checking | Status::Verified { .. } => {
+            let detail = match st.headsetcontrol_status {
+                Status::Invalid => tr("Unsupported or changed file"),
+                Status::PickerFailed => tr("File picker unavailable"),
+                _ => tr("Off by default"),
+            };
+            l.button(title, detail, tr("Choose"), Act::ChooseHeadsetControl);
+            l.note(tr("HeadsetControl is optional. Select the official Windows x64 portable release 4.3.0 or 4.4.0. Smooth verifies it before asking permission; nothing is downloaded or installed."));
+            l.button(tr("HeadsetControl official release"), "4.4.0", tr("Open"), Act::Url("https://github.com/Sapd/HeadsetControl/releases/tag/4.4.0".into()));
+        }
+    }
 }
 
 fn page_rows(l: &mut List, p: Page) {
@@ -331,6 +519,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.button(tr("Reset Start photo"), tr("Return to Windows photo or initials"), tr("Reset"), Act::ResetAvatar);
             l.slider(tr("Size"), tr("Applied when you release the control"), SettingSlider::Scale);
             l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, tr("24 h") => Clock::H24, tr("12 h") => Clock::H12));
+            l.toggle(tr("Show seconds"), "", cfg.general.clock_seconds, |c| c.general.clock_seconds ^= true);
             l.toggle(tr("Week starts on Monday"), "", cfg.general.week_starts_monday, |c| c.general.week_starts_monday ^= true);
             l.section(tr("Windows"));
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
@@ -339,6 +528,7 @@ fn page_rows(l: &mut List, p: Page) {
         }
         Page::Look => {
             themes(l);
+            palette_share(l);
             l.section(tr("Colours"));
             colour(l,tr("Panel colour"),tr("Clock, player and app buttons"),ColourSetting::Panel);
             colour(l,tr("Taskbar background colour"),tr("Full width behind the panels"),ColourSetting::Bar);
@@ -394,6 +584,8 @@ fn page_rows(l: &mut List, p: Page) {
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
             l.section(tr("Taskbar appearance"));
+            l.slider(tr("Panel spacing"), "", SettingSlider::PanelGap);
+            l.slider(tr("Corner radius"), "", SettingSlider::PanelRadius);
             l.toggle(tr("Slim bar"), tr("Keep app icons at full size"), cfg.look.compact, |c| c.look.compact ^= true);
             let solid=cfg.bar.background_opacity==100 && !cfg.bar.background_fade;
             l.pick(tr("Taskbar background"),tr("Full width behind the panels"),&[
@@ -435,6 +627,7 @@ fn page_rows(l: &mut List, p: Page) {
             if show || !st.draft(Field::SettingsSearch).trim().is_empty(){native_pin_review(l);}
         }
         Page::Panels => {
+            workspaces(l);
             l.section(tr("Clock and status"));
             l.note(tr("Drag a control to detach it. Drop it on a panel to group it."));
             for (key,title) in [
@@ -457,13 +650,15 @@ fn page_rows(l: &mut List, p: Page) {
                     })),
                 ]);
             }
-            l.section(tr("Islands"));
-            l.note(tr("Drag islands along the bar to arrange them."));
+            l.section(tr("Device battery"));
             if let Some(device) = &cfg.bar.headset_battery {
                 l.button(tr("Device battery"), device, tr("Hide"), Act::Set(Rc::new(|c| { c.bar.headset_battery = None; c.bar.headset_battery_id = None; })));
             } else {
                 l.button(tr("Device battery"), tr("Pin a Bluetooth or wireless USB device's battery"), tr("Choose"), Act::Open(What::Quick(Quick::Bluetooth)));
             }
+            headsetcontrol(l);
+            l.section(tr("Islands"));
+            l.note(tr("Drag islands along the bar to arrange them."));
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed()) {
                 let on = cfg.bar.order.contains(&i);
                 l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
@@ -532,7 +727,21 @@ fn page_rows(l: &mut List, p: Page) {
             l.section(tr("Start"));
             l.toggle(tr("Show recent files"), "", cfg.search.recent, |c| c.search.recent ^= true);
             l.note(tr("Click search to sort apps. Most opened counts new app windows on this PC. Newest uses the installation date or local file creation date."));
+            let expanded = st.settings_choice == Some(SettingsChoice::Integrations);
+            l.button(tr("Search shortcuts"), tr("Open a service only when you choose its result"),
+                if expanded { tr("Hide") } else { tr("Choose") }, Act::SettingsChoice(SettingsChoice::Integrations));
+            if expanded || !l.query.is_empty() {
+                for &(id, label, _) in smooth_core::search::SHORTCUTS {
+                    let enabled = !cfg.search.disabled_shortcuts.iter().any(|k| k == id);
+                    l.switch(label, &format!("{id}  ·  {}", tr("Search term")), enabled, Act::Set(Rc::new(move |c| {
+                        let keys = &mut c.search.disabled_shortcuts;
+                        if keys.iter().any(|k| k == id) { keys.retain(|k| k != id); }
+                        else { keys.push(id.into()); }
+                    })));
+                }
+            }
             l.section(tr("Good to know"));
+            l.note(tr("Type > in Start to switch panel profiles or open a settings page."));
             l.note(tr("Type a sum to calculate it, “timer 10” to start a timer, “yt”, “gh”, “wiki” or “maps” and a few words to search there."));
         }
         Page::Alerts => {
@@ -597,7 +806,7 @@ fn page_rows(l: &mut List, p: Page) {
                 ("Esc", tr("Close")),
             ] {
                 if let Some(q) = l.row(t, "", 190.0) {
-                    let w = l.ui.p.measure(k, 12.5, 600) + 20.0;
+                    let w = (l.ui.p.measure(k, 12.5, 600) + 20.0).min(q.w);
                     let r = rect(q.right() - w, q.cy() - 13.0, w, 26.0);
                     l.ui.p.fill(r, 8.0, l.ui.c.track);
                     l.ui.center(k, r, 12.5, 600, l.ui.c.dim);
@@ -637,7 +846,9 @@ fn page_rows(l: &mut List, p: Page) {
             if !st.accounts.is_empty() {
                 l.section(tr("Accounts"));
                 for (p, seat) in st.accounts.iter().zip(seats(&cfg.ai, &st.accounts)) {
-                    let used = p.main(cfg.ai.number, utc(st)).map_or(String::new(), |w| limit(&cfg.ai, w.used));
+                    let used = p.main(cfg.ai.number, utc(st)).map_or(String::new(), |w| {
+                        w.measured(utc(st)).map_or_else(|| tr("Awaiting refresh").into(), |used| limit(&cfg.ai, used))
+                    });
                     let sub = if p.maker == p.name { used } else { format!("{}, {used}", p.maker) };
                     let to = |s: Seat| -> Change {
                         let id = p.id.clone();
@@ -676,17 +887,10 @@ fn page_rows(l: &mut List, p: Page) {
             l.section(tr("Calendars"));
             l.button("Google Calendar", tr("Sync events every five minutes"), tr("Connect"), Act::Url("https://calendar.google.com/calendar/u/0/r/settings".into()));
             l.note(tr("Select your calendar, then Integrate calendar. Copy the secret iCal address, paste it below and press Enter. Keep this address private. You can hide a synced event in Smooth, but only the source calendar can delete it."));
-            for (i, u) in cfg.feeds.calendars.iter().enumerate() {
-                l.button(
-                    &short_url(u),
-                    tr("Refreshes every five minutes"),
-                    tr("Remove"),
-                    Act::Set(Rc::new(move |c| {
-                        if i < c.feeds.calendars.len() {
-                            c.feeds.calendars.remove(i);
-                        }
-                    })),
-                );
+            for u in &cfg.feeds.calendars {
+                let label=smooth_core::calendar_sync::host_label(u).unwrap_or_else(||tr("Calendar").into());
+                let action=smooth_core::calendar_sync::CalendarTarget::bind(u,smooth_platform::util::sha256).map_or(Act::None,Act::CalendarRemove);
+                l.button(&label,tr("Refreshes every five minutes"),tr("Remove"),action);
             }
             l.field(tr("Add a calendar"), tr("Private .ics address from Google, Outlook or Apple"), Field::Calendar, "https://…");
             if !st.hidden_events.is_empty() {
@@ -714,10 +918,11 @@ fn page_rows(l: &mut List, p: Page) {
             let last = || u.looked.map_or(String::new(), |t| format!("{} {}", tr("looked at"), st.clock(minutes(t))));
             match (&u.stage, u.newer()) {
                 (Stage::Fetching(_) | Stage::Ready, _) => drop(l.row(&title, tr("Downloading Smooth-zfr"), 0.0)),
-                (_, Some(r)) => l.button(&title, &tr("Smooth {} is here").replace("{}", &r.version.to_string()), tr("See what is new"), Act::Open(What::Update)),
+                (Stage::CheckFailed(e), _) => l.button(&title, e, tr("Look again"), Act::LookForUpdate),
                 (Stage::Looking, _) => drop(l.row(&title, tr("Looking for a new version…"), 0.0)),
+                (_, Some(r)) => l.button(&title, &tr("Smooth {} is here").replace("{}", &r.version.to_string()), tr("See what is new"), Act::Open(What::Update)),
                 (Stage::Failed(e), _) => l.button(&title, e, tr("Look again"), Act::LookForUpdate),
-                (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("This is the newest version"), last()), tr("Look again"), Act::LookForUpdate),
+                (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("No newer version at last check"), last()), tr("Look again"), Act::LookForUpdate),
                 (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
             }
             l.note(tr("Updates come from ZZEFIRKA/Smooth-zfr on GitHub."));
@@ -731,12 +936,82 @@ fn page_rows(l: &mut List, p: Page) {
 /// Limits from anywhere, in the format of `usage::own`.
 const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "used": 40, "of": 200, "resets_at": "2027-02-01", "minutes": 43200}]}"#;
 
+fn workspaces(l: &mut List) {
+    use smooth_core::workspace::Workspace;
+    let st = l.ui.st;
+    let cfg = &st.cfg;
+    let expanded = st.settings_choice == Some(SettingsChoice::Workspaces);
+    let current = Workspace::capture(cfg);
+    let selected = cfg.workspaces.iter().find(|(_, w)| **w == current)
+        .map_or(tr("Custom"), |(name, _)| name.as_str());
+    l.button(tr("Panel profiles"), selected, if expanded { tr("Hide") } else { tr("Choose") },
+        Act::SettingsChoice(SettingsChoice::Workspaces));
+    if expanded || !l.query.is_empty() {
+        l.field(tr("Profile name"), tr("Layout and appearance only"), Field::WorkspaceName, tr("My profile"));
+        l.button(tr("Save panel profile"), tr("Use the same name to update it"), tr("Save"), Act::SaveWorkspace);
+        if cfg.previous_workspace.is_some() {
+            l.button(tr("Restore previous layout"), "", tr("Undo"), Act::Set(Rc::new(Config::undo_workspace)));
+        }
+        for (name, w) in &cfg.workspaces {
+            let sub = if *w == current { tr("Current profile") } else { tr("Panel profile") };
+            if let Some(mut q) = l.row(name, sub, 174.) {
+                let key = name.clone();
+                l.ui.icon_button(q.cut_right(36.), g::CLOSE, tr("Delete"), Act::Set(Rc::new(move |c| {
+                    c.workspaces.remove(&key);
+                }))).detail = name.clone();
+                let key = name.clone();
+                let apply = Act::Set(Rc::new(move |c| c.switch_workspace(&key)));
+                let width = 86.0_f32.min(q.w);
+                let button = q.cut_right(width).center(width, 32.);
+                l.ui.button(button, None, tr("Apply"), Kind::Normal, apply).detail = name.clone();
+                if let Some(col) = Color::parse(&w.appearance.look.accent).filter(|_| q.w >= 24.) {
+                    l.ui.p.circle(q.right()-13.,q.cy(),8.,col);
+                }
+            }
+        }
+    }
+}
+
+fn palette_share(l: &mut List) {
+    use smooth_core::palette_code::PaletteCode;
+    let st = l.ui.st;
+    let open = st.settings_choice == Some(SettingsChoice::PaletteShare);
+    l.button(tr("Share colours"), tr("Six colours and theme mode"), if open {tr("Hide")} else {tr("Show")},
+        Act::SettingsChoice(SettingsChoice::PaletteShare));
+    if !open && l.query.is_empty() { return; }
+    l.button(tr("Copy palette code"), "", tr("Copy"), Act::CopyPalette);
+    l.field(tr("Import palette"), "", Field::PaletteCode, "SZ1-…");
+    let raw = st.draft(Field::PaletteCode);
+    if let Some(code) = PaletteCode::parse(raw) {
+        let mode = match code.theme {
+            Theme::Auto => tr("Like Windows"), Theme::Dark => tr("Dark"), Theme::Light => tr("Light"),
+        };
+        if let Some(mut q) = l.row(tr("Palette preview"), mode, 244.) {
+            let width = 90.0_f32.min(q.w * 0.53);
+            l.ui.button(q.cut_right(width).center(width,32.), None, tr("Apply"), Kind::Normal, Act::ApplyPalette);
+            let step = (q.w / 6.).min(24.);
+            for hex in code.colours.iter().rev() {
+                let r = q.cut_right(step);
+                let radius = (step * 0.39).min(9.);
+                l.ui.p.circle(r.cx(), r.cy(), radius, Color::parse(hex).unwrap_or(l.ui.c.track));
+                l.ui.p.stroke(r.center(radius*2.,radius*2.),radius,1.,l.ui.c.line);
+                if hex.is_empty() { l.ui.center("A",r,10.,600,l.ui.c.dim); }
+            }
+        }
+    } else if !raw.trim().is_empty() {
+        l.note(tr("Check the palette code"));
+    }
+    if st.previous_palette.is_some() {
+        l.button(tr("Restore previous colours"), "", tr("Undo"), Act::UndoPalette);
+    }
+}
+
 fn themes(l:&mut List) {
     let st=l.ui.st;
     let current=Appearance::capture(&st.cfg);
     let open=st.settings_choice==Some(SettingsChoice::Themes);
     let searching=!st.draft(Field::SettingsSearch).trim().is_empty();
-    let names=[tr("Default"),tr("Midnight"),tr("Paper"),tr("Graphite"),tr("Porcelain"),tr("Espresso"),tr("Linen")];
+    let names=[tr("Default"),tr("Midnight"),tr("Paper"),tr("Graphite"),tr("Porcelain"),tr("Espresso"),tr("Linen"),tr("Fjord"),tr("Plum"),tr("Glacier")];
     let selected=names.iter().enumerate().find(|(i,_)|Appearance::preset(*i)==current).map(|(_,s)|*s)
         .or_else(||st.cfg.saved_themes.iter().find(|(_,a)|**a==current).map(|(name,_)|name.as_str())).unwrap_or(tr("Custom"));
     l.button(tr("Themes"),selected,if open{tr("Hide")}else{tr("Choose")},Act::SettingsChoice(SettingsChoice::Themes));
@@ -745,10 +1020,11 @@ fn themes(l:&mut List) {
             let a=Appearance::preset(i);
             if let Some(mut q)=l.row(name,"",180.) {
                 let action=Act::Set(Rc::new(move|c|Appearance::preset(i).apply(c)));
-                let r=q.cut_right(86.).inset(0.,5.);
+                let r=q.cut_right(86.0_f32.min(q.w * 0.55)).inset(0.,5.);
                 l.ui.button(r,None,tr("Apply"),Kind::Normal,action);
+                let chip = 26.0_f32.min(q.w / 3.0);
                 for hex in [&a.look.accent,&a.panel_color,&a.background] {
-                    let pos=q.cut_right(26.);
+                    let pos=q.cut_right(chip);
                     if let Some(col)=Color::parse(hex){l.ui.p.circle(pos.cx(),pos.cy(),9.,col);}
                 }
             }
@@ -756,8 +1032,8 @@ fn themes(l:&mut List) {
         for (name,a) in &st.cfg.saved_themes {
             if let Some(mut q)=l.row(name,tr("Saved theme"),148.) {
                 let (key,theme)=(name.clone(),a.clone());
-                l.ui.icon_button(q.cut_right(36.),g::CLOSE,tr("Delete"),Act::Set(Rc::new(move|c|{c.saved_themes.remove(&key);})));
-                l.ui.button(q.cut_right(92.).inset(4.,5.),None,tr("Apply"),Kind::Normal,Act::Set(Rc::new(move|c|theme.apply(c))));
+                l.ui.icon_button(q.cut_right(36.0_f32.min(q.w * 0.3)),g::CLOSE,tr("Delete"),Act::Set(Rc::new(move|c|{c.saved_themes.remove(&key);})));
+                l.ui.button(q.cut_right(92.0_f32.min(q.w)).inset(4.,5.),None,tr("Apply"),Kind::Normal,Act::Set(Rc::new(move|c|theme.apply(c))));
             }
         }
         l.field(tr("Theme name"),"",Field::ThemeName,tr("My theme"));
@@ -773,7 +1049,7 @@ fn language(l: &mut List) {
     let options = [(Lang::Auto, tr("Automatic")), (Lang::En, "English"), (Lang::Pl, "Polski"), (Lang::Ru, "Русский")];
     let title = tr("Language");
     let label = options.iter().find(|(k, _)| *k == selected).map(|(_, label)| *label).unwrap_or(tr("Automatic"));
-    let width = 155.0_f32.min(l.a.w * 0.5);
+    let width = l.control_width(155.0_f32.min(if l.a.w < 400.0 { l.a.w } else { l.a.w * 0.5 }));
     if let Some(q) = l.row(title, "", width) {
         let r = rect(q.right() - width, q.cy() - 17.0, width, 34.0);
         let text = format!("{label}  {}", if open { "\u{2303}" } else { "\u{2304}" });
@@ -809,7 +1085,7 @@ fn colour(l: &mut List, title: &str, sub: &str, k: ColourSetting) {
     let col = k.color(st);
     let choice = SettingsChoice::Colour(k);
     let open = st.settings_choice == Some(choice);
-    let width = 140.0_f32.min(l.a.w * 0.47);
+    let width = l.control_width(140.0_f32.min(if l.a.w < 400.0 { l.a.w } else { l.a.w * 0.47 }));
     if let Some(q) = l.row(title, sub, width) {
         let mut r = rect(q.right() - width, q.cy() - 17.0, width, 34.0);
         let all = r;
@@ -870,8 +1146,123 @@ mod tests {
     use windows::Win32::System::WinRT::*;
 
     #[test]
+    fn compact_navigation_adapts_to_logical_width_and_height() {
+        let normal = navigation(880.0, 620.0);
+        assert!(!normal.compact);
+        assert_eq!(normal.columns, 1);
+        assert_eq!(normal.width, NAV);
+        let low = navigation(616.0, 370.0);
+        assert!(low.compact && low.columns >= 2 && low.width < NAV);
+        let narrow = navigation(416.0, 620.0);
+        assert!(narrow.compact && narrow.columns == 1 && narrow.width < 60.0);
+        assert!(navigation(456.0, 180.0).columns >= 3);
+    }
+
+    #[test]
+    #[ignore = "requires Windows native offscreen text rendering; run alone"]
+    fn ui_polish_settings_all_pages_reachable_and_layout_measure_matches_paint() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::ui_polish_settings_all_pages_reachable_and_layout_measure_matches_paint")) { return Ok(()); }
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+        let gfx = Gfx::new()?;
+        for language in [Lang::En, Lang::Ru, Lang::Pl] {
+            smooth_core::i18n::set_language(language);
+            let mut st = State::new(Config::default(), SystemLook { dark: true, transparency: true, animations: false, h24: true, language });
+            st.cfg.general.language = language;
+            for (w, h) in [(960.0, 720.0), (640.0, 460.0), (440.0, 380.0), (480.0, 270.0)] {
+                let ctx = Ctx { apps: 0, monitor: 2, w, h };
+                let (pw, ph) = (W.min(w - 24.0), H.min(h - 90.0));
+                for page in Page::ALL {
+                    gfx.offscreen(pw as u32, ph as u32, 1.0, |p| {
+                        let mut ui = Ui::new(p, &st, ctx);
+                        draw(&mut ui, page);
+                        let mut pages = std::collections::HashSet::new();
+                        let mut spots = Vec::new();
+                        for spot in &ui.out.spots {
+                            if let Act::Open(What::Settings(x)) = &spot.act {
+                                let r = spot.r;
+                                assert!(r.w > 15.0 && r.h > 15.0, "{language:?} {w}x{h} {x:?} {r:?}");
+                                assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= pw && r.bottom() <= ph, "{x:?} {r:?}");
+                                assert!(spots.iter().all(|b: &Rect| b.right() <= r.x || b.x >= r.right() || b.bottom() <= r.y || b.y >= r.bottom()));
+                                spots.push(r);
+                                pages.insert(format!("{x:?}"));
+                                assert!(spot.tip.is_some());
+                            }
+                        }
+                        assert_eq!(pages.len(), Page::ALL.len(), "{language:?} {w}x{h}");
+                        let (area, total) = ui.out.body.expect("settings scroll body");
+                        assert!(area.w > 0.0 && area.h > 0.0);
+                        p.inner(rect(0.0, 0.0, area.w, total), |p| {
+                            let mut ui = Ui::new(p, &st, ctx);
+                            let mut list = List { heading: None, ui: &mut ui, a: rect(0.0, 0.0, area.w, total), dry: false, query: String::new() };
+                            rows(&mut list, page);
+                            assert!((list.a.y + 12.0 - total).abs() < 1.0, "measure/paint mismatch {language:?} {w}x{h} {page:?}");
+                            for spot in &list.ui.out.spots {
+                                let r = spot.r;
+                                assert!(r.w > 0.0 && r.h > 0.0 && r.x >= -0.1 && r.right() <= area.w + 0.1 && r.y >= -0.1 && r.bottom() <= total + 0.1,
+                                    "out-of-bounds setting {language:?} {w}x{h} {page:?}: {} {r:?} width={}", spot.label, area.w);
+                            }
+                        });
+                    })?;
+                }
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);
+        let long = "Ask for Windows permission only when needed; ordinary apps still launch normally";
+        assert!(wrapped_height(&gfx.shared, long, 12.0, 165.0) > 18.0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Windows native offscreen rendering; run alone"]
+    fn private_headsetcontrol_settings_requires_explicit_consent_in_every_locale() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::private_headsetcontrol_settings_requires_explicit_consent_in_every_locale")) { return Ok(()); }
+        use crate::headsetcontrol::Status;
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+        let gfx = Gfx::new()?;
+        let path = r"C:\Preview\headsetcontrol-windows-x86_64.exe".to_owned();
+        let approved = smooth_core::config::HeadsetControlApproval { path: path.clone(), sha256: "synthetic-no-executable".into() };
+        for language in [Lang::En, Lang::Ru, Lang::Pl] {
+            smooth_core::i18n::set_language(language);
+            let mut st = State::new(Config::default(), SystemLook { dark: true, transparency: true, animations: false, h24: true, language });
+            st.drafts.insert(Field::SettingsSearch, smooth_core::edit::TextBox::new("HeadsetControl"));
+            let ctx = Ctx { apps: 0, monitor: 2, w: 640.0, h: 460.0 };
+            for (status, configured, expected) in [
+                (Status::Disabled, false, (true, false, false)),
+                (Status::PreviewDisabled, false, (false, false, false)),
+                (Status::PreviewDisabled, true, (false, false, false)),
+                (Status::Choosing, false, (false, false, false)),
+                (Status::Invalid, false, (true, false, false)),
+                (Status::PickerFailed, false, (true, false, false)),
+                (Status::Candidate { version: "4.4.0", path: path.clone() }, false, (false, true, true)),
+                (Status::Checking, true, (false, false, true)),
+                (Status::Verified { version: "4.4.0" }, true, (false, false, true)),
+                (Status::Invalid, true, (false, false, true)),
+            ] {
+                st.headsetcontrol_status = status;
+                st.cfg.bar.headsetcontrol = configured.then(|| approved.clone());
+                for w in [410, 612] {
+                    gfx.offscreen(w, 1100, 1.0, |p| {
+                        let mut ui = Ui::new(p, &st, ctx);
+                        body(&mut ui, Page::Bar);
+                        let choose = ui.out.spots.iter().any(|s| matches!(s.act, Act::ChooseHeadsetControl));
+                        let approve = ui.out.spots.iter().any(|s| matches!(s.act, Act::ApproveHeadsetControl));
+                        let remove = ui.out.spots.iter().any(|s| matches!(s.act, Act::RemoveHeadsetControl));
+                        assert_eq!((choose, approve, remove), expected, "{language:?} {:?}", st.headsetcontrol_status);
+                        assert!(ui.out.spots.iter().all(|s| s.r.w > 0.0 && s.r.x >= 0.0 && s.r.right() <= w as f32 + 0.1));
+                    })?;
+                }
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires Windows desktop graphics; renders off-screen only"]
     fn settings_search_timing() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::settings_search_timing")) { return Ok(()); }
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
         let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
         let gfx=Gfx::new()?;
@@ -900,6 +1291,7 @@ mod tests {
     #[test]
     #[ignore = "requires Windows desktop graphics; renders off-screen only"]
     fn private_settings_controls_render_in_both_themes() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::private_settings_controls_render_in_both_themes")) { return Ok(()); }
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
         let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
         let gfx = Gfx::new()?;
@@ -907,7 +1299,12 @@ mod tests {
             let mut st = State::new(Config::default(), SystemLook { dark, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::En });
             st.pal = smooth_core::color::Palette::new(dark, st.accent, st.cfg.look.tint);
             let ctx = Ctx { apps: 0, monitor: 0, w: 960.0, h: 720.0 };
+            st.cfg.save_workspace("Desk".into());
+            st.drafts.insert(Field::PaletteCode, smooth_core::edit::TextBox::new("SZ1-D-abcdef-_-_-_-_-_"));
             for (page, choice, label) in [
+                (Page::Look, SettingsChoice::PaletteShare, "Apply"),
+                (Page::Panels, SettingsChoice::Workspaces, "Apply"),
+                (Page::Search, SettingsChoice::Integrations, "Steam"),
                 (Page::Look, SettingsChoice::Themes, "Apply"),
                 (Page::General, SettingsChoice::Language, "Polski"),
                 (Page::Look, SettingsChoice::Colour(ColourSetting::Glass), "Saturation"),
@@ -937,6 +1334,7 @@ mod tests {
     #[test]
     #[ignore = "Windows native offscreen text rendering; run alone"]
     fn private_russian_language_selector_and_glyphs() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::private_russian_language_selector_and_glyphs")) { return Ok(()); }
         unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
         let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
         let gfx = Gfx::new()?;

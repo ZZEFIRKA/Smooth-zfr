@@ -55,8 +55,8 @@ pub enum Ev {
     /// Another instance was started with this request.
     Call(Call),
     /// Files or text dragged over a window; `None` when it leaves.
-    Drag(isize, Option<(i32, i32)>),
-    Drop(isize, Vec<String>, Option<String>),
+    Drag(crate::drop_policy::Origin, Option<(i32, i32)>, crate::drop_policy::Policy, bool),
+    Drop(crate::drop_policy::Origin, crate::drop_policy::Payload),
     /// A screen reader or another tool wants something from the place with this number.
     Ask(isize, usize, crate::uia::Ask),
 }
@@ -75,6 +75,8 @@ thread_local! {
     static WATCHED: Cell<isize> = const { Cell::new(0) };
     static IDS: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
     static CLICK_MAPS: RefCell<HashMap<isize, ClickMap>> = RefCell::new(HashMap::new());
+    // Runtime consent gate is changed synchronously when settings/visibility change, before repaint.
+    static DROP_ACCESS: Cell<(bool,bool)> = const {Cell::new((false,false))};
     static CLICK_PENDING: Cell<Option<(isize, Button)>> = const { Cell::new(None) };
 }
 
@@ -95,6 +97,7 @@ impl ClickPolicy {
 pub(crate) struct ClickSpot {
     pub rect: Rect,
     pub policy: ClickPolicy,
+    pub drop: crate::drop_policy::Policy,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct ClickBody {
@@ -106,8 +109,17 @@ pub(crate) struct ClickBody {
 pub(crate) struct ClickPage {
     pub chrome: Vec<ClickSpot>,
     pub body: Option<ClickBody>,
+    pub stash: Option<(Rect,crate::drop_policy::Policy)>,
 }
 impl ClickPage {
+    fn drop_at(&self,x:f32,y:f32)->crate::drop_policy::Policy {
+        use crate::drop_policy::Policy;
+        if let Some((r,p))=self.stash.filter(|(r,_)|r.contains(x,y)) {let _=r;return p;}
+        let (spots,x,y)=match self.body.as_ref().filter(|b|b.area.contains(x,y)) {
+            Some(b)=>(&b.spots,x-b.area.x,y-b.area.y+b.scroll),None=>(&self.chrome,x,y),
+        };
+        spots.iter().rev().find(|s|s.rect.contains(x,y)).map_or(Policy::Reject,|s|s.drop)
+    }
     fn allows(&self, x: f32, y: f32, button: Button) -> bool {
         let (spots, x, y) = match self.body.as_ref().filter(|b| b.area.contains(x, y)) {
             Some(b) => (&b.spots, x - b.area.x, y - b.area.y + b.scroll),
@@ -145,6 +157,14 @@ pub(crate) struct ClickMap {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClickIntent { App, Desktop }
 impl ClickMap {
+    fn drop_at(&self,x:i32,y:i32)->crate::drop_policy::Policy {
+        use crate::drop_policy::Policy;
+        if !self.scale.is_finite() || self.scale<=0.0 {return Policy::Reject;}
+        let (x,y)=(x as f32/self.scale,y as f32/self.scale);
+        // Off-screen/transparent edge strips used for pointer clicks are not
+        // visible drop zones. A blank top panel still masks everything below.
+        self.layers.iter().find(|l|l.rect.contains(x,y)).map_or(Policy::Reject,|l|l.page.drop_at(x-l.rect.x,y-l.rect.y))
+    }
     fn intent(&self, x: i32, y: i32, button: Button) -> Option<ClickIntent> {
         if self.scale <= 0.0 || !self.scale.is_finite() { return None; }
         let (dx, dy) = (x as f32 / self.scale, y as f32 / self.scale);
@@ -159,6 +179,13 @@ impl ClickMap {
 }
 pub(crate) fn publish_click_map(input: isize, map: ClickMap) {
     CLICK_MAPS.with_borrow_mut(|maps| { maps.insert(input, map); });
+}
+/// Called synchronously by IDropTarget before requesting any dragged content.
+pub(crate) fn set_drop_access(stash_enabled:bool,hover_enabled:bool) {DROP_ACCESS.set((stash_enabled,hover_enabled));}
+pub(crate) fn drag_interaction_enabled()->bool {let (stash,hover)=DROP_ACCESS.get();stash||hover}
+pub(crate) fn drop_at(input:isize,x:i32,y:i32)->crate::drop_policy::Policy {
+    let (stash,hover)=DROP_ACCESS.get();
+    CLICK_MAPS.with_borrow(|maps|maps.get(&input).map_or(crate::drop_policy::Policy::Reject,|map|map.drop_at(x,y))).allowed(stash,hover)
 }
 fn click_intent(input: isize, x: i32, y: i32, button: Button) -> Option<ClickIntent> {
     CLICK_MAPS.with_borrow(|maps| maps.get(&input).and_then(|map| map.intent(x, y, button)))
@@ -221,8 +248,35 @@ unsafe fn click_foreground_if_requested(h: HWND, button: Button, x: i32, y: i32)
 mod click_activation_tests {
     use super::*;
     use smooth_core::rect;
-    fn spot(r: Rect, policy: ClickPolicy) -> ClickSpot { ClickSpot { rect: r, policy } }
-    fn page(spots: Vec<ClickSpot>) -> ClickPage { ClickPage { chrome: spots, body: None } }
+    fn spot(r: Rect, policy: ClickPolicy) -> ClickSpot { ClickSpot { rect: r, policy, drop:crate::drop_policy::Policy::Reject } }
+    fn page(spots: Vec<ClickSpot>) -> ClickPage { ClickPage { chrome: spots, body: None, stash:None } }
+    #[test]
+    fn drop_geometry_accepts_only_explicit_zone_and_masks_lower_layers() {
+        use crate::drop_policy::Policy;
+        let mut lower=page(vec![ClickSpot{rect:rect(0.,0.,100.,100.),policy:ClickPolicy::App,drop:Policy::Hover}]);
+        lower.stash=Some((rect(0.,0.,20.,20.),Policy::Pill));
+        let upper=ClickPage{chrome:vec![],body:Some(ClickBody{area:rect(5.,5.,30.,30.),scroll:40.,spots:vec![ClickSpot{rect:rect(0.,40.,10.,30.),policy:ClickPolicy::App,drop:Policy::Hover}]}),stash:None};
+        let map=ClickMap{scale:2.,layers:vec![ClickLayer{rect:rect(10.,10.,40.,40.),edge:None,page:upper},ClickLayer{rect:rect(0.,0.,100.,100.),edge:Some(rect(0.,100.,100.,10.)),page:lower}],desktop:Some(rect(500.,500.,12.,20.))};
+        assert_eq!(map.drop_at(10,10),Policy::Pill);
+        assert_eq!(map.drop_at(30,30),Policy::Hover,"scrolled actual app spot");
+        assert_eq!(map.drop_at(60,30),Policy::Reject,"top empty body masks underlying app");
+        assert_eq!(map.drop_at(150,150),Policy::Hover);
+        assert_eq!(map.drop_at(10,205),Policy::Reject,"invisible edge strip does not accept payload");
+        assert_eq!(map.drop_at(500,500),Policy::Reject,"desktop corner is never a drop zone");
+        assert_eq!(map.intent(500,500,Button::Left),Some(ClickIntent::Desktop),"same corner remains a real desktop click");
+    }
+    #[test]
+    fn disabling_stash_immediately_blocks_old_painted_drop_map() {
+        use crate::drop_policy::Policy;
+        let input=123456;
+        let mut p=page(vec![ClickSpot{rect:rect(0.,0.,100.,100.),policy:ClickPolicy::App,drop:Policy::Hover}]);
+        p.stash=Some((rect(0.,0.,20.,20.),Policy::Pill));
+        publish_click_map(input,ClickMap{scale:1.,layers:vec![ClickLayer{rect:rect(0.,0.,100.,100.),edge:None,page:p}],desktop:None});
+        set_drop_access(true,true);assert_eq!(drop_at(input,10,10),Policy::Pill);
+        set_drop_access(false,true);assert_eq!(drop_at(input,10,10),Policy::Reject);assert_eq!(drop_at(input,60,60),Policy::Hover);
+        set_drop_access(false,false);assert_eq!(drop_at(input,60,60),Policy::Reject);
+        assert!(!drag_interaction_enabled());forget_click_map(input);
+    }
     #[test]
     fn left_app_and_launch_clicks_activate_but_passive_and_middle_close_do_not() {
         let p = page(vec![
@@ -246,6 +300,7 @@ mod click_activation_tests {
         let above = ClickLayer { rect: rect(10., 10., 50., 50.), edge: None,
             page: ClickPage {
                 chrome: vec![spot(rect(0., 0., 50., 50.), ClickPolicy::Passive)],
+                stash:None,
                 body: Some(ClickBody { area: rect(5., 10., 40., 20.), scroll: 30.,
                     spots: vec![
                         spot(rect(0., 30., 40., 10.), ClickPolicy::Left),
@@ -652,9 +707,9 @@ pub fn caret(h: isize, x: i32, y: i32, height: i32) {
     }
 }
 
-/// Whether an instance is running and has come far enough to be spoken to.
-pub fn there() -> bool {
-    unsafe { FindWindowW(HOST, &home()).is_ok() }
+/// Whether this exact process has come far enough to be spoken to.
+pub fn there_as(pid: u32) -> bool {
+    unsafe { FindWindowW(HOST, &home()).is_ok_and(|h| pid != 0 && smooth_platform::wins::pid(h) == pid) }
 }
 /// Send a request to the instance that is already running.
 pub fn call(c: Call) -> Option<u32> {

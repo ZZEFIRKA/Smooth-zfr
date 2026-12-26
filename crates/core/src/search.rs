@@ -80,22 +80,41 @@ fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option
 }
 
 /// `yt lofi` and friends. Returns the label and the address.
+pub const SHORTCUTS: &[(&str, &str, &str)] = &[
+    ("sp", "Spotify", "spotify:search:"),
+    ("steam", "Steam", "https://store.steampowered.com/search/?term="),
+    ("ytm", "YouTube Music", "https://music.youtube.com/search?q="),
+    ("cal", "Google Calendar", "https://calendar.google.com/calendar/u/0/r/search?q="),
+    ("mail", "Gmail", "https://mail.google.com/mail/u/0/#search/"),
+    ("yt", "YouTube", "https://www.youtube.com/results?search_query="),
+    ("gh", "GitHub", "https://github.com/search?q="),
+    ("wiki", "Wikipedia", "https://en.wikipedia.org/w/index.php?search="),
+    ("maps", "Google Maps", "https://www.google.com/maps/search/?api=1&query="),
+    ("so", "Stack Overflow", "https://stackoverflow.com/search?q="),
+    ("crates", "crates.io", "https://crates.io/search?q="),
+];
+
 pub fn shortcut(query: &str) -> Option<(&'static str, String)> {
-    let (key, rest) = query.trim().split_once(' ')?;
+    shortcut_enabled(query, &[])
+}
+
+pub fn shortcut_enabled(query: &str, disabled: &[String]) -> Option<(&'static str, String)> {
+    let (key, rest) = query.trim().split_once(char::is_whitespace)?;
     let rest = rest.trim();
-    if rest.is_empty() {
-        return None;
-    }
-    let (name, base) = match key.to_lowercase().as_str() {
-        "yt" => ("YouTube", "https://www.youtube.com/results?search_query="),
-        "gh" => ("GitHub", "https://github.com/search?q="),
-        "wiki" | "w" => ("Wikipedia", "https://en.wikipedia.org/w/index.php?search="),
-        "maps" => ("Google Maps", "https://www.google.com/maps/search/"),
-        "so" => ("Stack Overflow", "https://stackoverflow.com/search?q="),
-        "crates" => ("crates.io", "https://crates.io/search?q="),
-        _ => return None,
-    };
+    if rest.is_empty() { return None; }
+    let key = if key.eq_ignore_ascii_case("w") { "wiki" } else { key };
+    let &(id, name, base) = SHORTCUTS.iter().find(|(id, _, _)| id.eq_ignore_ascii_case(key))?;
+    if disabled.iter().any(|d| d == id) { return None; }
     Some((name, format!("{base}{}", encode(rest))))
+}
+
+#[test]
+fn shortcuts_encode_once_and_respect_disabled_aliases() {
+    for &(key,name,base) in SHORTCUTS {
+        assert_eq!(shortcut(&format!("{key} A&B/#?")), Some((name,format!("{base}A%26B%2F%23%3F"))));
+        assert_eq!(shortcut_enabled(&format!("{key} abc"), &[key.into()]), None);
+    }
+    assert_eq!(shortcut_enabled("W term", &["wiki".into()]), None);
 }
 
 pub fn encode(s: &str) -> String {

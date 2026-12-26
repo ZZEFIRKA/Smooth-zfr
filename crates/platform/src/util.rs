@@ -155,16 +155,24 @@ fn windows_language(ui: u16, locale: &str) -> smooth_core::config::Lang {
     }
 }
 /// Use the input language of the foreground thread, independent of the shell locale.
-pub fn layout_code()->String {
-    use windows::Win32::Globalization::{GetLocaleInfoW,LOCALE_SISO639LANGNAME};
+pub fn keyboard_language() -> u16 {
     unsafe {
-        let tid=GetWindowThreadProcessId(GetForegroundWindow(),None);
-        let lang=GetKeyboardLayout(tid).0 as usize as u32 & 0xffff;
-        let mut buf=[0u16;16];
-        if GetLocaleInfoW(lang,LOCALE_SISO639LANGNAME,Some(&mut buf))>1 {
-            text(&buf).to_ascii_uppercase()
-        } else { "—".into() }
+        let tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        GetKeyboardLayout(tid).0 as usize as u16
     }
+}
+/// Only resolve a language name when its numeric identity actually changed.
+pub fn layout_label(lang: u16) -> Option<String> {
+    use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME};
+    unsafe {
+        let mut buf = [0u16; 16];
+        if GetLocaleInfoW(u32::from(lang), LOCALE_SISO639LANGNAME, Some(&mut buf)) > 1 {
+            Some(text(&buf).to_ascii_uppercase())
+        } else { None }
+    }
+}
+pub fn layout_code() -> String {
+    layout_label(keyboard_language()).unwrap_or_else(|| "—".into())
 }
 
 pub fn cycle_layout(){
@@ -174,6 +182,17 @@ pub fn cycle_layout(){
             let _=PostMessageW(Some(target),WM_INPUTLANGCHANGEREQUEST,WPARAM(2),LPARAM(0));
         }
     }
+}
+
+/// User's regional decimal separator, not the display language or keyboard.
+/// Windows resolves custom user-locale overrides; failure leaves ambiguity unknown.
+pub fn decimal_style() -> smooth_core::calc::DecimalStyle {
+    use smooth_core::calc::DecimalStyle;
+    use windows::Win32::Globalization::{GetLocaleInfoW, GetUserDefaultLCID, LOCALE_SDECIMAL};
+    let mut b = [0u16; 8];
+    let n = unsafe { GetLocaleInfoW(GetUserDefaultLCID(), LOCALE_SDECIMAL, Some(&mut b)) };
+    if n <= 1 { return DecimalStyle::Unknown; }
+    match text(&b).as_str() { "." => DecimalStyle::Dot, "," => DecimalStyle::Comma, _ => DecimalStyle::Unknown }
 }
 
 pub fn system_look() -> SystemLook {

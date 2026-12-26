@@ -58,6 +58,26 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     (W, y.min(ctx.h - 24.0))
 }
 
+/// Keep the live time fully visible without taking the settings button or
+/// all the greeting/date space on a narrow panel. The old minute-only layout
+/// stays byte-for-byte equivalent when the preference is disabled.
+fn clock_header(ui: &mut Ui, head: &mut Rect, preferred: f32, padding: f32) {
+    let st = ui.st;
+    let time = st.current_clock();
+    let mut size = preferred;
+    let measure = |font_size| super::bar::current_clock_width(st, ui.p.shared(), &time, font_size, 600);
+    let mut width = measure(size) + padding;
+    if st.cfg.general.clock_seconds {
+        let budget = (head.w - 86.0).max(head.w * 0.56).min(head.w).max(1.0);
+        if width > budget {
+            size *= ((budget - padding).max(1.0) / (width - padding).max(1.0)).min(1.0);
+            width = measure(size) + padding;
+        }
+        width = width.min(head.w.max(0.0));
+    }
+    ui.right(&time, head.cut_right(width), size, 600, ui.c.text);
+}
+
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let h = &st.cfg.home;
@@ -73,9 +93,7 @@ pub fn draw(ui: &mut Ui) {
         ui.spot(b, &tr("Update to {}").replace("{}", &r.version.to_string()), 15.0, Act::Open(What::Update));
         head.cut_right(8.0);
     }
-    let time = st.clock(minutes(st.now));
-    let w = ui.p.measure(&time, 30.0, 600) + 6.0;
-    ui.right(&time, head.cut_right(w), 30.0, 600, c.text);
+    clock_header(ui, &mut head, 30.0, 6.0);
     head.cut_right(10.0);
     ui.text(&greeting(st), rect(head.x, head.y + 2.0, head.w, 26.0), 19.0, 600, c.text);
     ui.text(&capital(&long_date(st.today())), rect(head.x, head.y + 28.0, head.w, 18.0), 12.5, 400, c.dim);
@@ -103,6 +121,7 @@ pub fn draw(ui: &mut Ui) {
         ui.segments(a.cut_top(36.0), &items);
         a.cut_top(10.0);
         let mut list = a.cut_top(LIST);
+        if on == Tab::Stash && h.stash { ui.out.stash_drop = Some(list); }
         a.cut_top(10.0);
         if on == Tab::Todo {
             ui.field(list.cut_bottom(36.0), Field::Todo, tr("Add a to-do"), Some(g::ADD), 13.0);
@@ -255,7 +274,7 @@ pub fn body(ui: &mut Ui) {
                 let sub = if matches!(i.kind, StashKind::Code { .. }) { super::clips::about(i) } else { String::new() };
                 let s = ui.spot(hit, &format!("{}: {title}", tr("Copy")), 12.0, Act::StashCopy(i.id));
                 s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
-                s.take = Some(i.id);
+                s.take = i.can_keep().then_some(i.id);
                 r.cut_left(6.0);
                 super::clips::tile(ui, i, r.cut_left(34.0).center(34.0, 34.0), 9.0);
                 r.cut_left(10.0);
@@ -299,17 +318,19 @@ pub fn body(ui: &mut Ui) {
             for n in &st.notes {
                 let mut r = a.cut_top(h);
                 let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
-                ui.spot(hit, &format!("{}: {}. {}", n.app, n.title, n.body), 12.0, Act::NoteOpen(n.id));
+                ui.spot(hit, &format!("{}: {}. {}", n.app, n.title, n.body), 12.0, Act::NoteOpen(n.id, st.notes_lease));
                 r.cut_left(8.0);
                 ui.sender(n, r.cut_left(34.0).center(32.0, 32.0));
                 r.cut_left(10.0);
-                ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id));
+                ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id, st.notes_lease));
                 ui.right(&ago(st, n.at), rect(r.right() - 60.0, r.y + 8.0, 56.0, 16.0), 11.5, 400, c.faint);
                 ui.text(&n.title, rect(r.x, r.y + 6.0, r.w - 64.0, 20.0), 13.0, 600, c.text);
                 let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
                 ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
             }
-            ui.button(a.center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
+            if let Some(lease) = st.notes_lease {
+                ui.button(a.center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear(lease));
+            }
         }
     }
 }
@@ -410,9 +431,7 @@ pub fn date(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
     let mut head = a.cut_top(50.0);
-    let now = st.clock(minutes(st.now));
-    let w = ui.p.measure(&now, 28.0, 600) + 10.0;
-    ui.right(&now, head.cut_right(w), 28.0, 600, c.text);
+    clock_header(ui, &mut head, 28.0, 10.0);
     ui.text(&capital(&long_date(st.today())), head, 16.0, 600, c.text);
     ui.spot(head, tr("Date and time settings"), 10.0, Act::Url("ms-settings:dateandtime".into()));
     a.cut_top(12.0);
@@ -448,6 +467,7 @@ pub fn music(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let green = rgb(0x1ed760);
     let q = &st.spotify;
+    let command=|cmd|Act::Spotify(cmd,q.provider);
     let h = ui.p.area().h;
     let mut a = ui.p.area().inset(12.0, 12.0);
     let mut top = a.cut_top(34.0);
@@ -462,7 +482,7 @@ pub fn music(ui: &mut Ui) {
     ui.p.icon(g::PLAY, rect(brand.x + 4.0, brand.y + 4.0, 26.0, 26.0), 11.0, rgb(0x101010));
     ui.text("Spotify", brand.inset(37.0, 0.0), 16.0, 700, c.text);
     ui.spot(brand, tr("Open Spotify"), 10.0, Act::Url("spotify:".into()));
-    ui.icon_button(top.cut_right(34.0), g::RESTART, tr("Refresh"), Act::Spotify(Read));
+    ui.icon_button(top.cut_right(34.0), g::RESTART, tr("Refresh"), command(Read));
     top.cut_right(8.0);
     ui.field(top, Field::MusicFilter, tr("Filter here or press Enter to search Spotify"), Some(g::SEARCH), 13.0);
     let mut mid = a;
@@ -484,7 +504,7 @@ pub fn music(ui: &mut Ui) {
                 if on {
                     ui.p.fill(rect(tab.x, tab.bottom() - 4.0, w - 18.0, 2.0), 1.0, green);
                 }
-                ui.spot(tab, label, 8.0, Act::Spotify(cmd));
+                ui.spot(tab, label, 8.0, command(cmd));
             }
             let row = list.cut_top(34.0).inset(6.0, 0.0);
             let status=if !q.status.is_empty(){q.status.as_str()}else if q.history{tr("History")}else{tr("Up next")};
@@ -532,7 +552,7 @@ ui.text(status,row,11.5,600,if q.status.is_empty(){c.dim}else{c.warn});
                 1 => Pick(if artist.is_empty() { name.clone() } else { format!("{name} by {artist}") }),
                 _ => Play(i, name.clone()),}
             };
-            ui.spot(row, name, 8.0, Act::Spotify(act)).tip = Some(name.clone());
+            ui.spot(row, name, 8.0, command(act)).tip = Some(name.clone());
             let tile = row.cut_left(38.0).center(29.0, 29.0);
             let cover = if selected && col != 0 { st.cover.as_ref().map(|k| k.1.clone()) } else { None };
             if let Some(image) = cover.or_else(|| q.art.get(&(col, i)).and_then(|key| st.icon(key))) {
@@ -562,19 +582,21 @@ ui.text(status,row,11.5,600,if q.status.is_empty(){c.dim}else{c.warn});
     let like = left.cut_right(34.0).center(34.0, 36.0);
     ui.p.circle(like.cx(), like.cy(), 9.0, if q.liked { green } else { c.track });
     ui.p.icon(if q.liked { g::CHECK } else { g::ADD }, like, 11.0, if q.liked { rgb(0x111111) } else { c.text });
-    ui.spot(like, tr("Save to library"), 14.0, Act::Spotify(Like)).tip = Some(q.library_label.clone());
+    ui.spot(like, tr("Save to library"), 14.0, command(Like)).tip = Some(q.library_label.clone());
     let t = st.track.as_ref();
     let mut title = left.center(left.w, 38.0);
     ui.text(t.map_or("Spotify", |s| &s.title), title.cut_top(20.0), 12.0, 600, c.text);
     ui.text(t.map_or(tr("Not playing"), |s| &s.artist), title, 11.0, 400, c.dim);
-    let playing = crate::spotify::playback(t.map(|s| s.playing), q.web, q.playing).playing();
+    let playback=crate::spotify::playback(t.map(|s|s.playing),q.web,q.playing);
+    let playing=playback.playing();
+    let transport=|cmd|if matches!(playback,crate::spotify::Playback::Web(_)){command(Transport(cmd))}else{Act::Media(cmd)};
 let mut keys = bottom.cut_top(40.0).center(195.0, 40.0);
     for (gl, label, act, on) in [
-        ('\u{E8B1}', tr("Shuffle"), Act::Spotify(Shuffle), q.shuffle),
-        (g::PREV, tr("Previous"), Act::Media(Cmd::Prev), false),
-        (if playing { g::PAUSE } else { g::PLAY }, tr("Play / Pause"), Act::Media(Cmd::Toggle), false),
-        (g::NEXT, tr("Next"), Act::Media(Cmd::Next), false),
-        ('\u{E8EE}', tr("Repeat"), Act::Spotify(Repeat), q.repeat),
+        ('\u{E8B1}', tr("Shuffle"), command(Shuffle), q.shuffle),
+        (g::PREV, tr("Previous"), transport(Cmd::Prev), false),
+        (if playing { g::PAUSE } else { g::PLAY }, tr("Play / Pause"), transport(Cmd::Toggle), false),
+        (g::NEXT, tr("Next"), transport(Cmd::Next), false),
+        ('\u{E8EE}', tr("Repeat"), command(Repeat), q.repeat),
     ] {
         let k = keys.cut_left(39.0);
         let main = gl == g::PLAY || gl == g::PAUSE;
@@ -606,17 +628,28 @@ let mut keys = bottom.cut_top(40.0).center(195.0, 40.0);
     }
     right.cut_left(14.0);
     use crate::spotify_volume::Display;
-    if let Display::Adjustable(source, actual) = crate::spotify_volume::display(q.volume.as_ref(), q.read_only_volume) {
+    if let Display::Adjustable(source, actual) = crate::spotify_volume::display(st.spotify_control(), q.read_only_volume) {
         let percent = st.spotify_volume.shown(source, actual);
         let v = f32::from(percent) / 100.0;
+        if source.is_windows(){
+            // The Windows scalar is distinct from Spotify's playback/Connect
+            // control, and changing it never clears an independent mute.
+            ui.p.icon(if st.spotify_local_muted{g::MUTE}else{g::VOLUME[(v*3.0).ceil() as usize]},right.cut_left(28.0),14.0,c.dim);
+            let text=if st.spotify_local_muted{tr("Windows app muted")}else{tr("Windows app volume")};
+            let mut top=right.cut_top(18.0);
+            ui.right(&format!("{percent}%"),top.cut_right(34.0),11.0,500,c.dim);
+            ui.text(text,top,10.5,400,c.dim);
+            player_line(ui,right.inset(5.0,3.0),v,Slide::SpotifyVolume(source.clone()),tr("Spotify Windows app volume"));
+        }else{
         let (glyph, label, target) =
             if percent == 0 { (g::MUTE, tr("Unmute Spotify"), st.spotify_volume.unmute(source)) } else { (g::VOLUME[(v * 3.0).ceil() as usize], tr("Mute Spotify"), 0) };
         ui.icon_button(right.cut_left(32.0).center(30.0, 30.0), glyph, label, Act::SpotifyVolume(source.clone(), target));
         ui.right(&format!("{percent}%"), right.cut_right(35.0), 11.0, 500, c.dim);
         player_line(ui, right.inset(7.0, 23.0), v, Slide::SpotifyVolume(source.clone()), tr("Spotify player volume"));
+        }
     } else {
         ui.p.icon(g::VOLUME[0], right.cut_left(32.0), 14.0, c.dim);
-        match crate::spotify_volume::display(q.volume.as_ref(), q.read_only_volume) {
+        match crate::spotify_volume::display(st.spotify_control(), q.read_only_volume) {
             Display::ReadOnly(value) => {
                 ui.text(&format!("{value}% · {}", tr("Read-only")), right.cut_top(18.0), 11.5, 500, c.dim);
                 ui.text(tr("Adjust in Spotify"), right.cut_top(18.0), 10.5, 400, c.dim);

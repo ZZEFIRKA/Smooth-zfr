@@ -95,6 +95,22 @@ pub enum Role {
     Radio(bool),
     Slider,
     Field,
+    /// Descriptive, pointer-only or otherwise non-invokable content.
+    Label,
+    /// No primary activation; keyboard context menu remains available.
+    Context,
+}
+impl Role {
+    pub fn focusable(self) -> bool { self != Self::Label }
+    pub fn invokes(self) -> bool { matches!(self, Self::Button | Self::Radio(_)) }
+    pub fn pressable(self) -> bool { self.invokes() || matches!(self, Self::Toggle(_)) }
+}
+pub fn action_available(st: &State, act: &Act) -> bool {
+    match act {
+        Act::None | Act::SettingsGrip => false,
+        Act::Field(_) | Act::WifiPasswordField(_) => st.field_for_action(act).is_some(),
+        _ => true,
+    }
 }
 
 #[derive(Clone)]
@@ -120,6 +136,13 @@ pub struct Spot {
     pub take: Option<u64>,
     /// The sprite that gives way when this is pressed.
     pub pic: Option<String>,
+}
+impl Spot {
+    pub fn navigation_role(&self, st: &State) -> Role {
+        if action_available(st,&self.act) { self.role }
+        else if action_available(st,&self.alt) { Role::Context }
+        else { Role::Label }
+    }
 }
 
 /// A picture that keeps its identity between redraws, so it can glide to its new place.
@@ -158,6 +181,8 @@ pub struct Out {
     pub spots: Vec<Spot>,
     /// Where the scrolled part goes and how tall it is.
     pub body: Option<(Rect, f32)>,
+    /// Explicit visible Stash list, even when empty; other controls do not accept drops.
+    pub stash_drop: Option<Rect>,
     pub caret: Option<Rect>,
     /// The selection frame; it glides between places.
     pub ring: Option<(Rect, f32)>,
@@ -306,7 +331,10 @@ impl<'a, 'p> Ui<'a, 'p> {
             self.p.icon(gl, a.cut_left(18.0), 15.0, self.c.dim);
             a.cut_left(8.0);
         }
-        let s = self.spot(r, placeholder, 14.0, Act::Field(f));
+        let act=if f==Field::WifiPassword {
+            self.st.wifi_ask.as_ref().filter(|p|self.st.wifi_prompt_current(p)).cloned().map(Act::WifiPasswordField).unwrap_or(Act::None)
+        }else{Act::Field(f)};
+        let s = self.spot(r, placeholder, 14.0, act);
         s.role = Role::Field;
         s.glow = None;
         self.edit(a, f, placeholder, size);
@@ -317,12 +345,12 @@ impl<'a, 'p> Ui<'a, 'p> {
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
         let on = self.st.field == Some(f);
         let secret = f == Field::WifiPassword;
-        let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
-        let shown = mask(t.text.clone());
+        // Avoid cloning the raw secret just to make a masked rendering.
+        let shown=if secret{"•".repeat(t.len())}else{t.text.clone()};
         if shown.is_empty() {
             self.text(placeholder, a, size, 400, self.c.faint);
         }
-        let x = |at: usize| self.p.measure(&mask(t.before(at)), size, 400);
+        let x=|at:usize|self.p.measure(&if secret{"•".repeat(at.min(t.len()))}else{t.before(at)},size,400);
         let caret = x(t.caret);
         let marked = t.selection();
         let marked = (marked.0 != marked.1).then(|| (x(marked.0), x(marked.1)));

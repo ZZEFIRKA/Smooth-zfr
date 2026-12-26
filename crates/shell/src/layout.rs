@@ -8,7 +8,6 @@ use smooth_core::layout::{anchored_row, fit_apps, grow, Item, Placed};
 use smooth_core::{rect, Rect};
 use std::cmp::Ordering;
 
-pub const GAP: f32 = 8.0;
 pub const MARGIN: f32 = 8.0;
 /// The strip kept free for the bar.
 pub fn strip(st: &State) -> f32 {
@@ -18,6 +17,7 @@ pub fn strip(st: &State) -> f32 {
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
+    let spacing = f32::from(st.cfg.bar.panel_gap);
     let order = &st.cfg.bar.order;
     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
     let mut items: Vec<_> = order
@@ -28,7 +28,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     // The apps take what the others leave.
     let n = st.tasks.len();
     loop {
-        let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + GAP).sum();
+        let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + spacing).sum();
         let (least, room) = (10.0 + bar::SLOT, ctx.w - MARGIN * 2.0 - others);
         ctx.apps = fit_apps(n, bar::SLOT, least, room);
         if ctx.apps >= n.min(4) && room >= least {
@@ -42,7 +42,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = bar::size(st, sh, *ctx, Island::Apps).0;
     }
-    let mut placed = anchored_row(&items, ctx.w, GAP, MARGIN, |i| st.cfg.bar.anchor(i));
+    let mut placed = anchored_row(&items, ctx.w, spacing, MARGIN, |i| st.cfg.bar.anchor(i));
     if let Some((i, s)) = grown {
         // A panel stays over its island, and one from the side opens away from the pill.
         let at = order.iter().position(|o| *o == i).unwrap_or(mid);
@@ -51,7 +51,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
             Ordering::Equal => 0.5,
             Ordering::Greater => 0.0,
         };
-        placed = grow(&placed, i, s.0, hold, ctx.w, GAP, MARGIN);
+        placed = grow(&placed, i, s.0, hold, ctx.w, spacing, MARGIN);
     }
     let bottom = st.cfg.bar.edge == Edge::Bottom;
     let gap = f32::from(st.cfg.bar.edge_offset);
@@ -160,6 +160,35 @@ mod tests {
         assert_eq!(p.right(), ctx.w - MARGIN);
         assert_eq!(p.bottom(), ctx.h - MARGIN);
         assert_eq!(settings(ctx, size, Some((123, 1.0, 1.0))), middle(ctx, size));
+    }
+    #[test]
+    fn resumed_settings_remap_and_clamp_at_fractional_display_scales() {
+        use smooth_core::settings_display::{self,Display,Session,Saved};
+        use crate::{state::{Page,Field,What},views};
+        let (_,st)=screen(1920.,1080.);
+        let sh=shared();
+        let saved=Session{page:Page::Feeds,placement:Saved{display:Display{id:2,name:"DISPLAY2".into(),primary:false},
+            anchor:Some((0.95,0.92)),scroll:518.0},field:Some(Field::Github),had_keyboard:true,previous_foreground:33,previous_pid:7};
+        for (scale,physical_w,physical_h) in [(1.25,1920.,1080.),(1.5,1600.,900.),(1.75,1440.,900.),(2.0,1366.,768.)]{
+            let display=Display{id:7,name:"DISPLAY2".into(),primary:false};
+            let ready=settings_display::finish(&saved,&[display],33,7,false,true).unwrap();
+            let ctx=Ctx{apps:0,monitor:ready.placement.monitor,w:physical_w/scale,h:physical_h/scale};
+            let size=views::size(&st,&sh,ctx,&What::Settings(ready.page));
+            let at=ready.placement.anchor.map(|(x,y)|(ready.placement.monitor,x,y));
+            let r=settings(ctx,size,at);
+            assert!(r.x>=MARGIN-0.01 && r.y>=MARGIN-0.01);
+            assert!(r.right()<=ctx.w-MARGIN+0.01 && r.bottom()<=ctx.h-MARGIN+0.01);
+            assert_eq!(ready.placement.scroll,518.0);
+            assert_eq!(ready.field,Some(Field::Github));
+            assert_eq!(ready.page,Page::Feeds);
+        }
+        let ready=settings_display::finish(&saved,&[Display{id:1,name:"DISPLAY1".into(),primary:true}],99,9,false,true).unwrap();
+        let ctx=Ctx{apps:0,monitor:1,w:800.,h:480.};
+        let size=views::size(&st,&sh,ctx,&What::Settings(ready.page));
+        assert_eq!(ready.placement.anchor,None);
+        assert_eq!(settings(ctx,size,None),middle(ctx,size));
+        assert_eq!(ready.field,None);
+        assert_eq!(ready.placement.scroll,518.0);
     }
     #[test]
     fn private_popovers_leave_toggle_targets_exposed() {

@@ -32,6 +32,18 @@ impl Policy {
     fn from_bits(bits: u64) -> Option<Self> {
         (bits <= 7).then_some(Self { win: bits & 1 != 0, alone: bits & 2 != 0, clips: bits & 4 != 0 })
     }
+    /// Match the discrete actions that the configured hook may replace.
+    /// The protocol conveys no arbitrary keyboard input.
+    pub fn allows(self, key: keys::Key) -> bool {
+        use keys::Key::*;
+        match key {
+            Win => self.win,
+            App(n, _) => self.win && !self.alone && n < 9,
+            Quick | Tray | Search => self.win && !self.alone,
+            Clips => self.clips,
+            _ => false,
+        }
+    }
     fn install(self) {
         keys::WIN_ALONE.store(self.alone, SeqCst);
         keys::CLIPS.store(self.clips, SeqCst);
@@ -157,8 +169,8 @@ fn level_matches(p: HANDLE, high: bool) -> bool {
         if high { (0x3000..0x4000).contains(&rid) } else { (0x2000..0x3000).contains(&rid) }
     })
 }
-/// An explicit native-editor command may only originate in the normal,
-/// medium-integrity UI; the elevated keyboard helper is never its input broker.
+/// Native editor shortcuts and executable-update operations may only
+/// originate in the normal medium-integrity UI, never the elevated helper.
 pub fn medium_process() -> bool {
     level_matches(unsafe { GetCurrentProcess() }, false)
 }
@@ -312,13 +324,24 @@ fn handshake(pipe: &Handle, alive: impl Fn() -> bool, expected: Frame) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+struct PendingFocus { hwnd: isize, at: Instant, key: keys::Key }
+impl PendingFocus {
+    fn allowed(self, now: Instant, policy: Policy) -> bool {
+        self.hwnd > 0 && now.saturating_duration_since(self.at) <= FOCUS_AGE
+            && opens_menu(self.key) && policy.allows(self.key)
+    }
+}
+
 struct Shared {
     stopped: AtomicBool,
     ready: AtomicBool,
     policy: AtomicU8,
-    focus: SyncSender<(isize, Instant)>,
+    focus: SyncSender<PendingFocus>,
 }
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Remains true until the verified elevated helper process has actually exited.
+pub fn broker_active() -> bool { ACTIVE.load(SeqCst) }
 struct Active;
 impl Drop for Active { fn drop(&mut self) { ACTIVE.store(false, SeqCst); } }
 
@@ -348,9 +371,12 @@ impl Broker {
     pub fn policy(&self, policy: Policy) { self.shared.policy.store(policy.bits(), SeqCst); }
     /// No external HWND is ever focused by the helper. This is merely a request; the
     /// elevated endpoint requires recent physical menu-key evidence and verifies the HWND.
-    pub fn focus_own(&self, hwnd: isize) {
-        if self.shared.ready.load(SeqCst) && hwnd != 0 {
-            let _ = self.shared.focus.try_send((hwnd, Instant::now()));
+    pub fn focus_own(&self, hwnd: isize, key: keys::Key) {
+        let at = Instant::now();
+        let request = PendingFocus { hwnd, at, key };
+        if self.shared.ready.load(SeqCst) && !self.shared.stopped.load(SeqCst)
+            && Policy::from_bits(self.shared.policy.load(SeqCst) as u64).is_some_and(|p| request.allowed(at, p)) {
+            let _ = self.shared.focus.try_send(request);
         }
     }
 }
@@ -375,7 +401,7 @@ fn runas(parent_pid: u32, parent_created: u64, nonce: &str) -> Result<(Handle, H
     }
     Handle::new(i.hProcess).map(|child| (child, image_lock)).ok_or(Event::Closed)
 }
-fn parent_worker(s: &Shared, rx: &std::sync::mpsc::Receiver<(isize, Instant)>, post: &Post<Event>) -> Event {
+fn parent_worker(s: &Shared, rx: &std::sync::mpsc::Receiver<PendingFocus>, post: &Post<Event>) -> Event {
     let pid = unsafe { GetCurrentProcessId() };
     if !level_matches(unsafe { GetCurrentProcess() }, false) || s.stopped.load(SeqCst) { return Event::Closed; }
     let Some(nonce) = nonce() else { return Event::Closed };
@@ -399,7 +425,7 @@ fn parent_worker(s: &Shared, rx: &std::sync::mpsc::Receiver<(isize, Instant)>, p
     outcome
 }
 fn parent_session(pipe: &Handle, child: &Handle, image_lock: Handle, s: &Shared,
-    rx: &std::sync::mpsc::Receiver<(isize, Instant)>, post: &Post<Event>) -> Event {
+    rx: &std::sync::mpsc::Receiver<PendingFocus>, post: &Post<Event>) -> Event {
     let child_pid = unsafe { GetProcessId(child.0) };
     let alive = || !s.stopped.load(SeqCst) && child.alive();
     if !accept(&pipe, &s.stopped, &child, child_pid) || !write(&pipe, Frame::Authorize)
@@ -414,7 +440,14 @@ fn parent_session(pipe: &Handle, child: &Handle, image_lock: Handle, s: &Shared,
         // Read a bounded burst, never starve outgoing policy changes/stop.
         for _ in 0..32 {
             match read(&pipe) {
-                Ok(Some(Frame::Key(k))) => { heard = Instant::now(); post(Event::Key(k)); }
+                Ok(Some(Frame::Key(k))) => {
+                    heard = Instant::now();
+                    // A policy may be revoked while an authenticated frame is
+                    // in flight. The UI independently checks again at dispatch.
+                    if Policy::from_bits(s.policy.load(SeqCst) as u64).is_some_and(|p| p.allows(k)) {
+                        post(Event::Key(k));
+                    }
+                }
                 Ok(Some(Frame::Heartbeat)) => heard = Instant::now(),
                 Ok(None) => break,
                 _ => return Event::Closed,
@@ -429,8 +462,10 @@ fn parent_session(pipe: &Handle, child: &Handle, image_lock: Handle, s: &Shared,
             if !write(&pipe, Frame::Heartbeat) { break; }
             sent = Instant::now();
         }
-        while let Ok((hwnd, at)) = rx.try_recv() {
-            if at.elapsed() <= FOCUS_AGE && !write(&pipe, Frame::Focus(hwnd)) { return Event::Closed; }
+        while let Ok(request) = rx.try_recv() {
+            if !alive() { return Event::Closed; }
+            if Policy::from_bits(s.policy.load(SeqCst) as u64).is_some_and(|p| request.allowed(Instant::now(), p))
+                && !write(&pipe, Frame::Focus(request.hwnd)) { return Event::Closed; }
         }
         std::thread::sleep(STEP);
     }
@@ -445,8 +480,13 @@ fn opens_menu(k: keys::Key) -> bool { matches!(k, keys::Key::Win | keys::Key::Se
 #[derive(Default)]
 struct FocusGrant(Option<Physical>);
 impl FocusGrant {
-    fn observe(&mut self, physical: Physical) {
-        self.0 = opens_menu(physical.key).then_some(physical);
+    fn observe(&mut self, physical: Physical, policy: Policy) {
+        self.0 = (opens_menu(physical.key) && policy.allows(physical.key)).then_some(physical);
+    }
+    /// A revoked capability may not leave an unused focus grant behind.
+    /// Preserve bare-Win grants when only the combinations/game policy changes.
+    fn revoke_disallowed(&mut self, policy: Policy) {
+        if self.0.is_some_and(|p| !policy.allows(p.key)) { self.0 = None; }
     }
     fn claim(&mut self, now: Instant, current: isize, pid: u32, own_foreground: bool, target_valid: bool) -> bool {
         self.0.take().is_some_and(|request|
@@ -520,10 +560,16 @@ pub fn helper(args: &[String]) {
     if !write(&pipe, Frame::Ready) { return; }
     let (mut heard, mut sent) = (Instant::now(), Instant::now());
     let mut grant = FocusGrant::default();
+    let mut policy = Policy::default();
     while parent.alive() && heard.elapsed() < DEAD {
         for _ in 0..32 {
             match read(&pipe) {
-                Ok(Some(Frame::Policy(policy))) => { policy.install(); heard = Instant::now(); }
+                Ok(Some(Frame::Policy(next))) => {
+                    grant.revoke_disallowed(next);
+                    policy = next;
+                    policy.install();
+                    heard = Instant::now();
+                }
                 Ok(Some(Frame::Heartbeat)) => heard = Instant::now(),
                 Ok(Some(Frame::Focus(h))) => { focus_parent(&parent, pid, &mut grant, h); heard = Instant::now(); }
                 Ok(Some(Frame::Stop)) | Err(()) => return,
@@ -534,8 +580,8 @@ pub fn helper(args: &[String]) {
         for _ in 0..32 {
             let Ok(physical) = rx.try_recv() else { break };
             if !parent.alive() { return; }
-            if physical.at.elapsed() > FOCUS_AGE { continue; }
-            grant.observe(physical);
+            if physical.at.elapsed() > FOCUS_AGE || !policy.allows(physical.key) { continue; }
+            grant.observe(physical, policy);
             // The elevated keyboard hook is physical-only. Give the authenticated medium
             // parent its normal foreground opportunity before relaying the discrete action.
             unsafe { let _ = AllowSetForegroundWindow(pid); }
@@ -579,23 +625,67 @@ mod tests {
     fn focus_is_one_shot_recent_and_cannot_follow_unrelated_activation() {
         let at = Instant::now();
         let physical = Physical { key: keys::Key::Win, at, foreground: 42, pid: 10 };
+        let policy = Policy { win: true, clips: true, alone: false };
         let mut grant = FocusGrant::default();
         assert!(!grant.claim(at,42,10,false,true));
-        grant.observe(physical);
+        grant.observe(physical, policy);
         assert!(grant.claim(at,42,10,false,true));
         assert!(!grant.claim(at,42,10,false,true));
-        grant.observe(physical);
+        grant.observe(physical, policy);
         assert!(!grant.claim(at + FOCUS_AGE + STEP,42,10,false,true));
-        grant.observe(physical);
+        grant.observe(physical, policy);
         assert!(!grant.claim(at,43,11,false,true));
-        grant.observe(physical);
+        grant.observe(physical, policy);
         assert!(!grant.claim(at,42,11,false,true)); // reused HWND cannot steal focus
-        grant.observe(physical);
+        grant.observe(physical, policy);
         assert!(!grant.claim(at,42,10,false,false));
-        grant.observe(Physical { key: keys::Key::App(0,false), ..physical });
+        grant.observe(Physical { key: keys::Key::App(0,false), ..physical }, policy);
         assert!(!grant.claim(at,42,10,false,true));
-        grant.observe(physical);
+        grant.observe(physical, policy);
         assert!(grant.claim(at,43,11,true,true));
+    }
+    #[test]
+    fn revoked_menu_grant_cannot_be_reused_after_reenable() {
+        let at = Instant::now();
+        let all = Policy { win: true, clips: true, alone: false };
+        let win_only = Policy { clips: false, ..all };
+        let clips_only = Policy { win: false, ..all };
+        let game = Policy { alone: true, clips: false, ..all };
+        let physical = |key| Physical { key, at, foreground: 42, pid: 10 };
+        let mut grant = FocusGrant::default();
+        for (key, revoked) in [(keys::Key::Clips, win_only), (keys::Key::Win, clips_only),
+            (keys::Key::Quick, game), (keys::Key::Search, game), (keys::Key::Tray,game)] {
+            grant.observe(physical(key), all);
+            grant.revoke_disallowed(revoked);
+            grant.revoke_disallowed(all);
+            assert!(!grant.claim(at, 42, 10, false, true), "{key:?}");
+            grant.observe(physical(key), revoked); // buffered event arrived after policy
+            assert!(!grant.claim(at, 42, 10, false, true));
+        }
+        // The physical bare-Win request survives an unrelated clipboard opt-out
+        // or entering game/alone mode; verified fullscreen focus still works.
+        grant.observe(physical(keys::Key::Win), all);
+        grant.revoke_disallowed(game);
+        assert!(grant.claim(at, 42, 10, false, true));
+        grant.observe(physical(keys::Key::Clips), all);
+        grant.revoke_disallowed(clips_only);
+        assert!(grant.claim(at, 42, 10, false, true));
+    }
+    #[test]
+    fn pending_focus_retains_its_exact_menu_capability_and_deadline() {
+        let at = Instant::now();
+        let all = Policy { win: true, alone: false, clips: true };
+        let clips = PendingFocus { hwnd: 23, at, key: keys::Key::Clips };
+        let win = PendingFocus { key: keys::Key::Win, ..clips };
+        assert!(clips.allowed(at, all));
+        assert!(!clips.allowed(at, Policy { clips: false, ..all }));
+        assert!(win.allowed(at, Policy { clips: false, ..all }));
+        assert!(!win.allowed(at, Policy { win: false, ..all }));
+        assert!(win.allowed(at, Policy { alone: true, ..all }));
+        assert!(!PendingFocus { key: keys::Key::Search, ..win }.allowed(at, Policy { alone: true, ..all }));
+        assert!(!PendingFocus { key: keys::Key::App(0, false), ..win }.allowed(at, all));
+        assert!(!PendingFocus { hwnd: 0, ..win }.allowed(at, all));
+        assert!(!win.allowed(at + FOCUS_AGE + STEP, all));
     }
     #[test]
     fn nonce_is_random_and_name_contains_only_fixed_local_fields() {

@@ -88,6 +88,35 @@ pub struct Todo {
 pub struct OwnEvent {
     pub title: String,
     pub start: i64,
+    /// Missing in the old schema: midnight previously meant all-day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_day: Option<bool>,
+}
+impl OwnEvent {
+    pub fn on_day(title: String, day: Date, minutes: Option<i64>) -> Self {
+        Self { title, start: day.at(minutes.unwrap_or(0)), all_day: Some(minutes.is_none()) }
+    }
+    pub fn is_all_day(&self) -> bool { self.all_day.unwrap_or(self.start.rem_euclid(crate::date::DAY)==0) }
+    pub fn same_entry(&self, other: &Self) -> bool {
+        self.start==other.start && self.title==other.title && self.is_all_day()==other.is_all_day()
+    }
+    pub fn valid_inbox(&self) -> bool {
+        (0..253402300800).contains(&self.start) && !self.title.trim().is_empty()
+            && self.title.chars().count()<=240 && !self.title.chars().any(char::is_control)
+            && (!self.is_all_day() || self.start.rem_euclid(crate::date::DAY)==0)
+    }
+}
+#[test]
+fn local_calendar_legacy_and_explicit_midnight_are_distinct() {
+    let day=Date::new(2026,12,24);
+    let old:OwnEvent=serde_json::from_str(&format!(r#"{{"title":"Reset","start":{}}}"#,day.at(0))).unwrap();
+    assert_eq!(old.all_day,None); assert!(old.is_all_day());
+    assert!(!serde_json::to_string(&old).unwrap().contains("all_day"));
+    let timed=OwnEvent::on_day("Reset".into(),day,Some(0)); let whole=OwnEvent::on_day("Reset".into(),day,None);
+    assert_eq!(timed.start,old.start); assert!(!timed.is_all_day()); assert!(whole.is_all_day());
+    assert!(old.same_entry(&whole)); assert!(!old.same_entry(&timed));
+    for e in [timed,whole] {assert!(e.valid_inbox()); assert_eq!(serde_json::from_str::<OwnEvent>(&serde_json::to_string(&e).unwrap()).unwrap(),e);}
+    assert!(!(OwnEvent{title:"X".into(),start:day.at(90),all_day:Some(true)}).valid_inbox());
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

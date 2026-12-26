@@ -2,7 +2,7 @@
 //! a screenshot in the pill.
 use crate::app::{file, App, Tick};
 use crate::icons::BIG;
-use crate::jobs::Copied;
+use crate::jobs::Capture;
 use crate::overlay::Slot;
 use crate::state::*;
 use crate::surface::Place;
@@ -62,15 +62,15 @@ const LARGE: usize = 12;
 
 impl App {
     /// Something was copied somewhere.
-    pub fn copied(&mut self, c: Copied) {
-        // A code that was just offered is already there.
-        if let (StashKind::Text(t), Some(code)) = (&c.kind, &self.st.code) {
-            if *t == code.digits {
-                return;
-            }
-        }
-        if !self.st.cfg.feeds.clipboard {
-            return;
+    pub fn copied(&mut self, capture: Capture) {
+        // The worker has not written any files. Reject stale/disabled work
+        // before asking its result to commit a prepared picture.
+        if !self.st.cfg.feeds.clipboard || self.run.hands_off { return; }
+        let Some(c) = self.to.clips.accept(capture) else { return };
+        // An offered notification code must not be re-imported as a normal
+        // persistent Text, including after the brief pill itself disappears.
+        if let StashKind::Text(t) = &c.kind {
+            if self.st.stash.contains_fresh_code(t, Instant::now()) { return; }
         }
         let shot = c.picture.is_some_and(|p| p.shot);
         // Its editor copies after every stroke. Only the last version is worth keeping.
@@ -91,7 +91,57 @@ impl App {
         }
     }
     pub fn keep(&mut self, k: StashKind) {
-        self.keep_as(k, None);
+        // Only the explicit fresh-notification path may create a code offer.
+        if !k.is_code() { self.keep_as(k, None); }
+    }
+    pub fn offer_code(&mut self, code: String, from: String, arrived: i64, native_note: bool) -> Option<(u64, Instant)> {
+        if !self.st.cfg.alerts.codes { return None; }
+        let offer = self.st.stash.offer_notification_code(code, from, arrived, util::now(), Instant::now(), native_note)?;
+        self.code_list_changed();
+        self.schedule_code_expiry();
+        Some(offer)
+    }
+    fn code_list_changed(&mut self) {
+        if self.panel() == Some(&What::Clips) { self.list_clips(); }
+        self.dirty |= topic::LISTS;
+    }
+    fn schedule_code_expiry(&mut self) {
+        self.cancel(Tick::StashCodes);
+        if let Some(t) = self.st.stash.next_code_expiry() { self.at(Tick::StashCodes, t); }
+    }
+    pub fn expire_code_offers(&mut self) {
+        if self.st.stash.expire_codes(Instant::now()) { self.code_list_changed(); }
+        self.schedule_code_expiry();
+    }
+    pub fn clear_code_offers(&mut self) {
+        self.st.code = None;
+        if self.soft && self.panel() == Some(&What::Code) { self.close(false); }
+        if self.st.stash.discard_codes() { self.code_list_changed(); }
+        self.cancel(Tick::StashCodes);
+        self.dirty |= topic::PILL;
+    }
+    /// Used by the notification-permission lifecycle on OS access revocation.
+    /// Tray offers and ordinary remembered clipboard data are independent.
+    pub fn clear_native_code_offers(&mut self) {
+        if !self.st.stash.discard_native_codes() { return; }
+        if self.st.code.as_ref().is_some_and(|c| self.st.stash.get(c.id).is_none()) {
+            self.st.code = None;
+            if self.soft && self.panel() == Some(&What::Code) { self.close(false); }
+            self.dirty |= topic::PILL;
+        }
+        self.code_list_changed();
+        self.schedule_code_expiry();
+    }
+    pub fn clear_deleted_code(&mut self, id: u64) {
+        let on_pill = self.st.code.as_ref().is_some_and(|c| c.id == id);
+        if on_pill {
+            self.st.code = None;
+            if self.soft && self.panel() == Some(&What::Code) { self.close(false); }
+            self.dirty |= topic::PILL;
+        }
+    }
+    pub fn copy_code(&self, digits: &str) -> bool {
+        self.st.cfg.alerts.codes && (self.run.hands_off || clipboard::write_private_text(self.link_host(), digits))
     }
     fn keep_as(&mut self, k: StashKind, p: Option<Picture>) {
         let gone = self.st.stash.push(k, util::now(), p);
@@ -147,7 +197,7 @@ impl App {
     }
     pub fn open_clips(&mut self) {
         self.st.drafts.insert(Field::Clips, TextBox::default());
-        self.st.now = util::local_now();
+        self.st.set_now(util::now());
         self.sort_clips(Sort::All);
         self.set_field(Some(Field::Clips));
     }
@@ -169,7 +219,7 @@ impl App {
             return;
         }
         let Some((h, slot, Some(place @ Place::Body(_)))) = self.hover else { return };
-        let Some(Act::Paste(id)) = self.screens.iter().find(|s| s.input == h).and_then(|s| s.spot(slot, place)).map(|(s, _)| s.act.clone()) else { return };
+        let Some(Act::Paste(id) | Act::StashCopy(id)) = self.screens.iter().find(|s| s.input == h).and_then(|s| s.spot(slot, place)).map(|(s, _)| s.act.clone()) else { return };
         if let Some(i) = self.st.clips.iter().position(|c| *c == id).filter(|i| *i != self.st.selected) {
             self.st.selected = i;
             self.dirty |= topic::CLIP_SELECTION;
@@ -232,7 +282,8 @@ impl App {
             return true;
         }
         let clip = match k {
-            StashKind::Text(t) | StashKind::Code { code: t, .. } => Some(clipboard::Clip::Text(t.clone())),
+            StashKind::Code { code, .. } => return self.copy_code(code),
+            StashKind::Text(t) => Some(clipboard::Clip::Text(t.clone())),
             StashKind::Files(f) => Some(f.iter().filter(|f| std::path::Path::new(f).exists()).cloned().collect::<Vec<_>>()).filter(|f| !f.is_empty()).map(clipboard::Clip::Files),
             StashKind::Image(p) => std::fs::read(p).ok().map(clipboard::Clip::Png),
         };
@@ -245,16 +296,20 @@ impl App {
         }
     }
     pub fn copy_item(&mut self, id: u64) {
-        let Some(k) = self.st.stash.get(id).map(|i| i.kind.clone()) else { return };
+        let Some(k) = self.st.stash.fresh(id, Instant::now()).map(|i| i.kind.clone()) else { return };
         if self.put(&k) {
-            self.keep(k);
+            // Copying cannot extend a code's original lifetime.
+            if !k.is_code() { self.keep(k); }
             self.close(true);
             self.say(tr("Copied"), "");
         }
     }
     /// Copy it, go back to the window the user was in, and press Ctrl+V there.
     pub fn paste(&mut self, id: u64) {
-        let Some(k) = self.st.stash.get(id).map(|i| i.kind.clone()) else { return };
+        let Some(k) = self.st.stash.fresh(id, Instant::now()).map(|i| i.kind.clone()) else { return };
+        // Never synthesize paste of an authentication secret into the prior
+        // foreground window. The person can explicitly paste the copied code.
+        if k.is_code() { return self.copy_item(id); }
         let to = self.before();
         // Windows does not pass keys on to a program that may do more than we may.
         let blocked = to == 0 || !wins::exists(to) || wins::is_shell(wins::pid(util::hwnd(to))) || wins::elevated(wins::pid(util::hwnd(to))) && !wins::elevated(std::process::id());
@@ -363,9 +418,10 @@ impl App {
     // Dragging it into another program.
 
     pub fn take_out(&mut self, id: u64, scale: f32) {
-        let Some(item) = self.st.stash.get(id).cloned() else { return };
+        let Some(item) = self.st.stash.fresh(id, Instant::now()).cloned() else { return };
         let load = match &item.kind {
-            StashKind::Text(t) | StashKind::Code { code: t, .. } => Load::Text(t.clone()),
+            StashKind::Code { .. } => return,
+            StashKind::Text(t) => Load::Text(t.clone()),
             StashKind::Files(f) => Load::Files(f.clone()),
             StashKind::Image(p) => Load::Files(vec![p.clone()]),
         };

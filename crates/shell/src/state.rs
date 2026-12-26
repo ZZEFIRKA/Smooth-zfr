@@ -113,6 +113,8 @@ pub enum Rank {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
     SettingsSearch,
+    PaletteCode,
+    WorkspaceName,
     ThemeName,
     SpotifyClient,
     Search,
@@ -140,6 +142,9 @@ pub enum Field {
 pub enum SettingsChoice {
     TrayApps,
     PinReview,
+    PaletteShare,
+    Integrations,
+    Workspaces,
     Themes,
     Language,
     Colour(ColourSetting),
@@ -209,6 +214,8 @@ pub enum SettingSlider {
     OutlineWidth,
     BarTransparency,
     BarBlur,
+    PanelGap,
+    PanelRadius,
     EdgeOffset,
     IconSize,
     PlayerWidth,
@@ -225,6 +232,8 @@ impl SettingSlider {
             Self::Blur | Self::BarBlur => (0, 30, " px"),
             Self::GlassOpacity | Self::ShadowOpacity | Self::OutlineOpacity | Self::BarTransparency => (0, 100, "%"),
             Self::OutlineWidth => (1, 5, " px"),
+            Self::PanelGap => (2, 24, " px"),
+            Self::PanelRadius => (0, 24, " px"),
             Self::EdgeOffset => (0, 36, " px"),
             Self::IconSize => (20, 30, " px"),
             Self::PlayerWidth => (224, 320, " px"),
@@ -245,6 +254,8 @@ impl SettingSlider {
             Self::OutlineWidth => c.look.outline_width.into(),
             Self::BarTransparency => 100-u16::from(c.bar.background_opacity.min(100)),
             Self::BarBlur => c.bar.background_blur.into(),
+            Self::PanelGap => c.bar.panel_gap.into(),
+            Self::PanelRadius => c.bar.panel_radius.into(),
             Self::EdgeOffset => c.bar.edge_offset.into(),
             Self::IconSize => c.bar.icon_size,
             Self::PlayerWidth => c.bar.player_width,
@@ -265,6 +276,8 @@ impl SettingSlider {
             Self::OutlineWidth => c.look.outline_width = small,
             Self::BarTransparency => c.bar.background_opacity = 100-small.min(100),
             Self::BarBlur => c.bar.background_blur = small,
+            Self::PanelGap => c.bar.panel_gap = small,
+            Self::PanelRadius => c.bar.panel_radius = small,
             Self::EdgeOffset => c.bar.edge_offset = small,
             Self::IconSize => c.bar.icon_size = n,
             Self::PlayerWidth => c.bar.player_width = n,
@@ -280,7 +293,7 @@ impl SettingSlider {
 pub enum Slide {
     Mic,
     Volume,
-    Brightness(isize),
+    Brightness(os::power::Target),
     App(String),
     SpotifyVolume(crate::spotify_volume::Source),
     Seek,
@@ -301,11 +314,23 @@ pub enum Session {
 /// A change to the settings.
 pub type Change = Rc<dyn Fn(&mut Config)>;
 
+/// Immutable identity of a particular Wi-Fi password prompt. A new prompt
+/// for the same SSID and adapter gets a fresh serial; no password is part of it.
+#[derive(Clone,PartialEq,Eq)]
+pub struct WifiPrompt {pub ssid:String,pub adapter:u64,pub serial:u64}
+impl std::fmt::Debug for WifiPrompt {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_struct("WifiPrompt").field("adapter",&self.adapter).field("serial",&self.serial).finish_non_exhaustive()}
+}
+impl WifiPrompt {
+    pub fn matches(&self,net:&os::net::Net)->bool{net.wifi==Some(true)&&net.wifi_adapter==Some(self.adapter)&&net.networks.iter().any(|w|w.ssid==self.ssid&&!w.connected)}
+}
+
 /// What happens when something is clicked.
 #[derive(Clone)]
 pub enum Act {
     SwitchLayout,
     None,
+    CancelMenu,
     Open(What),
     Toggle(What),
     Close,
@@ -323,7 +348,7 @@ pub enum Act {
     Unpin(String),
     SpotifyLogin,
     SpotifyDisconnect,
-    Spotify(crate::spotify::Command),
+    Spotify(crate::spotify::Command,Option<crate::spotify_volume::ProviderKey>),
     SpotifyVolume(crate::spotify_volume::Source, u8),
     StartPin(String, bool),
     Folder(Option<String>),
@@ -358,28 +383,31 @@ pub enum Act {
     Edit(String),
     TodoDone(usize),
     TodoDelete(usize),
-    NoteOpen(u32),
+    NoteOpen(u32, Option<u64>),
     /// Show a thread of T3 Code.
     Agent(String),
-    NoteDismiss(u32),
-    NotesClear,
-    CopyCode,
+    NoteDismiss(u32, Option<u64>),
+    NotesClear(u64),
+    CopyCode(u64),
     Day(Date),
     Month,
     EventDelete(usize),
     EventHide(EventKey),
     EventRestore(EventKey),
+    CalendarRemove(smooth_core::calendar_sync::CalendarTarget),
     AgendaPage(usize),
     Field(Field),
+    WifiPasswordField(WifiPrompt),
     Rank(Rank),
     Submit(Field),
+    WifiPasswordSubmit(WifiPrompt),
     Slide(Slide),
-    Result(usize),
+    Result(crate::search_identity::Invocation),
     Session(Session),
     Wifi(bool),
     Bluetooth(bool),
-    Connect(String, bool),
-    Disconnect,
+    Connect(u64, String, bool),
+    Disconnect(u64, String),
     MuteMic,
     Output(String),
     AppOutputMenu(String),
@@ -390,6 +418,12 @@ pub enum Act {
     Plan(u128),
     Tray(usize),
     TrayMenu(usize),
+    CopyPalette,
+    ApplyPalette,
+    UndoPalette,
+    ApplyWorkspace(String),
+    SaveWorkspace,
+    ClearSettingsSearch,
     SaveTheme,
     AdvancedLook,
     TrayPin(String),
@@ -409,6 +443,10 @@ pub enum Act {
     SettingsColour(ColourSetting, String),
     SettingsHue(ColourSetting),
     SettingsGrip,
+    HeadsetControlSettings,
+    ChooseHeadsetControl,
+    ApproveHeadsetControl,
+    RemoveHeadsetControl,
     Autostart(bool),
     ClaudeSetup,
     /// Ask for a new version now.
@@ -432,6 +470,7 @@ pub struct Hit {
     pub sub: String,
     pub icon: IconRef,
     pub act: Act,
+    pub identity: Option<crate::search_identity::Target>,
     pub kind: &'static str,
     /// Further things to do: glyph, name, action.
     pub more: Vec<(char, &'static str, Act)>,
@@ -455,6 +494,8 @@ impl Timer {
 #[derive(Clone, Debug)]
 pub struct Toast {
     pub note: os::notify::Note,
+    /// Present only for a notification obtained under this Windows listener grant.
+    pub native_lease: Option<u64>,
     pub until: Instant,
     /// Where a click leads.
     pub to: To,
@@ -476,6 +517,8 @@ pub struct Update {
     pub stage: Stage,
     /// When GitHub answered last, in local time.
     pub looked: Option<i64>,
+    /// A manual request may join (but never duplicate) an automatic check.
+    pub check_requested: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Stage {
@@ -486,23 +529,72 @@ pub enum Stage {
     /// In place; this copy is about to end.
     Ready,
     Failed(String),
+    CheckFailed(String),
 }
 impl Update {
     /// A version newer than this one.
     pub fn newer(&self) -> Option<&Release> {
+        if matches!(self.stage, Stage::CheckFailed(_)) { return None; }
         self.release.as_ref().filter(|r| r.version > Version::own())
     }
-    pub fn busy(&self) -> bool {
+    pub fn installing(&self) -> bool {
         matches!(self.stage, Stage::Fetching(_) | Stage::Ready)
+    }
+    /// Manual clicks during an automatic check join its single request.
+    pub fn can_begin_check(&mut self, asked: bool) -> bool {
+        if self.stage == Stage::Looking {
+            self.check_requested |= asked;
+            return false;
+        }
+        !self.installing()
+    }
+    pub fn busy(&self) -> bool {
+        self.installing() || self.stage == Stage::Looking
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[test]
+fn manual_check_joins_existing_request_without_launching_another() {
+    let mut update = Update::default();
+    assert!(update.can_begin_check(false));
+    update.stage = Stage::Looking;
+    assert!(!update.can_begin_check(false));
+    assert!(!update.check_requested);
+    assert!(!update.can_begin_check(true));
+    assert!(update.check_requested);
+    assert!(!update.can_begin_check(true));
+    update.stage = Stage::Fetching(0.5);
+    assert!(!update.can_begin_check(true));
+    update.stage = Stage::Rest;
+    assert!(update.can_begin_check(true));
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Code {
+    pub id: u64,
     pub digits: String,
     pub from: String,
     pub copied: bool,
     pub until: Instant,
+}
+
+impl Code {
+    pub fn copyable(&self, id: u64, now: Instant) -> bool { self.id == id && !self.copied && self.until > now }
+}
+#[test]
+fn a_code_click_cannot_copy_a_newer_or_expired_offer() {
+    let now = Instant::now();
+    let code = Code { id: 2, digits: "synthetic-auth".into(), from: "fixture".into(), copied: false, until: now + Duration::from_secs(1) };
+    assert!(!code.copyable(1, now));
+    assert!(code.copyable(2, now));
+    assert!(!code.copyable(2, code.until));
+    assert!(!Code { copied: true, ..code.clone() }.copyable(2, now));
+    assert!(!format!("{code:?}").contains("synthetic-auth"));
+}
+impl std::fmt::Debug for Code {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Code").field("copied", &self.copied).field("until", &self.until).finish_non_exhaustive()
+    }
 }
 
 /// A screenshot the pill has on offer.
@@ -525,7 +617,7 @@ pub enum Pill {
     Code,
     Timer,
     Media,
-    Next(usize),
+    Next(smooth_core::calendar_entries::Upcoming),
     Idle,
 }
 
@@ -547,6 +639,7 @@ pub struct State {
     pub pal: Palette,
     /// Taken from the wallpaper.
     pub accent: Color,
+    pub previous_palette: Option<smooth_core::palette_code::PaletteCode>,
     pub advanced_look:bool,
     pub settings_choice: Option<SettingsChoice>,
     pub settings_scale: Option<u16>,
@@ -554,6 +647,7 @@ pub struct State {
     pub settings_at: Option<(isize, f32, f32)>,
     /// Local time in seconds.
     pub now: i64,
+    pub now_utc: i64,
     pub user: String,
     /// Only enabled by the real interactive shell, never by demo/off-screen rendering.
     pub current_user_picture: bool,
@@ -585,6 +679,8 @@ pub struct State {
     pub music_offset: [usize; 3],
     pub spotify: crate::spotify::Snapshot,
     pub spotify_volume: crate::spotify_volume::Edit,
+    pub spotify_local_volume:Option<(crate::spotify_volume::Source,u8)>,
+    pub spotify_local_muted:bool,
     pub track: Option<os::media::Track>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
@@ -593,8 +689,10 @@ pub struct State {
     pub net: os::net::Net,
     /// None until the first receiver scan (or after its readings expire).
     pub radio_devices: Option<Vec<os::radio_battery::Device>>,
+    pub headsetcontrol_status: crate::headsetcontrol::Status,
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
+    pub brightness_epoch: u64,
     pub mode: Option<os::power::Mode>,
     pub plans: Vec<os::power::Plan>,
     pub in_use: os::privacy::InUse,
@@ -606,6 +704,7 @@ pub struct State {
 
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
+    pub notes_lease: Option<u64>,
     pub toast: Option<Toast>,
     /// The threads of T3 Code, once they are known.
     pub agents: Option<Vec<Agent>>,
@@ -615,6 +714,7 @@ pub struct State {
     pub tray: Vec<os::tray::Icon>,
     pub tray_paths:Vec<String>,
     pub tray_keys: smooth_core::tray_keys::Keys,
+    pub tray_access_generation: u64,
 
     pub weather: Option<Weather>,
     pub towns: Vec<Town>,
@@ -644,14 +744,19 @@ pub struct State {
     pub rank: Rank,
     pub opens: HashMap<String, u64>,
     pub results: Vec<Hit>,
+    /// Changes on a new query/rank/browsing session, not async reorder.
+    pub search_generation: u64,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
     pub sort: Sort,
-    /// Which of them, in search, in that list and in the switcher.
+    /// Which of them, in search or the clipboard list.
     pub selected: usize,
     pub screen_day: i64,
-    pub wifi_ask: Option<String>,
+    pub wifi_ask: Option<WifiPrompt>,
+    pub wifi_prompt_serial: u64,
     pub switch: Vec<isize>,
+    /// Independent Alt+Tab selection; no-selection is valid while the gesture stays open.
+    pub switch_selected: usize,
     pub monitor: isize,
     pub claude_ready: bool,
     pub autostart: bool,
@@ -685,7 +790,8 @@ impl State {
     }
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
-        let now = os::util::local_now();
+        let now_utc=os::util::now();
+        let now=os::util::to_local(now_utc);
         let native_start_view = cached_native_start(&cfg.bar);
         State {
             layout_code:os::util::layout_code(),
@@ -694,11 +800,13 @@ impl State {
             elevated_input_status: ElevatedInputStatus::Idle,
             look,
             accent,
+            previous_palette: None,
             advanced_look:false,
             settings_choice: None,
             settings_scale: None,
             settings_at: None,
             now,
+            now_utc,
             user: String::new(),
             current_user_picture: false,
             pin_drag: None,
@@ -725,6 +833,7 @@ impl State {
             music_offset: [0; 3],
             spotify: Default::default(),
             spotify_volume: Default::default(),
+            spotify_local_volume:None,spotify_local_muted:false,
             track: None,
             cover: None,
             levels: Default::default(),
@@ -732,8 +841,10 @@ impl State {
             app_output_menu: None,
             net: Default::default(),
             radio_devices: None,
+            headsetcontrol_status: Default::default(),
             battery: None,
             screens: vec![],
+            brightness_epoch: 0,
             mode: None,
             plans: vec![],
             in_use: Default::default(),
@@ -743,6 +854,7 @@ impl State {
             top: vec![],
             notes: vec![],
             notes_denied: false,
+            notes_lease: None,
             toast: None,
             code: None,
             shot: None,
@@ -750,6 +862,7 @@ impl State {
             tray: vec![],
             tray_paths:vec![],
             tray_keys: Default::default(),
+            tray_access_generation: 1,
             weather: None,
             towns: vec![],
             events: vec![],
@@ -776,12 +889,15 @@ impl State {
             rank: Rank::Relevant,
             opens: HashMap::new(),
             results: vec![],
+            search_generation: 0,
             clips: vec![],
             sort: Sort::All,
             selected: 0,
             screen_day: 0,
             wifi_ask: None,
+            wifi_prompt_serial: 0,
             switch: vec![],
+            switch_selected: crate::switch_session::NO_SELECTION,
             monitor: 0,
             claude_ready: false,
             autostart: false,
@@ -801,6 +917,25 @@ impl State {
     pub fn clock(&self, minutes: i64) -> String {
         smooth_core::date::clock(minutes, self.h24())
     }
+    pub fn begin_wifi_prompt(&mut self,adapter:u64,ssid:String)->Option<WifiPrompt>{
+        let serial=self.wifi_prompt_serial.checked_add(1)?;
+        let prompt=WifiPrompt{ssid,adapter,serial};
+        if !prompt.matches(&self.net){return None;}
+        self.wifi_prompt_serial=serial;self.wifi_ask=Some(prompt.clone());Some(prompt)
+    }
+    pub fn wifi_prompt_current(&self,prompt:&WifiPrompt)->bool{self.wifi_ask.as_ref()==Some(prompt)&&prompt.matches(&self.net)}
+    pub fn invalidate_tray_access(&mut self) {self.tray_access_generation=self.tray_access_generation.wrapping_add(1);}
+    pub fn field_for_action(&self,act:&Act)->Option<Field>{
+        match act{
+            Act::Field(f) if *f!=Field::WifiPassword=>Some(*f),
+            Act::WifiPasswordField(prompt) if self.wifi_prompt_current(prompt)=>Some(Field::WifiPassword),
+            _=>None,
+        }
+    }
+    /// Only the live clock uses the seconds preference; event times use clock().
+    pub fn current_clock(&self) -> String {
+        smooth_core::date::wall_clock(self.now, self.h24(), self.cfg.general.clock_seconds)
+    }
     pub fn draft(&self, f: Field) -> &str {
         self.drafts.get(&f).map_or("", |t| t.text.as_str())
     }
@@ -812,6 +947,7 @@ impl State {
     }
     /// The picture for an app or file, or nothing yet; a missing one is asked for.
     pub fn icon(&self, key: &str) -> Option<Rc<Bitmap>> {
+        if !self.face_authorized(key) { return None; }
         let icons = self.icons.borrow();
         match icons.get(key) {
             Some(i) => i.clone(),
@@ -1095,6 +1231,10 @@ impl State {
         };
         self.taskbar_pins = source.resolved(&apps).into_iter().map(|(id, _)| id).collect();
     }
+    pub fn spotify_control(&self)->Option<&(crate::spotify_volume::Source,u8)>{
+        if self.external_media(){return None;}
+        self.spotify.volume.as_ref().or_else(||self.spotify.local_volume_allowed.then_some(self.spotify_local_volume.as_ref()).flatten()).filter(|(source,_)|crate::spotify::accepts(source))
+    }
     pub fn external_media(&self) -> bool {
         !self.cfg.bar.spotify_only && self.track.as_ref().is_some_and(|t| !os::media::spotify_source(&t.app))
     }
@@ -1144,10 +1284,9 @@ impl State {
     fn event_visible(&self, e: &Event) -> bool {
         e.key.as_ref().is_none_or(|key| !self.hidden_events.iter().any(|h| &h.key == key))
     }
-    /// An event starting within the hour.
-    fn next_event(&self) -> Option<usize> {
-        self.events.iter().position(|e| !e.all_day && e.start >= self.now - 300 && e.start <= self.now + 3600 && self.event_visible(e))
-    }
+    /// Retain the absolute and displayed clock from one sample.
+    pub fn set_now(&mut self,utc:i64)->bool { let local=os::util::to_local(utc);let changed=self.now!=local;self.now=local;self.now_utc=utc;changed }
+    fn next_event(&self)->Option<smooth_core::calendar_entries::Upcoming> {smooth_core::calendar_entries::next(&self.events,&self.own,&self.hidden_events,self.now,self.now_utc)}
     /// Visible events touching this day, including events created in Smooth.
     pub fn agenda(&self, day: Date) -> Vec<AgendaEvent<'_>> {
         let (a, b) = (day.at(0), day.add(1).at(0));
@@ -1167,8 +1306,8 @@ impl State {
             .collect();
         v.extend(self.own.iter().enumerate().filter(|(_, e)| e.start >= a && e.start < b).map(|(i, e)| AgendaEvent {
             start: e.start,
-            end: e.start,
-            all_day: e.start == a,
+            end: if e.is_all_day(){b}else{e.start},
+            all_day: e.is_all_day(),
             title: &e.title,
             place: "",
             own: Some(i),
@@ -1176,6 +1315,26 @@ impl State {
         }));
         v.sort_by(|a, b| (a.start, a.title).cmp(&(b.start, b.title)));
         v
+    }
+    pub(crate) fn face_authorized(&self, key: &str) -> bool {
+        let Some(path) = key.strip_prefix(crate::icons::FACE) else { return true; };
+        self.notes_lease.is_some() && !self.notes_denied
+            && (self.notes.iter().any(|n| n.face.as_ref().is_some_and(|f| f.path == path))
+                || self.toast.as_ref().is_some_and(|t| t.native_lease == self.notes_lease
+                    && t.note.face.as_ref().is_some_and(|f| f.path == path)))
+    }
+    pub(crate) fn icon_result_authorized(&self, key: &str, lease: Option<u64>) -> bool {
+        if key.starts_with(crate::icons::FACE) {
+            lease.is_some() && lease == self.notes_lease && self.face_authorized(key)
+        } else { lease.is_none() }
+    }
+    pub(crate) fn revoke_native_notes(&mut self) {
+        self.notes_denied = true;
+        self.notes_lease = None;
+        self.notes.clear();
+        if self.toast.as_ref().is_some_and(|t| t.native_lease.is_some()) { self.toast = None; }
+        self.icons.borrow_mut().retain(|key, _| !key.starts_with(crate::icons::FACE));
+        self.wanted.borrow_mut().retain(|key| !key.starts_with(crate::icons::FACE));
     }
     pub fn unread(&self) -> usize {
         self.notes.len()
@@ -1201,15 +1360,15 @@ mod tests {
         let d = Date::new(2026, 12, 24);
         st.now = d.at(11 * 60);
         let key = EventKey { source: 1, uid: "a".into(), occurrence: None };
-        st.events = vec![Event { title: "Preview".into(), place: String::new(), start: d.at(690), end: d.at(720), all_day: false, key: Some(key.clone()) }];
-        st.own = vec![OwnEvent { title: "Preview".into(), start: d.at(690) }];
+        st.events = vec![Event { title: "Preview".into(), place: String::new(), start: d.at(690), end: d.at(720), start_utc: None, all_day: false, key: Some(key.clone()) }];
+        st.own = vec![OwnEvent::on_day("Preview".into(),d,Some(690))];
         assert_eq!(st.agenda(d).len(), 2);
-        assert_eq!(st.next_event(), Some(0));
+        assert_eq!(st.next_event(), Some(smooth_core::calendar_entries::Upcoming::Synced(0)));
         st.hidden_events.push(HiddenEvent { key, label: "Preview".into() });
         let v = st.agenda(d);
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].own, Some(0));
-        assert_eq!(st.next_event(), None);
+        assert_eq!(st.next_event(), Some(smooth_core::calendar_entries::Upcoming::Own(0)));
         st.hidden_events.clear();
         assert_eq!(st.agenda(d).len(), 2);
     }
@@ -1243,11 +1402,50 @@ mod tests {
     fn a_holiday_lasts_all_day() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
         let d = Date::new(2026, 12, 24);
-        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true, key: None }];
+        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), start_utc: None, all_day: true, key: None }];
         for day in [d, d.add(1)] {
             let v = st.agenda(day);
             assert_eq!((v.len(), v[0].start, v[0].end), (1, day.at(0), day.add(1).at(0)));
         }
         assert!(st.agenda(d.add(2)).is_empty());
     }
+    #[test]
+    fn revoked_notifications_clear_native_cache_and_late_faces_but_keep_local_toast() {
+        let mut st = State::new(Config::default(), os::util::SystemLook {
+            dark: true, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::En,
+        });
+        let native = os::notify::Note { id: 7, app: "Fixture".into(), aumid: "fixture.native".into(),
+            title: "Synthetic title".into(), body: "Synthetic body".into(), at: 1,
+            face: Some(smooth_core::toast::Face { path: "synthetic-face".into(), round: false }) };
+        st.notes_lease = Some(42);
+        st.notes = vec![native.clone()];
+        st.toast = Some(Toast { note: native.clone(), native_lease: Some(42), until: Instant::now(), to: To::Sender });
+        let face_key = format!("{}synthetic-face", crate::icons::FACE);
+        assert!(st.face_authorized(&face_key));
+        st.icons.borrow_mut().insert(face_key.clone(), None);
+        st.icons.borrow_mut().insert("synthetic-generic".into(), None);
+        st.wanted.borrow_mut().insert(face_key.clone());
+        st.revoke_native_notes();
+        assert!(st.notes_denied && st.notes.is_empty() && st.notes_lease.is_none() && st.toast.is_none());
+        assert!(!st.face_authorized(&face_key));
+        assert!(!st.icons.borrow().contains_key(&face_key));
+        assert!(!st.wanted.borrow().contains(&face_key));
+        assert!(st.icons.borrow().contains_key("synthetic-generic"));
+        // An old result already posted by a separate loader thread may arrive
+        // after the same face path becomes visible under a completely new grant.
+        st.notes_denied = false;
+        st.notes_lease = Some(43);
+        st.notes = vec![native];
+        assert!(st.face_authorized(&face_key));
+        assert!(!st.icon_result_authorized(&face_key, Some(42)));
+        assert!(!st.icon_result_authorized(&face_key, None));
+        assert!(st.icon_result_authorized(&face_key, Some(43)));
+        assert!(st.icon_result_authorized("synthetic-generic", None));
+        let local = os::notify::Note { id: 0, app: "Smooth".into(), aumid: String::new(),
+            title: "Local result".into(), body: String::new(), at: 1, face: None };
+        st.toast = Some(Toast { note: local, native_lease: None, until: Instant::now(), to: To::Sender });
+        st.revoke_native_notes();
+        assert!(st.toast.is_some_and(|t| t.native_lease.is_none()));
+    }
+
 }

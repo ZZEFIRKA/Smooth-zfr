@@ -14,6 +14,8 @@ use windows::Win32::System::Com::*;
 
 #[path = "audio_route.rs"]
 mod route;
+#[path = "audio_spotify_session.rs"] mod spotify_session;
+pub use spotify_session::{SpotifySessionMixer,SpotifySessionReading,SpotifySessionError};
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Device {
@@ -46,6 +48,17 @@ pub struct Sound {
     pub routing: bool,
     /// Report a failed user action once, even if the surrounding snapshot is delayed.
     pub route_error: Option<(u64, String)>,
+}
+impl Sound {
+    /// Notice delivery is independent of a slider's locally owned volume value.
+    /// Preserve the last route serial even when the rest of the incoming snapshot
+    /// must be deferred during dragging, and show a repeated failure only once per
+    /// action (the next action's fresh serial can notify again).
+    pub fn accept_route_notice(&mut self, incoming: &Self) -> Option<String> {
+        let notice = incoming.route_error.as_ref().filter(|error| self.route_error.as_ref() != Some(*error)).map(|(_, message)| message.clone());
+        self.route_error = incoming.route_error.clone();
+        notice
+    }
 }
 #[derive(Clone, Debug)]
 pub enum Cmd {
@@ -207,7 +220,7 @@ fn route_app(policy: Option<&route::Policy>, controls: &[Control], outputs: &[De
     if pids.is_empty() {
         return Err(smooth_core::i18n::tr("The app is no longer in the mixer. Play sound in it, then try again.").into());
     }
-    policy.change(&pids, id).map_err(|error| format!("{}: {}", smooth_core::i18n::tr("Windows did not change the app’s output"), error.message()))
+    policy.change(&pids, id).map_err(|failure| smooth_core::i18n::tr(failure.message_key()).into())
 }
 
 /// Runs until the sender is dropped.
@@ -366,7 +379,12 @@ pub fn listen(post: Post<[f32; BANDS]>) {
         while LISTENING.load(Relaxed) == me {
             // The output may change or vanish; start over with whatever is there.
             let _ = capture(me, &post);
-            std::thread::sleep(Duration::from_millis(500));
+            if LISTENING.load(Relaxed) == me {
+                // A disappeared or unsupported endpoint must leave the bars flat
+                // while we wait to retry, not frozen at its last nonzero sample.
+                post([0.0; BANDS]);
+                std::thread::sleep(Duration::from_millis(500));
+            }
         }
     });
 }
@@ -415,8 +433,14 @@ fn capture(me: u32, post: &Post<[f32; BANDS]>) -> Result<()> {
                 *o = if n > *o { *o + (n - *o) * 0.65 } else { *o * 0.80 + n * 0.20 };
             }
             quiet = if out.iter().all(|v| *v < 0.01) { quiet + 1 } else { 0 };
-            if quiet < 4 {
-                post(out);
+            if LISTENING.load(Relaxed) == me {
+                if quiet < 4 {
+                    post(out);
+                } else if quiet == 4 {
+                    // Send the exact idle value once before suppressing silent packets.
+                    out = [0.0; BANDS];
+                    post(out);
+                }
             }
         }
         c.Stop()
@@ -524,5 +548,25 @@ mod tests {
             assert_eq!(top, band, "{hz} Hz: {b:?}");
         }
         assert_eq!(bands(&vec![0.0; N], 0, 48000.0), [0.0; BANDS]);
+    }
+}
+
+#[cfg(test)]
+mod route_notice_tests {
+    use super::Sound;
+    #[test]
+    fn notice_survives_a_deferred_slider_snapshot_without_duplicates() {
+        let mut shown = Sound { volume: 0.7, ..Default::default() };
+        let mut incoming = Sound { volume: 0.2, route_error: Some((7, "fixture warning".into())), ..Default::default() };
+        assert_eq!(shown.accept_route_notice(&incoming).as_deref(), Some("fixture warning"));
+        assert_eq!(shown.volume, 0.7);
+        assert_eq!(shown.route_error, incoming.route_error);
+        assert_eq!(shown.accept_route_notice(&incoming), None);
+        incoming.route_error = Some((8, "fixture warning".into()));
+        assert_eq!(shown.accept_route_notice(&incoming).as_deref(), Some("fixture warning"));
+        incoming.route_error = None;
+        assert_eq!(shown.accept_route_notice(&incoming), None);
+        assert!(shown.route_error.is_none());
+        assert_eq!(shown.volume, 0.7);
     }
 }

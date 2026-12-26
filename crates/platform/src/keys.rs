@@ -24,11 +24,11 @@ pub enum Key {
     /// Win+V: what was copied.
     Clips,
     /// Alt+Tab pressed; true goes backwards.
-    Switch(bool),
+    Switch(u64, bool),
     /// Alt released: go to the chosen window.
-    SwitchDone,
+    SwitchDone(u64),
     /// A key pressed while the switcher is open.
-    SwitchKey(u16),
+    SwitchKey(u64, u16),
     VolumeUp,
     VolumeDown,
     Mute,
@@ -40,8 +40,20 @@ pub static WIN_ALONE: AtomicBool = AtomicBool::new(false);
 pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
-/// Set by the shell while the window switcher is open.
-pub static SWITCHING: AtomicBool = AtomicBool::new(false);
+/// Gesture capture belongs to the specific physical Alt+Tab sequence, not a
+/// mutable UI-visible boolean. Never let delayed UI completion clear a new one.
+static SWITCH_CAPTURE: smooth_core::switch_capture::SwitchCapture = smooth_core::switch_capture::SwitchCapture::new();
+pub fn active_switch() -> u64 { SWITCH_CAPTURE.active() }
+fn switch_policy_allows() -> bool { ALT_TAB.load(SeqCst) && WANTED.load(SeqCst) }
+pub fn switch_allowed(id: u64) -> bool { switch_policy_allows() && SWITCH_CAPTURE.eligible(id) }
+fn start_switch_capture(expected: u64, back: bool) -> Option<Key> {
+    if !switch_policy_allows() { return None; }
+    let id = SWITCH_CAPTURE.start(expected)?;
+    if switch_allowed(id) { Some(Key::Switch(id, back)) }
+    else { SWITCH_CAPTURE.dismiss_through(id); None }
+}
+pub fn finish_switch(id: u64) { SWITCH_CAPTURE.dismiss_through(id); }
+pub fn cancel_switching() { SWITCH_CAPTURE.dismiss_all(); }
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static STARTING: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(false);
@@ -95,13 +107,15 @@ struct On {
     alt_tab: bool,
     volume: bool,
     clips: bool,
-    switching: bool,
+    switching: u64,
 }
 
 /// The modifiers as Windows sees them.
 struct Held {
     win: bool,
     alt: bool,
+    l_alt: bool,
+    r_alt: bool,
     shift: bool,
     ctrl: bool,
 }
@@ -131,6 +145,11 @@ impl Machine {
         // The hook observes the previous asynchronous state for the key of this very event.
         // The other modifiers, including those held before the hook started, can be sampled.
         let v = VIRTUAL_KEY(vk);
+        // Sample the *other* Alt key on a modifier event and both sides on
+        // everything else. A release of one side does not release the other.
+        if v != VK_LMENU { self.down[VK_LMENU.0 as usize] = h.l_alt; }
+        if v != VK_RMENU { self.down[VK_RMENU.0 as usize] = h.r_alt; }
+        if v != VK_MENU { self.down[VK_MENU.0 as usize] = h.alt && !h.l_alt && !h.r_alt && !matches!(v, VK_LMENU | VK_RMENU); }
         if !matches!(v, VK_MENU | VK_LMENU | VK_RMENU) { self.alt = h.alt; }
         if !matches!(v, VK_SHIFT | VK_LSHIFT | VK_RSHIFT) { self.shift = h.shift; }
         if !matches!(v, VK_CONTROL | VK_LCONTROL | VK_RCONTROL) {
@@ -189,13 +208,13 @@ impl Machine {
                 return out;
             }
             VK_LMENU | VK_RMENU | VK_MENU => {
-                if !down {
-                    if on.switching {
-                        out.key = Some(Key::SwitchDone);
+                self.alt = [VK_LMENU, VK_RMENU, VK_MENU].into_iter().any(|k| self.down[k.0 as usize]);
+                if !down && !self.alt {
+                    if on.switching != 0 {
+                        out.key = Some(Key::SwitchDone(on.switching));
                     }
                     out.mask = std::mem::take(&mut self.alt_kept);
                 }
-                self.alt = down;
                 if self.win {
                     self.used = true;
                 }
@@ -226,11 +245,11 @@ impl Machine {
         }
         if v == VK_TAB && self.alt && !self.win && on.alt_tab {
             self.alt_kept = true;
-            return Verdict { swallow: true, mask: false, key: down.then_some(Key::Switch(self.shift)) };
+            return Verdict { swallow: true, mask: false, key: down.then_some(Key::Switch(on.switching, self.shift)) };
         }
-        if on.switching && self.alt {
+        if on.switching != 0 && self.alt {
             self.alt_kept = true;
-            return Verdict { swallow: true, mask: false, key: down.then_some(Key::SwitchKey(vk)) };
+            return Verdict { swallow: true, mask: false, key: down.then_some(Key::SwitchKey(on.switching, vk)) };
         }
         if self.win {
             if !self.alt && !self.ctrl {
@@ -402,6 +421,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             let privileged = PHYSICAL_ONLY.load(Relaxed);
             let injected = k.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0;
             let vk = VIRTUAL_KEY(k.vkCode as u16);
+            let vk = if vk == VK_MENU { if k.flags.contains(LLKHF_EXTENDED) { VK_RMENU } else { VK_LMENU } } else { vk };
             let is_win = matches!(vk, VK_LWIN | VK_RWIN);
             if is_win && crate::shell_trace::enabled() {
                 crate::shell_trace::note("win.event", [vk.0 as i64, w.0 as i64, injected as i64, (k.dwExtraInfo == OURS) as i64, 0]);
@@ -409,31 +429,38 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             if k.dwExtraInfo != OURS && !(privileged && injected) {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-                let on = On {
+                let mut on = On {
                     win: WIN.load(Relaxed),
                     win_alone: WIN_ALONE.load(Relaxed),
-                    alt_tab: ALT_TAB.load(Relaxed),
+                    alt_tab: switch_policy_allows(),
                     volume: VOLUME.load(Relaxed),
                     clips: CLIPS.load(Relaxed),
-                    switching: SWITCHING.load(Relaxed),
+                    switching: active_switch(),
                 };
                 let mut verdict = STATE.with_borrow_mut(|(m, post)| {
-                    if privileged && !m.elevated_relevant(k.vkCode as u16) { return Verdict::default(); }
+                    if privileged && !m.elevated_relevant(vk.0) { return Verdict::default(); }
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
-                    let v = VIRTUAL_KEY(k.vkCode as u16);
+                    let v = vk;
                     if down && is_win && !injected { m.new_physical_win(v, held(VK_LWIN), held(VK_RWIN)); }
                     if v == VK_SNAPSHOT || down && v == VK_S && held(VK_SHIFT) && (held(VK_LWIN) || held(VK_RWIN)) {
                         SNIP.store(GetTickCount64(), Relaxed);
                     }
-                    m.agree(k.vkCode as u16, Held { win: held(VK_LWIN) || held(VK_RWIN), alt: held(VK_MENU), shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) });
-                    if on.switching && !m.alt && !held(VK_MENU) {
-                        // Alt was released where we could not see it.
-                        SWITCHING.store(false, Relaxed);
-                        if let Some(p) = post.as_ref() {
-                            p(Key::SwitchDone);
+                    let (l_alt, r_alt) = (held(VK_LMENU), held(VK_RMENU));
+                    let alt = held(VK_MENU) || l_alt || r_alt;
+                    m.agree(v.0, Held { win: held(VK_LWIN) || held(VK_RWIN), alt, l_alt, r_alt, shift: held(VK_SHIFT), ctrl: held(VK_CONTROL) });
+                    if !alt && (down || !matches!(v, VK_LMENU | VK_RMENU | VK_MENU)) {
+                        // We missed an Alt-up (e.g. on the secure desktop).
+                        // Complete the exact old gesture, before a new Alt-down
+                        // can inherit it. The missing key release already went
+                        // to Windows, so no later unrelated Alt needs its mask.
+                        m.alt_kept = false;
+                        let id = on.switching;
+                        if SWITCH_CAPTURE.release(id) && switch_allowed(id) {
+                            if let Some(p) = post.as_ref() { p(Key::SwitchDone(id)); }
                         }
+                        on.switching = 0;
                     }
-                    m.step(k.vkCode as u16, down, &on)
+                    m.step(v.0, down, &on)
                 });
                 if verdict.mask {
                     let vk = VIRTUAL_KEY(k.vkCode as u16);
@@ -459,11 +486,16 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 STATE.with_borrow(|(_, post)| {
                     if let (Some(key), Some(p)) = (verdict.key, post.as_ref()) {
-                        // Before the shell gets to it, so the next key already goes to the switcher.
-                        if matches!(key, Key::Switch(_)) {
-                            SWITCHING.store(true, Relaxed);
-                        }
-                        p(key);
+                        // The hook owns the physical capture before posting.
+                        // Physical last-Alt release clears only its matching ID;
+                        // the UI may consume the completed event much later.
+                        let message = match key {
+                            Key::Switch(expected, back) => start_switch_capture(expected, back),
+                            Key::SwitchDone(id) => (SWITCH_CAPTURE.release(id) && switch_allowed(id)).then_some(key),
+                            Key::SwitchKey(id, _) => (active_switch() == id && switch_allowed(id)).then_some(key),
+                            _ => Some(key),
+                        };
+                        if let Some(message) = message { p(message); }
                     }
                 });
                 if is_win && crate::shell_trace::enabled() {
@@ -539,6 +571,7 @@ pub fn needs_start() -> bool {
 /// Remove the hook entirely, for example while a game runs.
 pub fn stop() {
     WANTED.store(false, SeqCst);
+    cancel_switching();
     let t = THREAD.load(SeqCst);
     if t != 0 {
         unsafe {
@@ -550,14 +583,13 @@ pub fn stop() {
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        SWITCHING.store(false, Relaxed);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On = On { win: true, win_alone: false, alt_tab: true, volume: true, clips: true, switching: false };
+    const ALL: On = On { win: true, win_alone: false, alt_tab: true, volume: true, clips: true, switching: 0 };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on)).collect()
     }
@@ -567,7 +599,7 @@ mod tests {
 
     #[test]
     fn fullscreen_games_keep_combinations_but_bare_win_opens_smooth() {
-        let game = On { win: true, win_alone: true, alt_tab: false, volume: false, clips: false, switching: false };
+        let game = On { win: true, win_alone: true, alt_tab: false, volume: false, clips: false, switching: 0 };
         let mut m = Machine::default();
         let combination = run(&mut m, &game, &[(LWIN, true), (b'1' as u16, true), (b'1' as u16, false), (LWIN, false)]);
         assert!(combination.iter().all(|v| !v.mask && !v.swallow && v.key.is_none()));
@@ -764,11 +796,45 @@ mod tests {
     fn alt_tab() {
         let mut m = Machine::default();
         let v = run(&mut m, &ALL, &[(ALT, true), (TAB, true)]);
-        assert_eq!(v[1].key, Some(Key::Switch(false)));
-        let on = On { switching: true, ..ALL };
+        assert_eq!(v[1].key, Some(Key::Switch(0, false)));
+        let on = On { switching: 1, ..ALL };
         let v = run(&mut m, &on, &[(TAB, false), (0x31, true), (ALT, false)]);
-        assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::SwitchKey(0x31)) });
-        assert_eq!(v[2], Verdict { swallow: false, mask: true, key: Some(Key::SwitchDone) });
+        assert_eq!(v[1], Verdict { swallow: true, mask: false, key: Some(Key::SwitchKey(1, 0x31)) });
+        assert_eq!(v[2], Verdict { swallow: false, mask: true, key: Some(Key::SwitchDone(1)) });
+    }
+    #[test]
+    fn both_physical_alt_keys_finish_on_last_release_only() {
+        let mut m = Machine::default();
+        let on = On { switching: 17, ..ALL };
+        run(&mut m, &ALL, &[(ALT, true), (TAB, true), (TAB, false)]);
+        m.step(VK_RMENU.0, true, &on);
+        assert_eq!(m.step(ALT, false, &on), Verdict::default());
+        assert!(m.alt);
+        assert_eq!(m.step(VK_RMENU.0, false, &on), Verdict { swallow: false, mask: true, key: Some(Key::SwitchDone(17)) });
+        // Other physical Alt held before the hook installed must be sampled too.
+        let mut m = Machine::default();
+        m.agree(ALT, Held { win: false, alt: true, l_alt: true, r_alt: true, shift: false, ctrl: false });
+        m.step(ALT, false, &on);
+        assert!(m.alt);
+    }
+    #[test]
+    fn rapid_switcher_release_events_are_tagged_with_their_exact_capture() {
+        let mut m=Machine::default();
+        let capture=smooth_core::switch_capture::SwitchCapture::new();
+        m.step(ALT,true,&ALL);
+        assert_eq!(m.step(TAB,true,&ALL).key,Some(Key::Switch(0,false)));
+        let a=capture.start(0).unwrap(); let on_a=On{switching:a,..ALL};
+        m.step(TAB,false,&on_a);
+        assert_eq!(m.step(ALT,false,&on_a).key,Some(Key::SwitchDone(a)));
+        assert!(capture.release(a)); // physical A completion, not yet consumed by UI
+        m.step(ALT,true,&ALL);
+        assert_eq!(m.step(TAB,true,&ALL).key,Some(Key::Switch(0,false)));
+        let b=capture.start(0).unwrap(); let on_b=On{switching:b,..ALL};
+        m.step(TAB,false,&on_b);
+        capture.dismiss_through(a); // old UI completion must not clear B
+        assert_eq!(capture.active(),b);
+        assert_eq!(m.step(ALT,false,&on_b).key,Some(Key::SwitchDone(b)));
+        assert!(capture.release(b));
     }
     #[test]
     fn releases_follow_their_presses() {
@@ -777,7 +843,7 @@ mod tests {
         let mut m = Machine::default();
         // AltGr is Ctrl and Alt together; W was held before.
         run(&mut m, &ALL, &[(W, true), (CTRL, true), (VK_RMENU.0, true), (TAB, true)]);
-        let on = On { switching: true, ..ALL };
+        let on = On { switching: 1, ..ALL };
         let v = run(&mut m, &on, &[(W, true), (W, false), (CTRL, false), (TAB, false), (0x31, true), (VK_RMENU.0, false)]);
         assert!(v[0].swallow, "repeats belong to the switcher");
         assert!(!v[1].swallow && !v[2].swallow, "Windows saw these go down");
@@ -792,12 +858,12 @@ mod tests {
         let mut m = Machine::default();
         // Win+L; Win is let go on the lock screen.
         run(&mut m, &ALL, &[(LWIN, true), (0x4C, true)]);
-        m.agree(0x41, Held { win: false, alt: false, shift: false, ctrl: false });
+        m.agree(0x41, Held { win: false, alt: false, l_alt: false, r_alt: false, shift: false, ctrl: false });
         assert_eq!(m.step(0x41, true, &ALL), Verdict::default(), "just the letter a");
     }
     #[test]
     fn everything_off_changes_nothing() {
-        let off = On { win: false, win_alone: false, alt_tab: false, volume: false, clips: false, switching: false };
+        let off = On { win: false, win_alone: false, alt_tab: false, volume: false, clips: false, switching: 0 };
         let v = run(&mut Machine::default(), &off, &[(LWIN, true), (0x31, true), (0x56, true), (LWIN, false), (ALT, true), (TAB, true), (ALT, false), (VK_VOLUME_UP.0, true)]);
         assert!(v.iter().all(|v| *v == Verdict::default()));
     }

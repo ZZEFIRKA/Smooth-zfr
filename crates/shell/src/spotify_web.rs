@@ -248,7 +248,7 @@ fn accepted_then_refresh<T: Clone>(
 }
 
 impl Library {
-    pub fn set_volume(&mut self, expected_device: &str, percent: u8) -> Result<u8> {
+    pub fn set_volume(&mut self, expected_device: &str, percent: u8, allowed:impl Fn()->bool) -> Result<u8> {
         if self.backoff > util::now() {
             return Err(tr("Spotify rate limit. Retry later.").into());
         }
@@ -259,6 +259,7 @@ impl Library {
             if device != expected_device {
                 return Err(tr("Spotify playback moved to another device. Refresh and try again.").into());
             }
+            if !allowed(){return Err(tr("Playback moved to another device. Try again.").into());}
             let percent = percent.min(100);
             api.send(&format!("me/player/volume?volume_percent={percent}&device_id={}", encode(device)), "PUT", "")?;
             // Never turn the successful HTTP acknowledgement into a fabricated percent.
@@ -282,8 +283,16 @@ impl Library {
         result
     }
 
-    fn run(&mut self, cmd: &Command) -> Result<RunOutcome> {
-        let api = Api(token()?);
+    fn run(&mut self, cmd: &Command, player_proof:&mut Option<Value>) -> Result<RunOutcome> {
+        let api=Api(token()?);
+        // Obtain the player/device before unrelated playlist/queue reads. An
+        // error in a library endpoint cannot erase an authoritative remote
+        // device result and accidentally enable native fallback.
+        let prefetched=if matches!(cmd,Command::Read|Command::Queue|Command::History) {
+            let player=api.get("me/player")?;
+            *player_proof=Some(player.clone());
+            Some(player)
+        }else{None};
         if let Command::Transport(control) = cmd {
             return accepted_then_refresh(
                 self,
@@ -298,7 +307,7 @@ impl Library {
                 },
                 |copy| {
                     std::thread::sleep(Duration::from_millis(220));
-                    copy.refresh_snapshot(&api, &Command::Read)
+                    copy.refresh_snapshot(&api, &Command::Read,None)
                 },
             );
         }
@@ -306,15 +315,15 @@ impl Library {
             // A background retry may fail again midway through reading the library. Keep the
             // last complete snapshot, not a partially cleared/reloaded set of rows.
             let mut copy = self.clone();
-            copy.refresh_snapshot(&api, cmd)?;
+            copy.refresh_snapshot(&api, cmd,prefetched)?;
             *self = copy;
         } else {
-            self.refresh_snapshot(&api, cmd)?;
+            self.refresh_snapshot(&api, cmd,prefetched)?;
         }
         Ok(RunOutcome::Fresh)
     }
 
-    fn refresh_snapshot(&mut self, api: &Api, cmd: &Command) -> Result<()> {
+    fn refresh_snapshot(&mut self, api: &Api, cmd: &Command, prefetched:Option<Value>) -> Result<()> {
         if self.refresh <= util::now() {
             let mut lists = vec![Row { label: "Liked Songs".into(), artist: "Library".into(), ..Row::default() }];
             lists.extend(api.pages("me/playlists", tr("Playlist"))?);
@@ -383,7 +392,7 @@ std::thread::sleep(Duration::from_millis(220));
                 }
             }
         }
-        let mut player = api.get("me/player")?;
+        let mut player=match prefetched{Some(player)=>player,None=>api.get("me/player")?};
 let current=api.get("me/player/queue")?;
 if player.is_null(){player=json!({});}
 if current["currently_playing"]["uri"].is_string(){player["item"]=current["currently_playing"].clone();}
@@ -427,8 +436,12 @@ if current["currently_playing"]["uri"].is_string(){player["item"]=current["curre
     }
 
     pub fn snapshot(&mut self, cmd: &Command) -> Snapshot {
-        let outcome = if self.backoff > util::now() { Err(tr("Spotify rate limit. Retry later.").into()) } else { self.run(cmd) };
-        let status = self.outcome_status(cmd, outcome, util::now());
+        let mut player_proof=None;
+        let outcome=if self.backoff>util::now(){Err(tr("Spotify rate limit. Retry later.").into())}else{self.run(cmd,&mut player_proof)};
+        let fresh=matches!(&outcome,Ok(RunOutcome::Fresh));
+        let local_volume_allowed=crate::spotify_volume::read_failed_fallback(matches!(cmd,Command::Read|Command::Queue|Command::History),outcome.is_err(),player_proof.is_some());
+        let status=self.outcome_status(cmd,outcome,util::now());
+        let device=player_proof.as_ref().or_else(||fresh.then_some(&self.player)).map(|player|&player["device"]);
         let mut q = Snapshot {web:true,playing:self.player["is_playing"]==true,
             heading: self.lists.get(self.selected).map(|l| if self.selected == 0 && l.uri.is_empty() { tr("Liked Songs").into() } else { l.label.clone() }).unwrap_or_default(),
             liked: self.liked,
@@ -436,8 +449,9 @@ if current["currently_playing"]["uri"].is_string(){player["item"]=current["curre
             history: self.history,
             status,
             library_label: if self.liked { tr("Remove from Liked Songs") } else { tr("Save to Liked Songs") }.into(),
-            volume: volume_device(&self.player["device"]).map(|(device, percent)| (crate::spotify_volume::Source::Web(device.into()), percent)),
-            read_only_volume: reported_volume(&self.player["device"]),
+            local_volume_allowed,
+            volume: device.and_then(volume_device).map(|(device,percent)|(crate::spotify_volume::Source::Web(device.into(),0),percent)),
+            read_only_volume:device.and_then(reported_volume),
             shuffle: self.player["shuffle_state"] == true,
             repeat: matches!(self.player["repeat_state"].as_str(), Some("context" | "track")),
             ..Default::default()

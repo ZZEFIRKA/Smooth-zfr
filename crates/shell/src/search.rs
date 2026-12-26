@@ -34,13 +34,16 @@ const PAGES: &[(&str, &str, char)] = &[
 ];
 
 fn hit(title: &str, sub: &str, icon: IconRef, kind: &'static str, act: Act, score: i32) -> Hit {
-    Hit { title: title.into(), sub: sub.into(), icon, act, kind, more: vec![], score }
+    let identity = crate::search_identity::Target::plain(&act);
+    Hit { title: title.into(), sub: sub.into(), icon, act, identity, kind, more: vec![], score }
 }
 
 fn app_hit(st:&State,app:&smooth_platform::apps::App,score:i32)->Hit {
     let id=&app.id;
     let key=st.cfg.bar.icons.get(id).unwrap_or(id).clone();
-    hit(&app.name,"",IconRef::App(key),if id.starts_with("steam:"){tr("Game")}else{tr("App")},Act::Launch(id.clone()),score)
+    let mut h = hit(&app.name,"",IconRef::App(key),if id.starts_with("steam:"){tr("Game")}else{tr("App")},Act::Launch(id.clone()),score);
+    h.identity = Some(crate::search_identity::Target::app(app));
+    h
 }
 
 /// Generate only the selected result's actions. They always reflect current pins.
@@ -130,7 +133,31 @@ pub fn file_hit(f: &smooth_platform::files::Hit) -> Hit {
 
 /// Everything that can be answered at once. Files arrive later, from `file_hit`.
 pub fn results(st: &State, query: &str) -> Vec<Hit> {
+    results_with_decimal(st, query, smooth_platform::util::decimal_style())
+}
+fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) -> Vec<Hit> {
     let q = query.trim();
+    // A local command never falls through to a browser or Windows file search.
+    if let Some(filter) = q.strip_prefix('>') {
+        let filter = filter.trim();
+        let mut hits = Vec::new();
+        let score = |name: &str| if filter.is_empty() { Some(0) } else { search::score(filter, name) };
+        for name in st.cfg.workspaces.keys() {
+            if let Some(s) = score(name) {
+                hits.push(hit(name, tr("Panel profile"), IconRef::Glyph(g::BRUSH), tr("Command"),
+                    Act::ApplyWorkspace(name.clone()), s + 5));
+            }
+        }
+        for page in Page::ALL {
+            let (glyph, name) = crate::views::settings::page(page);
+            if let Some(s) = score(name).or_else(|| score(&format!("{page:?}"))) {
+                hits.push(hit(name, tr("Settings"), IconRef::Glyph(glyph), tr("Settings"),
+                    Act::Open(What::Settings(page)), s));
+            }
+        }
+        sort(&mut hits);
+        return hits;
+    }
     if st.browsing && (q.is_empty() || st.rank != Rank::Relevant) {
         let pins = crate::views::start::pinned(st);
         let mut apps: Vec<_> = st
@@ -177,7 +204,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         return vec![];
     }
     let mut v = vec![];
-    if let Some(x) = calc::eval(q) {
+    if let Some(x) = calc::eval_locale(q, decimal) {
         let s = calc::show(x);
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
     }
@@ -187,7 +214,7 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::date::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
         }
     }
-    if let Some((name, url)) = search::shortcut(q) {
+    if let Some((name, url)) = search::shortcut_enabled(q, &st.cfg.search.disabled_shortcuts) {
         v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }
     for a in &st.apps {
@@ -225,11 +252,14 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             v.push(hit(tr(name), tr("Windows settings"), IconRef::Glyph(*glyph), tr("Settings"), Act::Url(url.to_string()), s - 45));
         }
     }
-    for w in &st.wins {
-        if q.chars().count() >= 3 {
+    if q.chars().nth(2).is_some() {
+        for w in &st.wins {
             if let Some(s) = search::score(q, &w.title).filter(|s| *s > 100) {
                 let id = st.owner.get(&w.hwnd).cloned().unwrap_or_default();
-                v.push(hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70));
+                let mut h = hit(&w.title, &st.app_name(&id), IconRef::App(id), tr("Open window"), Act::Window(w.hwnd), s - 70);
+                let raw_pid = smooth_platform::wins::pid(smooth_platform::util::hwnd(w.hwnd));
+                h.identity = crate::search_identity::Target::window(w, raw_pid);
+                if h.identity.is_some() { v.push(h); }
             }
         }
     }
@@ -273,6 +303,18 @@ mod tests {
         println!("{} apps, 210 queries in {:?}",st.apps.len(),start.elapsed());
     }
     #[test]
+    fn local_commands_override_app_sort_and_never_go_online() {
+        let mut st = state();
+        st.browsing = true;
+        st.rank = Rank::Newest;
+        st.cfg.save_workspace("Studio".into());
+        let all = results(&st, ">");
+        assert_eq!(all.len(), Page::ALL.len()+1);
+        assert!(all.iter().all(|h| h.identity.is_some() && matches!(h.act, Act::Open(What::Settings(_)) | Act::ApplyWorkspace(_))));
+        assert!(matches!(&results(&st, ">studio")[0].act, Act::ApplyWorkspace(n) if n=="Studio"));
+        assert!(results(&st, ">xyzxyzxyz").is_empty());
+    }
+    #[test]
     fn private_search_sorts_and_filters() {
         let mut st = state();
         st.browsing = true;
@@ -285,6 +327,17 @@ mod tests {
         assert_eq!(results(&st, "notep")[0].title, "Notepad");
         st.rank = Rank::Relevant;
         assert_eq!(results(&st, "2+4")[0].title, "6");
+    }
+    #[test]
+    fn calculator_result_and_copied_value_follow_regional_separators() {
+        let st = state();
+        for (style,want) in [(calc::DecimalStyle::Dot,"5500"),(calc::DecimalStyle::Comma,"505")] {
+            let hits=results_with_decimal(&st,"5,000+500",style);
+            assert_eq!(hits[0].title,want);
+            assert!(matches!(&hits[0].act,Act::Copy(value) if value==want));
+        }
+        let hits=results_with_decimal(&st,"5,000+500",calc::DecimalStyle::Unknown);
+        assert!(!hits.iter().any(|h|matches!(&h.act,Act::Copy(_))));
     }
     #[test]
     fn the_obvious_answer_comes_first() {
@@ -411,6 +464,35 @@ mod tests {
         assert!([at, "App settings"].iter().all(|t| what(&st, "Notion_x!App").contains(t)));
         assert!(what(&st, r"D:\tool.exe").contains(&at));
     }
+    fn source_translation_keys(s: &str) -> impl Iterator<Item = String> + '_ {
+        s.match_indices("tr(\"").filter_map(|(start, marker)| {
+            // A translator call has its own identifier. Methods such as
+            // write_str are not translation calls, even if their suffix matches.
+            if s[..start].chars().next_back().is_some_and(|c| c == '_' || c.is_alphanumeric()) {
+                return None;
+            }
+            let t = &s[start + marker.len()..];
+            Some(t[..t.find("\")")?].to_string())
+        })
+    }
+
+    #[test]
+    fn translation_scan_keeps_real_calls_but_not_identifier_suffixes() {
+        // Generate the synthetic source, rather than injecting fake direct
+        // calls into the source tree scanned by the next test.
+        let source = [
+            ("", "Settings"),
+            ("smooth_core::i18n::", "Clipboard"),
+            ("f.write_s", "TextValue(<redacted>)"),
+            ("debug_", "synthetic internal message"),
+            ("", "synthetic missing UI translation"),
+        ].into_iter().map(|(prefix, key)| format!("{prefix}tr({key:?})")).collect::<Vec<_>>().join("\n");
+        let keys: Vec<_> = source_translation_keys(&source).collect();
+        assert_eq!(keys, ["Settings", "Clipboard", "synthetic missing UI translation"]);
+        assert!(smooth_core::i18n::known(smooth_core::config::Lang::Ru, &keys[0]));
+        assert!(!smooth_core::i18n::known(smooth_core::config::Lang::Ru, &keys[2]));
+    }
+
     /// Reads the sources, so that no text of the interface is forgotten.
     #[test]
     fn everything_has_a_translation() {
@@ -420,7 +502,7 @@ mod tests {
                     walk(&f.path(), out);
                 } else if f.path().extension().is_some_and(|e| e == "rs") {
                     let s = std::fs::read_to_string(f.path()).unwrap();
-                    out.extend(s.split("tr(\"").skip(1).filter_map(|t| Some(t[..t.find("\")")?].to_string())));
+                    out.extend(source_translation_keys(&s));
                 }
             }
         }

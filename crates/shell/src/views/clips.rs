@@ -121,10 +121,10 @@ fn choice(ui: &mut Ui, i: &StashItem, q: Rect, radius: f32, n: usize) {
         ui.out.ring = Some((q, radius));
     }
     let label = format!("{}, {}", title(i), ago(ui.st, i.at));
-    let s = ui.spot(q, &label, radius, Act::Paste(i.id));
+    let s = ui.spot(q, &label, radius, if i.can_keep() { Act::Paste(i.id) } else { Act::StashCopy(i.id) });
     s.role = Role::Radio(on);
     s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
-    s.take = Some(i.id);
+    s.take = i.can_keep().then_some(i.id);
 }
 fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     let (st, c) = (ui.st, ui.c);
@@ -240,20 +240,21 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     ui.card(a);
     let mut a = a.inset(12.0, 12.0);
     let mut row = a.cut_bottom(36.0);
-    let mut more = vec![(g::COPY, tr("Only copy"), Act::StashCopy(i.id))];
+    let mut more = if i.can_keep() { vec![(g::COPY, tr("Only copy"), Act::StashCopy(i.id))] } else { vec![] };
     match &i.kind {
         StashKind::Image(p) => more.extend([(g::EDIT, tr("Edit a copy"), Act::Edit(p.clone())), (g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))]),
         StashKind::Files(f) => more.extend(f.first().map(|f| (g::FOLDER, tr("Show in folder"), Act::Reveal(f.clone())))),
         StashKind::Text(_) => more.extend(i.link().map(|l| (g::GLOBE, tr("Open link"), Act::Url(l.into())))),
         StashKind::Code { .. } => {}
     }
-    more.push(if i.pinned { (g::UNPIN, tr("Unpin"), Act::StashPin(i.id)) } else { (g::PIN, tr("Keep"), Act::StashPin(i.id)) });
+    if i.can_keep() { more.push(if i.pinned { (g::UNPIN, tr("Unpin"), Act::StashPin(i.id)) } else { (g::PIN, tr("Keep"), Act::StashPin(i.id)) }); }
     more.push((g::DELETE, tr("Delete"), Act::StashDelete(i.id)));
     for (glyph, label, act) in more.into_iter().rev() {
         ui.icon_button(row.cut_right(36.0).center(34.0, 34.0), glyph, label, act).tip = Some(label.into());
     }
     row.cut_right(6.0);
-    ui.button(row, None, tr("Paste"), Kind::Primary, Act::Paste(i.id));
+    if i.can_keep() { ui.button(row, None, tr("Paste"), Kind::Primary, Act::Paste(i.id)); }
+    else { ui.button(row, None, tr("Copy"), Kind::Primary, Act::StashCopy(i.id)); }
     a.cut_bottom(10.0);
 
     let mut facts = vec![ago(st, i.at), about(i)];

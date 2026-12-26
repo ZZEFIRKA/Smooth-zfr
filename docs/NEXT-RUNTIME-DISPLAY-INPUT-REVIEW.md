@@ -1,0 +1,16 @@
+# Runtime, display and input: cumulative review checkpoint
+
+Source-only continuation from `review/next-performance-and-controls` (`c37ba79`). The frozen local combined source is `c5ac1425c7a4e1d4808ce441e1f6f061a05fba15`, tree `d45fa9bb8e357136c910a62a03c9342b05ad3984`; it merges the exact reviewed component revisions listed below. Stable 1.2.0 is unchanged.
+
+- Network (`3e4a6f6`): compare rate counters only from the same verified route-interface identity and recent monotonic interval; resets, route changes and missing reads are shown as unknown, not fabricated 0 or huge traffic spikes.
+- Windows (`8757fb1`): refreshing a reused HWND/PID invalidates its cached application identity and minimized extent. Stable window metadata remains cached; missing executable metadata is retried at a bounded interval.
+- Input (`1425110`): queued native/local and elevated keyboard actions are revalidated against the current individual setting, game mode and menu ownership. Revoked grants cannot relay stale focus; trial/diagnostic modes do not install hooks. Win+D and native layout writes are not changed.
+- Wireless battery (`49ac8b3`): a timed-out generic HID read remains single-flight until its actual worker exits; discard late replies, cool down the slow interface and let other supported devices resume. A truly hung driver is not force-cancelled or bypassed with concurrent reads.
+- Settings (`1ba3e1e`): preserve the open page, normalized placement, draft/caret and scroll across display/DPI rebuilds. Removed displays recenter safely; failed composition recreates only the affected Settings sheet before passive retry. No delayed focus steal or implicit edit commit.
+- Translation coverage (`4a6a662`): distinguish whole `tr` identifiers from methods such as `write_str`. Keep diagnostic redaction and all dictionaries unchanged; continue detecting actual missing translations.
+
+## Evidence
+
+Exact frozen tree: **216 portable tests passed** (201 core, six malformed-input, six motion, three shapes), plus **32 supplementary checks passed** (22 pure window/task/cache/route/HID gate tests, eight extracted pure input-policy/relay protocol tests, two real source translation-coverage tests; some are also in the portable core suite). Independent component and final merge review green, including whole-tree translation traversal with no missing Russian keys. Full Windows GNU workspace all-target type check passed with official SHA-256-verified Rust 1.90.0 and locked dependencies; only the expected absent cloud icon-resource compiler warning. The frozen source was retained and recovered through the cloud environment interruption before these actual fresh combined checks.
+
+The previous `c37ba79` hosted Windows CI run compiled natively and reported 484 passed, one false-positive translation-scanner failure, 28 ignored. The test-only scanner correction above reproduces and fixes that specific failure; the earlier CI result is not a native runtime acceptance of this fourth checkpoint. Real Windows display/foreground/keyboard, device/driver and user-profile acceptance remain pending. No installation, profile/native layout writes, main/tag/release changes or unsupported device operations were performed.
