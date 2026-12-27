@@ -1,4 +1,4 @@
-//! Which programs Windows ConsentStore reports using the microphone or camera.
+//! Current capture sessions for the microphone and ConsentStore metadata for the camera.
 //! Metadata only: this watcher never opens an audio stream or camera.
 use crate::Post;
 use windows::core::*;
@@ -107,21 +107,31 @@ pub fn watch(post: Post<InUse>) {
         // Drop the key before the event; closing the key also finishes the
         // outstanding asynchronous RegNotify wait, if any.
         let Some(k) = Key::open(HKEY_CURRENT_USER, STORE, KEY_NOTIFY | KEY_READ) else { return };
+        use std::os::windows::io::{AsRawHandle,FromRawHandle,OwnedHandle};
+        let Ok(raw_mic)=CreateEventW(None,false,false,None) else{return};
+        let signal=std::sync::Arc::new(OwnedHandle::from_raw_handle(raw_mic.0));
+        let wake=signal.clone();
+        let mut ears=crate::audio::Ears::new(move||{let _=SetEvent(HANDLE(wake.as_raw_handle()));}).ok();
+        let mut arm=true;
         let mut last = InUse::default();
         let mut boot = model::BootGuard::default();
         let mut raced = 0u8;
         loop {
-            if RegNotifyChangeKeyValue(k.0, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_SECURITY, Some(e.0), true).is_err() {
+            if arm && RegNotifyChangeKeyValue(k.0, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_SECURITY, Some(e.0), true).is_err() {
                 break;
             }
-            let microphone = using(&k, "microphone");
+            let microphone=ears.as_mut().map(|m|m.recording());
+            let fallback=if microphone.is_none(){using(&k,"microphone")}else{vec![]};
             let camera = using(&k, "webcam");
             let clock = clock(&mut boot);
-            let now = InUse { microphone: current(microphone, clock), camera: current(camera, clock) };
+            let mut microphone=microphone.unwrap_or_else(||current(fallback,clock));
+            microphone.retain(|p|!p.to_lowercase().contains("\\windows\\system32\\"));
+            let now = InUse { microphone, camera: current(camera, clock) };
             // Do not publish a scan known to have raced an update. This is an
             // auto-reset event, so the consumed one-shot can be rearmed.
             match WaitForSingleObject(e.0, 0) {
                 WAIT_OBJECT_0 => {
+                    arm=true;
                     raced = raced.saturating_add(1);
                     // A continuously changing store cannot keep the last
                     // active identity displayed indefinitely, nor spin hot.
@@ -139,9 +149,9 @@ pub fn watch(post: Post<InUse>) {
                 last = now.clone();
                 post(now);
             }
-            if WaitForSingleObject(e.0, INFINITE) != WAIT_OBJECT_0 {
-                break;
-            }
+            let woke=WaitForMultipleObjects(&[e.0,HANDLE(signal.as_raw_handle())],false,INFINITE);
+            arm=woke==WAIT_OBJECT_0;
+            if !arm && woke.0!=WAIT_OBJECT_0.0+1 {break;}
         }
         // A dead watcher may no longer claim its last active app is current.
         if last != InUse::default() {

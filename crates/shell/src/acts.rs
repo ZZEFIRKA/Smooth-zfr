@@ -968,6 +968,9 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         let x=screen.m.x+(at.x*screen.scale).round() as i32;
         let y=screen.m.y+(at.y*screen.scale).round() as i32;
         let input=screen.input;
+        let px=|v:f32|screen.m.x+(v*screen.scale).round() as i32;
+        let py=|v:f32|screen.m.y+(v*screen.scale).round() as i32;
+        let bounds=[px(at.from.x),py(at.from.y),px(at.from.right()),py(at.from.bottom())];
         let proof=if matches!(c,tray::Click::Left|tray::Click::Double){self.prepare_bar_popup(i,at)}else{
             self.clear_bar_popup();
             if c==tray::Click::Right {self.begin_tray_menu(i,at.monitor,input);}
@@ -975,7 +978,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         };
         let callback_front=wins::foreground();
         let stamp=self.tray_release_stamp(&key,at,c).filter(|_|wins::foreground()==callback_front);
-        let result=tray::click(&t,c,x,y,Some(&owner),key.headset_target());
+        let result=tray::click(&t,c,x,y,bounds,Some(&owner),key.headset_target());
         self.observe_bar_popup(proof,result.queued());
         if result.queued(){
             if !at.keyboard&&result.foreground_granted(){self.begin_tray_handoff(&key,owner,stamp);}

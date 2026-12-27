@@ -187,7 +187,51 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
     }
 }
 
+#[derive(Default)]
+struct Restart {
+    shell:Option<(isize,u32)>,
+    settle:u8,
+    lost:Vec<(isize,u32,u128,callback::NativeOwner)>,
+}
+impl Restart {
+    fn remember(&mut self,icon:&Icon,shell:Option<(isize,u32)>){
+        if shell==self.shell && self.settle==0{return;}
+        let Some(owner)=icon.native_birth else{return;};
+        let row=(icon.hwnd,icon.uid,icon.guid,owner);
+        if self.lost.len()<512 && !self.lost.contains(&row){self.lost.push(row);}
+    }
+    fn tick(&mut self,shell:Option<(isize,u32)>,first:bool,icons:&[Icon])->Vec<(isize,callback::NativeOwner)>{
+        if shell!=self.shell {self.shell=shell;self.settle=2;return vec![];}
+        if shell.is_none() || !first || self.settle==0{return vec![];}
+        self.settle-=1;
+        if self.settle>0{return vec![];}
+        let mut ask=vec![];
+        for (window,uid,guid,owner) in self.lost.drain(..){
+            if icons.iter().any(|i|if guid==0{(i.hwnd,i.uid)==(window,uid)}else{i.guid==guid}){continue;}
+            if !ask.contains(&(window,owner)){ask.push((window,owner));}
+        }
+        ask
+    }
+}
+#[test]
+fn shell_restart_requests_missing_registrations_once_per_owner(){
+    let owner=callback::NativeOwner{pid:3,thread:4,process_created:5,thread_created:6};
+    let icon=Icon{hwnd:10,uid:2,guid:0,tip:String::new(),image:None,hidden:false,callback:0,version:0,native_birth:Some(owner),registration:None};
+    let old=Some((11,12));let new=Some((12,13));
+    let mut r=Restart{shell:old,..Default::default()};
+    r.remember(&icon,old);assert!(r.lost.is_empty());
+    r.remember(&icon,None);r.remember(&Icon{uid:7,..icon.clone()},None);
+    assert!(r.tick(None,true,&[]).is_empty());
+    assert!(r.tick(new,false,&[]).is_empty());
+    assert!(r.tick(new,true,&[]).is_empty());
+    assert_eq!(r.tick(new,true,&[]),[(10,owner)]);
+    assert!(r.tick(new,true,&[]).is_empty());
+    r.remember(&icon,old);r.tick(old,true,&[]);r.tick(old,true,&[]);
+    assert!(r.tick(old,true,&[icon]).is_empty());
+}
+
 struct Host {
+    restart: Restart,
     icons: Vec<Icon>,
     post: Post<Event>,
 }
@@ -310,6 +354,11 @@ fn observed_request(icons: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) ->
     Some(Observation{changed,retired:potentially_changed,handled})
 }
 fn apply_received(host:&mut Host,r:&Request)->(bool,bool){
+    if r.what==DELETE && !host.icons.is_empty(){
+        if let Some(Some(n))=request_index(&host.icons,r){
+            host.restart.remember(&host.icons[n],crate::taskbar::primary_identity());
+        }
+    }
     let Some(result)=observed_request(&mut host.icons,r,|i|image::from_hicon(HICON(i as _)),
         |h|popup::native_owner(h).filter(|n|n.pid!=std::process::id()),next_registration,retire_registration)
     else{return (false,false);};
@@ -320,8 +369,61 @@ fn apply_received(host:&mut Host,r:&Request)->(bool,bool){
 fn explorer() -> Option<HWND> {
     crate::taskbar::explorer_bars().into_iter().next()
 }
+/// The icon clicked last and its place on screen.
+struct Clicked {
+    hwnd: isize,
+    uid: u32,
+    guid: u128,
+    place: RECT,
+}
+static CLICKED: Mutex<Option<(Clicked, PopupOwner, std::time::Instant)>> = Mutex::new(None);
+
+/// A program asks where its icon is (`Shell_NotifyIconGetRect`), often to put a menu there. It asks
+/// twice, for the corner and for the size. Explorer would name a place on its hidden taskbar.
+/// Only the icon clicked last is known. Questions about others still go to Explorer.
+fn whereabouts(b: &[u8], clicked: &Clicked) -> Option<isize> {
+    let u = |at: usize| b.get(at..at + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    if u(0)? != 0x3475_3423 {
+        return None;
+    }
+    let guid = u128::from_le_bytes(b.get(24..40)?.try_into().unwrap());
+    let same = if guid != 0 { guid == clicked.guid } else { (u(16)? as i32 as isize, u(20)?) == (clicked.hwnd, clicked.uid) };
+    let (x, y) = match u(4)? {
+        1 => (clicked.place.left, clicked.place.top),
+        2 => (clicked.place.right - clicked.place.left, clicked.place.bottom - clicked.place.top),
+        _ => return None,
+    };
+    same.then_some(((y as i16 as i32) << 16 | x as u16 as i32) as isize)
+}
+
+#[test]
+fn a_program_learns_where_its_icon_was_clicked() {
+        let ask = |what: u32, window: u32, uid: u32, guid: u128| {
+            let mut b: Vec<u8> = [0x3475_3423, what, 40, 0, window, uid].iter().flat_map(|v: &u32| v.to_le_bytes()).collect();
+            b.extend(guid.to_le_bytes());
+            b
+        };
+        // On a screen to the left of the main one.
+        let mut i = Clicked { hwnd: -256, uid: 7, guid: 0, place: RECT { left: -300, top: 1030, right: -268, bottom: 1062 } };
+        let pair = |v: Option<isize>| v.map(|v| (v as i16, (v >> 16) as i16));
+        assert_eq!(pair(whereabouts(&ask(1, 0xFFFF_FF00, 7, 0), &i)), Some((-300, 1030)));
+        assert_eq!(pair(whereabouts(&ask(2, 0xFFFF_FF00, 7, 0), &i)), Some((32, 32)), "the size and not the other corner");
+        assert_eq!(whereabouts(&ask(1, 0xFFFF_FF00, 8, 0), &i), None, "another icon");
+        assert_eq!(whereabouts(&ask(1, 0, 0, 5), &i), None);
+        i.guid = 5;
+        assert_eq!(pair(whereabouts(&ask(1, 0, 0, 5), &i)), Some((-300, 1030)));
+        assert_eq!(whereabouts(&ask(1, 0, 0, 5)[..30], &i), None);
+        assert_eq!(whereabouts(&[], &i), None);
+    }
+
 fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let Some(h) = explorer() else { return LRESULT(0) };
+    // Explorer must finish starting its own taskbar outside this send.
+    const START_TASKBAR:u32=0x574;
+    if m==START_TASKBAR {
+        let _=unsafe{PostMessageW(Some(h),m,w,l)};
+        return LRESULT(0);
+    }
     let mut out = 0usize;
     let accepted=unsafe {
         SendMessageTimeoutW(h,m,w,l,SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG,1500,Some(&mut out)).0!=0
@@ -353,6 +455,16 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         match m {
             WM_COPYDATA => {
                 let Some(c) = (l.0 as *const COPYDATASTRUCT).as_ref() else { return forward(m, w, l) };
+                if c.dwData==3 && !c.lpData.is_null() && c.cbData==40 {
+                    let bytes=std::slice::from_raw_parts(c.lpData as *const u8,40);
+                    let answer=CLICKED.lock().ok().and_then(|last|{
+                        let (icon,owner,at)=last.as_ref()?;
+                        (at.elapsed()<std::time::Duration::from_secs(8)).then_some((whereabouts(bytes,icon)?,*owner))
+                    });
+                    if let Some((at,owner))=answer {
+                        if current_registration(owner) && popup::native_owner(owner.wire.window)==Some(owner.native){return LRESULT(at);}
+                    }
+                }
                 if c.dwData != 1 || c.lpData.is_null() {
                     return forward(m, w, l);
                 }
@@ -385,6 +497,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 if FindWindowW(w!("Shell_TrayWnd"), None).is_ok_and(|f| f != h) {
                     let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
+                let first=FindWindowW(w!("Shell_TrayWnd"),None).ok()==Some(h);
+                let shell=crate::taskbar::primary_identity();
+                let mut ask=vec![];
                 let dead = HOST.with_borrow_mut(|host| {
                     let host = host.as_mut()?;
                     let n = host.icons.len();
@@ -400,11 +515,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         }else{None};
                         registry::retains(exists,observed,current)
                     });
+                    ask=host.restart.tick(shell,first,&host.icons);
                     (n != host.icons.len()).then(|| {
                         publish_registrations(&host.icons);
                         (host.post.clone(), host.icons.clone())
                     })
                 });
+                for (window,owner) in ask{
+                    if popup::native_owner(window)==Some(owner){
+                        let msg=RegisterWindowMessageW(w!("TaskbarCreated"));
+                        if msg!=0 {let _=PostMessageW(Some(hwnd(window)),msg,WPARAM(0),LPARAM(0));}
+                    }
+                }
                 if let Some((p, i)) = dead {
                     p(Event::Icons(i));
                 }
@@ -447,7 +569,7 @@ pub fn start(post: Post<Event>) {
         let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hi.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
         RegisterClassW(&wc);
         publish_registrations(&[]);
-        HOST.set(Some(Host { icons: vec![], post }));
+        HOST.set(Some(Host { restart:Restart{shell:crate::taskbar::primary_identity(),..Default::default()},icons: vec![], post }));
         let Ok(h) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Shell_TrayWnd"), None, WS_POPUP, 0, 0, 0, 0, None, None, Some(hi.into()), None) else { return };
         // Programs look for the notification area inside.
         let _ = CreateWindowExW(Default::default(), w!("Static"), None, WS_CHILD, 0, 0, 0, 0, Some(h), None, Some(hi.into()), None);
@@ -517,7 +639,7 @@ fn callback_messages(c: Click, version: u32) -> &'static [u32] {
 /// Notify the current exact registered owner of an explicit tray click.
 /// Native acceptance means queued, not opened; a failed foreground grant
 /// does not itself justify replay, and a partial callback is never replayed.
-pub fn click(i: &Icon, c: Click, x: i32, y: i32, observed: Option<&PopupOwner>,
+pub fn click(i: &Icon, c: Click, x: i32, y: i32, bounds:[i32;4], observed: Option<&PopupOwner>,
     headset: Option<(u32, &str)>) -> ClickOutcome {
     let denied = |delivery| ClickOutcome { delivery, foreground: ForegroundGrant::NotAttempted };
     let wire = i.wire();
@@ -534,6 +656,11 @@ pub fn click(i: &Icon, c: Click, x: i32, y: i32, observed: Option<&PopupOwner>,
     let foreground = if unsafe { AllowSetForegroundWindow(owner.pid()) }.is_ok() {
         ForegroundGrant::Granted
     } else { ForegroundGrant::Failed };
+    let [left,top,right,bottom]=bounds;
+    if let Ok(mut last)=CLICKED.lock(){
+        *last=(left<right && top<bottom).then(||(
+            Clicked{hwnd:i.hwnd,uid:i.uid,guid:i.guid,place:RECT{left,top,right,bottom}},owner,std::time::Instant::now()));
+    }
     let msgs = callback_messages(c, wire.version);
     let delivery = callback::deliver(msgs, |msg| {
         let (w, l) = wire.payload(msg, x, y).ok_or(Failure::Failed)?;
