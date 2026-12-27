@@ -1,0 +1,41 @@
+name: Review native Windows gate
+on:
+  push:
+    branches: [review/windows-native-ci-182-workspace-suggestions]
+permissions:
+  contents: read
+jobs:
+  native-tests:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Checkout exact review source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 'e34cd3b9eca813c6309436b986fbba293a00fd7a'
+          persist-credentials: false
+      - name: Verify the source tree
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne 'e34cd3b9eca813c6309436b986fbba293a00fd7a') { throw 'source mismatch' }
+          if ((git rev-parse 'HEAD^{tree}').Trim() -ne 'fa24b9796449134d1ab75ee7871bcb6fbd3ad573') { throw 'tree mismatch' }
+      - name: Install pinned Rust MSVC
+        run: rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal
+      - name: Check all Windows targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --locked --workspace --all-targets --no-default-features
+      - name: Test Windows workspace with synthetic profile
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-tests'
+          cargo +1.90.0-x86_64-pc-windows-msvc test --locked --workspace --no-default-features -- --test-threads=1
+
+      - name: Explicit preview-only workspace suggestion offscreen fixture
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-tests'
+          cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features -p smooth-shell workspace_suggestion_editor_stays_off_and_renders_exact_explicit_actions -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
