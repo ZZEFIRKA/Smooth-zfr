@@ -496,7 +496,16 @@ mod tests {
             let Some((false,Act::BatteryPin(edit)))=pin_action(&st,row)else{panic!("new pin");};
             st.cfg.bar.battery_pins=apply_edit(&st,&edit,true).unwrap();
         }
-        st.cfg=Config::parse(&toml::to_string_pretty(&st.cfg).unwrap());
+        // Exercise the existing core serializer on a private synthetic
+        // profile, without making TOML a direct shell dependency.
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("smooth-battery-pin-fixture-{}-{nonce}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path=dir.join("config.toml");
+        st.cfg.save(&path).unwrap();
+        st.cfg=Config::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
         assert_eq!(st.cfg.bar.battery_pins.len(),2);
         assert_eq!(pinned(&st).iter().map(|b|b.charge.unwrap().percent).collect::<Vec<_>>(),vec![19,77]);
         st.radio_devices=Some(vec![device("one",None,Some(19))]);
