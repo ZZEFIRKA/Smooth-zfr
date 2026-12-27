@@ -576,7 +576,8 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Offer to reopen apps"),tr("Ask after signing in"),cfg.general.resume_apps,|c|c.general.resume_apps^=true);
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
-            l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
+            l.toggle(tr("Step aside for games"), tr("Hide the idle bar during fullscreen games"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
+            l.toggle(tr("Panel shortcuts in games"),tr("Keep Windows key shortcuts available when Smooth replaces the taskbar"),cfg.games.panel_shortcuts,|c|c.games.panel_shortcuts^=true);
         }
         Page::Look => {
             l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));

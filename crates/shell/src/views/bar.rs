@@ -610,7 +610,15 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
                 }
                 let label=match v.muted{Some(false)=>tr("Unmuted"),Some(true)=>tr("Muted"),None=>tr("Discord controls unavailable")};
                 chunk("control:discord",f,tr("Discord status dot"),label.into(),Act::None,&mut |f|{
-                    f.add(17.,|ui,r|ui.p.circle(r.cx(),r.cy(),7.5,match v.muted{Some(false)=>c.good,Some(true)=>c.bad,None=>c.faint}));
+                    f.add(17.,|ui,r|{
+                        let (x,y)=(r.cx(),r.cy());
+                        ui.p.circle(x,y,7.5,match v.muted {
+                            Some(true)=>c.bad, Some(false) if st.discord_speaking=>c.good, _=>c.faint
+                        });
+                        if v.muted==Some(true) {
+                            ui.p.segment((x-5.,y+5.),(x+5.,y-5.),2.,c.text);
+                        }
+                    });
                 });
             }
             chunk("control:layout",f,tr("Keyboard layout"),st.layout_code.clone(),Act::SwitchLayout,&mut |f|{

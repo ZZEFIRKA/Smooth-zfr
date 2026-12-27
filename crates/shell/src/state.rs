@@ -698,6 +698,7 @@ pub struct State {
     pub config_save_pending: bool,
     pub elevated_input_status: ElevatedInputStatus,
     pub(crate) ctrl_esc_gate: crate::input_policy::CtrlEscGate,
+    pub discord_speaking:bool,
     pub discord:Option<crate::discord::Voice>,
     pub discord_hover:Option<isize>,
     pub layout_code:String,
@@ -898,7 +899,7 @@ impl State {
         let now=os::util::to_local(now_utc);
         let native_start_view = cached_native_start(&cfg.bar);
         State {
-            discord:None,discord_hover:None,
+            discord_speaking:false,discord:None,discord_hover:None,
             layout_code:os::util::layout_code(),
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,

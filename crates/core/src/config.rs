@@ -437,6 +437,7 @@ pub struct Alerts {
 #[serde(default)]
 pub struct Games {
     pub step_aside: bool,
+    pub panel_shortcuts: bool,
     pub exes: Vec<String>,
 }
 
@@ -886,7 +887,7 @@ impl Default for Alerts {
 }
 impl Default for Games {
     fn default() -> Self {
-        Self { step_aside: true, exes: vec![] }
+        Self { step_aside: true, panel_shortcuts: true, exes: vec![] }
     }
 }
 impl Default for Feeds {

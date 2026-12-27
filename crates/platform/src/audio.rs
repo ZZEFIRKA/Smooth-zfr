@@ -152,6 +152,27 @@ impl IMMNotificationClient_Impl for Listener_Impl {
     }
 }
 
+/// Session meters expose peak levels only, never microphone samples.
+pub fn capture_meters(matches: impl Fn(&str) -> bool) -> Vec<IAudioMeterInformation> {
+    let mut meters = Vec::new();
+    unsafe {
+        let Ok(devices) = enumerator().and_then(|e| e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)) else { return meters };
+        for i in 0..devices.GetCount().unwrap_or(0) {
+            let Ok(device) = devices.Item(i) else { continue };
+            let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+            let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+            for j in 0..sessions.GetCount().unwrap_or(0) {
+                let Ok(control) = sessions.GetSession(j).and_then(|s| s.cast::<IAudioSessionControl2>()) else { continue };
+                if control.GetState().ok() != Some(AudioSessionStateActive) { continue; }
+                let Some(path) = control.GetProcessId().ok().and_then(process_path) else { continue };
+                if matches(&path) {
+                    if let Ok(meter) = control.cast::<IAudioMeterInformation>() { meters.push(meter); }
+                }
+            }
+        }
+    }
+    meters
+}
 fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }

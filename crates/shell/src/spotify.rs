@@ -98,6 +98,20 @@ pub web:bool,pub playing:bool,pub ids:std::collections::HashMap<(usize,usize),St
     pub transient_player:bool,
 }
 impl Snapshot {
+    // Move display rows only. A new view still needs its own device, queue and provider.
+    pub fn take_library(&mut self, old: &mut Self) {
+        if !self.web || !old.web || self.auth.is_none() || self.auth != old.auth { return; }
+        self.library = std::mem::take(&mut old.library);
+        self.tracks = std::mem::take(&mut old.tracks);
+        self.heading = std::mem::take(&mut old.heading);
+        self.collection = old.collection.take();
+        self.ids = std::mem::take(&mut old.ids);
+        self.art = std::mem::take(&mut old.art);
+        self.ids.retain(|(col,_),_| *col < 2);
+        self.art.retain(|(col,_),_| *col < 2);
+        self.ready = !self.library.is_empty();
+    }
+
     pub fn fresh_player(&self,now:std::time::Instant)->bool{
         self.web&&self.player_observed_at.is_some_and(|seen|fresh_observation(seen,now,Duration::from_secs(20)))
     }
@@ -570,6 +584,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<(u64,Option<ProviderKey>,Com
         let(tx,rx)=channel::<(u64,Option<ProviderKey>,Command)>();let link=link.clone();
         util::thread("spotify",move||{
             let mut web=crate::spotify_web::Library::default();
+            let mut warmed=None;
             let mut last_connection=None;let mut revision=0u64;let mut last_device:Option<(String,bool)>=None;
             let mut recent:Option<RecentPlayer>=None;let mut remote_block=false;
             for (epoch,expected,cmd) in rx {
@@ -596,7 +611,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<(u64,Option<ProviderKey>,Com
                 // verifies the same account. Do not wait for every playlist page.
                 if expected.is_none() && matches!(cmd,Command::Queue) {
                     if let Some(ticket)=connection {
-                        link.send(crate::jobs::Msg::SpotifyReady(provider,ticket));
+                        link.send(crate::jobs::Msg::SpotifyReady(provider,ticket,web.cached_library(ticket)));
                     }
                 }
                 // A queued command belongs to the provider actually rendered at
@@ -657,7 +672,13 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<(u64,Option<ProviderKey>,Com
                     snap.read_only_volume=desktop_range().as_ref().and_then(volume_value);
                 }
                 if view_epoch()==epoch&&crate::spotify_web::connection()==connection{
+                    let warm = player_only && snap.player_observed_at.is_some() && warmed != connection;
                     link.send(if player_only{crate::jobs::Msg::SpotifyPlayer(epoch,snap)}else{crate::jobs::Msg::Spotify(epoch,snap)});
+                    // One cancellable preload after the first visible player reading per account.
+                    if let Some(ticket)=connection.filter(|_|warm) {
+                        warmed=connection;
+                        web.warm_library(ticket,||view_epoch()==epoch && crate::spotify_web::connection()==connection);
+                    }
                 }
             }
         });

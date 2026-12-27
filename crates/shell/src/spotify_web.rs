@@ -217,6 +217,9 @@ fn callback_checks_state() {
 }
 use crate::spotify::{Command, ConnectAction, ConnectPlayer, ConnectRows, Snapshot};
 fn token(ticket:Ticket)->Result<String>{
+    // Player and volume workers must not exchange the same rotating refresh token twice.
+    static REFRESH: Mutex<()> = Mutex::new(());
+    let _guard = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
     let (id,raw)={
         let a=authority();if a.ready_saved(marker_absent(),file(SESSION).is_file())!=Some(ticket){return Err(changed());}
         (client()?,read_session()?)
@@ -255,7 +258,8 @@ impl Api {
         // An already-started HTTP request cannot be undone on disconnect.
         if connection()!=Some(self.1){return Err(changed());}
         let bytes = web::request(&format!("https://api.spotify.com/v1/{path}"), 8 << 20, |_| {}, method, &format!("Authorization: Bearer {}\r\nContent-Type: application/json\r\n", self.0), body)
-            .map_err(|e| format!("Spotify: {}", e.message()));
+            .map_err(|e| if e.code().0 as u32 == 0x8019_0000 | 429 { "Spotify: 429".into() }
+                else { format!("Spotify: {}", e.message()) });
         if connection()!=Some(self.1){return Err(changed());}
         decode_success(method,&bytes?)
     }
@@ -575,6 +579,21 @@ impl Library {
 
     fn refresh_snapshot(&mut self, api: &Api, cmd: &Command, prefetched:Option<(Value,Instant)>,allowed:&impl Fn()->bool) -> Result<()> {
         if !allowed(){return Err(changed());}
+        self.load_collection(api, cmd, allowed)?;
+        self.load_queue(api, prefetched, allowed)
+    }
+    pub fn warm_library(&mut self, ticket: Ticket, allowed: impl Fn()->bool) {
+        if !self.lists.is_empty() || self.backoff > util::now() || !allowed() { return; }
+        let mut copy = Self::default();
+        let result = Api::new(ticket).and_then(|api| copy.load_collection(&api, &Command::Read, &allowed));
+        if result.as_ref().is_err_and(|e| e.contains("429")) { self.backoff=util::now()+120; }
+        if result.is_ok() && allowed() {
+            self.lists=copy.lists;
+            self.tracks=copy.tracks;
+            self.refresh=copy.refresh;
+        }
+    }
+    fn load_collection(&mut self, api: &Api, cmd: &Command, allowed: &impl Fn()->bool) -> Result<()> {
         if self.refresh <= util::now() {
             let mut lists = vec![Row { label: "Liked Songs".into(), artist: "Library".into(), ..Row::default() }];
             lists.extend(api.pages("me/playlists",tr("Playlist"),allowed)?);
@@ -612,11 +631,22 @@ impl Library {
                 }
             }
         }
+        Ok(())
+    }
+    fn load_queue(&mut self, api: &Api, prefetched: Option<(Value,Instant)>, allowed: &impl Fn()->bool) -> Result<()> {
         let (player,seen)=match prefetched{Some(proof)=>proof,None=>(api.get_scoped("me/player",allowed)?,Instant::now())};
         // History is independent of the queue. Do not incur an extra request or
         // discard history on devices that do not expose a Connect queue.
         let (queue,key)=if self.history{(api.get_scoped("me/player/recently-played?limit=50",allowed)?,"items")}
-            else{(api.get_scoped("me/player/queue",allowed)?,"queue")};
+            else{
+                // A device without a Connect queue can still browse and play the library.
+                let queue=match api.get_scoped("me/player/queue",allowed) {
+                    Ok(value)=>value,
+                    Err(error) if !allowed() || error.contains("429") || error==changed()=>return Err(error),
+                    Err(_)=>Value::Null,
+                };
+                (queue,"queue")
+            };
         // Never splice a later queue item into this device's earlier player proof.
         if self.player["item"]["uri"] != player["item"]["uri"] || self.liked.is_none() {
             self.liked = player["item"]["uri"].as_str().and_then(|uri|api.get_scoped(&format!("me/library/contains?uris={}",encode(uri)),allowed).ok()?.get(0)?.as_bool());
@@ -695,10 +725,22 @@ impl Library {
         let status=self.outcome_status(cmd,outcome,util::now());
         let proof=if fresh{self.player_seen.map(|seen|(&self.player,seen))}else{player_proof.as_ref().map(|(p,seen)|(p,*seen))};
         let mut q=self.player_snapshot(proof,read_only,failed);
+        self.rows(&mut q, true);
+        q.status=status;
+        q
+    }
+    pub fn cached_library(&self,ticket:Ticket)->Option<Snapshot>{
+        if self.lists.is_empty(){return None;}
+        let mut q=Snapshot{auth:Some(ticket),web:true,..Default::default()};
+        self.rows(&mut q,false);
+        Some(q)
+    }
+    fn rows(&self,q:&mut Snapshot,include_queue:bool) {
         q.heading=self.lists.get(self.selected).map(|l|if self.selected==0&&l.uri.is_empty(){tr("Liked Songs").into()}else{l.label.clone()}).unwrap_or_default();
         q.collection=self.lists.get(self.selected).map(|l|l.uri.clone());
-        q.ready=true;q.history=self.history;q.status=status;
+        q.ready=true;q.history=include_queue && self.history;
         for (col, (rows, out)) in [(&self.lists, &mut q.library), (&self.tracks, &mut q.tracks), (&self.queue, &mut q.items)].into_iter().enumerate() {
+            if col==2 && !include_queue { break; }
             for (i, r) in rows.iter().enumerate() {
                 q.ids.insert((col,i),r.uri.clone());
                 out.push(if col == 0 && i == 0 && r.uri.is_empty() { (tr("Liked Songs").into(), tr("Library").into()) } else { (r.label.clone(), r.artist.clone()) });
@@ -707,8 +749,24 @@ impl Library {
                 }
             }
         }
-        q
     }
+}
+#[test]
+fn cached_rows_are_account_bound_and_exclude_queue_and_device() {
+    let mut auth=lifecycle::State::new();
+    let ticket=auth.ready().unwrap();
+    let row=Row{label:"cached".into(),uri:"spotify:track:1".into(),..Default::default()};
+    let lib=Library{lists:vec![Row::default()],tracks:vec![row.clone()],queue:vec![row],..Default::default()};
+    let mut cached=lib.cached_library(ticket).unwrap();
+    assert!(cached.items.is_empty() && cached.ids.get(&(2,0)).is_none());
+    assert!(cached.volume.is_none() && cached.connect.is_none() && cached.provider.is_none());
+    let mut other=Snapshot{web:true,auth:auth.begin_login(),..Default::default()};
+    other.take_library(&mut cached);
+    assert!(other.tracks.is_empty());
+    let mut current=Snapshot{web:true,auth:Some(ticket),..Default::default()};
+    current.take_library(&mut cached);
+    assert_eq!(current.tracks[0].0,"cached");
+    assert!(current.ready);
 }
 #[test]
 fn accepted_transport_survives_failed_library_refresh_without_retrying_mutation() {

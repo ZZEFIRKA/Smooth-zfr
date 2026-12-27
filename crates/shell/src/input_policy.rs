@@ -15,13 +15,14 @@ impl HookPolicy {
     pub fn current(cfg: &Config, on: bool, game: bool) -> Self {
         let g = &cfg.general;
         let normal = on && !game;
+        let panels = on && (!game || g.replace_taskbar && cfg.games.panel_shortcuts);
         Self {
             menu: Policy {
                 win: on && g.win_key && (!game || g.replace_taskbar),
-                alone: game,
-                clips: normal && g.clips_key && cfg.feeds.clipboard,
-                notifications: normal && g.win_key && g.notifications_key && cfg.home.notifications,
-                sound: on && g.win_key && g.sound_key && (!game || g.replace_taskbar && g.sound_win_g),
+                alone: game && !panels,
+                clips: panels && g.clips_key && cfg.feeds.clipboard,
+                notifications: panels && g.win_key && g.notifications_key && cfg.home.notifications,
+                sound: on && g.win_key && g.sound_key && (panels || g.replace_taskbar && g.sound_win_g),
                 sound_g: g.sound_win_g && g.sound_key,
             },
             alt_tab: normal && g.alt_tab,
@@ -138,6 +139,7 @@ mod tests {
     #[test]
     fn game_policy_rejects_queued_combinations_but_not_a_configured_bare_win() {
         let mut cfg = enabled();
+        cfg.games.panel_shortcuts = false;
         let game = HookPolicy::current(&cfg, true, true);
         assert!(game.allows_elevated(Key::Win, true, true));
         assert!(game.allows_local(Key::Win, false));
@@ -172,6 +174,7 @@ mod tests {
     #[test]
     fn new_shortcuts_require_current_opt_in_feature_and_owner() {
         let mut cfg=enabled();
+        cfg.games.panel_shortcuts=false;
         for k in [Key::Notifications,Key::Sound] {
             assert!(!HookPolicy::current(&cfg,true,false).allows_local(k,false));
             assert!(!HookPolicy::current(&cfg,true,false).allows_elevated(k,true,true));
@@ -190,6 +193,21 @@ mod tests {
         assert!(p.allows_local(Key::Sound,false));
         cfg.general.win_key=false;
         assert!(!HookPolicy::current(&cfg,true,false).allows_local(Key::Sound,false));
+    }
+    #[test]
+    fn fullscreen_panels_keep_one_owner_without_capturing_alt_tab(){
+        let mut cfg=enabled();
+        cfg.games.panel_shortcuts=true;
+        cfg.general.notifications_key=true;
+        cfg.home.notifications=true;
+        cfg.general.sound_key=true;
+        let p=HookPolicy::current(&cfg,true,true);
+        for k in [Key::Quick,Key::Search,Key::Notifications,Key::Sound,Key::Tray] {
+            assert!(p.allows_local(k,false));
+            assert!(!p.allows_local(k,true));
+            assert!(p.allows_elevated(k,true,true));
+        }
+        assert!(!p.alt_tab && !p.volume);
     }
     #[test]
     fn win_g_has_one_owner_even_in_a_game(){

@@ -23,11 +23,12 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Everything that arrives from other threads.
 pub enum Msg {
+    DiscordLevel(u32,u64,bool),
     Discord(Option<crate::discord::Voice>,bool),
     ProjectPicked(Result<Option<String>, ()>),
     ProjectUnavailable(crate::projects::Target),
     SpotifyLogin(crate::spotify_web::Ticket,std::result::Result<(),String>),
-    SpotifyReady(crate::spotify_volume::ProviderKey,crate::spotify_web::Ticket),
+    SpotifyReady(crate::spotify_volume::ProviderKey,crate::spotify_web::Ticket,Option<crate::spotify::Snapshot>),
     Spotify(u64,crate::spotify::Snapshot),
     SpotifyEarly(u64,crate::spotify::Snapshot),
     SpotifyPlayer(u64,crate::spotify::Snapshot),

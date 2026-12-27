@@ -2706,9 +2706,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     }
                 }
             }
-            Msg::SpotifyReady(key,ticket)=>{
+            Msg::SpotifyReady(key,ticket,cached)=>{
                 if music_open && self.spotify_visible && self.spotify_transition.is_none() && !st.external_media() && key.view==crate::spotify::view_epoch()
                     && st.spotify.web && st.spotify.auth==Some(ticket) && crate::spotify_web::connection()==Some(ticket) {
+                    if let Some(mut rows)=cached {st.spotify.take_library(&mut rows);st.spotify.status.clear();}
                     st.spotify.provider=Some(key);
                     self.dirty|=topic::MEDIA;
                 }
@@ -2720,7 +2721,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                         snapshot.volume=None;snapshot.volume_observed_at=None;snapshot.read_only_volume=None;snapshot.local_volume_allowed=false;
                     }
                     st.spotify.apply_player(snapshot);
-                    st.spotify.status=tr("Working…").into();
+                    if !st.spotify.ready {st.spotify.status=tr("Working…").into();}
                     self.sync_spotify_control();
                     self.dirty|=topic::MEDIA;
                 }
@@ -2875,9 +2876,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.dirty |= topic::VIEW;
                 }
             }
+            Msg::DiscordLevel(pid,epoch,speaking) => {
+                if crate::discord::current_level(epoch) && st.cfg.bar.discord_enabled
+                    && st.discord.is_some_and(|v|v.pid==pid && v.muted==Some(false))
+                    && st.discord_speaking!=speaking {
+                    st.discord_speaking=speaking;
+                    self.dirty|=topic::ALL;
+                }
+            }
             Msg::Discord(voice,failed) => {
                 if !st.cfg.bar.discord_enabled {return;}
                 if st.discord!=voice {
+                    st.discord_speaking=false;
                     st.discord=voice;
                     if voice.is_none(){st.discord_hover=None;}
                     self.dirty|=topic::ALL;
@@ -4102,13 +4112,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         };
         if game != self.game {
             self.game = game;
-            // An explicit player or mixer may itself trigger a foreground/game
-            // transition. Keep it interactive until normal dismissal.
-            if game && self.shown.panel.as_ref().is_some_and(|p| covered.contains(&p.monitor)
-                && !matches!(p.what, What::Music|What::Quick(Quick::Sound))) {
+            // A late fullscreen report must not dismiss a panel opened by a shortcut.
+            if game && self.soft && self.shown.panel.as_ref().is_some_and(|p| covered.contains(&p.monitor)) {
                 self.close(false);
-            } else if game && self.shown.menu.as_ref().is_some_and(|p| covered.contains(&p.monitor)) {
-                self.close_menu();
             }
             self.take_keys();
             self.dirty |= topic::CLOCK;
@@ -4355,9 +4361,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let local=eligible&&self.st.fresh_spotify_local(now)&&current.as_ref().is_some_and(Source::is_windows);
         if !web&&!local{
             self.reset_spotify_control();
-            // Old collection/queue/history rows must not be re-authorized by
-            // an early same-account SpotifyReady on a cold opening either.
-            self.st.spotify=Default::default();self.st.spotify.auth=auth;self.st.spotify.web=auth.is_some();
+            let mut old=std::mem::take(&mut self.st.spotify);
+            self.st.spotify.auth=auth;self.st.spotify.web=auth.is_some();
+            if !crate::spotify_web::login_pending(){self.st.spotify.take_library(&mut old);}
             return;
         }
         self.spotify_transition=if opening_music{target}else{None};
@@ -4365,9 +4371,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.cancel_spotify_volume_drag();
         let (view,next)=crate::spotify::rotate_view(source);
         self.st.spotify_volume.retain_source(None);
-        let old=std::mem::take(&mut self.st.spotify);
-        // Never rebind cached collection/queue/history rows merely because a
-        // current player scalar was measured. Queue obtains fresh row scope.
+        let mut old=std::mem::take(&mut self.st.spotify);
+        self.st.spotify.auth=auth;self.st.spotify.web=auth.is_some();
+        self.st.spotify.take_library(&mut old);
         if web{self.st.spotify.apply_player(old);if let Some(p)=&mut self.st.spotify.provider{p.view=view;}}
         else{self.st.spotify.auth=auth;self.st.spotify.web=auth.is_some();self.st.spotify.local_volume_allowed=local;}
         self.st.spotify.control_view=view;
@@ -4548,9 +4554,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         self.dirty |= topic::VIEW;
         self.remember_foreground();
-        let captured=!self.run.hands_off && !self.run.trial && !self.covered.is_empty()
-            && matches!(what,What::Calendar|What::Music|What::Quick(_)|What::Clips|What::Home)
-            && win::hidden_pointer().is_some();
+        // An explicit open must take foreground before a game can release its
+        // mouse lock. The fullscreen watcher may not have run yet. Never do this on hover.
+        let captured=!self.run.hands_off && !self.run.trial && (self.elevated_dispatch.is_some()
+            || self.covered.contains(&monitor) || wins::fullscreen(wins::foreground()).is_some()
+            || win::hidden_pointer().is_some());
         if takes_keyboard(&what, keyboard) || captured {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
                 self.take_keyboard(h);
@@ -4558,6 +4566,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         } else {
             self.return_keyboard();
         }
+        if captured { self.update_game_pointer(); }
         self.watch_outside();
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
@@ -4600,7 +4609,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             visible|=point.is_some();
             let _=s.game_pointer(point);
         }
-        if visible && !self.waiting(Tick::GamePointer){self.after(Tick::GamePointer,48);}
+        let watching=self.shown.panel.is_some() && !self.soft && !self.covered.is_empty();
+        if (visible || watching) && !self.waiting(Tick::GamePointer){
+            self.after(Tick::GamePointer,if visible {16} else {100});
+        }
     }
     fn has_keyboard(&self) -> bool {
         let front = wins::foreground();
@@ -4637,6 +4649,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // The panel/menu is already recorded, so aside() will keep it visible until dismissal.
         self.screens[i].vanish(false);
         self.screens[i].wake_explicit_input();
+        self.screens[i].raise();
         if wins::foreground() != h {
             win::focus(h);
             if wins::foreground() != h {
@@ -4756,7 +4769,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             What::Clips => self.open_clips(),
             What::Music => {
-                self.st.spotify.status=tr("Working…").into();
+                if !self.st.spotify.ready {self.st.spotify.status=tr("Working…").into();}
                 self.st.drafts.remove(&Field::MusicFilter);
                 self.st.music_offset = [0; 3];
                 if !self.st.external_media() && !self.run.hands_off && !self.run.trial {

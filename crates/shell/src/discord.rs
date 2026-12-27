@@ -23,10 +23,14 @@ impl Voice {
         if ears { self.deaf } else { self.muted }
     }
 }
+fn discord_path(path: &str) -> bool {
+    matches!(path.rsplit('\\').next().unwrap_or_default().to_ascii_lowercase().as_str(),
+        "discord.exe" | "discordcanary.exe" | "discordptb.exe")
+}
 fn owner(h: HWND) -> Option<u32> {
     let pid = wins::pid(h);
     let path = util::process_path(pid)?;
-    matches!(path.rsplit('\\').next()?.to_ascii_lowercase().as_str(), "discord.exe" | "discordcanary.exe" | "discordptb.exe").then_some(pid)
+    discord_path(&path).then_some(pid)
 }
 fn window() -> Option<Voice> {
     unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
@@ -77,6 +81,29 @@ fn read(v: &mut Voice, command: Option<(Voice, bool)>) -> Option<()> {
         Some(())
     }
 }
+static LEVEL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn monitor_level(link: &Link, voice: Option<Voice>) {
+    let epoch = LEVEL_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    let Some(v) = voice.filter(|v| v.muted == Some(false)) else { return };
+    let meters = smooth_platform::audio::capture_meters(discord_path);
+    // Each probe renews this bounded lease. Mute and disconnect supersede it.
+    let mut previous = None;
+    let mut hold = 0;
+    for _ in 0..32 {
+        if LEVEL_EPOCH.load(Ordering::Acquire) != epoch { return; }
+        if meters.iter().any(|m| unsafe { m.GetPeakValue() }.is_ok_and(|p| (0.025..=1.0).contains(&p))) {
+            hold = 6;
+        } else if hold > 0 { hold -= 1; }
+        if previous != Some(hold > 0) {
+            previous = Some(hold > 0);
+            link.send(Msg::DiscordLevel(v.pid, epoch, hold > 0));
+        }
+        if meters.is_empty() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+pub fn current_level(epoch: u64) -> bool { LEVEL_EPOCH.load(Ordering::Acquire) == epoch }
+
 static BUSY: AtomicBool = AtomicBool::new(false);
 pub fn probe(link: &Link, command: Option<(Voice, bool)>) -> bool {
     if BUSY.swap(true, Ordering::AcqRel) {
@@ -88,6 +115,7 @@ pub fn probe(link: &Link, command: Option<(Voice, bool)>) -> bool {
         let ok = v.as_mut().is_some_and(|s| read(s, command).is_some());
         BUSY.store(false, Ordering::Release);
         link.send(Msg::Discord(v, command.is_some() && !ok));
+        monitor_level(&link, v);
     });
     true
 }
