@@ -26,13 +26,13 @@ const DEAD: Duration = Duration::from_secs(5);
 const FOCUS_AGE: Duration = Duration::from_millis(900);
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Policy { pub win: bool, pub alone: bool, pub clips: bool, pub notifications: bool, pub sound: bool }
+pub struct Policy { pub win: bool, pub alone: bool, pub clips: bool, pub notifications: bool, pub sound: bool, pub sound_g: bool }
 impl Policy {
     fn bits(self) -> u8 { u8::from(self.win) | u8::from(self.alone) << 1 | u8::from(self.clips) << 2
-            | u8::from(self.notifications) << 3 | u8::from(self.sound) << 4 }
+            | u8::from(self.notifications) << 3 | u8::from(self.sound) << 4 | u8::from(self.sound_g) << 5 }
     fn from_bits(bits: u64) -> Option<Self> {
-        (bits <= 31).then_some(Self { win: bits & 1 != 0, alone: bits & 2 != 0, clips: bits & 4 != 0,
-            notifications: bits & 8 != 0, sound: bits & 16 != 0 })
+        (bits <= 63).then_some(Self { win: bits & 1 != 0, alone: bits & 2 != 0, clips: bits & 4 != 0,
+            notifications: bits & 8 != 0, sound: bits & 16 != 0, sound_g: bits & 32 != 0 })
     }
     /// Match the discrete actions that the configured hook may replace.
     /// The protocol conveys no arbitrary keyboard input.
@@ -44,7 +44,7 @@ impl Policy {
             Quick | Tray | Search => self.win && !self.alone,
             Clips => self.clips,
             Notifications => self.win && !self.alone && self.notifications,
-            Sound => self.win && !self.alone && self.sound,
+            Sound => self.win && (!self.alone || self.sound_g) && self.sound,
             _ => false,
         }
     }
@@ -52,6 +52,7 @@ impl Policy {
         keys::WIN_ALONE.store(self.alone, SeqCst);
         keys::CLIPS.store(self.clips, SeqCst);
         keys::NOTIFICATIONS.store(self.notifications, SeqCst);
+        keys::SOUND_G.store(self.sound_g, SeqCst);
         keys::SOUND.store(self.sound, SeqCst);
         keys::WIN.store(self.win, SeqCst);
     }
@@ -607,7 +608,7 @@ mod tests {
     #[test]
     fn fixed_protocol_is_canonical_and_rejects_unknown_operations() {
         for f in [Frame::Authorize, Frame::Ready, Frame::Stop, Frame::Heartbeat,
-            Frame::Policy(Policy { win: true, clips: true, alone: false, notifications: true, sound: true }),
+            Frame::Policy(Policy { win: true, clips: true, alone: false, notifications: true, sound: true, sound_g:false }),
             Frame::Focus(0x1234), Frame::Key(keys::Key::Win), Frame::Key(keys::Key::App(8,true)),
             Frame::Key(keys::Key::Notifications),Frame::Key(keys::Key::Sound)] {
             assert_eq!(Frame::decode(f.encode().unwrap()), Some(f));
@@ -625,7 +626,7 @@ mod tests {
         bad[3] = 0xff;
         assert!(Frame::decode(bad).is_none());
         let mut bad = Frame::Policy(Policy::default()).encode().unwrap();
-        bad[4] = 32;
+        bad[4] = 64;
         assert!(Frame::decode(bad).is_none());
         let mut reserved = Frame::Key(keys::Key::Win).encode().unwrap();reserved[4]=8;
         assert!(Frame::decode(reserved).is_none());
@@ -636,7 +637,7 @@ mod tests {
     fn focus_is_one_shot_recent_and_cannot_follow_unrelated_activation() {
         let at = Instant::now();
         let physical = Physical { key: keys::Key::Win, at, foreground: 42, pid: 10 };
-        let policy = Policy { win: true, clips: true, alone: false, notifications: true, sound: true };
+        let policy = Policy { win: true, clips: true, alone: false, notifications: true, sound: true, sound_g:false };
         let mut grant = FocusGrant::default();
         assert!(!grant.claim(at,42,10,false,true));
         grant.observe(physical, policy);
@@ -658,7 +659,7 @@ mod tests {
     #[test]
     fn revoked_menu_grant_cannot_be_reused_after_reenable() {
         let at = Instant::now();
-        let all = Policy { win: true, clips: true, alone: false, notifications: true, sound: true };
+        let all = Policy { win: true, clips: true, alone: false, notifications: true, sound: true, sound_g:false };
         let win_only = Policy { clips: false, ..all };
         let clips_only = Policy { win: false, ..all };
         let game = Policy { alone: true, clips: false, ..all };
@@ -687,7 +688,7 @@ mod tests {
     #[test]
     fn pending_focus_retains_its_exact_menu_capability_and_deadline() {
         let at = Instant::now();
-        let all = Policy { win: true, alone: false, clips: true, notifications: true, sound: true };
+        let all = Policy { win: true, alone: false, clips: true, notifications: true, sound: true, sound_g:false };
         let clips = PendingFocus { hwnd: 23, at, key: keys::Key::Clips };
         let win = PendingFocus { key: keys::Key::Win, ..clips };
         assert!(clips.allowed(at, all));

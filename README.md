@@ -4,6 +4,10 @@ A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.6.1**, 
 
 [**Download smooth.exe**](https://github.com/ZZEFIRKA/Smooth-zfr/releases/latest/download/smooth.exe)
 
+## In development · 1.7.0
+
+[Changes and controls](CHANGELOG.md) include editable panel keys, optional Win+G audio, taskbar app actions, Spotify search and [accessory battery support](docs/BATTERY-COMPATIBILITY.md). The download above follows stable releases.
+
 ## Features
 
 - Multiple wireless battery pins, compact device selectors, custom Ctrl+Shift shortcuts and a detachable Show desktop button.

@@ -477,7 +477,12 @@ pub fn date(ui: &mut Ui) {
 pub fn music_rows(st: &State, col: usize) -> Vec<(usize, &(String, String))> {
     let q = &st.spotify;
     let text = st.draft(Field::MusicFilter).trim().to_lowercase();
-    [&q.library, &q.tracks, &q.items][col].iter().enumerate().filter(|(_, v)| text.is_empty() || v.0.to_lowercase().contains(&text) || v.1.to_lowercase().contains(&text)).collect()
+    let words:Vec<_>=text.split_whitespace().collect();
+    [&q.library, &q.tracks, &q.items][col].iter().enumerate().filter(|(_,v)|{
+        if words.is_empty(){return true;}
+        let (name,artist)=(v.0.to_lowercase(),v.1.to_lowercase());
+        words.iter().all(|w|name.contains(w)||artist.contains(w))
+    }).collect()
 }
 fn player_line(ui: &mut Ui, r: Rect, v: f32, slide: Slide, label: &str) {
     let v = v.clamp(0.0, 1.0);
@@ -490,6 +495,18 @@ fn player_line(ui: &mut Ui, r: Rect, v: f32, slide: Slide, label: &str) {
     spot.role = Role::Slider;
     spot.glow = None;
 }
+pub(crate) fn transport_action(st:&State,cmd:smooth_platform::media::Cmd)->Act {
+    use smooth_platform::media::Cmd;
+    let q=&st.spotify;
+    let t=st.track.as_ref();
+    if q.connect_selected(t.is_some()).is_some(){
+        q.rendered_command(crate::spotify::Command::Transport(cmd),t.is_some())
+            .map_or(Act::None,|cmd|Act::Spotify(cmd,q.provider))
+    }else if t.is_some_and(|t|match cmd{Cmd::Prev=>t.can_prev,Cmd::Toggle=>t.can_toggle,Cmd::Next=>t.can_next,_=>false}){
+        Act::Media(cmd.bind(st.media_source))
+    }else{Act::None}
+}
+
 pub fn music(ui: &mut Ui) {
     if ui.st.external_media() {
         return media(ui, ui.p.area().inset(14., 14.));
@@ -646,9 +663,7 @@ pub fn music(ui: &mut Ui) {
     ui.text(artist,title,11.0,400,c.dim);
     let playback=crate::spotify::playback(t.filter(|_|selected.is_none()).map(|t|t.playing),selected.is_some(),selected.is_some_and(|d|d.playing));
     let playing=playback.playing();
-    let transport=|cmd|if selected.is_some(){command(Transport(cmd))}
-        else if t.is_some_and(|t|match cmd{Cmd::Prev=>t.can_prev,Cmd::Toggle=>t.can_toggle,Cmd::Next=>t.can_next,_=>false}){Act::Media(cmd.bind(st.media_source))}
-        else{Act::None};
+    let transport=|cmd|transport_action(st,cmd);
     for ((gl,label,act,on),k) in [
         ('\u{E8B1}', tr("Shuffle"), command(Shuffle), q.shuffle),
         (g::PREV, tr("Previous"), transport(Cmd::Prev), false),
@@ -767,6 +782,10 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
         st.spotify.playing=true;
         st.spotify.library=vec![("Album".into(),"Artist".into())];
         st.spotify.tracks=vec![("Track".into(),"Singer".into())];
+        st.drafts.insert(Field::MusicFilter,smooth_core::edit::TextBox::new(" SING  tra "));
+        assert_eq!(music_rows(&st,1).len(),1);
+        assert!(music_rows(&st,0).is_empty());
+        st.drafts.remove(&Field::MusicFilter);
         st.spotify.items=(0..8).map(|i|(format!("Queue track {i}"),"Singer".into())).collect();
         st.spotify.ids.insert((2,0),"synthetic:queue:0".into());
         st.spotify.library_label="Save track".into();

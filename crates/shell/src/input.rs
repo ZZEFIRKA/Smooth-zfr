@@ -1261,7 +1261,9 @@ impl App {
         self.cancel_ime();
         self.commit_field();
         self.last_ime=None;
+        let recording=matches!(self.st.field,Some(Field::CustomShortcut(_)))||matches!(f,Some(Field::CustomShortcut(_)));
         self.st.field = f;
+        if recording {keys::configure_custom(self.hook_policy().custom);}
         if let Some(f) = f {
             self.st.drafts.entry(f).or_default();
         }
@@ -1406,6 +1408,39 @@ impl App {
             return;
         }
         let menu = self.shown.menu.is_some();
+        if !menu && self.panel()==Some(&What::Music) && !self.st.external_media() && !shift
+            && !win::held(VK_MENU) && !win::held(VK_LWIN) && !win::held(VK_RWIN) {
+            use smooth_platform::media::Cmd;
+            if ctrl && k==VK_F {self.set_field(Some(Field::MusicFilter));return;}
+            if self.st.field.is_none() && self.focus.is_none(){
+                let cmd=match (k,ctrl){
+                    (VK_SPACE,false)=>Some(Cmd::Toggle),
+                    (VK_LEFT,true)=>Some(Cmd::Prev),
+                    (VK_RIGHT,true)=>Some(Cmd::Next),
+                    _=>None,
+                };
+                if let Some(cmd)=cmd {
+                    self.space_used=k==VK_SPACE;
+                    if self.spotify_controls_current(){
+                        let action=crate::views::home::transport_action(&self.st,cmd);
+                        self.act(action,self.keyboard());
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(f@Field::CustomShortcut(_))=self.st.field {
+            if !menu && ctrl && shift && !win::held(VK_MENU) && !win::held(VK_LWIN) && !win::held(VK_RWIN) {
+                if let Some(chord)=smooth_core::custom_shortcuts::Chord::from_vk(k.0){
+                    if self.custom_shortcut_field_current(f){
+                        self.st.drafts.insert(f,TextBox::new(&chord.label()));
+                        self.dirty|=topic::EDIT;
+                        self.submit(f);
+                    }
+                    return;
+                }
+            }
+        }
         let searching = self.panel() == Some(&What::Start) && self.st.browsing;
         match k {
             VK_ESCAPE if menu => return self.close_menu(),
@@ -1740,6 +1775,10 @@ impl App {
                 match e.action{Start=>Key::Search,Quick=>Key::Quick,Tray=>Key::Tray,Clips=>Key::Clips,
                     Notifications=>Key::Notifications,Sound=>Key::Sound}
             },
+            Key::Quick|Key::Tray|Key::Search=>{
+                let index=match k{Key::Quick=>0,Key::Tray=>1,_=>2};
+                [Key::Quick,Key::Tray,Key::Search][self.st.cfg.panel_keys()[index] as usize]
+            }
             other=>other,
         };
         self.cancel_pending_tray_toggle();

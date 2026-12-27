@@ -204,6 +204,8 @@ pub struct General {
     /// Explicit opt-ins; existing profiles keep Windows' new shortcuts.
     pub notifications_key: bool,
     pub sound_key: bool,
+    pub sound_win_g: bool,
+    pub panel_keys: [u8;3],
     /// Local Ctrl+Esc replacement only; native Start remains the default.
     pub ctrl_esc_key: bool,
     /// Explicit local-only extra shortcuts; Windows defaults are separate.
@@ -469,6 +471,8 @@ impl Default for General {
             clips_key: true,
             notifications_key: false,
             sound_key: false,
+            sound_win_g: false,
+            panel_keys: [0,1,2],
             ctrl_esc_key: false,
             shortcuts:Default::default(),
             clock: Clock::Auto,
@@ -869,6 +873,20 @@ pub struct ConfigStartup {
 pub enum ConfigWriteLease { Missing, Recovered(Vec<u8>) }
 
 impl Config {
+    /// Index by physical Win+A, Win+B or Win+S/Q. Only a permutation of
+    /// three equally privileged panel actions may be stored.
+    pub fn panel_keys(&self)->[u8;3]{
+        let keys=self.general.panel_keys;
+        let mut sorted=keys;sorted.sort_unstable();
+        if sorted==[0,1,2]{keys}else{[0,1,2]}
+    }
+    pub fn swap_panel_key(&mut self,action:u8,key:usize){
+        let mut keys=self.panel_keys();
+        if let Some(i)=keys.iter().position(|v|*v==action){
+            if key<keys.len(){keys.swap(i,key);self.general.panel_keys=keys;}
+        }
+    }
+
     /// One bad value must not throw away the whole file, so each section is read on its own.
     pub fn parse(text: &str) -> Config {
         let Ok(t) = text.parse::<toml::Table>() else { return Config::default() };

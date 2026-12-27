@@ -21,7 +21,8 @@ impl HookPolicy {
                 alone: game,
                 clips: normal && g.clips_key && cfg.feeds.clipboard,
                 notifications: normal && g.win_key && g.notifications_key && cfg.home.notifications,
-                sound: normal && g.win_key && g.sound_key,
+                sound: on && g.win_key && g.sound_key && (!game || g.replace_taskbar && g.sound_win_g),
+                sound_g: g.sound_win_g && g.sound_key,
             },
             alt_tab: normal && g.alt_tab,
             volume: normal && g.media_keys,
@@ -189,6 +190,26 @@ mod tests {
         assert!(p.allows_local(Key::Sound,false));
         cfg.general.win_key=false;
         assert!(!HookPolicy::current(&cfg,true,false).allows_local(Key::Sound,false));
+    }
+    #[test]
+    fn win_g_has_one_owner_even_in_a_game(){
+        let mut cfg=enabled();
+        cfg.general.sound_key=true;
+        cfg.general.sound_win_g=true;
+        for game in [false,true]{
+            let p=HookPolicy::current(&cfg,true,game);
+            assert!(p.allows_local(Key::Sound,false));
+            assert!(!p.allows_local(Key::Sound,true));
+            assert!(p.allows_elevated(Key::Sound,true,true));
+            assert!(!p.allows_elevated(Key::Sound,true,false));
+            assert!(!p.allows_elevated(Key::Sound,false,true));
+        }
+        cfg.general.sound_key=false;
+        assert!(!HookPolicy::current(&cfg,true,true).allows_elevated(Key::Sound,true,true));
+        cfg.swap_panel_key(1,2);
+        assert_eq!(cfg.panel_keys(),[0,2,1]);
+        cfg.general.panel_keys=[2,2,255];
+        assert_eq!(cfg.panel_keys(),[0,1,2]);
     }
     #[test]
     fn ctrlesc_policy_is_local_opt_in_and_never_grants_broker_focus() {

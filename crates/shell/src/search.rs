@@ -151,7 +151,7 @@ fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) ->
             if let Some(s) = score(name).or_else(|| score(path)) {
                 let mut h = hit(name, path, IconRef::Glyph(g::FOLDER), target.label(),
                     Act::OpenProject(path.clone(), target), s + 3);
-                for (other, icon) in [(Target::Explorer, g::FOLDER), (Target::Code, g::CODE), (Target::Terminal, g::KEYBOARD)] {
+                for (other, icon) in [(Target::Explorer, g::FOLDER), (Target::Code, g::CODE), (Target::Cursor, g::CODE), (Target::Terminal, g::KEYBOARD)] {
                     if other != target {
                         h.more.push((icon, other.label(), Act::OpenProject(path.clone(), other)));
                     }

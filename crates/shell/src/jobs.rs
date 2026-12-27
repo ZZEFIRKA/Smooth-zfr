@@ -68,7 +68,7 @@ pub enum Msg {
     Files(u64, String, Vec<os::files::Hit>),
     Weather(Option<Weather>),
     Towns(Vec<Town>),
-    Events(u64, Option<Vec<(String, Option<Vec<Event>>)>>),
+    Events(u64, Option<Vec<(String, Option<Vec<Event>>, Option<CopyKind>)>>),
     Github(Vec<(Date, u8, u32)>),
     Limits(u64, u64, Vec<Plan>, Found),
     Release(crate::update::Answer),
@@ -503,13 +503,13 @@ pub fn calendars(link: &Link, ticket: Ticket, urls: Vec<String>) {
                 }, |text| ics::subscription_checked(text, source, today.add(-60), today.add(370), &to_local));
                 if !ticket.current() { return None; }
                 let Some((events,kind)) = selected else {
-                    results.push((u.to_owned(), None));
+                    results.push((u.to_owned(), None,None));
                     continue;
                 };
                 if kind == CopyKind::Fresh {
                     if let (Some(file),Some(text)) = (&copy,&fresh) { let _ = smooth_core::store::write_atomic(file, text.as_bytes()); }
                 }
-                results.push((u.to_owned(), Some(events)));
+                results.push((u.to_owned(), Some(events),Some(kind)));
             }
             ticket.current().then_some(results)
         })).ok().flatten();

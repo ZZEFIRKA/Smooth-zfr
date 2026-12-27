@@ -559,9 +559,10 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
                 if !control_visible(&st.cfg.bar,key,only) { return; }
                 let from = f.x;
                 // The clickable area goes under what is drawn, so reserve it first.
-                f.gap(9.0);
+                let pad=if key=="control:headset" { 3.0 } else { 9.0 };
+                f.gap(pad);
                 draw(f);
-                f.gap(9.0);
+                f.gap(pad);
                 let r = rect(from, 4.0, f.x - from, f.h - 8.0);
                 if let Some(ui) = &mut f.ui {
                     let s = ui.spot(r, label, 16.0, act);
@@ -602,7 +603,7 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
                 // Measure stable digit samples and each distinct actual
                 // reading once, not every possible value on every redraw.
                 let mut measured=[false;101];
-                let mut value_width=["–","100%","88%"].into_iter().map(|s|f.sh.measure(s,12.5,500,None).0).fold(0.0,f32::max);
+                let mut value_width=["–","88%"].into_iter().map(|s|f.sh.measure(s,12.5,500,None).0).fold(0.0,f32::max);
                 for badge in &badges{
                     if let Some(charge)=badge.charge{
                         let i=usize::from(charge.percent);
@@ -610,7 +611,7 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
                     }
                 }
                 let value_width=value_width.ceil()+1.0;
-                let each=18.0+21.0+4.0+value_width;
+                let each=6.0+19.0+2.0+value_width;
                 let overflow=f.sh.measure(&format!("+{}",badges.len()),12.5,500,None).0.ceil()+1.0+18.0+16.0+4.0;
                 let budget=(monitor_width*0.32).max(overflow);
                 let shown=device_battery::visible_badges(badges.len(),budget,each,overflow);
@@ -625,10 +626,10 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
                             Some(_)=>c.text,
                             None=>c.dim,
                         };
-                        f.add(21.0,|ui,r|if badge.radio{device_battery::bar_icon(ui,r,badge.kind,badge.charge)}else{
+                        f.add(19.0,|ui,r|if badge.radio{device_battery::bar_icon(ui,r,badge.kind,badge.charge)}else{
                             ui.p.icon(g::HEADPHONES,r,14.0,col);
                         });
-                        f.gap(4.0);
+                        f.gap(2.0);
                         f.add(value_width,|ui,r|ui.text(&value,r,12.5,500,col));
                     });
                 }

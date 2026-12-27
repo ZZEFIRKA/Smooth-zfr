@@ -33,6 +33,17 @@ The first milestone shipped in 1.3.0. Later milestones describe planned work. Th
 - [x] Port inline composition, Wi-Fi refresh, notification polling and player links.
 - [ ] Verify physical receiver reconnects, native IME candidate windows and mixed-DPI fullscreen transitions on additional devices.
 
+## 1.7 · Shortcuts, app actions and devices
+
+- [x] Swap panel shortcuts, record extra key chords and restore default mappings.
+- [x] Add an optional game-mode Win+G mixer with a single input owner.
+- [x] Add taskbar actions for projects, playback, calendars and sound.
+- [x] Extend project launching to Cursor and registered local editor installations.
+- [x] Show calendar source status and support manual refresh.
+- [x] Add accessory battery fallback and compact charge indicators.
+- [ ] Verify consent cancellation, switching desktops, elevated games and mixed-DPI fullscreen transitions on physical hardware.
+- [ ] Evaluate Windows 10 22H2 x64 in a disposable VM. Check startup, native Start and tray behavior, Explorer recovery, device selection, graphics fallback, update and rollback before advertising support.
+
 ## Next · Per-monitor controls
 
 - Allow independent ordering and anchors by display. Preview a move before applying it and provide a keyboard path back to the primary display.
@@ -41,9 +52,8 @@ The first milestone shipped in 1.3.0. Later milestones describe planned work. Th
 
 ## Next · App integrations
 
-- Extend project launching to nonstandard editor installations. Verify the selected application before opening folders.
 - Save optional audio scenes with device availability checks and a preview of every affected session. Preserve routing on missing devices.
-- Add calendar source status, refresh and read-only event links. Keep external writes separate from subscriptions.
+- Add read-only calendar event links. Keep external writes separate from subscriptions.
 - Keep Codex account usage experimental until provider identity, cancellation, timeout and no-prompt behavior can be verified. See [protocol notes](docs/CODEX-LIMITS-PROTOTYPE.md).
 
 ## Later · Sharing and accessibility

@@ -53,6 +53,6 @@ fn old_publication_never_uses_new_map_and_helper_does_not_authorize_custom_input
         generation:p.generation,hwnd:10,pid:20,at:1};
     assert!(p.permits(event));p.replace(map);assert!(p.permits(event));
     p.replace(Map::EMPTY);p.replace(map);assert!(!p.permits(event));
-    let helper=crate::elevated_input::Policy{win:true,alone:false,clips:true,notifications:true,sound:true};
+    let helper=crate::elevated_input::Policy{win:true,alone:false,clips:true,notifications:true,sound:true,sound_g:false};
     assert!(!helper.allows(crate::keys::Key::Custom(event)));
 }

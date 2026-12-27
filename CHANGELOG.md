@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.7.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.7.0) - In development
+
+Based on [Smooth 0.6.0](https://github.com/fursonek/smooth/releases/tag/v0.6.0).
+
+- Open **Settings → Shortcuts** to swap Win+A, Win+B and Win+S. Win+Q follows Win+S. Choose Off, Win+Ctrl+V or Win+G for the mixer. Win+G replaces Xbox Game Bar while enabled. Click an extra shortcut and press Ctrl+Shift with a letter, digit or F1–F12 to change it. Reset clears that extra binding.
+- Keep an open mixer or player visible when game mode starts. The optional Win+G mixer works in game mode and uses the existing consented input helper for administrator windows.
+- Right-click a supported taskbar icon to reach Spotify playback, the sound mixer, a calendar or up to four pinned projects. Start accepts `cursor folder`. Cursor and VS Code also support local App Paths registrations with an editor installation layout.
+- Match Spotify search words across title and artist. In a focused player, Ctrl+F selects search. With no field or button focused, Space toggles playback and Ctrl+Left/Right changes tracks. History no longer requires a queue read.
+- Check calendar sources under **Settings → Weather and accounts** and refresh them together. A cached calendar and a successful sync have different labels.
+- Reduce padding around accessory charge levels. Add Dot's [battery update](https://github.com/ZZEFIRKA/Smooth-zfr/commit/83eb1369e6bd2f6b0dc2d66143a6fcda4a9e8f19) for compatible Bluetooth devices and Attack Shark X11 receivers. Stale readings are marked and expire.
+
 ## [1.6.1](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.6.1) - 2026-12-27
 
 Based on [Smooth 0.6.0 by fursonek and contributors](https://github.com/fursonek/smooth/releases/tag/v0.6.0).

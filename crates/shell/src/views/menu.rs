@@ -41,6 +41,32 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             }
             let game = id.starts_with("steam:");
             let mut v = vec![];
+            if let Some(app)=st.app(id) {
+                use crate::projects::{self,Target};
+                let exe=std::path::Path::new(&app.target).file_name().and_then(|v|v.to_str()).unwrap_or("").to_ascii_lowercase();
+                let project=match exe.as_str(){
+                    "explorer.exe"=>Some(Target::Explorer),"code.exe"=>Some(Target::Code),
+                    "cursor.exe"=>Some(Target::Cursor),"windowsterminal.exe"|"wt.exe"=>Some(Target::Terminal),
+                    _ if id=="Microsoft.Windows.Explorer"=>Some(Target::Explorer),
+                    _ if id.starts_with("Microsoft.WindowsTerminal_")=>Some(Target::Terminal),
+                    _=>None,
+                };
+                if let Some(target)=project{
+                    for path in st.cfg.search.project_folders.iter().take(4){
+                        v.push(i(g::FOLDER,projects::title(path),Act::OpenProject(path.clone(),target)));
+                    }
+                }
+                if exe=="spotify.exe"||id.starts_with("SpotifyAB.SpotifyMusic_"){
+                    v.push(i(g::PLAY,"Spotify",Act::Open(What::Music)));
+                }
+                if matches!(exe.as_str(),"outlook.exe"|"olk.exe"|"thunderbird.exe"){
+                    v.push(i(g::WINDOW,tr("Calendar"),Act::Open(What::Calendar)));
+                }
+                if matches!(exe.as_str(),"discord.exe"|"telegram.exe"|"zoom.exe"|"teams.exe"|"ms-teams.exe"|"spotify.exe"|"chrome.exe"|"firefox.exe"|"msedge.exe"|"brave.exe"|"vlc.exe"|"obs64.exe"|"whatsapp.exe"){
+                    v.push(i(g::VOLUME[2],tr("Volume mixer"),Act::Open(What::Quick(Quick::Sound))));
+                }
+                if !v.is_empty(){v.push(None);}
+            }
             if open && !game {
                 v.push(i(g::ADD, tr("New window"), Act::NewWindow(id.clone())));
             } else if !open {

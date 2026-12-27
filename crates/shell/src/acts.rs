@@ -216,6 +216,13 @@ impl App {
             Act::Admin(id) => self.launch_requested(id, true, at.monitor),
             Act::RefreshPinSnapshot => self.refresh_pin_snapshot(),
             Act::EditWindowsStart => self.edit_windows_start(),
+            Act::ResetShortcut(action)=>{
+                if !matches!(self.panel(),Some(What::Settings(_))){return;}
+                self.set_field(None);
+                self.set(|c|{let _=c.general.shortcuts.set(action,"");});
+                self.st.drafts.insert(Field::CustomShortcut(action),TextBox::default());
+                self.dirty|=topic::VIEW|topic::EDIT;
+            },
             Act::EnableElevatedInput => self.request_elevated_input(true),
             Act::Pin(id) => self.dock_pin_action(&id, true),
             Act::Unpin(id) => self.dock_pin_action(&id, false),
@@ -559,6 +566,11 @@ impl App {
             Act::EventRestore(key) => {
                 let hidden = self.st.hidden_events.iter().filter(|h| h.key != key).cloned().collect();
                 self.save_calendar_visibility(hidden);
+            }
+            Act::CalendarRefresh=>{
+                if !self.run.hands_off && !self.st.calendar_busy && !self.st.cfg.feeds.calendars.is_empty(){
+                    self.later(Tick::Calendars,0);
+                }
             }
             Act::CalendarRemove(target)=>{
                 let mut current=self.st.cfg.feeds.calendars.clone();

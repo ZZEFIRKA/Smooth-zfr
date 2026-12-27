@@ -613,13 +613,16 @@ impl Library {
             }
         }
         let (player,seen)=match prefetched{Some(proof)=>proof,None=>(api.get_scoped("me/player",allowed)?,Instant::now())};
-        let current=api.get_scoped("me/player/queue",allowed)?;
+        // History is independent of the queue. Do not incur an extra request or
+        // discard history on devices that do not expose a Connect queue.
+        let (queue,key)=if self.history{(api.get_scoped("me/player/recently-played?limit=50",allowed)?,"items")}
+            else{(api.get_scoped("me/player/queue",allowed)?,"queue")};
         // Never splice a later queue item into this device's earlier player proof.
         if self.player["item"]["uri"] != player["item"]["uri"] || self.liked.is_none() {
             self.liked = player["item"]["uri"].as_str().and_then(|uri|api.get_scoped(&format!("me/library/contains?uris={}",encode(uri)),allowed).ok()?.get(0)?.as_bool());
         }
         self.player = player;self.player_seen=Some(seen);
-        let (queue,key)=if self.history{(api.get_scoped("me/player/recently-played?limit=50",allowed)?,"items")}else{(current,"queue")};
+
         self.queue = queue[key].as_array().into_iter().flatten().filter_map(|v| Row::from(v.get("track").unwrap_or(v), tr("Track"))).collect();
         if allowed(){Ok(())}else{Err(changed())}
     }

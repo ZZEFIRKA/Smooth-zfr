@@ -881,12 +881,27 @@ fn page_rows(l: &mut List, p: Page) {
         Page::Keys => {
             l.section(tr("Taken over from Windows"));
             l.toggle(tr("Windows key"), tr("Start, Win+1–9, Win+A, Win+B, Win+S"), cfg.general.win_key, |c| c.general.win_key ^= true);
+            let keys=cfg.panel_keys();
+            for (action,title) in [(0u8,tr("Quick settings")),(1,tr("Tray")),(2,tr("Start and search"))]{
+                l.pick(title,"",&[
+                    ("Win+A",keys[0]==action,Rc::new(move|c|c.swap_panel_key(action,0))),
+                    ("Win+B",keys[1]==action,Rc::new(move|c|c.swap_panel_key(action,1))),
+                    ("Win+S",keys[2]==action,Rc::new(move|c|c.swap_panel_key(action,2))),
+                ]);
+            }
+            l.button(tr("Panel shortcuts"),tr("Choosing an occupied key swaps both actions. Win+Q follows Win+S."),tr("Reset"),
+                Act::Set(Rc::new(|c|c.general.panel_keys=[0,1,2])));
             l.toggle("Win+N", tr("Notifications"), cfg.general.notifications_key, |c| c.general.notifications_key ^= true);
-            l.toggle("Win+Ctrl+V", tr("Volume mixer"), cfg.general.sound_key, |c| c.general.sound_key ^= true);
+            l.pick(tr("Volume mixer"),tr("Win+G replaces Xbox Game Bar"),&[
+                (tr("Off"),!cfg.general.sound_key,Rc::new(|c|{c.general.sound_key=false;c.general.sound_win_g=false;})),
+                ("Win+Ctrl+V",cfg.general.sound_key&&!cfg.general.sound_win_g,Rc::new(|c|{c.general.sound_key=true;c.general.sound_win_g=false;})),
+                ("Win+G",cfg.general.sound_key&&cfg.general.sound_win_g,Rc::new(|c|{c.general.sound_key=true;c.general.sound_win_g=true;})),
+            ]);
             l.toggle("Ctrl+Esc",tr("Start and search"),cfg.general.ctrl_esc_key,|c|c.general.ctrl_esc_key^=true);
             if cfg.general.ctrl_esc_key&&st.ctrl_esc_gate.paused(){
                 l.note(tr("Press Ctrl+Esc to open Windows Start, then return to Smooth to refresh."));
             }
+            l.section(tr("Administrator app shortcuts"));
             l.toggle(tr("Administrator app shortcuts"), tr("Ask for Windows permission only when needed; ordinary apps still launch normally"), cfg.general.elevated_input, |c| c.general.elevated_input ^= true);
             if cfg.general.elevated_input {
                 let status = match st.elevated_input_status {
@@ -902,6 +917,7 @@ fn page_rows(l: &mut List, p: Page) {
                     l.note(status);
                 }
             }
+            l.section(tr("Windows shortcuts"));
             l.toggle("Alt+Tab", tr("Live window switcher; type to filter, Del closes"), cfg.general.alt_tab, |c| c.general.alt_tab ^= true);
             l.toggle(tr("Volume keys"), tr("The pill shows the volume instead of the Windows bubble"), cfg.general.media_keys, |c| c.general.media_keys ^= true);
             l.toggle(
@@ -911,7 +927,7 @@ fn page_rows(l: &mut List, p: Page) {
                 |c| c.general.clips_key ^= true,
             );
             l.section(tr("Extra shortcuts"));
-            l.note(tr("Type Ctrl+Shift+K, for example, and press Enter. Use a letter, digit or F1–F12; empty clears."));
+            l.note(tr("Click a shortcut and press Ctrl+Shift with a letter, number or F1–F12. Esc cancels."));
             l.note(tr("These are additional local shortcuts. Windows defaults stay separate; unavailable in fullscreen or elevated apps."));
             use smooth_core::custom_shortcuts::Action as Shortcut;
             for (action,title) in [
@@ -919,7 +935,15 @@ fn page_rows(l: &mut List, p: Page) {
                 (Shortcut::Tray,tr("Tray")),(Shortcut::Clips,tr("What you copied")),
                 (Shortcut::Notifications,tr("Notifications")),(Shortcut::Sound,tr("Volume mixer")),
             ]{
-                l.field(title,"",Field::CustomShortcut(action),tr("Not assigned"));
+                let f=Field::CustomShortcut(action);
+                let width=l.control_width(232.0);
+                if let Some(q)=l.row(title,"",width){
+                    let reset=width.min(70.0);
+                    let r=rect(q.right()-width,q.cy()-17.0,(width-reset-6.0).max(1.0),34.0);
+                    l.ui.field(r,f,tr("Not assigned"),None,13.0);
+                    if let Some(s)=l.ui.out.spots.last_mut(){s.detail=title.into();}
+                    l.ui.button(rect(q.right()-reset,q.cy()-16.0,reset,32.0),None,tr("Reset"),Kind::Normal,Act::ResetShortcut(action)).detail=title.into();
+                }
             }
             l.note(tr("An extra shortcut takes precedence over the same combination in ordinary apps. Clipboard and notification permissions still apply."));
             l.section(tr("All shortcuts"));
@@ -927,8 +951,6 @@ fn page_rows(l: &mut List, p: Page) {
                 ("Win", tr("Start and search")),
                 ("Win + 1…9", tr("Open or switch to an app on the bar")),
                 ("Win + Shift + 1…9", tr("New window of that app")),
-                ("Win + A", tr("Quick settings")),
-                ("Win + B", tr("Tray")),
                 ("Win + V", tr("What you copied")),
                 ("Alt + Tab", tr("Switch windows")),
                 ("Ctrl + ↵", tr("Open a result as administrator")),
@@ -1025,10 +1047,20 @@ fn page_rows(l: &mut List, p: Page) {
             l.section(tr("Calendars"));
             l.button("Google Calendar", tr("Sync events every five minutes"), tr("Connect"), Act::Url("https://calendar.google.com/calendar/u/0/r/settings".into()));
             l.note(tr("Select your calendar, then Integrate calendar. Copy the secret iCal address, paste it below and press Enter. Keep this address private. You can hide a synced event in Smooth, but only the source calendar can delete it."));
-            for u in &cfg.feeds.calendars {
+            if !cfg.feeds.calendars.is_empty(){
+                l.button(tr("Calendars"),tr("Refreshes every five minutes"),if st.calendar_busy{tr("Working…")}else{tr("Refresh")},Act::CalendarRefresh);
+            }
+            for (index,u) in cfg.feeds.calendars.iter().enumerate() {
                 let label=smooth_core::calendar_sync::host_label(u).unwrap_or_else(||tr("Calendar").into());
                 let action=smooth_core::calendar_sync::CalendarTarget::bind(u,smooth_platform::util::sha256).map_or(Act::None,Act::CalendarRemove);
-                l.button(&label,tr("Refreshes every five minutes"),tr("Remove"),action);
+                use smooth_core::calendar_sync::CopyKind;
+                let status=match st.calendar_sources.get(index){
+                    Some(Some(CopyKind::Fresh))=>tr("Synced"),
+                    Some(Some(CopyKind::Cached))=>tr("Using saved calendar"),
+                    Some(None)=>tr("Could not refresh calendar"),
+                    None=>tr("Refreshes every five minutes"),
+                };
+                l.button(&label,status,tr("Remove"),action);
             }
             l.field(tr("Add a calendar"), tr("Private .ics address from Google, Outlook or Apple"), Field::Calendar, "https://…");
             if !st.hidden_events.is_empty() {

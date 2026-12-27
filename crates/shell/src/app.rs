@@ -1793,7 +1793,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Tick::Calendars => {
                 let urls = self.st.cfg.feeds.calendars.clone();
                 if !self.run.hands_off && !urls.is_empty() {
-                    if let Some(ticket) = self.calendar_refresh.begin() { jobs::calendars(&self.link, ticket, urls); }
+                    if let Some(ticket) = self.calendar_refresh.begin() {
+                        self.st.calendar_busy=true;
+                        self.dirty|=topic::VIEW;
+                        jobs::calendars(&self.link, ticket, urls);
+                    }
                     self.after(Tick::Calendars, 5 * 60_000);
                 }
             }
@@ -3165,11 +3169,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Msg::Events(id, v) => match self.calendar_refresh.finish(id) {
                 smooth_core::calendar_sync::Finished::Accept => {
+                    st.calendar_busy=false;
+                    self.dirty|=topic::VIEW;
+                    st.calendar_sources=st.cfg.feeds.calendars.iter().map(|u|v.as_ref()
+                        .and_then(|rows|rows.iter().find(|r|&r.0==u)).and_then(|r|r.2)).collect();
                     if let Some(results) = v {
-                        if !results.is_empty() && results.iter().all(|(_,events)| events.is_some()) {
+                        if !results.is_empty() && results.iter().all(|r| r.2==Some(smooth_core::calendar_sync::CopyKind::Fresh)) {
                             st.diagnostics.calendar = Some(Instant::now());
                         }
-                        self.calendar_snapshot.reconcile(&st.cfg.feeds.calendars, results);
+                        self.calendar_snapshot.reconcile(&st.cfg.feeds.calendars, results.into_iter().map(|(u,events,_)|(u,events)).collect());
                         st.events = self.calendar_snapshot.events().cloned().collect();
                         st.events.sort_by(|a,b| (a.start,&a.title).cmp(&(b.start,&b.title)));
                         self.dirty |= topic::AGENDA;
@@ -3694,6 +3702,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub(crate) fn hook_policy(&self) -> HookPolicy {
         let mut p=HookPolicy::current(&self.st.cfg, self.run.hook_keys_allowed() && self.failed < GIVE_BACK, self.game);
         if !self.visible || self.quit { p.menu.notifications=false; p.menu.sound=false; p.ctrl_escape=false;p.custom=smooth_core::custom_shortcuts::Map::EMPTY; }
+        if matches!(self.st.field,Some(Field::CustomShortcut(_))){p.custom=smooth_core::custom_shortcuts::Map::EMPTY;}
         if p.ctrl_escape {
             static MEDIUM:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
             p.ctrl_escape=self.st.ctrl_esc_gate.permits(*MEDIUM.get_or_init(elevated_input::medium_process),self.native_editor.is_some());
@@ -3707,6 +3716,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let policy=self.hook_policy();
         let local=policy.local_menu(self.elevated_owns_win);
         keys::NOTIFICATIONS.store(local.notifications, std::sync::atomic::Ordering::SeqCst);
+        keys::SOUND_G.store(local.sound_g, std::sync::atomic::Ordering::SeqCst);
         keys::SOUND.store(local.sound, std::sync::atomic::Ordering::SeqCst);
         keys::CTRL_ESCAPE.store(policy.ctrl_escape&&!self.elevated_owns_win, std::sync::atomic::Ordering::SeqCst);
         if self.elevated_owns_win {
@@ -4058,7 +4068,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         };
         if game != self.game {
             self.game = game;
-            if game && self.shown.panel.as_ref().is_some_and(|p| covered.contains(&p.monitor)) {
+            // An explicit player or mixer may itself trigger a foreground/game
+            // transition. Keep it interactive until normal dismissal.
+            if game && self.shown.panel.as_ref().is_some_and(|p| covered.contains(&p.monitor)
+                && !matches!(p.what, What::Music|What::Quick(Quick::Sound))) {
                 self.close(false);
             } else if game && self.shown.menu.as_ref().is_some_and(|p| covered.contains(&p.monitor)) {
                 self.close_menu();
@@ -5681,11 +5694,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let keys = |c: &Config| {
             let g = &c.general;
             (g.win_key, g.elevated_input, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard,
-                g.notifications_key && c.home.notifications, g.sound_key,g.ctrl_esc_key,
+                g.notifications_key && c.home.notifications, (g.sound_key,g.sound_win_g),g.ctrl_esc_key,
                 g.shortcuts.clone(),c.feeds.clipboard,c.home.notifications)
         };
         let strip = |c: &Config| (c.bar.edge_offset, c.look.compact, c.bar.reserve_space, c.bar.hide);
-        if was.general.elevated_input != now.general.elevated_input { self.elevated_checked_pid = 0; }
+        if was.general.elevated_input != now.general.elevated_input {
+            self.elevated_checked_pid = 0;
+            // An explicit off/on cycle is a new request. Never re-prompt on
+            // mere focus changes after the user declined Windows consent.
+            if now.general.elevated_input { self.elevated_attempted=false; }
+        }
         // Only a change of shell ownership needs an Explorer handover. Adjusting
         // shortcuts or restoring an auto-hide profile should not wait on Explorer.
         if was.general.replace_taskbar != now.general.replace_taskbar {
@@ -5709,6 +5727,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         if was.feeds.calendars != now.feeds.calendars {
             self.st.diagnostics.calendar = None;
+            self.st.calendar_sources.clear();self.st.calendar_busy=false;
             self.calendar_refresh.invalidate();
             self.calendar_snapshot.retain(&now.feeds.calendars);
             self.st.events = self.calendar_snapshot.events().cloned().collect();

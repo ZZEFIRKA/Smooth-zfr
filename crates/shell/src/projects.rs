@@ -8,6 +8,7 @@ use std::process::Command;
 pub enum Target {
     Explorer,
     Code,
+    Cursor,
     Terminal,
 }
 
@@ -16,6 +17,7 @@ impl Target {
         match self {
             Self::Explorer => tr("File Explorer"),
             Self::Code => "Visual Studio Code",
+            Self::Cursor => "Cursor",
             Self::Terminal => "Windows Terminal",
         }
     }
@@ -26,6 +28,7 @@ impl Target {
         };
         match prefix.to_ascii_lowercase().as_str() {
             "code" => (Self::Code, rest.trim(), true),
+            "cursor" => (Self::Cursor, rest.trim(), true),
             "wt" => (Self::Terminal, rest.trim(), true),
             "dir" => (Self::Explorer, rest.trim(), true),
             _ => (Self::Explorer, query, false),
@@ -54,12 +57,30 @@ fn executable(target: Target) -> Option<PathBuf> {
     let roots: &[(&str, &str)] = match target {
         Target::Explorer => &[("SystemRoot", "explorer.exe")],
         Target::Code => &[("LOCALAPPDATA", r"Programs\Microsoft VS Code\Code.exe"), ("ProgramFiles", r"Microsoft VS Code\Code.exe"), ("ProgramFiles(x86)", r"Microsoft VS Code\Code.exe")],
+        Target::Cursor => &[("LOCALAPPDATA", r"Programs\cursor\Cursor.exe"), ("ProgramFiles", r"Cursor\Cursor.exe")],
         Target::Terminal => &[("LOCALAPPDATA", r"Microsoft\WindowsApps\wt.exe")],
     };
     roots.iter().find_map(|(root, suffix)| {
         let path = PathBuf::from(std::env::var_os(root)?).join(suffix);
         (path.is_absolute() && path.is_file()).then_some(path)
+    }).or_else(|| {
+        use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE,HKEY_CURRENT_USER};
+        let name=match target {Target::Cursor=>"Cursor.exe",Target::Code=>"Code.exe",_=>return None};
+        let key=format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{name}");
+        [HKEY_CURRENT_USER,HKEY_LOCAL_MACHINE].into_iter().find_map(|h|{
+            let raw=smooth_platform::util::reg_text(h,&key,"")?;
+            let path=editor_path(&raw,name)?;
+            // Require an installed editor layout, not a command line or standalone alias.
+            (path.is_file() && path.parent()?.join(r"resources\app\product.json").is_file()).then_some(path)
+        })
     })
+}
+
+fn editor_path(raw:&str,name:&str)->Option<PathBuf>{
+    let s=raw.trim();
+    let s=s.strip_prefix('"').and_then(|s|s.strip_suffix('"')).unwrap_or(s);
+    let path=Path::new(s);
+    (valid(s,Target::Code)&&path.is_absolute()&&path.file_name()?.to_str()?.eq_ignore_ascii_case(name)).then(||path.to_owned())
 }
 
 fn open(path: &str, target: Target) -> bool {
@@ -74,7 +95,7 @@ fn open(path: &str, target: Target) -> bool {
         Target::Terminal => {
             command.arg("-d");
         }
-        Target::Code => {
+        Target::Code | Target::Cursor => {
             command.arg("--new-window");
         }
         Target::Explorer => {}
@@ -150,6 +171,11 @@ mod tests {
     }
     #[test]
     fn local_prefixes_are_explicit() {
+        assert_eq!(Target::parse("cursor sample"),(Target::Cursor,"sample",true));
+        assert!(editor_path(r#""D:\Tools\VS Code\Code.exe""#,"Code.exe").is_some());
+        for raw in [r"D:\Code.exe --args",r"\\host\Code.exe",r"C:\notcode.exe",r"C:\..\Code.exe"]{
+            assert!(editor_path(raw,"Code.exe").is_none());
+        }
         assert_eq!(Target::parse("CoDe  Studio"), (Target::Code, "Studio", true));
         assert_eq!(Target::parse("wt project"), (Target::Terminal, "project", true));
         assert_eq!(Target::parse("dir work"), (Target::Explorer, "work", true));

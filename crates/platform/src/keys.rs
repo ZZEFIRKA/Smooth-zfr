@@ -53,6 +53,7 @@ pub static ALT_TAB: AtomicBool = AtomicBool::new(false);
 pub static VOLUME: AtomicBool = AtomicBool::new(false);
 pub static CLIPS: AtomicBool = AtomicBool::new(false);
 pub static NOTIFICATIONS: AtomicBool = AtomicBool::new(false);
+pub static SOUND_G: AtomicBool = AtomicBool::new(false);
 pub static SOUND: AtomicBool = AtomicBool::new(false);
 pub static CTRL_ESCAPE: AtomicBool = AtomicBool::new(false);
 /// Gesture capture belongs to the specific physical Alt+Tab sequence, not a
@@ -162,6 +163,7 @@ struct On {
     clips: bool,
     notifications: bool,
     sound: bool,
+    sound_g: bool,
     /// Read-only eligible foreground proof for this physical Esc-down.
     ctrl_escape: Option<(isize,u32)>,
     switching: u64,
@@ -406,7 +408,7 @@ impl Machine {
         out
     }
     fn discrete_chord(&self,vk:u16)->bool {
-        self.win && (vk==VK_N.0 || vk==VK_V.0 && self.ctrl)
+        self.win && (vk==VK_N.0 || vk==VK_G.0 || vk==VK_V.0 && self.ctrl)
             || vk==VK_ESCAPE.0 && self.ctrl && !self.win
     }
     /// A target kept from Windows has no reliable async-down evidence of
@@ -550,10 +552,11 @@ impl Machine {
             // game/sole-Win policy owns the gesture. Both Win+N and
             // Win+Ctrl+V have distinct explicit opt-ins.
             if down && !was && on.win && self.win_armed && !self.win_modified
-                && !on.win_alone && !self.alt && !self.shift {
+                && (!on.win_alone || on.sound_g && vk==VK_G.0) && !self.alt && !self.shift {
                 let key = match (vk, self.ctrl) {
                     (0x4e, false) if on.notifications => Some(Key::Notifications),
-                    (0x56, true) if on.sound => Some(Key::Sound),
+                    (0x47, false) if on.sound && on.sound_g => Some(Key::Sound),
+                    (0x56, true) if on.sound && !on.sound_g => Some(Key::Sound),
                     _ => None,
                 };
                 if let Some(key)=key {
@@ -798,6 +801,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     volume: VOLUME.load(Relaxed),
                     clips: CLIPS.load(Relaxed),
                     notifications: WANTED.load(SeqCst) && NOTIFICATIONS.load(SeqCst),
+                    sound_g: SOUND_G.load(SeqCst),
                     sound: WANTED.load(SeqCst) && SOUND.load(SeqCst),
                     ctrl_escape:None,
                     switching: active_switch(),
@@ -844,7 +848,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         // hook observed it; never take only its repeat.
                         m.alt_route=AltRoute::Native;
                     }
-                    if down && !injected && matches!(v,VK_N|VK_V|VK_ESCAPE) {
+                    if down && !injected && matches!(v,VK_N|VK_V|VK_G|VK_ESCAPE) {
                         m.reconcile_discrete_target(v.0,k.time,held(v));
                     }
                     if down && !injected && !privileged && v==VK_ESCAPE && on.win&&!on.win_alone
@@ -1002,6 +1006,7 @@ pub fn start_elevated(post: Post<Key>) -> bool {
     WIN.store(false, Relaxed);
     CLIPS.store(false, Relaxed);
     NOTIFICATIONS.store(false, SeqCst);
+    SOUND_G.store(false, SeqCst);
     SOUND.store(false, SeqCst);
     CTRL_ESCAPE.store(false,SeqCst);
     ALT_TAB.store(false, Relaxed);
@@ -1044,7 +1049,23 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On = On { win: true, win_alone: false, alt_tab: true, volume: true, clips: true, notifications: false, sound: false, ctrl_escape:None, switching: 0 };
+    const ALL: On = On { win: true, win_alone: false, alt_tab: true, volume: true, clips: true, notifications: false, sound: false, sound_g:false, ctrl_escape:None, switching: 0 };
+    #[test]
+    fn game_bar_replacement_is_exclusive_and_repeat_safe(){
+        for alone in [false,true]{
+            let on=On{sound_g:true,win_alone:alone,..EXTRA};
+            let mut m=Machine::default();
+            m.step(VK_LWIN.0,true,&on);
+            assert_eq!(m.step(VK_G.0,true,&on).key,Some(Key::Sound));
+            assert_eq!(m.step(VK_G.0,true,&on).key,None);
+            assert!(m.step(VK_G.0,false,&on).swallow);
+            m.step(VK_LCONTROL.0,true,&on);
+            assert_eq!(m.step(VK_V.0,true,&on).key,None);
+        }
+        let mut m=Machine::default();
+        m.step(VK_LWIN.0,true,&EXTRA);
+        assert!(!m.step(VK_G.0,true,&EXTRA).swallow);
+    }
     const EXTRA: On = On { notifications:true, sound:true, ..ALL };
     fn run(m: &mut Machine, on: &On, keys: &[(u16, bool)]) -> Vec<Verdict> {
         keys.iter().map(|k| m.step(k.0, k.1, on)).collect()
