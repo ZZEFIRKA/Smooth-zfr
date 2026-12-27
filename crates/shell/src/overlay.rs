@@ -323,10 +323,11 @@ impl Overlay {
         let base_blur = c.CreateSpriteVisual()?;
         base_blur.SetIsVisible(false)?;
         root.Children()?.InsertAtTop(&base_blur)?;
+        root.Children()?.InsertAtTop(&base)?;
+        // Grain must remain visible over an opaque tint, without covering controls.
         let frost=c.CreateSpriteVisual()?;
         frost.SetIsVisible(false)?;
         root.Children()?.InsertAtTop(&frost)?;
-        root.Children()?.InsertAtTop(&base)?;
         root.Children()?.InsertAtTop(&bars)?;
         root.Children()?.InsertAtTop(&panels)?;
         let pointer=c.CreateSpriteVisual()?;

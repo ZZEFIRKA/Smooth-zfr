@@ -16,6 +16,8 @@ use windows::Win32::{
 };
 #[path="spotify_auth_lifecycle.rs"] mod lifecycle;
 pub use lifecycle::Ticket;
+#[path="spotify_collection_cache.rs"] mod collection_cache;
+use collection_cache::CollectionFreshness;
 use std::sync::{Mutex,MutexGuard};
 static AUTH:Mutex<lifecycle::State>=Mutex::new(lifecycle::State::new());
 const SESSION: &str = "spotify-session.dat";
@@ -312,7 +314,7 @@ pub struct Library {
     queue: Vec<Row>,
     selected: usize,
     history: bool,
-    refresh: i64,
+    collection_freshness: CollectionFreshness,
     player: Value,
     player_seen:Option<Instant>,
     liked: Option<bool>,
@@ -325,7 +327,7 @@ struct Preload {
     ready: Option<(Ticket,Library)>,
     pending: Option<Ticket>,
     next: i64,
-    selected: String,
+    selected: Option<(Ticket,String)>,
 }
 fn preload() -> MutexGuard<'static,Preload> {
     static CACHE: std::sync::OnceLock<Mutex<Preload>> = std::sync::OnceLock::new();
@@ -337,7 +339,8 @@ pub fn maintain_library() {
         let mut c=preload();
         if c.pending==Some(ticket) || c.next>util::now() {return;}
         c.pending=Some(ticket);
-        c.selected.clone()
+        c.selected.as_ref().filter(|(owner,_)|*owner==ticket)
+            .map(|(_,uri)|uri.clone()).unwrap_or_default()
     };
     util::thread("Spotify collection",move||{
         let allowed=|| connection()==Some(ticket);
@@ -587,13 +590,23 @@ impl Library {
                     // Even an uncertain HTTP outcome cannot restore the old
                     // pre-write proof as though no mutation had been attempted.
                     *player_proof=None;
-                    api.send(if device_write{&scoped}else{&path},verb,&body)?;
+                    let written=api.send(if device_write{&scoped}else{&path},verb,&body);
+                    if matches!(action,ConnectAction::Like(..)){
+                        // A read already in flight cannot prove the liked list
+                        // after this write, even if its HTTP reply arrives later.
+                        // A transport error may also hide an accepted write.
+                        lib.collection_freshness.retire_liked(Instant::now());
+                    }
+                    written?;
                     match action{
                         ConnectAction::Transport(smooth_platform::media::Cmd::Toggle)=>{
                             if let Some(playing)=player["is_playing"].as_bool(){lib.player["is_playing"]=json!(!playing);}
                         }
                         ConnectAction::Select(..)=>lib.history=false,
-                        ConnectAction::Like(_,liked)=>{lib.liked=Some(!*liked);if lib.selected==0{lib.tracks.clear();}}
+                        ConnectAction::Like(_,liked)=>{
+                            lib.liked=Some(!*liked);
+                            if lib.lists.get(lib.selected).is_some_and(|r|r.uri.is_empty()){lib.tracks.clear();}
+                        }
                         _=>{}
                     }
                     Ok(())
@@ -616,7 +629,7 @@ impl Library {
         *self=copy;
         if let Some(row)=self.lists.get(self.selected) {
             let mut c=preload();
-            c.selected.clone_from(&row.uri);
+            c.selected=Some((ticket,row.uri.clone()));
         }
         Ok(RunOutcome::Fresh)
     }
@@ -629,14 +642,16 @@ impl Library {
     pub fn adopt_preload(&mut self, ticket: Ticket) {
         let cache=preload();
         let Some((owner, fresh)) = &cache.ready else {return};
-        if *owner!=ticket || fresh.refresh<=self.refresh {return;}
+        if *owner!=ticket {return;}
+        self.adopt_collection(fresh,Instant::now());
+    }
+    fn adopt_collection(&mut self, fresh:&Self, now:Instant) {
         let old=self.lists.get(self.selected).map(|row| row.uri.as_str()).unwrap_or("");
         let Some(index)=fresh.lists.iter().position(|row|row.uri==old) else {return};
-        if index!=fresh.selected {return;}
+        if index!=fresh.selected || !self.collection_freshness.adopt(old,&fresh.collection_freshness,now) {return;}
         self.selected=index;
         self.lists.clone_from(&fresh.lists);
         self.tracks.clone_from(&fresh.tracks);
-        self.refresh=fresh.refresh;
     }
     fn load_lists(&mut self, api: &Api, allowed: &impl Fn()->bool) -> Result<()> {
             let mut lists = vec![Row { label: "Liked Songs".into(), artist: "Library".into(), ..Row::default() }];
@@ -644,7 +659,7 @@ impl Library {
             lists.extend(api.pages("me/albums",tr("Album"),allowed)?);
             self.selected = self.lists.get(self.selected).and_then(|old| lists.iter().position(|l| l.uri == old.uri)).unwrap_or_default();
             self.lists = lists;
-            self.refresh = util::now();
+            self.collection_freshness.clear_selection();
             self.tracks.clear();
             Ok(())
     }
@@ -653,16 +668,16 @@ impl Library {
         match cmd {
             Command::Select(0,index,id)=>{
                 self.lists.get(*index).filter(|r|r.uri==*id).ok_or(tr("Library changed. Try again."))?;
-                if self.selected!=*index || self.tracks.is_empty(){self.tracks.clear();}
+                if self.selected!=*index {self.collection_freshness.clear_selection();self.tracks.clear();}
                 self.selected=*index;
             }
-            Command::Browse(name)=>{self.selected=self.lists.iter().position(|x|x.label==*name).ok_or(tr("Playlist changed"))?;self.tracks.clear();}
+            Command::Browse(name)=>{self.selected=self.lists.iter().position(|x|x.label==*name).ok_or(tr("Playlist changed"))?;self.collection_freshness.clear_selection();self.tracks.clear();}
             Command::Queue => self.history = false,
             Command::History => self.history = true,
             _ => {}
         }
-        if self.tracks.is_empty() {
-            let list = &self.lists[self.selected];
+        let list = &self.lists[self.selected];
+        if !self.collection_freshness.is_loaded(&list.uri) {
             let id = list.uri.rsplit(':').next().unwrap_or_default();
             let path = if list.uri.starts_with("spotify:playlist:") {
                 format!("playlists/{id}/items")
@@ -671,7 +686,9 @@ impl Library {
             } else {
                 format!("albums/{id}/tracks")
             };
+            let started=Instant::now();
             self.tracks = api.pages(&path,tr("Track"),allowed)?;
+            self.collection_freshness.finish(&list.uri,started);
             for r in &mut self.tracks {
                 if r.image.is_empty() {
                     r.image.clone_from(&list.image);
@@ -815,6 +832,20 @@ fn cached_rows_are_account_bound_and_exclude_queue_and_device() {
     assert_eq!(current.tracks[0].0,"cached");
     assert!(current.ready);
 }
+#[test]
+fn prefetch_cannot_restore_an_old_liked_row_after_an_accepted_write() {
+    let now=Instant::now();
+    let mut warm=Library{lists:vec![Row::default()],tracks:vec![Row{label:"old liked row".into(),..Default::default()}],..Default::default()};
+    warm.collection_freshness.finish("",now);
+    let mut foreground=warm.clone();
+    foreground.collection_freshness.retire_liked(now+Duration::from_secs(1));
+    foreground.tracks.clear();
+    foreground.collection_freshness.finish("",now+Duration::from_secs(2));
+    foreground.adopt_collection(&warm,now+Duration::from_secs(3));
+    assert!(foreground.tracks.is_empty());
+    assert!(foreground.collection_freshness.is_loaded(""));
+}
+
 #[test]
 fn accepted_transport_survives_failed_library_refresh_without_retrying_mutation() {
     let mut state = Library {

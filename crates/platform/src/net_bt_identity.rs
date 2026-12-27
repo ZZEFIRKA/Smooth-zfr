@@ -22,6 +22,27 @@ impl Address {
         (value != 0 && value != 0xffffffffffff).then_some(Self(value))
     }
 }
+// Only use a complete PnP instance id in a canonical AQS string. The
+// supported form is enumerator\device\instance, never a partial id.
+pub(super) fn profile_instance(text: &str) -> Option<String> {
+    let parts: Vec<_> = text.split('\\').collect();
+    (text.len() < 200 && parts.len() == 3 && parts.iter().all(|p| !p.is_empty())
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"\\&_-{}.+".contains(&b)))
+        .then(|| text.to_ascii_lowercase())
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) enum AddressClaim { #[default] Missing, Known(Address), Conflict }
+impl AddressClaim {
+    pub(super) fn observe(&mut self, current: Address) {
+        *self = match *self {
+            Self::Missing => Self::Known(current),
+            Self::Known(old) if old == current => *self,
+            _ => Self::Conflict,
+        };
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Alias {
     pub owner: String,     // existing pin key, never changed by address lookup
@@ -71,6 +92,23 @@ mod tests {
     #[test] fn strict_forward_address() {
         assert_eq!(Address::parse("de:ad:be:ef:01:23"), Address::parse("DEADBEEF0123"));
         for bad in ["00:00:00:00:00:00", "ffffFFFFFFFF", "12:34-56:78:9a:bc","12:34:56:78:9a:bc extra","123","abcdef+12345","xx001122334455"] { assert!(Address::parse(bad).is_none()); }
+    }
+    #[test] fn profile_queries_require_complete_literal_instance_ids() {
+        assert_eq!(profile_instance(r"BTHHFENUM\BthHFPAudio\8&6390A_1").as_deref(),
+                   Some(r"bthhfenum\bthhfpaudio\8&6390a_1"));
+        for bad in [r"BTHHFENUM\Audio",r"BTHHFENUM\\1",r#"BTHHFENUM\Audio\1" OR "*"#,
+            "BTHHFENUM\\Audio\\1\n",r"BTHHFENUM\Audio\1*"] {
+            assert!(profile_instance(bad).is_none());
+        }
+    }
+    #[test] fn exact_interface_address_reports_must_agree() {
+        let a=Address::parse("123456789abc").unwrap();
+        let b=Address::parse("23456789abcd").unwrap();
+        let mut claim=AddressClaim::default();
+        claim.observe(a); claim.observe(a);
+        assert_eq!(claim,AddressClaim::Known(a));
+        claim.observe(b); claim.observe(a);
+        assert_eq!(claim,AddressClaim::Conflict);
     }
     #[test] fn exact_profile_even_when_aep_does_not_expose_container_or_use_headset_name() {
         let a = [row("aep:one","aep:one","123456789abc")];

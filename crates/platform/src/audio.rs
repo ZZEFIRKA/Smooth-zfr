@@ -19,6 +19,7 @@ mod visualizer;
 #[path = "audio_route.rs"]
 mod route;
 #[path = "audio_spotify_session.rs"] mod spotify_session;
+#[path = "audio_mixer_order.rs"] mod mixer_order;
 pub use spotify_session::{SpotifySessionMixer,SpotifySessionReading,SpotifySessionError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,7 +248,10 @@ fn sessions(controls: &[Control], policy: Option<&route::Policy>) -> Vec<Session
             });
         }
     }
-    out.sort_by_key(|s| (s.exe.is_empty(), !s.playing, s.exe.to_lowercase()));
+    // A row is grouped by complete executable path, not display name.
+    let own = mixer_order::own_path(std::process::id(),
+        controls.iter().map(|(_, _, exe, pid)| (*pid, exe.as_str())));
+    out.sort_by_cached_key(|s| mixer_order::key(&s.exe, s.playing, own));
     out
 }
 
