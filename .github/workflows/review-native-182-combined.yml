@@ -1,0 +1,40 @@
+name: Review native Windows gate
+on:
+  push:
+    branches: [review/windows-native-ci-182-combined]
+permissions:
+  contents: read
+jobs:
+  native-tests:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Checkout exact review source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 'be3e705453c938b08df041acfbd708de3891f353'
+          persist-credentials: false
+      - name: Verify the source tree
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne 'be3e705453c938b08df041acfbd708de3891f353') { throw 'source mismatch' }
+          if ((git rev-parse 'HEAD^{tree}').Trim() -ne '861664338f00b8c5ab9ae8144f5013c674d5e62f') { throw 'tree mismatch' }
+      - name: Install pinned Rust MSVC
+        run: rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal
+      - name: Check all Windows targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --locked --workspace --all-targets --no-default-features
+      - name: Test Windows workspace with synthetic profile
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-tests'
+          cargo +1.90.0-x86_64-pc-windows-msvc test --locked --workspace --no-default-features -- --test-threads=1
+      - name: Synthetic Status rendering across display scales
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-tests-status'
+          cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features -p smooth-shell views::bar::tests::reordered_status_keeps_individual_battery_and_clock_actions_across_scales -- --ignored --exact --test-threads=1
