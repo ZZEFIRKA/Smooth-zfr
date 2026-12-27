@@ -700,3 +700,121 @@ mod route_notice_tests {
         assert_eq!(shown.volume, 0.7);
     }
 }
+
+#[implement(IAudioEndpointVolumeCallback, IMMNotificationClient, IAudioSessionNotification, IAudioSessionEvents)]
+struct MicListener(Box<dyn Fn()+Send+Sync>);
+impl IAudioEndpointVolumeCallback_Impl for MicListener_Impl {
+    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
+        self.0();
+        Ok(())
+    }
+}
+impl IMMNotificationClient_Impl for MicListener_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        self.0();
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        self.0();
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
+        self.0();
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+impl IAudioSessionNotification_Impl for MicListener_Impl {
+    fn OnSessionCreated(&self, _: Ref<IAudioSessionControl>) -> Result<()> {
+        self.0();
+        Ok(())
+    }
+}
+impl IAudioSessionEvents_Impl for MicListener_Impl {
+    fn OnStateChanged(&self, _: AudioSessionState) -> Result<()> {
+        self.0();
+        Ok(())
+    }
+    fn OnSessionDisconnected(&self, _: AudioSessionDisconnectReason) -> Result<()> {
+        self.0();
+        Ok(())
+    }
+    fn OnDisplayNameChanged(&self, _: &PCWSTR, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+    fn OnIconPathChanged(&self, _: &PCWSTR, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+    fn OnSimpleVolumeChanged(&self, _: f32, _: BOOL, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+    fn OnChannelVolumeChanged(&self, _: u32, _: *const f32, _: u32, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+    fn OnGroupingParamChanged(&self, _: *const GUID, _: *const GUID) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Tracks which programs use a microphone.
+pub struct Ears {
+    e: IMMDeviceEnumerator,
+    listener: ComObject<MicListener>,
+    /// Our event subscriptions. Must be kept alive, and renewed on each call to `recording`.
+    held: Vec<(IAudioSessionManager2, Vec<Control>)>,
+}
+impl Ears {
+    /// `changed` is called on other threads and must return at once. After it, ask `recording` again.
+    pub fn new(changed: impl Fn() + Send + Sync + 'static) -> Result<Ears> {
+        let ears = Ears { e: enumerator()?, listener: ComObject::new(MicListener(Box::new(changed))), held: vec![] };
+        unsafe { ears.e.RegisterEndpointNotificationCallback(&ears.listener.to_interface::<IMMNotificationClient>())? };
+        Ok(ears)
+    }
+    /// Register before reading so we don't miss any events.
+    pub fn recording(&mut self) -> Vec<String> {
+        let (on_new, on_state): (IAudioSessionNotification, IAudioSessionEvents) = (self.listener.to_interface(), self.listener.to_interface());
+        let mut out = vec![];
+        unsafe {
+            for (m, list) in self.held.drain(..) {
+                let _ = m.UnregisterSessionNotification(&on_new);
+                list.iter().for_each(|c| drop(c.0.UnregisterAudioSessionNotification(&on_state)));
+            }
+            let Ok(all) = self.e.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else { return out };
+            for d in (0..all.GetCount().unwrap_or(0)).filter_map(|i| all.Item(i).ok()) {
+                let Ok(m) = d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+                let _ = m.RegisterSessionNotification(&on_new);
+                // Looks unused, but Windows only reports new sessions after we've counted the existing ones...
+                let _ = m.GetSessionEnumerator().and_then(|l| l.GetCount());
+                let list = controls(&d).unwrap_or_default();
+                list.iter().for_each(|c| drop(c.0.RegisterAudioSessionNotification(&on_state)));
+                out.extend(list.iter().filter_map(|(c,_,exe,pid)|{
+                    if *pid==0 || exe.is_empty() || c.GetState().ok()!=Some(AudioSessionStateActive)
+                        || c.GetProcessId().ok()!=Some(*pid) || process_path(*pid).as_ref()!=Some(exe){return None;}
+                    Some(exe.clone())
+                }));
+                self.held.push((m, list));
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+impl Drop for Ears {
+    fn drop(&mut self){
+        unsafe {
+            let _=self.e.UnregisterEndpointNotificationCallback(&self.listener.to_interface::<IMMNotificationClient>());
+            let changed=self.listener.to_interface::<IAudioSessionEvents>();
+            for (manager,rows) in self.held.drain(..){
+                let _=manager.UnregisterSessionNotification(&self.listener.to_interface::<IAudioSessionNotification>());
+                for row in rows {let _=row.0.UnregisterAudioSessionNotification(&changed);}
+            }
+        }
+    }
+}

@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.6.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.6.0) - 2026-12-27
+## [1.6.1](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.6.1) - 2026-12-27
 
 Based on [Smooth 0.6.0 by fursonek and contributors](https://github.com/fursonek/smooth/releases/tag/v0.6.0).
 
@@ -10,9 +10,15 @@ Based on [Smooth 0.6.0 by fursonek and contributors](https://github.com/fursonek
 - Enable the movable **Show desktop** button in Panels. Existing layouts keep the corner shortcut. Refresh Wi-Fi directly in the network list.
 - Compose Chinese, Japanese and Korean text inside search fields. The screenshot editor tries Snipping Tool on an editing copy, with Paint as a fallback.
 - Use Claude Desktop usage history independently of Claude Code. Codex respects a custom home folder and ignores readings from before a sign-in change.
+- Smooth marks transparent shell windows as overlays so Windows can play notification sounds. The microphone indicator follows active Windows capture sessions. It does not record audio.
+- Tray menus use the clicked icon's position and size, including on monitors left of the main screen. After Explorer restarts, Smooth asks only verified owners of missing registrations to send their icons again.
 - Improved tray registration and repeat clicks, Steam shortcuts, message privacy, keyboard navigation, audio visualization on secondary outputs and notification polling.
 
 Smooth-zfr keeps its separate music and calendar panels, Start folders, taskbar pins, per-display layouts, themes and update channel.
+
+## 1.6.0 (integration build)
+
+First combined build of Smooth 0.6.0 and the final 1.5 handoff. Superseded by 1.6.1 before rollout.
 
 ## [1.5.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.5.0) - 2026-12-27
 
