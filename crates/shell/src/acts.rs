@@ -366,7 +366,7 @@ impl App {
                 }
                 if self.st.spotify.web{
                     // A queued mutation is not a confirmed playback result.
-                    self.st.spotify.status=tr("Working…").into();
+                    self.st.spotify.status.clear();
                     self.dirty|=topic::MEDIA;
                 }
                 if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {

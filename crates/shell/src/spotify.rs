@@ -584,7 +584,6 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<(u64,Option<ProviderKey>,Com
         let(tx,rx)=channel::<(u64,Option<ProviderKey>,Command)>();let link=link.clone();
         util::thread("spotify",move||{
             let mut web=crate::spotify_web::Library::default();
-            let mut warmed=None;
             let mut last_connection=None;let mut revision=0u64;let mut last_device:Option<(String,bool)>=None;
             let mut recent:Option<RecentPlayer>=None;let mut remote_block=false;
             for (epoch,expected,cmd) in rx {
@@ -605,6 +604,9 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<(u64,Option<ProviderKey>,Com
                     // The initial no-account local probe is already exactly
                     // scoped by the panel. Do not retire it just for discovery.
                     if changed||connection.is_some(){CONTROL.set(Mode::Off,true);}
+                }
+                if expected.is_none() && matches!(cmd,Command::Read|Command::Queue) {
+                    if let Some(ticket)=connection {web.adopt_preload(ticket);}
                 }
                 let provider=ProviderKey{web:connection.is_some(),view:epoch,revision};
                 // Rebind a previously rendered library only after the worker
@@ -672,13 +674,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<(u64,Option<ProviderKey>,Com
                     snap.read_only_volume=desktop_range().as_ref().and_then(volume_value);
                 }
                 if view_epoch()==epoch&&crate::spotify_web::connection()==connection{
-                    let warm = player_only && snap.player_observed_at.is_some() && warmed != connection;
                     link.send(if player_only{crate::jobs::Msg::SpotifyPlayer(epoch,snap)}else{crate::jobs::Msg::Spotify(epoch,snap)});
-                    // One cancellable preload after the first visible player reading per account.
-                    if let Some(ticket)=connection.filter(|_|warm) {
-                        warmed=connection;
-                        web.warm_library(ticket,||view_epoch()==epoch && crate::spotify_web::connection()==connection);
-                    }
                 }
             }
         });

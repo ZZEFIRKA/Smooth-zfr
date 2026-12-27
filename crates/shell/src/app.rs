@@ -1607,6 +1607,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Tick::Minute => {
+                if !self.run.trial && !self.run.hands_off && self.visible {
+                    crate::spotify_web::maintain_library();
+                }
                 self.st.set_now(util::now());
                 self.dirty |= topic::CLOCK | topic::AGENDA;
                 self.power();
@@ -2646,6 +2649,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Msg::SpotifyLogin(ticket,result) => {
                 if !crate::spotify_web::login_current(ticket){return;}
+                if result.is_ok(){crate::spotify_web::maintain_library();}
                 self.reset_spotify_control();
                 self.st.spotify=Default::default();
                 self.dirty|=topic::VIEW|topic::MEDIA;

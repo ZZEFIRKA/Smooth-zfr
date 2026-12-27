@@ -47,10 +47,12 @@ pub fn begin_login(new_client:Option<&str>)->Result<Ticket>{
         if id.len()!=32||!id.bytes().all(|b|b.is_ascii_hexdigit()){return Err(tr("Enter a 32-character Spotify client ID").into());}
         smooth_core::store::write_atomic(&file("spotify-client.txt"),id.as_bytes()).map_err(|_|tr("Cannot save Spotify client ID"))?;
     }else{client()?;}
+    *preload()=Preload::default();
     a.begin_login().ok_or_else(changed)
 }
 pub fn disconnect()->Result<()>{
     let mut a=authority();a.revoke();
+    *preload()=Preload::default();
     // Serialize against all local session commits. An old HTTP result cannot
     // recreate either the saved session or its app-owned staging file.
     // A separate nonsecret tombstone has a different temp filename from the
@@ -317,6 +319,44 @@ pub struct Library {
     backoff: i64,
     transport_stale: bool,
 }
+// Only library rows cross the worker boundary. No bearer, device or queue is cached here.
+#[derive(Default)]
+struct Preload {
+    ready: Option<(Ticket,Library)>,
+    pending: Option<Ticket>,
+    next: i64,
+    selected: String,
+}
+fn preload() -> MutexGuard<'static,Preload> {
+    static CACHE: std::sync::OnceLock<Mutex<Preload>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e|e.into_inner())
+}
+pub fn maintain_library() {
+    let Some(ticket)=connection() else { *preload()=Preload::default(); return };
+    let selected={
+        let mut c=preload();
+        if c.pending==Some(ticket) || c.next>util::now() {return;}
+        c.pending=Some(ticket);
+        c.selected.clone()
+    };
+    util::thread("Spotify collection",move||{
+        let allowed=|| connection()==Some(ticket);
+        let mut fresh=Library::default();
+        let requested=selected;
+        let result=Api::new(ticket).and_then(|api|{
+            fresh.load_lists(&api,&allowed)?;
+            fresh.selected=fresh.lists.iter().position(|row| row.uri==requested).unwrap_or(0);
+            fresh.load_collection(&api,&Command::Read,&allowed)
+        });
+        let current=allowed();
+        let mut c=preload();
+        if c.pending!=Some(ticket){return;}
+        c.pending=None;
+        if !current {return;}
+        c.next=util::now()+if result.is_ok(){1800}else{180};
+        if result.is_ok(){c.ready=Some((ticket,fresh));}
+    });
+}
 // Use the native album/playlist context whenever possible. Other lists need an explicit continuation.
 fn playback(rows:&[Row],index:usize,expected:&str,context:&str)->Result<Value>{
 let row=rows.get(index).filter(|r|r.uri==expected).ok_or(tr("List changed. Select the track again."))?;
@@ -574,6 +614,10 @@ impl Library {
         copy.refresh_snapshot(&api,cmd,prefetched,&allowed)?;
         if !allowed(){return Err(changed());}
         *self=copy;
+        if let Some(row)=self.lists.get(self.selected) {
+            let mut c=preload();
+            c.selected.clone_from(&row.uri);
+        }
         Ok(RunOutcome::Fresh)
     }
 
@@ -582,27 +626,30 @@ impl Library {
         self.load_collection(api, cmd, allowed)?;
         self.load_queue(api, prefetched, allowed)
     }
-    pub fn warm_library(&mut self, ticket: Ticket, allowed: impl Fn()->bool) {
-        if !self.lists.is_empty() || self.backoff > util::now() || !allowed() { return; }
-        let mut copy = Self::default();
-        let result = Api::new(ticket).and_then(|api| copy.load_collection(&api, &Command::Read, &allowed));
-        if result.as_ref().is_err_and(|e| e.contains("429")) { self.backoff=util::now()+120; }
-        if result.is_ok() && allowed() {
-            self.lists=copy.lists;
-            self.tracks=copy.tracks;
-            self.refresh=copy.refresh;
-        }
+    pub fn adopt_preload(&mut self, ticket: Ticket) {
+        let cache=preload();
+        let Some((owner, fresh)) = &cache.ready else {return};
+        if *owner!=ticket || fresh.refresh<=self.refresh {return;}
+        let old=self.lists.get(self.selected).map(|row| row.uri.as_str()).unwrap_or("");
+        let Some(index)=fresh.lists.iter().position(|row|row.uri==old) else {return};
+        if index!=fresh.selected {return;}
+        self.selected=index;
+        self.lists.clone_from(&fresh.lists);
+        self.tracks.clone_from(&fresh.tracks);
+        self.refresh=fresh.refresh;
     }
-    fn load_collection(&mut self, api: &Api, cmd: &Command, allowed: &impl Fn()->bool) -> Result<()> {
-        if self.refresh <= util::now() {
+    fn load_lists(&mut self, api: &Api, allowed: &impl Fn()->bool) -> Result<()> {
             let mut lists = vec![Row { label: "Liked Songs".into(), artist: "Library".into(), ..Row::default() }];
             lists.extend(api.pages("me/playlists",tr("Playlist"),allowed)?);
             lists.extend(api.pages("me/albums",tr("Album"),allowed)?);
             self.selected = self.lists.get(self.selected).and_then(|old| lists.iter().position(|l| l.uri == old.uri)).unwrap_or_default();
             self.lists = lists;
-            self.refresh = util::now() + 300;
+            self.refresh = util::now();
             self.tracks.clear();
-        }
+            Ok(())
+    }
+    fn load_collection(&mut self, api: &Api, cmd: &Command, allowed: &impl Fn()->bool) -> Result<()> {
+        if self.lists.is_empty(){self.load_lists(api,allowed)?;}
         match cmd {
             Command::Select(0,index,id)=>{
                 self.lists.get(*index).filter(|r|r.uri==*id).ok_or(tr("Library changed. Try again."))?;
@@ -845,6 +892,18 @@ fn web_volume_requires_a_supported_unrestricted_device() {
 #[test]
 #[ignore = "personal read-only Spotify check"]
 fn connected() {
+    maintain_library();
+    let start=Instant::now();
+    while preload().pending.is_some() && start.elapsed()<Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let warm_ticket=connection().unwrap();
+    let now=Instant::now();
+    let mut warm=Library::default();
+    warm.adopt_preload(warm_ticket);
+    let rows=warm.cached_library(warm_ticket).unwrap();
+    assert!(!rows.tracks.is_empty());
+    println!("Preload {:?}, cached rows {:?}",now.duration_since(start),now.elapsed());
     let ticket=connection().expect("a current authorized Spotify session");
     let api=Api::new(ticket).unwrap();
 let state=api.get("me/player").unwrap();
