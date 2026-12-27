@@ -12,7 +12,8 @@ use smooth_core::config::{Island, IslandAnchor};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_index, move_item};
-use smooth_core::status_order::{Item as StatusItem, Order as StatusOrder};
+use smooth_core::status_order::Item as StatusItem;
+use smooth_core::display_profiles::StatusTarget;
 use smooth_core::{rect, Rect};
 use smooth_platform::{audio, clipboard, keys, util, wins};
 use std::time::{Duration, Instant};
@@ -84,18 +85,18 @@ pub struct StatusDrag {
     key:StatusItem,
     button_mask:u8,
     frame:StatusFrame,
-    order:StatusOrder,
+    target:StatusTarget,
 }
 
 /// Retain keyboard focus after an explicitly requested move, but never
 /// reinterpret the old neighbor's accessibility invocation as another move.
 pub(crate) struct StatusFocus {
     win:isize, monitor:isize, item:StatusItem, direction:smooth_core::status_order::Direction,
-    order:StatusOrder,
+    target:StatusTarget,
 }
 impl StatusFocus {
-    pub(crate) fn new(win:isize,monitor:isize,step:&smooth_core::status_order::Step,order:StatusOrder)->Self{
-        Self{win,monitor,item:step.item().clone(),direction:step.direction(),order}
+    pub(crate) fn new(win:isize,monitor:isize,step:&smooth_core::status_order::Step,target:StatusTarget)->Self{
+        Self{win,monitor,item:step.item().clone(),direction:step.direction(),target}
     }
 }
 
@@ -1136,14 +1137,15 @@ impl App {
         self.hide_tip();
         let frame=self.status_frame(n).filter(|frame|frame.rows.iter().any(|(i,r)|i==&key&&r.contains(down.0,down.1)));
         let captured=util::id(unsafe{GetCapture()})==h;
-        match frame.filter(|_|captured) {
-            Some(frame)=>{
+        let scoped=frame.filter(|_|captured).and_then(|frame|self.st.display_profiles.status_target(&self.st.cfg.bar,frame.monitor).map(|target|(frame,target)));
+        match scoped {
+            Some((frame,target))=>{
                 // Do not mistake an earlier Escape for cancellation of this drag.
                 let _=util::pressed(VK_ESCAPE);
                 // The watchdog sees physical buttons; WM_LBUTTON is logical.
                 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics,SM_SWAPBUTTON};
                 let button_mask=if unsafe{GetSystemMetrics(SM_SWAPBUTTON)}!=0{2}else{1};
-                self.grab=Grab::Status(StatusDrag{win:h,key,button_mask,frame,order:self.st.cfg.bar.status_order.clone()});
+                self.grab=Grab::Status(StatusDrag{win:h,key,button_mask,frame,target});
                 self.paint_tray_drag();
                 self.watch_outside();
             },
@@ -1151,7 +1153,7 @@ impl App {
         }
     }
     fn status_drag_current(&self,drag:&StatusDrag)->bool{
-        util::id(unsafe{GetCapture()})==drag.win && self.st.cfg.bar.status_order==drag.order
+        util::id(unsafe{GetCapture()})==drag.win && self.st.display_profiles.status_current(&self.st.cfg.bar,&drag.target)
             && self.index(drag.win).and_then(|n|self.status_frame(n)).as_ref()==Some(&drag.frame)
     }
     pub(crate) fn cancel_status_drag(&mut self)->bool{
@@ -1169,13 +1171,14 @@ impl App {
         }
     }
     fn drop_status(&mut self,n:usize,drag:StatusDrag,x:f32,y:f32){
+        if self.screens[n].m.id!=drag.target.monitor()||!self.st.display_profiles.status_current(&self.st.cfg.bar,&drag.target){return;}
         let hit=self.screens[n].hit(&self.st,x,y);
         if matches!(hit,Some((STATUS_SLOT,_))){
             let Some(next)=drag.frame.before(&drag.key,x,y)else{return;};
             let visible:Vec<_>=drag.frame.rows.iter().map(|(key,_)|key.clone()).collect();
-            let mut order=drag.order;
+            let mut order=drag.target.previous().clone();
             if order.move_before(&self.st.cfg.bar.default_status_order(),&visible,&drag.key,next){
-                self.set(|c|c.bar.status_order=order);
+                self.set(|c|{drag.target.apply_proven(&mut c.bar,order);});
                 self.persist_pin_settings();
             }
         }else if let Some(key)=drag.key.detach_key().filter(|_|{
@@ -1910,14 +1913,14 @@ impl App {
     pub fn check_focus(&mut self) {
         if let Some(next)=self.status_focus_next.take(){
             let selected=self.st.status_selected.as_ref()==Some(&next.item);
-            let current=self.st.settings_choice==Some(SettingsChoice::StatusOrder)&&self.st.cfg.bar.status_order==next.order;
+            let current=self.st.settings_choice==Some(SettingsChoice::StatusOrder)&&self.st.display_profiles.status_current(&self.st.cfg.bar,&next.target);
             if selected&&current&&wins::foreground()==next.win&&self.shown.menu.is_none(){
                 if let Some((n,slot))=self.front().filter(|(n,slot)|*slot==Slot::Sheet&&self.screens[*n].input==next.win&&self.screens[*n].m.id==next.monitor){
                     let find=|preferred:bool|self.screens[n].surface(slot).and_then(|surface| surface.page.order().into_iter().find(|&p|{
                         let Some(spot)=surface.page.spot(p)else{return false;};
                         crate::ui::action_available(&self.st,&spot.act)&&if preferred {
-                            matches!(&spot.act,Act::StatusMove(step) if step.item()==&next.item&&step.direction()==next.direction)
-                        }else{matches!(&spot.act,Act::StatusSelect(item) if item==&next.item)}
+                            matches!(&spot.act,Act::StatusMove(target,step) if target==&next.target&&step.item()==&next.item&&step.direction()==next.direction)
+                        }else{matches!(&spot.act,Act::StatusSelect(target,item) if target==&next.target&&item==&next.item)}
                     }));
                     if let Some(place)=find(true).or_else(||find(false)){self.show_focus(Some((next.win,slot,place)));}
                 }

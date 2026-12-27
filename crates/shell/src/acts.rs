@@ -815,31 +815,45 @@ impl App {
                 self.set_field(Some(Field::SettingsSearch));
                 self.dirty |= topic::VIEW;
             }
-            Act::CopyPalette => {
-                let code = smooth_core::palette_code::PaletteCode::capture(&self.st.cfg).encode();
-                let ok = self.copy(&code);
-                self.say(if ok { tr("Palette copied") } else { tr("Could not copy palette") }, "");
-            }
-            Act::ApplyPalette => {
-                use smooth_core::palette_code::PaletteCode;
-                if let Some(next) = PaletteCode::parse(self.st.draft(Field::PaletteCode)) {
-                    self.set_field(None);
-                    let old = PaletteCode::capture(&self.st.cfg);
-                    if old != next {
-                        self.st.previous_palette = Some(old);
-                        self.set(|c| next.apply(c));
+            act @ (Act::CopyPalette|Act::CopyTheme|Act::ApplyPalette(_)|Act::UndoPalette(_)) => {
+                if !self.theme_share_visible(&act, at) { return; }
+                use smooth_core::palette_code::ThemeShare;
+                match act {
+                    Act::CopyPalette|Act::CopyTheme => {
+                        let full=matches!(act,Act::CopyTheme);
+                        let code=ThemeShare::capture(&self.st.cfg,full).encode();
+                        let ok=self.copy(&code);
+                        self.say(if full {
+                            if ok {tr("Theme code copied")} else {tr("Could not copy theme code")}
+                        } else {
+                            if ok {tr("Palette copied")} else {tr("Could not copy palette")}
+                        },"");
                     }
-                    self.st.drafts.remove(&Field::Background);
-                    self.st.drafts.remove(&Field::PaletteCode);
-                    self.dirty |= topic::VIEW;
-                }
-            }
-            Act::UndoPalette => {
-                if let Some(old) = self.st.previous_palette.take() {
-                    self.set_field(None);
-                    self.set(|c| old.apply(c));
-                    self.st.drafts.remove(&Field::Background);
-                    self.dirty |= topic::VIEW;
+                    Act::ApplyPalette(plan) => {
+                        self.set_field(None);
+                        // Committing a previously focused colour/font field
+                        // can change the appearance after the first proof.
+                        if !crate::views::settings::theme_share_action_current(&self.st,&Act::ApplyPalette(plan.clone())){return;}
+                        let rev=self.st.theme_share_revisions.get(plan.full());
+                        let mut applied=false;
+                        self.set(|c|applied=plan.apply(c,rev));
+                        if applied {
+                            self.st.previous_palette=plan.inverse(&self.st.cfg,self.st.theme_share_revisions.get(plan.full()));
+                        }
+                        self.st.drafts.remove(&Field::Background);
+                        self.st.drafts.remove(&Field::PaletteCode);
+                        self.dirty|=topic::VIEW;
+                    }
+                    Act::UndoPalette(undo) => {
+                        self.set_field(None);
+                        if !crate::views::settings::theme_share_action_current(&self.st,&Act::UndoPalette(undo.clone())){return;}
+                        let rev=self.st.theme_share_revisions.get(undo.full());
+                        self.set(|c|{undo.apply(c,rev);});
+                        self.st.previous_palette=None;
+                        self.st.drafts.remove(&Field::Background);
+                        self.dirty|=topic::VIEW;
+                    }
+                    _=>unreachable!(),
                 }
             }
             Act::DiagnosticsReset => {
@@ -863,8 +877,17 @@ impl App {
             }
             Act::ApplyWorkspace(name) => {
                 if self.st.cfg.workspaces.contains_key(&name) {
-                    self.close(true);
+                    self.st.retire_theme_share();
+                    // A Settings invocation keeps the sheet open, as before;
+                    // a Start/search result closes it.
+                    if !matches!(self.panel(),Some(What::Settings(_))) { self.close(true); }
                     self.set(|c| c.switch_workspace(&name));
+                }
+            }
+            Act::UndoWorkspace => {
+                if self.st.cfg.previous_workspace.is_some(){
+                    self.st.retire_theme_share();
+                    self.set(smooth_core::config::Config::undo_workspace);
                 }
             }
             Act::SaveWorkspace => self.save_workspace(),
@@ -932,7 +955,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             }
             Act::Set(f) => self.set(|c| f(c)),
             Act::DisplayProfile(edit) => self.edit_display_profile(edit,at),
-            act @ (Act::StatusSelect(_)|Act::StatusMove(_))=>self.edit_status_order(act,at),
+            act @ (Act::StatusSelect(..)|Act::StatusMove(..))=>self.edit_status_order(act,at),
             Act::BatteryPin(edit) => self.edit_battery_pin(edit,at),
             Act::Autostart(on) => {
                 if let Err(e) = crate::install::set_autostart(on) {

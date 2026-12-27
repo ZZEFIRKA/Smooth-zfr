@@ -144,6 +144,9 @@ pub struct DisplayPanels {
     pub local_apps: bool,
     pub hide_start: bool,
     pub compact: bool,
+    /// None follows the shared Status order; Some is an explicit display-local layout.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub status_order: Option<crate::status_order::Order>,
 }
 impl DisplayPanels {
     /// Main PR #7: mirror the complete strip (including Start and pins) by

@@ -92,6 +92,8 @@ impl Config {
         let exact=Item::battery(Some(&id),&pin.name);
         pin.id=Some(id);
         self.bar.status_order.promote(&legacy,&exact);
+        // Every named display keeps the same pin slot, even while disconnected.
+        for order in self.bar.displays.values_mut().filter_map(|p|p.status_order.as_mut()){order.promote(&legacy,&exact);}
         for workspace in self.workspaces.values_mut().chain(self.previous_workspace.iter_mut()){
             workspace.status_order.promote(&legacy,&exact);
         }

@@ -479,13 +479,23 @@ fn display_panels(l:&mut List) {
         let profile=current.cloned().unwrap_or_default();
         let change=|next:Option<DisplayPanels>|st.display_profiles.edit(&st.cfg.bar,*monitor,next).map_or(Act::None,Act::DisplayProfile);
         let title=format!("{} {} · {}",tr("Display"),index+1,key.trim_start_matches(r"\\.\"));
+        // Preserve the saved Status order through compact/full preset
+        // changes. Only an explicit Shared/reset action discards it.
+        let compact=if profile.compact{profile.clone()}else{DisplayPanels{status_order:profile.status_order.clone(),..DisplayPanels::apps_and_time()}};
+        let custom=if profile.compact{DisplayPanels{status_order:profile.status_order.clone(),..DisplayPanels::default()}}else{profile.clone()};
         l.pick_actions(&title,if *monitor==st.main{tr("Main display")}else{""},&[
             (tr("Shared"),current.is_none(),change(None)),
             // Re-selecting a preset does not silently reset its explicit
             // local-app or hide-Start choices. Switching to it uses PR #7.
-            (tr("Apps and time"),profile.compact,change(Some(if profile.compact{profile.clone()}else{DisplayPanels::apps_and_time()}))),
-            (tr("Custom"),current.is_some()&&!profile.compact,change(Some(if profile.compact{DisplayPanels::default()}else{profile.clone()}))),
+            (tr("Apps and time"),profile.compact,change(Some(compact))),
+            (tr("Custom"),current.is_some()&&!profile.compact,change(Some(custom))),
         ]);
+        let independent=profile.status_order.is_some();
+        let mut next=profile.clone();
+        // Snapshot the shared order on first opt-in, not on subsequent
+        // startup, reconnect, workspace switches or ordinary profile edits.
+        next.status_order=(!independent).then(||st.cfg.bar.status_order.clone());
+        l.switch(tr("Separate Status order"),&title,independent,change(Some(next)));
         if current.is_none(){continue;}
         if !profile.compact {
             for &i in &st.cfg.bar.order {
@@ -1132,12 +1142,12 @@ fn page_rows(l: &mut List, p: Page) {
 /// The order editor works on configured controls in the resting, shared
 /// Status panel. A disconnected pinned device keeps its own slot; a hidden
 /// or detached group is not inadvertently pulled back into the panel.
-pub(crate) fn status_order_items(st:&State)->Vec<smooth_core::status_order::Item>{
+pub(crate) fn status_order_items(st:&State,monitor:isize)->Vec<smooth_core::status_order::Item>{
     use smooth_core::status_order::Item::*;
     let b=&st.cfg.bar;
     let together=|key:&str|!b.hidden_controls.iter().any(|k|k==key)&&!b.tray_groups.iter().any(|g|g.icons.iter().any(|k|k==key));
     let default=b.default_status_order();
-    b.status_order.complete(&default).into_iter().filter(|item|{
+    st.display_profiles.status_order(b,monitor).complete(&default).into_iter().filter(|item|{
         if !default.contains(item){return false;}
         let control=item.detach_key().unwrap_or("control:headset");
         if !together(control){return false;}
@@ -1177,40 +1187,46 @@ fn status_order_name(st:&State,key:&smooth_core::status_order::Item)->String {
 }
 pub(crate) fn status_order_action_current(st:&State,act:&Act)->bool {
     if st.settings_choice!=Some(SettingsChoice::StatusOrder){return false;}
-    let rows=status_order_items(st);
+    let target=match act{Act::StatusSelect(target,_)|Act::StatusMove(target,_)=>target,_=>return false};
+    if !st.display_profiles.status_current(&st.cfg.bar,target){return false;}
+    let rows=status_order_items(st,target.monitor());
     match act {
-        Act::StatusSelect(item)=>rows.contains(item),
-        Act::StatusMove(step)=>st.status_selected.as_ref()==Some(step.item())&&step.current(&rows),
+        Act::StatusSelect(_,item)=>rows.contains(item),
+        Act::StatusMove(_,step)=>st.status_selected.as_ref()==Some(step.item())&&step.current(&rows),
         _=>false,
     }
 }
 fn status_order(l:&mut List){
     use smooth_core::status_order::{Direction,Step};
     let st=l.ui.st;
+    let monitor=l.ui.ctx.monitor;
+    let target=st.display_profiles.status_target(&st.cfg.bar,monitor);
     let title=tr("Status order");
-    let help=tr("Choose a widget, then move it left or right");
+    let scope=if target.as_ref().is_some_and(|t|t.independent()){tr("This display only")}else{tr("Shared displays")};
+    let help=format!("{} · {}",scope,tr("Choose a widget, then move it left or right"));
     let open=st.settings_choice==Some(SettingsChoice::StatusOrder);
-    let matches=l.matches(title,help);
-    l.button(title,help,if open{tr("Hide")}else{tr("Choose")},Act::SettingsChoice(SettingsChoice::StatusOrder));
+    let matches=l.matches(title,&help);
+    l.button(title,&help,if open{tr("Hide")}else{tr("Choose")},Act::SettingsChoice(SettingsChoice::StatusOrder));
     if !open{return;}
+    let Some(target)=target else{l.note(tr("Display layout is changing"));return;};
     // Expanding a matching search result should also show its nested editor.
     let query=matches.then(||std::mem::take(&mut l.query));
-    let rows=status_order_items(st);
+    let rows=status_order_items(st,monitor);
     let chosen=st.status_selected.as_ref().filter(|item|rows.contains(item));
     let selected=chosen.map(|key|status_order_name(st,key)).unwrap_or_else(||tr("Select a widget").into());
-    let action=|direction|chosen.and_then(|key|Step::new(&rows,key,direction)).map_or(Act::None,Act::StatusMove);
+    let action=|direction|chosen.and_then(|key|Step::new(&rows,key,direction)).map_or(Act::None,|step|Act::StatusMove(target.clone(),step));
     let (earlier,later)=(action(Direction::Earlier),action(Direction::Later));
     let from=l.ui.out.spots.len();
     l.pick_actions(tr("Move selected widget"),&selected,&[(tr("Move earlier"),!matches!(&earlier,Act::None),earlier),(tr("Move later"),!matches!(&later,Act::None),later)]);
     for spot in &mut l.ui.out.spots[from..]{
-        spot.role=if matches!(spot.act,Act::StatusMove(_)){Role::Button}else{Role::Label};
+        spot.role=if matches!(spot.act,Act::StatusMove(..)){Role::Button}else{Role::Label};
         spot.detail=selected.clone();
     }
     for (index,item) in rows.iter().enumerate(){
         let name=status_order_name(st,item);
         let on=chosen==Some(item);
         let before=l.ui.out.spots.len();
-        l.button(&name,&(index+1).to_string(),if on{tr("Selected")}else{tr("Choose")},Act::StatusSelect(item.clone()));
+        l.button(&name,&(index+1).to_string(),if on{tr("Selected")}else{tr("Choose")},Act::StatusSelect(target.clone(),item.clone()));
         for spot in &mut l.ui.out.spots[before..]{spot.role=Role::Radio(on);}
     }
     if let Some(query)=query{l.query=query;}
@@ -1285,7 +1301,7 @@ fn workspaces(l: &mut List) {
         l.field(tr("Profile name"), tr("Layout and appearance only"), Field::WorkspaceName, tr("My profile"));
         l.button(tr("Save panel profile"), tr("Use the same name to update it"), tr("Save"), Act::SaveWorkspace);
         if cfg.previous_workspace.is_some() {
-            l.button(tr("Restore previous layout"), "", tr("Undo"), Act::Set(Rc::new(Config::undo_workspace)));
+            l.button(tr("Restore previous layout"), "", tr("Undo"), Act::UndoWorkspace);
         }
         for (name, w) in &cfg.workspaces {
             let sub = if *w == current { tr("Current profile") } else { tr("Panel profile") };
@@ -1295,7 +1311,7 @@ fn workspaces(l: &mut List) {
                     c.workspaces.remove(&key);
                 }))).detail = name.clone();
                 let key = name.clone();
-                let apply = Act::Set(Rc::new(move |c| c.switch_workspace(&key)));
+                let apply = Act::ApplyWorkspace(key);
                 let width = 86.0_f32.min(q.w);
                 let button = q.cut_right(width).center(width, 32.);
                 l.ui.button(button, None, tr("Apply"), Kind::Normal, apply).detail = name.clone();
@@ -1307,38 +1323,84 @@ fn workspaces(l: &mut List) {
     }
 }
 
+pub(crate) fn theme_share_action_current(st:&State,act:&Act)->bool {
+    use smooth_core::palette_code::ThemeShare;
+    if st.settings_choice!=Some(SettingsChoice::PaletteShare)&&st.draft(Field::SettingsSearch).trim().is_empty(){return false;}
+    match act {
+        Act::CopyPalette|Act::CopyTheme=>true,
+        Act::ApplyPalette(plan)=>plan.current(&st.cfg,st.theme_share_revisions.get(plan.full()))
+            &&!st.drafts.get(&Field::PaletteCode).is_some_and(|t|t.composing())
+            &&ThemeShare::parse(st.draft(Field::PaletteCode)).as_ref()==Some(plan.next()),
+        Act::UndoPalette(undo)=>st.previous_palette.as_ref()==Some(undo)
+            &&undo.current(&st.cfg,st.theme_share_revisions.get(undo.full())),
+        _=>false,
+    }
+}
+
+fn theme_preview_detail(code:&smooth_core::palette_code::ThemeShare)->String {
+    let mode=match code.palette().theme {
+        Theme::Auto=>tr("Like Windows"),Theme::Dark=>tr("Dark"),Theme::Light=>tr("Light"),
+    };
+    if !code.full(){return mode.to_owned();}
+    let a=code.preview();
+    let l=&a.look;
+    let on=|value|if value{tr("On")}else{tr("Off")};
+    let material=match l.glass{Glass::Live=>tr("Live"),Glass::Wallpaper=>tr("Wallpaper"),Glass::Solid=>tr("Solid")};
+    let motion=match l.style{MotionStyle::Springy=>tr("Springy"),MotionStyle::Calm=>tr("Calm"),MotionStyle::Instant=>tr("Off")};
+    let speed=match l.speed{MotionSpeed::Normal=>tr("Normal"),MotionSpeed::Relaxed=>tr("Relaxed"),MotionSpeed::Snappy=>tr("Snappy")};
+    // Keep an explicit description of the imported values next to the swatches,
+    // including the backing material that cannot be reproduced by six colours.
+    format!("{mode} · {}: {} · {}: {}% · {}: {} px · {}: {}% · {}: {}\n{}: {material} · {}: {:.0}% · {}: {}% · {}: {} px · {}: {} · {}: {}% · {}: {} · {}: {} px / {}%\n{}: {motion} / {speed} · {}: {} · {}: {} · {}: {} · {}: {} · {}: {:.1} px · {}: {}%",
+        tr("Taskbar background"),on(a.flat_bar),tr("Opacity"),a.opacity,tr("Blur"),a.blur,tr("Frosting"),a.frost,tr("Edge fade"),on(a.fade),
+        tr("Background"),tr("Tint"),l.tint*100.,tr("Panel background opacity"),l.opacity,tr("Extra blur"),l.blur,
+        tr("Panel shadows"),on(l.shadow),tr("Shadow opacity"),l.shadow_opacity,tr("Panel outlines"),on(l.outline),tr("Panel outline width"),l.outline_width,l.outline_opacity,
+        tr("Panel animation"),tr("Liquid highlights"),on(l.liquid),tr("Compact"),on(l.compact),tr("Marquee"),on(l.marquee),tr("Colour from the album cover"),on(l.album_colour),
+        tr("Island outline width"),a.rim_width as f32*0.1,tr("Island outline opacity"),a.rim_strength)
+}
+
 fn palette_share(l: &mut List) {
-    use smooth_core::palette_code::PaletteCode;
-    let st = l.ui.st;
-    let open = st.settings_choice == Some(SettingsChoice::PaletteShare);
-    l.button(tr("Share colours"), tr("Six colours and theme mode"), if open {tr("Hide")} else {tr("Show")},
-        Act::SettingsChoice(SettingsChoice::PaletteShare));
-    if !open && l.query.is_empty() { return; }
-    l.button(tr("Copy palette code"), "", tr("Copy"), Act::CopyPalette);
-    l.field(tr("Import palette"), "", Field::PaletteCode, "SZ1-…");
-    let raw = st.draft(Field::PaletteCode);
-    if let Some(code) = PaletteCode::parse(raw) {
-        let mode = match code.theme {
-            Theme::Auto => tr("Like Windows"), Theme::Dark => tr("Dark"), Theme::Light => tr("Light"),
-        };
-        if let Some(mut q) = l.row(tr("Palette preview"), mode, 244.) {
-            let width = 90.0_f32.min(q.w * 0.53);
-            l.ui.button(q.cut_right(width).center(width,32.), None, tr("Apply"), Kind::Normal, Act::ApplyPalette);
-            let step = (q.w / 6.).min(24.);
-            for hex in code.colours.iter().rev() {
-                let r = q.cut_right(step);
-                let radius = (step * 0.39).min(9.);
-                l.ui.p.circle(r.cx(), r.cy(), radius, Color::parse(hex).unwrap_or(l.ui.c.track));
-                l.ui.p.stroke(r.center(radius*2.,radius*2.),radius,1.,l.ui.c.line);
-                if hex.is_empty() { l.ui.center("A",r,10.,600,l.ui.c.dim); }
+    use smooth_core::palette_code::{ThemeShare,Transfer};
+    let st=l.ui.st;
+    let open=st.settings_choice==Some(SettingsChoice::PaletteShare);
+    let title=tr("Share theme and colours");
+    let help=tr("Appearance only; keeps your local font and layout");
+    let matched=l.matches(title,help);
+    l.button(title,help,if open{tr("Hide")}else{tr("Show")},Act::SettingsChoice(SettingsChoice::PaletteShare));
+    if !open&&l.query.is_empty(){return;}
+    let query=(open&&matched).then(||std::mem::take(&mut l.query));
+    l.button(tr("Copy theme code"),"",tr("Copy"),Act::CopyTheme);
+    l.button(tr("Copy palette code"),tr("Six colours and theme mode"),tr("Copy"),Act::CopyPalette);
+    l.field(tr("Import theme or palette"),"",Field::PaletteCode,"SZ2-… / SZ1-…");
+    let raw=st.draft(Field::PaletteCode);
+    if !st.drafts.get(&Field::PaletteCode).is_some_and(|t|t.composing()) {
+        if let Some(code)=ThemeShare::parse(raw) {
+            let title=if code.full(){tr("Theme preview")}else{tr("Palette preview")};
+            let detail=theme_preview_detail(&code);
+            if let Some(mut q)=l.row(title,&detail,244.) {
+                let width=90.0_f32.min(q.w*0.53);
+                let colours=[tr("Accent"),tr("Panel colour"),tr("Taskbar background colour"),tr("Glass colour"),tr("Shadow colour"),tr("Outline colour")]
+                    .iter().zip(&code.palette().colours)
+                    .map(|(name,hex)|format!("{name}: {}",if hex.is_empty(){tr("Automatic")}else if hex=="windows"{tr("As in Windows")}else{hex.as_str()}))
+                    .collect::<Vec<_>>().join(", ");
+                l.ui.button(q.cut_right(width).center(width,32.),None,tr("Apply"),Kind::Normal,Act::ApplyPalette(Transfer::new(&st.cfg,code.clone(),st.theme_share_revisions.get(code.full())))).detail=format!("{title}, {detail}, {colours}");
+                let step=(q.w/6.).min(24.);
+                for hex in code.palette().colours.iter().rev(){
+                    let r=q.cut_right(step);
+                    let radius=(step*0.39).min(9.);
+                    l.ui.p.circle(r.cx(),r.cy(),radius,Color::parse(hex).unwrap_or(l.ui.c.track));
+                    l.ui.p.stroke(r.center(radius*2.,radius*2.),radius,1.,l.ui.c.line);
+                    if hex.is_empty(){l.ui.center("A",r,10.,600,l.ui.c.dim);}
+                    else if hex=="windows"{l.ui.center("W",r,10.,600,l.ui.c.dim);}
+                }
             }
+        } else if !raw.trim().is_empty() {
+            l.note(tr("Check the theme or palette code"));
         }
-    } else if !raw.trim().is_empty() {
-        l.note(tr("Check the palette code"));
     }
-    if st.previous_palette.is_some() {
-        l.button(tr("Restore previous colours"), "", tr("Undo"), Act::UndoPalette);
+    if let Some(old)=st.previous_palette.as_ref().filter(|undo|undo.current(&st.cfg,st.theme_share_revisions.get(undo.full()))) {
+        l.button(if old.full(){tr("Restore previous theme")}else{tr("Restore previous colours")},"",tr("Undo"),Act::UndoPalette(old.clone()));
     }
+    if let Some(query)=query{l.query=query;}
 }
 
 fn themes(l:&mut List) {
@@ -1555,25 +1617,123 @@ mod tests {
     use windows::Win32::System::WinRT::*;
 
     #[test]
+    fn theme_share_requires_the_exact_preview_and_undo_snapshot() {
+        use smooth_core::{palette_code::{ThemeShare,Transfer},edit::{TextBox,Preedit}};
+        let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        let mut from=Config::default();
+        Appearance::preset(10).apply(&mut from);
+        let first=ThemeShare::capture(&from,true);
+        Appearance::preset(13).apply(&mut from);
+        let second=ThemeShare::capture(&from,true);
+        let preview=|st:&State,code:ThemeShare|Transfer::new(&st.cfg,code,st.theme_share_revisions.get(true));
+        let apply=Act::ApplyPalette(preview(&st,first.clone()));
+        assert!(!theme_share_action_current(&st,&apply));
+        st.settings_choice=Some(SettingsChoice::PaletteShare);
+        st.drafts.insert(Field::PaletteCode,TextBox::new(&first.encode()));
+        assert!(theme_share_action_current(&st,&apply));
+        assert!(crate::ui::action_available(&st,&apply));
+        st.drafts.get_mut(&Field::PaletteCode).unwrap().preedit=Some(Preedit{text:"unfinished".into(),cursor:1});
+        assert!(!theme_share_action_current(&st,&apply));
+        st.drafts.insert(Field::PaletteCode,TextBox::new(&second.encode()));
+        let later=Act::ApplyPalette(preview(&st,second.clone()));
+        assert!(!theme_share_action_current(&st,&apply));
+        assert!(theme_share_action_current(&st,&later));
+        assert_ne!(crate::search_identity::activation_key(&apply,None),crate::search_identity::activation_key(&later,None));
+        assert_ne!(crate::search_identity::activation_key(&Act::CopyTheme,None),crate::search_identity::activation_key(&Act::CopyPalette,None));
+        // A pending Background field commit after clicking Apply changes the
+        // current revision; the same text/preview can no longer invoke it.
+        let previous=st.cfg.clone();
+        st.cfg.look.background="#223344".into();
+        st.theme_share_changed(&previous);
+        assert!(!theme_share_action_current(&st,&later));
+        let plan=preview(&st,second.clone());
+        let previous=st.cfg.clone();
+        assert!(plan.apply(&mut st.cfg,st.theme_share_revisions.get(true)));
+        st.theme_share_changed(&previous);
+        let undo=plan.inverse(&st.cfg,st.theme_share_revisions.get(true)).unwrap();
+        st.previous_palette=Some(undo.clone());
+        let action=Act::UndoPalette(undo);
+        assert!(theme_share_action_current(&st,&action));
+        let previous=st.cfg.clone();
+        st.cfg.general.name="new unrelated name".into();
+        st.theme_share_changed(&previous);
+        assert!(theme_share_action_current(&st,&action));
+        // Even a workspace switch that uses identical visual settings must
+        // invalidate the old profile's undo and queued accessibility action.
+        st.retire_theme_share();
+        assert!(!theme_share_action_current(&st,&action));
+        assert!(st.previous_palette.is_none());
+        let preview=Act::ApplyPalette(preview(&st,second));
+        assert!(theme_share_action_current(&st,&preview));
+        st.settings_choice=None;
+        assert!(!theme_share_action_current(&st,&preview));
+    }
+
+    #[test]
+    #[ignore="Windows synthetic off-screen theme import previews"]
+    fn theme_share_previews_both_formats_in_all_locales()->windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(),"::theme_share_previews_both_formats_in_all_locales")){return Ok(());}
+        use smooth_core::{palette_code::{ThemeShare,Transfer},edit::TextBox};
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;
+        for language in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(language);
+            let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language});
+            st.settings_choice=Some(SettingsChoice::PaletteShare);
+            let mut other=Config::default();Appearance::preset(5).apply(&mut other);
+            let plan=Transfer::new(&other,ThemeShare::capture(&st.cfg,true),st.theme_share_revisions.get(true));
+            st.previous_palette=plan.inverse(&st.cfg,st.theme_share_revisions.get(true));
+            let original=st.cfg.clone();
+            let mut from=Config::default();Appearance::preset(13).apply(&mut from);
+            let ctx=Ctx{apps:0,monitor:0,w:640.,h:460.};
+            for full in [false,true]{
+                let code=ThemeShare::capture(&from,full);
+                st.drafts.insert(Field::PaletteCode,TextBox::new(&code.encode()));
+                for w in [340,410,612]{
+                    gfx.offscreen(w,1900,1.0,|p|{
+                        let mut ui=Ui::new(p,&st,ctx);
+                        body(&mut ui,Page::Look);
+                        let apply=ui.out.spots.iter().find(|s|matches!(&s.act,Act::ApplyPalette(v) if v.next()==&code && v.current(&st.cfg,st.theme_share_revisions.get(full)))).expect("exact apply");
+                        assert!(apply.detail.contains(if full{tr("Theme preview")}else{tr("Palette preview")}));
+                        if full{assert!(apply.detail.contains(tr("Frosting"))&&apply.detail.contains(tr("Edge fade")));}
+                        assert!(ui.out.spots.iter().any(|s|matches!(s.act,Act::CopyTheme)));
+                        assert!(ui.out.spots.iter().any(|s|matches!(&s.act,Act::UndoPalette(old) if Some(old)==st.previous_palette.as_ref())));
+                        assert!(ui.out.spots.iter().all(|s|s.r.w>0.0&&s.r.x>=0.0&&s.r.right()<=w as f32+0.1));
+                    })?;
+                    assert_eq!(st.cfg,original,"preview is read-only");
+                }
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
+    }
+
+    #[test]
     fn keyboard_status_editor_never_selects_another_pin_or_detached_control(){
         use smooth_core::status_order::{Item,Step,Direction};
         let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
         st.cfg.bar.battery_pins=["receiver:one","receiver:two"].into_iter().map(|id|BatteryPin{id:Some(id.into()),name:"Same name".into()}).collect();
         let (one,two)=(Item::Battery("receiver:one".into()),Item::Battery("receiver:two".into()));
         st.cfg.bar.place_tray_icon("control:weather".into(),None,None);
-        let rows=status_order_items(&st);
+        st.display_profiles.replace(vec![(1,"first".into()),(2,"second".into())]);
+        st.cfg.bar.displays.insert("second".into(),DisplayPanels{status_order:Some(st.cfg.bar.status_order.clone()),..Default::default()});
+        let target=st.display_profiles.status_target(&st.cfg.bar,2).unwrap();
+        let rows=status_order_items(&st,2);
         assert!(!rows.contains(&Item::Weather)&&!rows.contains(&Item::Network));
         assert_ne!(status_order_name(&st,&one),status_order_name(&st,&two));
-        assert!(!status_order_action_current(&st,&Act::StatusSelect(one.clone())));
+        assert!(!status_order_action_current(&st,&Act::StatusSelect(target.clone(),one.clone())));
         st.settings_choice=Some(SettingsChoice::StatusOrder);st.status_selected=Some(one.clone());
         let step=Step::new(&rows,&one,Direction::Later).unwrap();
-        assert!(status_order_action_current(&st,&Act::StatusMove(step.clone())));
-        st.status_selected=Some(two.clone());assert!(!status_order_action_current(&st,&Act::StatusMove(step.clone())));
+        assert!(status_order_action_current(&st,&Act::StatusMove(target.clone(),step.clone())));
+        st.status_selected=Some(two.clone());assert!(!status_order_action_current(&st,&Act::StatusMove(target.clone(),step.clone())));
         st.status_selected=Some(one.clone());
         let d=st.cfg.bar.default_status_order();
-        assert!(st.cfg.bar.status_order.apply_step(&d,&rows,&step));
-        assert!(!status_order_action_current(&st,&Act::StatusMove(step)));
-        assert!(!status_order_items(&st).contains(&Item::Weather));
+        let mut order=target.previous().clone();assert!(order.apply_step(&d,&rows,&step));
+        assert!(target.clone().apply_proven(&mut st.cfg.bar,order));
+        assert!(!status_order_action_current(&st,&Act::StatusMove(target,step)));
+        assert!(!status_order_items(&st,2).contains(&Item::Weather));
+        assert_eq!(status_order_items(&st,1),rows,"shared display untouched");
     }
     #[test]
     #[ignore="Windows synthetic offscreen Status ordering controls"]
@@ -1589,17 +1749,18 @@ mod tests {
             let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:lang});
             st.cfg.bar.battery_pins=["receiver:one","receiver:two"].into_iter().map(|id|BatteryPin{id:Some(id.into()),name:"Same name".into()}).collect();
             let one=Item::Battery("receiver:one".into());
+            st.display_profiles.replace(vec![(1,"first".into())]);
             st.settings_choice=Some(SettingsChoice::StatusOrder);st.status_selected=Some(one.clone());
             for width in [260u32,440,612] {
                 gfx.offscreen(width,1600,1.0,|p|{
                     let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:960.,h:720.});
                     let a=ui.p.area();let query=tr("Status order").to_lowercase();
                     status_order(&mut List{ui:&mut ui,a,dry:false,query,heading:None});
-                    let rows:Vec<_>=ui.out.spots.iter().filter(|s|matches!(s.act,Act::StatusSelect(_))).collect();
-                    assert_eq!(rows.len(),status_order_items(&st).len());
+                    let rows:Vec<_>=ui.out.spots.iter().filter(|s|matches!(s.act,Act::StatusSelect(..))).collect();
+                    assert_eq!(rows.len(),status_order_items(&st,1).len());
                     assert_eq!(rows.iter().filter(|s|s.role==Role::Radio(true)).count(),1);
-                    assert!(rows.iter().any(|s|matches!(&s.act,Act::StatusSelect(key) if key==&one)&&s.role==Role::Radio(true)));
-                    assert_eq!(ui.out.spots.iter().filter(|s|matches!(s.act,Act::StatusMove(_))&&s.role==Role::Button).count(),2);
+                    assert!(rows.iter().any(|s|matches!(&s.act,Act::StatusSelect(target,key) if target.monitor()==1&&key==&one)&&s.role==Role::Radio(true)));
+                    assert_eq!(ui.out.spots.iter().filter(|s|matches!(s.act,Act::StatusMove(..))&&s.role==Role::Button).count(),2);
                     assert!(ui.out.spots.iter().all(|s|s.r.x>=0.0&&s.r.w>0.0&&s.r.right()<=width as f32+0.1));
                 })?;
             }
@@ -1816,7 +1977,7 @@ mod tests {
                 let edits:Vec<_>=ui.out.spots.iter().filter_map(|s|if let Act::DisplayProfile(edit)=&s.act{Some((s,edit))}else{None}).collect();
                 // Shared primary: three choices. Compact secondary: three
                 // choices plus local-app and hide-Start; no individual hides.
-                assert_eq!(edits.len(),8,"{language:?}");
+                assert_eq!(edits.len(),10,"{language:?}");
                 assert!(edits.iter().all(|(s,e)|st.display_profiles.valid(&st.cfg.bar,e)&&s.r.x>=0.0&&s.r.right()<=440.1));
                 for (s,e) in edits { if s.label==tr("Hide Start button"){old=Some(e.clone());} }
             })?;

@@ -339,6 +339,18 @@ fn legacy_table(lang: Lang) -> Option<&'static HashMap<&'static str, &'static st
 
 fn extra(lang:Lang,key:&str)->Option<&'static str>{
     let (ru,pl)=match key {
+        "Share theme and colours" => ("Поделиться темой и цветами", "Udostępnij motyw i kolory"),
+        "Appearance only; keeps your local font and layout" => ("Только внешний вид, без изменения шрифта и расположения", "Tylko wygląd; zachowuje lokalną czcionkę i układ"),
+        "Copy theme code" => ("Копировать код темы", "Kopiuj kod motywu"),
+        "Import theme or palette" => ("Импорт темы или палитры", "Importuj motyw lub paletę"),
+        "Opacity" => ("Непрозрачность", "Krycie"),
+        "Compact" => ("Компактный вид", "Widok kompaktowy"),
+        "Marquee" => ("Бегущая строка", "Przewijanie tekstu"),
+        "Theme preview" => ("Предпросмотр темы", "Podgląd motywu"),
+        "Check the theme or palette code" => ("Проверьте код темы или палитры", "Sprawdź kod motywu lub palety"),
+        "Restore previous theme" => ("Вернуть прежнюю тему", "Przywróć poprzedni motyw"),
+        "Theme code copied" => ("Код темы скопирован", "Skopiowano kod motywu"),
+        "Could not copy theme code" => ("Не удалось скопировать код темы", "Nie udało się skopiować kodu motywu"),
         "Recorded usage, account unverified"=>("История лимитов, аккаунт не подтверждён","Historia limitów, konto niepotwierdzone"),
         "Recorded used"=>("Использовано по записи","Zużycie w zapisie"),
         "Include local usage history"=>("Учитывать локальную историю лимитов","Uwzględnij lokalną historię limitów"),
@@ -349,6 +361,10 @@ fn extra(lang:Lang,key:&str)->Option<&'static str>{
         "Drag status controls to reorder them. Drag an ordinary control to another panel to group it."=>
             ("Перетаскивайте элементы, чтобы менять их порядок. Обычный элемент можно перенести на другую панель.",
              "Przeciągnij elementy stanu, aby zmienić ich kolejność. Zwykły element możesz przenieść na inny panel."),
+        "Separate Status order"=>("Отдельный порядок индикаторов","Oddzielna kolejność stanu"),
+        "This display only"=>("Только этот экран","Tylko ten ekran"),
+        "Shared displays"=>("Общий порядок экранов","Wspólna kolejność ekranów"),
+        "Display layout is changing"=>("Конфигурация экранов меняется","Układ ekranów się zmienia"),
         "Status order"=>("Порядок индикаторов","Kolejność stanu"),
         "Choose a widget, then move it left or right"=>("Выберите индикатор и переместите его влево или вправо","Wybierz element i przesuń go w lewo lub w prawo"),
         "Move selected widget"=>("Переместить выбранный индикатор","Przesuń wybrany element"),

@@ -283,7 +283,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         }
         Island::Pill => return pill(f, st),
         Island::Apps => return apps(f, st, ctx),
-        Island::TrayGroup(id) => return background_apps(f, st, id,ctx.w),
+        Island::TrayGroup(id) => return background_apps(f, st, id,ctx),
         Island::Status => {
             f.gap(6.0);
             if st.time_only(ctx.monitor) {
@@ -294,7 +294,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     let spot=ui.spot(r,tr("Calendar"),16.,Act::Toggle(What::Calendar));
                     spot.alt=Act::Open(What::Menu(Menu::Bar));
                 });
-            } else { controls(f, st, None,ctx.w); }
+            } else { controls(f, st, None,ctx); }
             if f.x == 6.0 { f.x = 0.0; return; }
             f.gap(6.0);
             return;
@@ -578,13 +578,13 @@ fn voice_button(f:&mut Flow,st:&State,v:crate::discord::Voice,ears:bool,draggabl
         if status {s.status=Some(if ears{StatusItem::DiscordEars}else{StatusItem::DiscordMic});}
     });
 }
-fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
+fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
     use StatusItem::*;
     let bar=&st.cfg.bar;
     let c=f.c;
     let day=Date::of(st.now);
     let defaults=bar.default_status_order();
-    let ordered=if only.is_none(){bar.status_order.complete(&defaults)}else{defaults};
+    let ordered=if only.is_none(){st.display_profiles.status_order(bar,ctx.monitor).complete(&defaults)}else{defaults};
     let accessories=control_visible(bar,"control:headset",only);
     let badges=if accessories {device_battery::pinned(st)} else {Vec::new()};
     let badge_key=|badge:&device_battery::Badge<'_>|StatusItem::battery(badge.pin.id.as_deref(),&badge.pin.name);
@@ -600,7 +600,7 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
         let value_width=value_width.ceil()+1.0;
         let each=6.0+19.0+2.0+value_width;
         let overflow=f.sh.measure(&format!("+{}",badges.len()),12.5,500,None).0.ceil()+1.0+18.0+16.0+4.0;
-        (value_width,device_battery::visible_badges(badges.len(),(monitor_width*0.32).max(overflow),each,overflow))
+        (value_width,device_battery::visible_badges(badges.len(),(ctx.w*0.32).max(overflow),each,overflow))
     };
     let visible_badges:std::collections::HashMap<_,_>=if shown==0{Default::default()}else{
         let by_key:std::collections::HashMap<_,_>=badges.iter().map(|b|(badge_key(b),b)).collect();
@@ -719,14 +719,14 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
         }
     }
 }
-fn background_apps(f: &mut Flow, st: &State, id: u16,monitor_width:f32) {
+fn background_apps(f: &mut Flow, st: &State, id: u16,ctx:Ctx) {
     let icons = super::quick::tray_group(st, id);
     let Some(group)=st.cfg.bar.tray_group(id) else {return};
     // Wide empty ends give the island a separate drag/menu target from its tray icons.
     f.gap(10.0);
     for saved in &group.icons {
         if saved.starts_with("control:") {
-            controls(f,st,Some(saved),monitor_width);
+            controls(f,st,Some(saved),ctx);
             continue;
         }
         let Some(n)=st.tray_keys.index(st.tray_keys.resolve(saved)).filter(|i|icons.contains(i)) else {continue};

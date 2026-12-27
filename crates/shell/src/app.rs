@@ -5655,20 +5655,43 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         else if self.st.cfg.bar.drag_delay==0 {self.drag_hover.clear_hover();self.cancel(Tick::DragRestore);}
     }
 
+    /// A preview/import or clipboard action is valid only on its current
+    /// rendered Settings surface, never on a stale or retiring row.
+    pub(crate) fn theme_share_visible(&self,act:&Act,at:crate::acts::At)->bool {
+        if self.run.hands_off||self.run.trial||!self.visible||self.quit
+            ||!win::display_inputs_current()||self.st.display_profiles.pending()
+            ||self.shown.menu.is_some()||at.slot!=Slot::Sheet
+            ||!crate::views::settings::theme_share_action_current(&self.st,act){return false;}
+        let Some(panel)=self.shown.panel.as_ref().filter(|p|p.monitor==at.monitor&&matches!(p.what,What::Settings(_)))else{return false;};
+        let visible=|h|unsafe{IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&visible(s.input)&&visible(s.show))else{return false;};
+        if self.front()!=self.screens.iter().position(|s|s.m.id==at.monitor).map(|n|(n,Slot::Sheet)){return false;}
+        let Some(sheet)=screen.surface(Slot::Sheet).filter(|s|s.what==panel.what)else{return false;};
+        let Some(key)=crate::search_identity::activation_key(act,None)else{return false;};
+        sheet.page.order().into_iter().any(|place|{
+            let (Some(spot),Some(r))=(sheet.page.spot(place),sheet.page.place(place))else{return false;};
+            crate::search_identity::activation_key(&spot.act,None).as_ref()==Some(&key)
+                &&(!matches!(place,Place::Body(_))||sheet.page.in_view(r))
+                &&r.offset(sheet.rect.x,sheet.rect.y)==at.from
+        })
+    }
+
     /// An actual rendered profile command carries its exact display name,
     /// topology generation and previous value. A queued UIA action must not
     /// edit another screen after Windows changes display identities.
     pub(crate) fn edit_status_order(&mut self,act:Act,at:crate::acts::At){
         if self.run.hands_off||!self.visible||self.quit||!win::display_inputs_current()||self.st.display_profiles.pending()
             ||self.shown.menu.is_some()||at.slot!=Slot::Sheet||!crate::views::settings::status_order_action_current(&self.st,&act){return;}
+        let target=match &act{Act::StatusSelect(target,_)|Act::StatusMove(target,_)=>target,_=>return};
+        if target.monitor()!=at.monitor {return;}
         let Some(panel)=self.shown.panel.as_ref().filter(|p|p.monitor==at.monitor&&matches!(p.what,What::Settings(_)))else{return;};
         let visible=|h|unsafe{IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
         let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&visible(s.input)&&visible(s.show))else{return;};
         if self.front()!=self.screens.iter().position(|s|s.m.id==at.monitor).map(|n|(n,Slot::Sheet)){return;}
         let Some(sheet)=screen.surface(Slot::Sheet).filter(|s|s.what==panel.what)else{return;};
         let same=|other:&Act|match (&act,other){
-            (Act::StatusSelect(a),Act::StatusSelect(b))=>a==b,
-            (Act::StatusMove(a),Act::StatusMove(b))=>a==b,
+            (Act::StatusSelect(a,item),Act::StatusSelect(b,other))=>a==b&&item==other,
+            (Act::StatusMove(a,step),Act::StatusMove(b,other))=>a==b&&step==other,
             _=>false,
         };
         let Some(place)=sheet.page.order().into_iter().find(|&place|{
@@ -5679,14 +5702,17 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let input=screen.input;
         let focused=at.keyboard&&self.focus==Some((input,Slot::Sheet,place))&&wins::foreground()==input;
         match act {
-            Act::StatusSelect(item)=>{self.st.status_selected=Some(item);self.dirty|=topic::VIEW;}
-            Act::StatusMove(step)=>{
-                let rows=crate::views::settings::status_order_items(&self.st);
-                let mut order=self.st.cfg.bar.status_order.clone();
+            Act::StatusSelect(_,item)=>{self.st.status_selected=Some(item);self.dirty|=topic::VIEW;}
+            Act::StatusMove(target,step)=>{
+                let rows=crate::views::settings::status_order_items(&self.st,at.monitor);
+                let mut order=target.previous().clone();
                 if order.apply_step(&self.st.cfg.bar.default_status_order(),&rows,&step){
-                    self.set(|c|c.bar.status_order=order);
-                    if focused {self.status_focus_next=Some(crate::input::StatusFocus::new(input,at.monitor,&step,self.st.cfg.bar.status_order.clone()));}
-                    self.persist_pin_settings();
+                    let mut applied=false;
+                    self.set(|c|{applied=target.apply_proven(&mut c.bar,order);});
+                    if applied&&focused {if let Some(current)=self.st.display_profiles.status_target(&self.st.cfg.bar,at.monitor){
+                        self.status_focus_next=Some(crate::input::StatusFocus::new(input,at.monitor,&step,current));
+                    }}
+                    if applied {self.persist_pin_settings();}
                 }
             }
             _=>{}
@@ -5739,8 +5765,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        self.st.theme_share_changed(&was);
         if was.bar!=self.st.cfg.bar||was.general.interface_percent()!=self.st.cfg.general.interface_percent(){
             self.cancel_status_drag();
+        }
+        if was.bar.status_order!=self.st.cfg.bar.status_order||was.bar.displays!=self.st.cfg.bar.displays||was.bar.all_screens!=self.st.cfg.bar.all_screens{
+            // Retire old display/scope actions even if an explicit off/on
+            // sequence later returns to an identical value.
+            self.st.display_profiles.retire_edits();
         }
         if was.bar.status_order!=self.st.cfg.bar.status_order{
             // The same positional hit slot will now describe another widget.

@@ -476,13 +476,15 @@ pub enum Act {
     Tray(usize),
     TrayMenu(usize),
     CopyPalette,
-    ApplyPalette,
-    UndoPalette,
+    CopyTheme,
+    ApplyPalette(smooth_core::palette_code::Transfer),
+    UndoPalette(smooth_core::palette_code::Transfer),
     DiagnosticsReset,
     DiagnosticsRefresh,
     ChooseProject,
     OpenProject(String, crate::projects::Target),
     ApplyWorkspace(String),
+    UndoWorkspace,
     SaveWorkspace,
     ClearSettingsSearch,
     SaveTheme,
@@ -500,8 +502,8 @@ pub enum Act {
     Town(Town),
     Set(Change),
     DisplayProfile(smooth_core::display_profiles::Edit),
-    StatusSelect(smooth_core::status_order::Item),
-    StatusMove(smooth_core::status_order::Step),
+    StatusSelect(smooth_core::display_profiles::StatusTarget,smooth_core::status_order::Item),
+    StatusMove(smooth_core::display_profiles::StatusTarget,smooth_core::status_order::Step),
     SettingsChoice(SettingsChoice),
     SettingsLanguage(Lang),
     SettingsColour(ColourSetting, String),
@@ -718,7 +720,8 @@ pub struct State {
     pub pal: Palette,
     /// Taken from the wallpaper.
     pub accent: Color,
-    pub previous_palette: Option<smooth_core::palette_code::PaletteCode>,
+    pub previous_palette: Option<smooth_core::palette_code::Transfer>,
+    pub theme_share_revisions: smooth_core::palette_code::Revisions,
     pub diagnostics: crate::diagnostics::Diagnostics,
     pub choosing_project: bool,
     pub advanced_look:bool,
@@ -923,6 +926,7 @@ impl State {
             look,
             accent,
             previous_palette: None,
+            theme_share_revisions: Default::default(),
             diagnostics: Default::default(),
             choosing_project: false,
             advanced_look:false,
@@ -1078,6 +1082,21 @@ impl State {
     /// Only the live clock uses the seconds preference; event times use clock().
     pub fn current_clock(&self) -> String {
         smooth_core::date::wall_clock(self.now, self.h24(), self.cfg.general.clock_seconds)
+    }
+    pub fn retire_theme_share(&mut self) {
+        self.theme_share_revisions.retire_all();
+        self.previous_palette=None;
+    }
+    pub fn theme_share_changed(&mut self, previous:&Config) {
+        if previous.bar.displays!=self.cfg.bar.displays||previous.bar.all_screens!=self.cfg.bar.all_screens
+            ||previous.previous_workspace!=self.cfg.previous_workspace {
+            self.retire_theme_share();
+        } else {
+            self.theme_share_revisions.changed(previous,&self.cfg);
+            if self.previous_palette.as_ref().is_some_and(|undo|!undo.current(&self.cfg,self.theme_share_revisions.get(undo.full()))) {
+                self.previous_palette=None;
+            }
+        }
     }
     pub fn draft(&self, f: Field) -> &str {
         self.drafts.get(&f).map_or("", |t| t.text.as_str())
