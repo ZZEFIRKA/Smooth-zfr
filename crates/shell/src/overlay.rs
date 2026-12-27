@@ -1302,6 +1302,12 @@ impl Overlay {
         win::reconcile_visibility(self.input, input);
     }
 
+    /// Retire a failed explicit input loan without revealing its paint HWND.
+    pub(crate) fn reconcile_input_visibility(&self) {
+        let (_,input) = desired_visibility(self.side, self.hide_at.is_some(), self.game_input_hidden, self.native_move_edge);
+        win::reconcile_visibility(self.input, input);
+    }
+
     /// Finish what was scheduled. Returns when to look again.
     pub fn tick(&mut self, now: Instant) -> Option<Instant> {
         let mut next: Option<Instant> = None;

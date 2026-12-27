@@ -31,15 +31,17 @@ fn raw_owner(h:HWND)->Option<(u32,u32)> {
     let mut p=0;let t=unsafe{GetWindowThreadProcessId(h,Some(&mut p))};
     (p!=0&&t!=0).then_some((p,t))
 }
+/// Read-only identity of one live HWND and its process and thread lifetimes.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct WindowBirth {handle:isize,pid:u32,thread:u32,process_created:u64,thread_created:u64}
+pub struct WindowBirth {handle:isize,pid:u32,thread:u32,process_created:u64,thread_created:u64}
 impl WindowBirth {
-    fn capture(h:isize)->Option<Self> {
+    pub fn pid(&self)->u32 {self.pid}
+    pub fn capture(h:isize)->Option<Self> {
         let target=hwnd(h);let (pid,thread)=raw_owner(target)?;
         let process_created=process_birth(pid)?;let thread_created=thread_birth(thread)?;
         (raw_owner(target)==Some((pid,thread))).then_some(Self{handle:h,pid,thread,process_created,thread_created})
     }
-    fn live(&self)->bool {Self::capture(self.handle).as_ref()==Some(self)}
+    pub fn live(&self)->bool {Self::capture(self.handle).as_ref()==Some(self)}
 }
 
 /// A shell FLASH is only a wake. Require the current normal taskbar

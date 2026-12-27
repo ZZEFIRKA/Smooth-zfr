@@ -12,6 +12,7 @@ use smooth_core::config::{Island, IslandAnchor};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_index, move_item};
+use smooth_core::status_order::{Item as StatusItem, Order as StatusOrder};
 use smooth_core::{rect, Rect};
 use smooth_platform::{audio, clipboard, keys, util, wins};
 use std::time::{Duration, Instant};
@@ -33,6 +34,7 @@ pub enum Grab {
         x: f32,
         y: f32,
         drag: Option<String>,
+        status: Option<StatusItem>,
         take: Option<u64>,
     },
     /// The slider and its box, and whether it is one of the thick ones.
@@ -54,8 +56,35 @@ pub enum Grab {
     IslandPress { win: isize, island: Island, x: f32, y: f32 },
     Island(Island, f32),
     TrayIcon { key: String, from: Option<u16> },
+    Status(StatusDrag),
     /// A window hanging on the pointer by its picture.
     Window,
+}
+
+const STATUS_SLOT:Slot=Slot::Bar(Island::Status);
+
+#[derive(PartialEq)]
+struct StatusFrame {
+    monitor:isize,
+    island:Rect,
+    scale:f32,
+    rows:Vec<(StatusItem,Rect)>,
+}
+impl StatusFrame {
+    fn before(&self,source:&StatusItem,x:f32,y:f32)->Option<Option<&StatusItem>>{
+        if !x.is_finite()||!y.is_finite()||!self.island.contains(x,y){return None;}
+        Some(self.rows.iter().find(|(key,r)|key!=source && r.cx()>x).map(|(key,_)|key))
+    }
+}
+
+/// The physical input window, exact rendered rows and saved order are a
+/// lease for one drop. It cannot be inherited by a replacement composition.
+pub struct StatusDrag {
+    win:isize,
+    key:StatusItem,
+    button_mask:u8,
+    frame:StatusFrame,
+    order:StatusOrder,
 }
 
 /// Pointer travel that turns a click into a drag.
@@ -152,7 +181,12 @@ impl App {
                     self.take_out(id, scale);
                 }
             }
-            Grab::Press { slot, place, x: px, y: py, drag, button, .. } => {
+            Grab::Press { win, slot, place, x: px, y: py, status:Some(key), button:Button::Left, .. }
+                if *slot==STATUS_SLOT && *win==h && (x-px).hypot(y-py)>APP_DRAG => {
+                let (key,place,down)=(key.clone(),*place,(*px,*py));
+                self.start_status_drag(n,h,key,place,down);
+            }
+            Grab::Press { win,slot, place, x: px, y: py, drag, button,status, .. } => {
                 let far = (x - px).hypot(y - py);
                 if *button != Button::Left {
                     return;
@@ -165,7 +199,7 @@ impl App {
                         self.grab = Grab::TrayIcon { key, from: None };
                         self.paint_tray_drag();
                     }
-                    (Slot::Bar(Island::Status), Some(key)) if far > APP_DRAG => {
+                    (Slot::Bar(Island::Status), Some(key)) if status.is_none()&&*win==h&&far>APP_DRAG => {
                         let place=*place;
                         self.squeeze(n,Slot::Bar(Island::Status),false);
                         self.feel(n,Slot::Bar(Island::Status),place,None);
@@ -258,6 +292,10 @@ impl App {
             Grab::Island(i, grip) => {
                 let (i, grip) = (*i, *grip);
                 self.drag_island(n, i, x - grip);
+            }
+            Grab::Status(drag) => {
+                if h==drag.win && self.status_drag_current(drag) {self.paint_tray_drag();}
+                else {self.cancel_status_drag();}
             }
             Grab::TrayIcon { .. } => {
                 // Keep the source pane open to allow both tray reorder and dropping to the bar.
@@ -433,6 +471,7 @@ impl App {
 
     fn press(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayDown>) {
         let Some(n)=self.index(h)else{return;};
+        if self.cancel_status_drag(){return;}
         self.before_tray_pointer(h,button,x,y,native);
         self.cancel_spotify_volume_drag();
         if matches!(self.grab,Grab::Scrollbar{..}) {return;}
@@ -565,7 +604,7 @@ impl App {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), search: crate::search_identity::pointer_key(&self.st,self.screens[n].m.id,slot,&spot,self.search_menu_for(slot)), button,x,y,drag:if spot.native_tray_current(&self.st){spot.drag.clone()}else{None},take:spot.take,tray,local_headset_menu }
+                Grab::Press { win: h, slot, place, label: spot.label.clone(), search: crate::search_identity::pointer_key(&self.st,self.screens[n].m.id,slot,&spot,self.search_menu_for(slot)), button,x,y,drag:if spot.native_tray_current(&self.st){spot.drag.clone()}else{None},status:spot.status.clone(),take:spot.take,tray,local_headset_menu }
             }
         };
         self.watch_outside();
@@ -609,7 +648,7 @@ impl App {
     }
 
     fn release(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayUp>) {
-        if button!=Button::Left&&matches!(self.grab,Grab::Scrollbar{..}){return;}
+        if button!=Button::Left&&matches!(self.grab,Grab::Scrollbar{..}|Grab::Status(_)){return;}
         self.release_inner(h,button,x,y,native);
         self.clear_tray_release();
         self.finish_click_activation();
@@ -626,16 +665,17 @@ impl App {
         // Snapshot the actual native capture before releasing it ourselves.
         let spotify_captured = matches!(&self.grab, Grab::SpotifyVolume { win, .. }
             if *win == h && util::id(unsafe { GetCapture() }) == h);
+        let status_captured=matches!(&self.grab,Grab::Status(drag) if drag.win==h&&self.status_drag_current(drag));
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press {win,slot,place,label,search,button:b,tray,local_headset_menu,..} if win==h&&b==button=>{
+            Grab::Press {win,slot,place,label,search,button:b,tray,local_headset_menu,status,..} if win==h&&b==button=>{
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                if hit!=Some((slot,Some(place)))||spot.label!=label{return;}
+                if hit!=Some((slot,Some(place)))||spot.label!=label||spot.status!=status{return;}
                 let local=local_headset_menu&&local_headset_right(slot,&spot,button);
                 if !local {
                     if !spot.native_tray_current(&self.st){
@@ -723,6 +763,10 @@ impl App {
                 }
                 self.dirty |= topic::VIEW;
             }
+            Grab::Status(drag)=>{
+                self.end_tray_drag();
+                if status_captured&&button==Button::Left{self.drop_status(n,drag,x,y);}
+            }
             Grab::TrayIcon { key, from } => {
                 self.end_tray_drag();
                 if button == Button::Left {
@@ -775,7 +819,7 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Text(..) | Grab::Settings(..) | Grab::DesktopPress { .. } | Grab::IslandPress { .. } => {}
-            Grab::TrayIcon { .. } => self.end_tray_drag(),
+            Grab::TrayIcon { .. } | Grab::Status(_) => self.end_tray_drag(),
             Grab::Pin(_) => {
                 self.st.pin_drag = None;
                 self.dirty |= topic::SEARCH;
@@ -1047,11 +1091,99 @@ impl App {
         });
     }
 
+    fn status_frame(&self,n:usize)->Option<StatusFrame>{
+        if self.run.hands_off||!win::display_inputs_current()||self.st.display_profiles.pending()||self.shown.menu.is_some(){return None;}
+        let s=self.screens.get(n)?;
+        let monitor=s.m.id;
+        if !s.profile_inputs_ready()||s.side!=Side::Here||!self.st.bar_shows(monitor,Island::Status)||self.st.time_only(monitor){return None;}
+        let visible=|h|unsafe{
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic,IsWindowVisible};
+            IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()
+        };
+        if !visible(s.input)||!visible(s.show){return None;}
+        let surface=s.surface(STATUS_SLOT).filter(|s|s.what==What::Island(Island::Status))?;
+        let mut rows=Vec::new();
+        let mut seen=std::collections::HashSet::new();
+        for p in surface.page.order(){
+            let Some((spot,r))=s.spot(STATUS_SLOT,p)else{continue;};
+            let Some(key)=spot.status.as_ref()else{continue;};
+            if !spot.native_tray_snapshot_current(&self.st){continue;}
+            if ![r.x,r.y,r.w,r.h].into_iter().all(f32::is_finite)||r.w<=0.||r.h<=0. {return None;}
+            if s.hit(&self.st,r.cx(),r.cy())!=Some((STATUS_SLOT,Some(p))) {continue;}
+            if !seen.insert(key.clone()){return None;}
+            rows.push((key.clone(),r));
+        }
+        rows.sort_by(|(_,a),(_,b)|a.cx().total_cmp(&b.cx()));
+        if rows.windows(2).any(|w|w[0].1.right()>w[1].1.x+0.01){return None;}
+        Some(StatusFrame{monitor,island:surface.rect,scale:s.scale,rows})
+    }
+    fn start_status_drag(&mut self,n:usize,h:isize,key:StatusItem,place:Place,down:(f32,f32)){
+        self.squeeze(n,STATUS_SLOT,false);
+        self.feel(n,STATUS_SLOT,place,None);
+        self.hide_tip();
+        let frame=self.status_frame(n).filter(|frame|frame.rows.iter().any(|(i,r)|i==&key&&r.contains(down.0,down.1)));
+        let captured=util::id(unsafe{GetCapture()})==h;
+        match frame.filter(|_|captured) {
+            Some(frame)=>{
+                // Do not mistake an earlier Escape for cancellation of this drag.
+                let _=util::pressed(VK_ESCAPE);
+                // The watchdog sees physical buttons; WM_LBUTTON is logical.
+                use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics,SM_SWAPBUTTON};
+                let button_mask=if unsafe{GetSystemMetrics(SM_SWAPBUTTON)}!=0{2}else{1};
+                self.grab=Grab::Status(StatusDrag{win:h,key,button_mask,frame,order:self.st.cfg.bar.status_order.clone()});
+                self.paint_tray_drag();
+                self.watch_outside();
+            },
+            None=>{win::capture(None);self.let_go();}
+        }
+    }
+    fn status_drag_current(&self,drag:&StatusDrag)->bool{
+        util::id(unsafe{GetCapture()})==drag.win && self.st.cfg.bar.status_order==drag.order
+            && self.index(drag.win).and_then(|n|self.status_frame(n)).as_ref()==Some(&drag.frame)
+    }
+    pub(crate) fn cancel_status_drag(&mut self)->bool{
+        if !matches!(self.grab,Grab::Status(_)){return false;}
+        win::capture(None);self.let_go();true
+    }
+    pub(crate) fn status_overlay_lost(&mut self,h:isize){
+        if matches!(&self.grab,Grab::Status(drag) if drag.win==h||self.index(drag.win).is_some_and(|n|self.screens[n].show==h)){
+            self.cancel_status_drag();
+        }
+    }
+    pub(crate) fn check_status_drag(&mut self,down:u8){
+        if matches!(&self.grab,Grab::Status(drag) if down&drag.button_mask==0||util::pressed(VK_ESCAPE)||!self.status_drag_current(drag)){
+            self.cancel_status_drag();
+        }
+    }
+    fn drop_status(&mut self,n:usize,drag:StatusDrag,x:f32,y:f32){
+        let hit=self.screens[n].hit(&self.st,x,y);
+        if matches!(hit,Some((STATUS_SLOT,_))){
+            let Some(next)=drag.frame.before(&drag.key,x,y)else{return;};
+            let visible:Vec<_>=drag.frame.rows.iter().map(|(key,_)|key.clone()).collect();
+            let mut order=drag.order;
+            if order.move_before(&self.st.cfg.bar.default_status_order(),&visible,&drag.key,next){
+                self.set(|c|c.bar.status_order=order);
+                self.persist_pin_settings();
+            }
+        }else if let Some(key)=drag.key.detach_key().filter(|_|{
+            let ctx=self.screens[n].ctx;
+            rect(0.,0.,ctx.w,ctx.h).contains(x,y)
+        }){
+            // Preserve the established detach/group path, but never turn an
+            // individual battery badge into a generic detached section.
+            self.drop_tray_icon(n,key.into(),None,x,y);
+        }
+    }
+
     fn paint_tray_drag(&mut self) {
-        let Grab::TrayIcon { key, .. } = &self.grab else { return };
+        let key=match &self.grab{
+            Grab::TrayIcon{key,..}=>key.clone(),
+            Grab::Status(drag)=>drag.key.detach_key().unwrap_or("control:headset").into(),
+            _=>return,
+        };
         let icon=if key.starts_with("control:") {
             use crate::ui::g;
-            if !self.st.icons.borrow().contains_key(key) {
+            if !self.st.icons.borrow().contains_key(&key) {
                 let glyph=match key.as_str(){
                     "control:voice"=>g::HEADPHONES,"control:discord"=>g::MIC,"control:layout"=>g::KEYBOARD,"control:clock"=>g::CLOCK,"control:sound"=>g::VOLUME[3],"control:network"=>g::WIFI[4],
                     "control:desktop"=>'\u{E7F4}',"control:power"=>g::POWER,"control:headset"=>g::HEADPHONES,"control:weather"=>'\u{E706}',_=>'\u{E70E}',
@@ -1063,8 +1195,8 @@ impl App {
                 }) else {return};
                 self.st.icons.borrow_mut().insert(key.clone(),Some(smooth_compose::painter::Bitmap::new(64,64,px)));
             }
-            self.st.icon(key)
-        } else {self.st.tray_keys.index(key).and_then(|n|self.st.icon(&format!("tray:{n}")))};
+            self.st.icon(&key)
+        } else {self.st.tray_keys.index(&key).and_then(|n|self.st.icon(&format!("tray:{n}")))};
         let Some(icon)=icon else {return};
         if self.taking.is_none() {
             for screen in &mut self.screens {
@@ -1241,7 +1373,10 @@ impl App {
     /// change, not an ordinary draft edit. A search result on any Settings
     /// page is valid, but a retiring or clipped field is not.
     pub(crate) fn custom_shortcut_field_current(&self,f:Field)->bool{
-        if !matches!(f,Field::CustomShortcut(_))||self.run.hands_off||self.run.trial
+        matches!(f,Field::CustomShortcut(_))&&self.settings_policy_field_current(f)
+    }
+    pub(crate) fn settings_policy_field_current(&self,f:Field)->bool{
+        if !matches!(f,Field::CustomShortcut(_)|Field::CalendarLead)||self.run.hands_off||self.run.trial
             ||self.shown.menu.is_some()||!win::display_inputs_current()||self.st.display_profiles.pending()
             ||!matches!(self.panel(),Some(What::Settings(_))){return false;}
         let Some((n,Slot::Sheet))=self.front()else{return false;};
@@ -1263,11 +1398,11 @@ impl App {
     /// A queued field request may still match the old action while the
     /// setting itself is no longer the current field on this surface.
     fn custom_field_source_current(&self,n:usize,slot:Slot,f:Field)->bool{
-        !matches!(f,Field::CustomShortcut(_))||self.front()==Some((n,slot))
+        !matches!(f,Field::CustomShortcut(_)|Field::CalendarLead)||self.front()==Some((n,slot))
     }
     fn custom_field_interaction_current(&self,n:usize,slot:Slot,f:Field)->bool{
-        !matches!(f,Field::CustomShortcut(_))||self.st.field==Some(f)
-            &&self.custom_field_source_current(n,slot,f)&&self.custom_shortcut_field_current(f)
+        !matches!(f,Field::CustomShortcut(_)|Field::CalendarLead)||self.st.field==Some(f)
+            &&self.custom_field_source_current(n,slot,f)&&self.settings_policy_field_current(f)
     }
     pub(crate) fn composing(&self) -> bool {
         self.st.field.and_then(|f| self.st.drafts.get(&f)).is_some_and(TextBox::composing)
@@ -1285,8 +1420,8 @@ impl App {
         }
     }
     pub fn set_field(&mut self, f: Option<Field>) {
-        if let Some(field@Field::CustomShortcut(_))=f{
-            if !self.custom_shortcut_field_current(field){
+        if let Some(field@(Field::CustomShortcut(_)|Field::CalendarLead))=f{
+            if !self.settings_policy_field_current(field){
                 if self.st.field==Some(field){self.set_field(None);}
                 return;
             }
@@ -1441,7 +1576,7 @@ impl App {
         self.space_used=false;
         let k = VIRTUAL_KEY(k);
         if self.composing(){return;}
-        if matches!(self.grab,Grab::Scrollbar{..}) {
+        if matches!(self.grab,Grab::Scrollbar{..}|Grab::Status(_)) {
             if k==VK_ESCAPE {win::capture(None);self.let_go();}
             return;
         }
@@ -1826,7 +1961,7 @@ impl App {
         self.cancel_pending_tray_toggle();
         self.cancel_tray_loan();
         let toggle = |a: &mut App, w: What, any: bool| {
-            let here = a.here();
+            let here = a.shortcut_monitor();
             let open = a.shown.panel.as_ref().filter(|_| !a.soft).map(|p| (&p.what, p.monitor));
             match shortcut_answer(open, &w, here, any) {
                 ShortcutAnswer::Close => a.close(true),
@@ -1854,7 +1989,7 @@ impl App {
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
             Key::Notifications => {
                 if !self.st.cfg.home.notifications { return; }
-                let here=self.here();
+                let here=self.shortcut_monitor();
                 let target=if self.st.cfg.home.center_rows>0{What::Calendar}else{What::Home};
                 let current=self.shown.panel.as_ref().filter(|p| !self.soft && p.what==target);
                 let action=notification_shortcut(current.map(|p|p.monitor),target==What::Calendar || self.st.tab==Tab::Notes,here);
@@ -1865,7 +2000,7 @@ impl App {
                 }
             }
             Key::Tray => {
-                self.open(What::Quick(Quick::Tray), Some(self.here()), None);
+                self.open(What::Quick(Quick::Tray), Some(self.shortcut_monitor()), None);
                 // The icons only have places once Quick settings has been painted.
                 self.focus_tray = true;
             }
@@ -2223,7 +2358,7 @@ fn local_headset_right(slot:Slot,spot:&crate::ui::Spot,button:Button)->bool {
 fn legacy_headset_local_menu_does_not_require_a_native_callback(){
     let spot=crate::ui::Spot{native_tray:None,r:Rect::default(),act:Act::Tray(1),alt:Act::Open(What::Menu(Menu::Bar)),
         label:"fixture".into(),detail:String::new(),role:Role::Button,glow:None,value:0.,tip:None,
-        drag:Some("control:headset".into()),take:None,pic:None};
+        drag:Some("control:headset".into()),status:None,take:None,pic:None};
     assert!(local_headset_right(Slot::Bar(Island::Status),&spot,Button::Right));
     assert!(local_headset_right(Slot::Bar(Island::TrayGroup(3)),&spot,Button::Right));
     assert!(!local_headset_right(Slot::Pop,&spot,Button::Right));

@@ -65,8 +65,11 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 if matches!(exe.as_str(),"discord.exe"|"telegram.exe"|"zoom.exe"|"teams.exe"|"ms-teams.exe"|"spotify.exe"|"chrome.exe"|"firefox.exe"|"msedge.exe"|"brave.exe"|"vlc.exe"|"obs64.exe"|"whatsapp.exe"){
                     v.push(i(g::VOLUME[2],tr("Volume mixer"),Act::Open(What::Quick(Quick::Sound))));
                 }
-                if !v.is_empty(){v.push(None);}
             }
+            if let Some(window)=st.discord_on_task(id,monitor).and_then(|v|v.instance){
+                v.push(i(g::MIC,tr("Voice controls"),Act::Open(What::Menu(Menu::DiscordVoice(id.clone(),window)))));
+            }
+            if !v.is_empty(){v.push(None);}
             if open && !game {
                 v.push(i(g::ADD, tr("New window"), Act::NewWindow(id.clone())));
             } else if !open {
@@ -98,6 +101,19 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 }
             }
             v
+        }
+        Menu::DiscordVoice(id,window) => {
+            let Some(v)=st.discord_on_task(id,monitor).filter(|v|v.instance==Some(*window)) else {
+                return vec![i(QUESTION,tr("Discord controls unavailable"),Act::None)];
+            };
+            let mut rows=vec![i(QUESTION,&format!("Discord · {}",tr("Voice controls")),Act::None)];
+            if let Some(muted)=v.muted.filter(|_|st.cfg.bar.discord_mic){
+                rows.push(i(g::MIC,tr(if muted{"Unmute microphone"}else{"Mute microphone"}),Act::Discord(v,false)));
+            }
+            if let Some(deaf)=v.deaf.filter(|_|st.cfg.bar.discord_ears){
+                rows.push(i(g::HEADPHONES,tr(if deaf{"Undeafen"}else{"Deafen"}),Act::Discord(v,true)));
+            }
+            rows
         }
         Menu::Folder(name) => {
             if !st.local_start_folders() { return vec![]; }

@@ -123,6 +123,7 @@ pub fn spot_key(st:&State,monitor:isize,slot:Slot,spot:&Spot,guard:Option<&crate
     match slot{
         Slot::Bar(Island::TrayGroup(id))=>crate::search_identity::tray_access(st,monitor,id,Some(&spot.act),spot.drag.as_deref()),
         _ if crate::search_identity::status_headset_spot(slot,spot)=>crate::search_identity::status_tray_access(st,monitor,spot),
+        Slot::Bar(Island::Status) if spot.status.is_some()=>crate::search_identity::status_access(monitor,spot),
         _ if matches!(spot.act,crate::state::Act::Tray(_))=>crate::search_identity::raw_tray_access(st,monitor,slot,spot,false),
         _=>crate::search_identity::activation_key(&spot.act,guard),
     }
@@ -658,7 +659,7 @@ mod tests {
 
     fn mock_spot(act:Act,alt:Act,control:Option<&str>)->Spot{
         Spot{native_tray:None,r:Rect::default(),act,alt,label:"Synthetic".into(),detail:String::new(),role:Role::Button,
-            glow:None,value:0.,tip:None,drag:control.map(str::to_owned),take:None,pic:None}
+            glow:None,value:0.,tip:None,drag:control.map(str::to_owned),status:None,take:None,pic:None}
     }
     #[test]
     fn passive_and_drag_only_items_are_readable_but_never_invokable(){
@@ -703,6 +704,20 @@ mod tests {
         assert!(!field.matches(&None,Role::Button));
         assert!(!Ask::Value(None,0.5).matches(&None,Role::Field));
         assert!(!Ask::Text(None,TextValue::new("mock".into())).matches(&None,Role::Button));
+    }
+    #[test]
+    fn status_access_is_bound_to_the_actual_same_named_pin(){
+        use smooth_core::{config::Lang,status_order::Item as Key};
+        let st=State::new(Default::default(),smooth_platform::util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        let slot=Slot::Bar(Island::Status);
+        let mut a=mock_spot(Act::Toggle(What::Quick(crate::state::Quick::Bluetooth)),Act::None,Some("control:headset"));
+        a.status=Some(Key::Battery("receiver:one".into()));
+        let mut b=a.clone();b.status=Some(Key::Battery("receiver:two".into()));
+        let old=spot_key(&st,1,slot,&a,None);
+        let new=spot_key(&st,1,slot,&b,None);
+        assert!(old.is_some()&&new.is_some());
+        assert!(!Ask::Press(old,Role::Button).matches(&new,Role::Button));
+        assert_ne!(crate::search_identity::pointer_key(&st,1,slot,&a,None),crate::search_identity::pointer_key(&st,1,slot,&b,None));
     }
     #[test]
     fn inline_quick_tray_spot_is_not_a_legacy_headset_control() {

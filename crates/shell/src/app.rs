@@ -93,6 +93,7 @@ pub enum Tick {DragRestore,
     NativeStartEditor,
     Weather,
     Calendars,
+    CalendarReminders,
     Github,
     Limits,
     Agents,
@@ -589,7 +590,7 @@ pub struct App {
     elevated_attempted: bool,
     elevated_checked_pid: u32,
     elevated_owns_win: bool,
-    elevated_dispatch: Option<keys::Key>,
+    elevated_dispatch: Option<(keys::Key,isize)>,
     // The world outside.
     /// Screens covered by something that is full screen, and those where a window reaches the bar.
     pub covered: Vec<isize>,
@@ -648,6 +649,7 @@ pub struct App {
     start_stamp: Vec<(u64, Option<std::time::SystemTime>)>,
     calendar_refresh: smooth_core::calendar_sync::Refresh,
     calendar_snapshot: smooth_core::calendar_sync::Snapshot<smooth_core::ics::Event>,
+    calendar_reminders: crate::calendar_alerts::Runtime,
     /// A saved timer that could not be consumed is never overwritten later.
     timer_store_blocked: bool,
     /// How long to wait before each further look at them, the next one last.
@@ -1037,6 +1039,7 @@ impl App {
             start_stamp: vec![],
             calendar_refresh: Default::default(),
             calendar_snapshot: Default::default(),
+            calendar_reminders: Default::default(),
             timer_store_blocked: false,
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
@@ -1063,6 +1066,7 @@ impl App {
         if a.unsaved.config || a.unsaved.stash { a.after(Tick::Save, 400); }
         a.wallpaper();
         a.power();
+        a.calendar_inventory_changed();
         let now = Instant::now();
         for t in [Tick::Inbox, Tick::Minute, Tick::Weather, Tick::Calendars, Tick::Github, Tick::Limits, Tick::Agents, Tick::Look] {
             a.at(t, now);
@@ -1532,8 +1536,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn tick(&mut self, t: Tick) {
         match t {
             Tick::DragRestore=>self.restore_drag_target(),Tick::Outside => self.outside(),
+            Tick::CalendarReminders => self.tick_calendar_reminders(),
             Tick::Inbox => {
                 if import_calendar(&file("calendar-inbox"), &file("events.json"), &mut self.st.own) {
+                    self.calendar_inventory_changed();
                     self.dirty |= topic::AGENDA;
                 }
                 self.after(Tick::Inbox, 3000);
@@ -1908,6 +1914,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Ev::Shell(code, h) => self.shell(code, h),
             Ev::OverlayVisibility(h) => {
+                self.status_overlay_lost(h);
                 if self.battery_edit_panel()&&self.shown.panel.as_ref().and_then(|p|self.screen(p.monitor))
                     .is_some_and(|s|s.input==h||s.show==h){self.retire_battery_edits();}
                 // A reported hide retires its exact window lease even if it
@@ -1949,15 +1956,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.after(Tick::Display, 800);
                 self.after(Tick::Cover, 0);
                 self.after(Tick::Minute, 0);
+                self.calendar_inventory_changed();
                 for t in [Tick::Weather, Tick::Calendars, Tick::Github] {
                     self.later(t, 8000);
                 }
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
             Ev::Visible(on) => {
+                if !on {self.cancel_status_drag();}
                 if self.visible!=on{self.retire_battery_edits();}
                 self.screen_time();
                 self.visible = on;
+                if !on {self.clear_calendar_toast();}
                 self.sync_media_refresh(false);
                 self.sync_power_scope(false);
                 self.sync_discrete_shortcuts();
@@ -2347,13 +2357,24 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn borrow_fullscreen_focus(&mut self, monitor: isize, switch:Option<(u64,crate::switch_session::Target)>) -> Option<isize> {
         // This is called only by an explicit app/window action, not by hover or window events.
         let front = wins::foreground();
-        if self.has_keyboard() || wins::fullscreen(front).is_none() { return None; }
-        if switch.is_some_and(|(id,owner)|self.switch_focus_attempt(id,true)!=Some(true)||self.switch_front()!=Some(owner)){return None;}
-        let screen = self.screens.iter_mut().find(|s| s.m.id == monitor)?;
-        screen.vanish(false);
-        let input=screen.input;
-        if switch.is_some_and(|(id,owner)|self.switch_focus_attempt(id,true)!=Some(true)||self.switch_front()!=Some(owner)||wins::foreground()!=front){return None;}
-        if !win::focus_now(input) { return None; }
+        let pid = wins::pid(util::hwnd(front));
+        if !self.visible || !self.display_focus_current() || pid == 0 || self.has_keyboard()
+            || wins::fullscreen(front).is_none() { return None; }
+        let current = |a: &Self| a.display_focus_current() && wins::foreground() == front
+            && wins::pid(util::hwnd(front)) == pid && switch.is_none_or(|(id,owner)|
+                a.switch_focus_attempt(id,true)==Some(true) && a.switch_front()==Some(owner));
+        if !current(self) { return None; }
+        let input = self.screen(monitor).filter(|s| s.profile_inputs_ready())?.input;
+        // The layout can still say Gone/visible after native fullscreen or
+        // Show Desktop hid this HWND. Wake only our exact input, not its paint
+        // surface or another monitor, before asking Windows once for focus.
+        win::reconcile_visibility(input, true);
+        if !current(self) || !win::focus_now(input) {
+            if let Some(screen) = self.screen(monitor).filter(|s| s.input == input) { screen.reconcile_input_visibility(); }
+            return None;
+        }
+        if let Some(screen) = self.screens.iter_mut().find(|s| s.input == input) { screen.vanish(false); }
+        if wins::foreground() != input { return None; }
         self.before = front;
         self.active = true;
         Some(front)
@@ -2853,7 +2874,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 if !legacy_ids.is_empty(){
                     self.set(|cfg|for (old,id) in legacy_ids{
-                        if let Some(pin)=cfg.bar.battery_pins.iter_mut().find(|pin|**pin==old){pin.id=Some(id);}
+                        cfg.promote_battery_pin(&old,id);
                     });
                 }
             }
@@ -3228,6 +3249,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                         self.calendar_snapshot.reconcile(&st.cfg.feeds.calendars, results.into_iter().map(|(u,events,_)|(u,events)).collect());
                         st.events = self.calendar_snapshot.events().cloned().collect();
                         st.events.sort_by(|a,b| (a.start,&a.title).cmp(&(b.start,&b.title)));
+                        self.calendar_inventory_changed();
                         self.dirty |= topic::AGENDA;
                     }
                 }
@@ -3405,6 +3427,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
+        self.cancel_status_drag();
         self.retire_battery_edits();
         self.clear_tray_toggle();
         self.st.retire_sound_controls();
@@ -3734,11 +3757,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             elevated_input::Event::Closing => {
                 self.st.elevated_input_status = ElevatedInputStatus::Stopping;
             }
-            elevated_input::Event::Key(k) => {
+            elevated_input::Event::Key(receipt) => {
+                let owned_handoff = self.shown.panel.as_ref().filter(|_| !self.soft && self.before != 0)
+                    .and_then(|p| self.screen(p.monitor)).filter(|s| self.here() == s.m.id && s.profile_inputs_ready())
+                    .map(|s| (s.input, self.before));
+                let Some((k, monitor)) = receipt.current(owned_handoff) else { return; };
                 os::shell_trace::note("broker.key", [matches!(k, keys::Key::Win) as i64, self.elevated_owns_win as i64, 0, 0, 0]);
-                if self.elevated_input_allowed() && self.hook_policy().allows_elevated(
+                let anchor = if matches!(k, keys::Key::App(..)) { self.st.main } else { monitor };
+                if self.visible && !self.quit && self.display_focus_current()
+                    && self.screen(anchor).is_some_and(|s|s.profile_inputs_ready())
+                    && self.elevated_input_allowed() && self.hook_policy().allows_elevated(
                     k, self.elevated_owns_win, self.st.elevated_input_status == ElevatedInputStatus::Ready) {
-                    self.elevated_dispatch = Some(k);
+                    self.elevated_dispatch = Some((k,anchor));
                     self.key(k);
                     self.elevated_dispatch = None;
                 }
@@ -4459,6 +4489,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.st.monitor
         }
     }
+    /// Helper-originated menus use the monitor proved at physical capture;
+    /// never read a newer pointer location to reroute that action.
+    pub(crate) fn shortcut_monitor(&self) -> isize {
+        self.elevated_dispatch.map_or_else(||self.here(), |(_,monitor)|monitor)
+    }
     pub fn screen(&self, id: isize) -> Option<&Overlay> {
         self.screens.iter().find(|s| s.m.id == id)
     }
@@ -4655,12 +4690,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.screens[i].wake_explicit_input();
         self.screens[i].raise();
         if wins::foreground() != h {
-            win::focus(h);
-            if wins::foreground() != h {
-                if let (Some(broker), Some(key)) = (&self.elevated_broker, self.elevated_dispatch) {
+            if let (Some(broker), Some((key,_))) = (&self.elevated_broker, self.elevated_dispatch) {
+                // Use the physical menu receipt, never the ordinary synthetic
+                // foreground hint while an administrator app has the input.
+                if !win::focus_now(h) {
                     os::shell_trace::note("broker.focus_own", [h as i64, wins::foreground() as i64, 0, 0, 0]);
                     broker.focus_own(h, key);
                 }
+            } else {
+                win::focus(h);
             }
         }
         self.active = self.has_keyboard();
@@ -4716,6 +4754,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         let down = win::mouse_buttons();
         let previous = std::mem::replace(&mut self.outside_buttons, down);
+        self.check_status_drag(down);
         if down == 0 && !matches!(self.grab, crate::input::Grab::None) {
             // Windows may not deliver a release outside a background window's input region.
             // End the gesture without invoking its click action when the button is no longer held.
@@ -4867,6 +4906,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn close(&mut self, back: bool) { self.close_inner(back, true); }
     pub(crate) fn close_after_switch(&mut self) { self.close_inner(false, false); }
     fn close_inner(&mut self, back: bool, cancel_switch: bool) {
+        self.cancel_status_drag();
         if self.composing(){self.cancel_ime();}
         self.retire_battery_edits();
         self.cancel_pending_tray_toggle();
@@ -5077,6 +5117,63 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
         }
         self.dirty |= topic::NOTES;
+    }
+    pub(crate) fn calendar_inventory_changed(&mut self) {
+        self.calendar_reminders.invalidate();
+        if self.st.cfg.alerts.calendar_reminders.enabled && !self.run.hands_off && !self.run.trial {
+            self.later(Tick::CalendarReminders, 0);
+        }
+    }
+    pub(crate) fn calendar_notice_day(&self,key:&smooth_core::calendar_reminders::NoticeKey)->Option<smooth_core::date::Date>{
+        if !self.calendar_reminders.inventory_current(){return None;}
+        self.st.calendar_notices.iter().find(|n|&n.key==key).map(|n|n.day)
+    }
+    fn clear_calendar_toast(&mut self) {
+        if self.st.toast.as_ref().is_some_and(|t|matches!(t.to,To::Calendar(_))) {
+            self.st.toast=None;
+            self.dirty|=topic::NOTES;
+        }
+    }
+    fn tick_calendar_reminders(&mut self) {
+        let settings=&self.st.cfg.alerts.calendar_reminders;
+        if !settings.enabled || self.run.hands_off || self.run.trial {
+            self.cancel(Tick::CalendarReminders);
+            if !self.st.calendar_notices.is_empty() {
+                self.st.calendar_notices.clear();
+                self.dirty|=topic::AGENDA;
+            }
+            self.clear_calendar_toast();
+            return;
+        }
+        let now=util::now();
+        let local=util::to_local(now);
+        if self.calendar_reminders.needs_inventory(now,local) {
+            let v=smooth_core::calendar_reminders::collect(&self.st.own,self.calendar_snapshot.by_source(),
+                &self.st.hidden_events,settings,now,local,util::to_local_checked,util::sha256);
+            self.calendar_reminders.inventory(now,local,v);
+        }
+        let (rows,popup,wake)=self.calendar_reminders.tick(&file("calendar-reminders.json"),now,settings);
+        if rows!=self.st.calendar_notices {
+            self.st.calendar_notices=rows;
+            if self.st.toast.as_ref().is_some_and(|t|match &t.to {
+                To::Calendar(key)=>!self.st.calendar_notices.iter().any(|n|&n.key==key),_=>false,
+            }) { self.clear_calendar_toast(); }
+            self.dirty|=topic::AGENDA;
+        }
+        if let Some(n)=popup.filter(|_|self.visible && self.st.cfg.alerts.in_pill && !self.quiet()) {
+            // Don't give calendar text (which can include meeting codes or URLs)
+            // the Windows listener lease, OTP scanner or launch permissions.
+            let body=crate::calendar_alerts::phase(n.lead());
+            let note=notify::Note {link:None,id:0,app:tr("Calendar").into(),aumid:String::new(),
+                title:n.title,body,at:now,arrival_ticks:0,face:None};
+            let shown=self.st.display_note(&note);
+            let announce=format!("{}: {}. {}",shown.app,shown.title,shown.body);
+            crate::uia::announce(self,&announce);
+            self.st.toast=Some(Toast{note,until:Instant::now()+Duration::from_secs(u64::from(self.st.cfg.alerts.seconds)),
+                to:To::Calendar(n.key),native_lease:None});
+            self.dirty|=topic::NOTES;
+        }
+        self.after(Tick::CalendarReminders,wake.saturating_sub(now).clamp(1,60) as u64*1000);
     }
     pub fn quiet(&self) -> bool {
         self.st.cfg.alerts.do_not_disturb || self.st.timer.as_ref().is_some_and(|t| t.focus && t.paused.is_none())
@@ -5595,6 +5692,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        if was.bar!=self.st.cfg.bar||was.general.interface_percent()!=self.st.cfg.general.interface_percent(){
+            self.cancel_status_drag();
+        }
+        if was.bar.status_order!=self.st.cfg.bar.status_order{
+            // The same positional hit slot will now describe another widget.
+            for screen in &mut self.screens{screen.invalidate_profile_inputs();}
+            let status=Slot::Bar(Island::Status);
+            if self.hover.is_some_and(|(_,s,_)|s==status){self.hover=None;self.shown.tip=None;self.cancel(Tick::Tip);}
+            if self.focus.is_some_and(|(_,s,_)|s==status){self.show_focus(None);}
+        }
         if was.bar.battery_pins!=self.st.cfg.bar.battery_pins||was.bar.headsetcontrol!=self.st.cfg.bar.headsetcontrol
             ||was.bar.displays!=self.st.cfg.bar.displays||was.bar.all_screens!=self.st.cfg.bar.all_screens
             ||was.bar.floating_panels!=self.st.cfg.bar.floating_panels||was.bar.order!=self.st.cfg.bar.order
@@ -5619,6 +5726,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.drag_hover.suspend();self.cancel(Tick::DragRestore);
             self.hover=None;self.shown.tip=None;self.cancel(Tick::Tip);
             if self.focus.is_some_and(|(_,slot,_)|matches!(slot,Slot::Bar(_))){self.show_focus(None);}
+            self.cancel_status_drag();
             use crate::input::Grab;
             if matches!(self.grab,Grab::Press{slot:Slot::Bar(_),..}|Grab::App(..)|Grab::IslandPress{..}|Grab::Island(..)|Grab::TrayIcon{..}|Grab::Window){
                 // Do not call let_go: it may commit a drag to the old layout.
@@ -5697,6 +5805,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     || now.alerts.muted.iter().any(|id| identify(id,"")==Some(app)))
                 || preview==Preview::Off)
         }) {self.st.toast=None;self.dirty|=topic::NOTES;}
+        if was.alerts.calendar_reminders != now.alerts.calendar_reminders {
+            self.calendar_reminders.option_changed();
+            self.calendar_inventory_changed();
+            if !now.alerts.calendar_reminders.enabled { self.tick_calendar_reminders(); }
+        }
+        if !now.alerts.in_pill || self.quiet() { self.clear_calendar_toast(); }
         if was.alerts.codes && !now.alerts.codes { self.clear_code_offers(); }
         if was.alerts.in_pill && !now.alerts.in_pill && self.st.toast.as_ref().is_some_and(|t| t.native_lease.is_some()) {
             self.st.toast = None;
@@ -5811,6 +5925,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.calendar_snapshot.retain(&now.feeds.calendars);
             self.st.events = self.calendar_snapshot.events().cloned().collect();
             self.st.events.sort_by(|a,b| (a.start,&a.title).cmp(&(b.start,&b.title)));
+            self.calendar_inventory_changed();
             self.later(Tick::Calendars, 0);
         }
         if was.alerts.agents != now.alerts.agents {

@@ -64,6 +64,7 @@ pub enum Quick {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Menu {
     App(String),
+    DiscordVoice(String, os::wins::WindowBirth),
     StartApp(String),
     Folder(String),
     MoveTo(String),
@@ -126,6 +127,7 @@ pub enum Field {
     Background,
     Todo,
     Agenda,
+    CalendarLead,
     Timer,
     WifiPassword,
     Town,
@@ -442,6 +444,10 @@ pub enum Act {
     EventHide(EventKey),
     EventRestore(EventKey),
     CalendarRefresh,
+    CalendarReminderEnabled(bool),
+    CalendarReminderLead(u16,bool),
+    CalendarNotice(smooth_core::calendar_reminders::NoticeKey),
+    CalendarNoticeDismiss(smooth_core::calendar_reminders::NoticeKey),
     CalendarRemove(smooth_core::calendar_sync::CalendarTarget),
     CenterPage(usize),
     AgendaPage(usize),
@@ -566,6 +572,7 @@ pub enum To {
     Activity,
     /// A thread of T3 Code.
     Thread(String),
+    Calendar(smooth_core::calendar_reminders::NoticeKey),
     Tour,
     Update,
 }
@@ -812,6 +819,7 @@ pub struct State {
     pub weather: Option<Weather>,
     pub towns: Vec<Town>,
     pub calendar_busy:bool,
+    pub calendar_notices: Vec<smooth_core::calendar_reminders::Notice>,
     pub calendar_sources:Vec<Option<smooth_core::calendar_sync::CopyKind>>,
     pub events: Vec<Event>,
     pub hidden_events: Vec<HiddenEvent>,
@@ -989,7 +997,7 @@ impl State {
             weather: None,
             towns: vec![],
             events: vec![],
-            calendar_busy:false,calendar_sources:vec![],
+            calendar_busy:false,calendar_sources:vec![],calendar_notices:vec![],
             hidden_events: vec![],
             own: vec![],
             todos: vec![],
@@ -1597,6 +1605,14 @@ impl State {
         task.windows.iter().filter_map(|h| self.wins.iter().find(|w| w.hwnd == *h))
             .filter(|w| !self.own_only(monitor) || w.monitor == monitor)
             .collect()
+    }
+    pub(crate) fn discord_on_task(&self,id:&str,monitor:isize)->Option<crate::discord::Voice> {
+        if unresolved_window(id)||!self.catalog_id_unambiguous(id){return None;}
+        let voice=self.discord?;
+        voice.instance?;
+        let controls=(self.cfg.bar.discord_mic&&voice.muted.is_some())||(self.cfg.bar.discord_ears&&voice.deaf.is_some());
+        crate::discord::task_member(self.cfg.bar.discord_enabled,controls,(voice.hwnd,voice.pid),
+            self.windows_on(id,monitor).into_iter().map(|w|(w.hwnd,w.pid))).then_some(voice)
     }
     pub fn pill(&self) -> Pill {
         let now = Instant::now();

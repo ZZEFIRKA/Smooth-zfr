@@ -13,6 +13,8 @@ const PAD: f32 = 18.0;
 const LIST: f32 = 186.0;
 const AGENDA_PAGE: usize = 4;
 const AGENDA_NAV: f32 = 30.0;
+const CENTER_HEAD: f32 = 32.0;
+const CENTER_ROW: f32 = 48.0;
 
 fn tabs(st: &State) -> Vec<Tab> {
     let h = &st.cfg.home;
@@ -53,7 +55,9 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         y += 36.0 + 10.0 + LIST + 10.0;
     }
     if h.calendar {
-        y += 34.0 + 22.0 + weeks(st) as f32 * 40.0 + 8.0 + agenda_height(st) + 8.0 + 40.0 + PAD - 4.0;
+        y += calendar_height(st) + PAD - 4.0;
+        let rows=calendar_notice_count(st).min(2);
+        if rows>0 {y+=CENTER_HEAD+CENTER_ROW*rows as f32;}
     }
     (W, y.min(ctx.h - 24.0))
 }
@@ -145,6 +149,7 @@ pub fn draw(ui: &mut Ui) {
         }
     }
     if h.calendar {
+        home_calendar_notices(ui,&mut a);
         calendar(ui, a);
     }
 }
@@ -463,48 +468,101 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
     let hint = if st.day == today { tr("Add to today: lunch 13:00") } else { tr("Add to this day: lunch 13:00") };
     ui.field(a.cut_top(40.0), Field::Agenda, hint, Some(g::ADD), 13.0);
 }
+fn calendar_height(st:&State)->f32{
+    56.+weeks(st) as f32*40.+16.+agenda_height(st)+40.
+}
+fn calendar_notice_count(st:&State)->usize{
+    if st.cfg.alerts.calendar_reminders.enabled && st.cfg.home.center_rows>0 {st.calendar_notices.len()}else{0}
+}
 fn center_rows(st:&State,height:f32)->(f32,usize,usize,usize){
-    let base=PAD*2.+62.+56.+weeks(st) as f32*40.+16.+agenda_height(st)+40.;
+    let base=PAD*2.+62.+calendar_height(st);
+    let calendar=calendar_notice_count(st);
     let notes=if st.cfg.home.notifications{st.notes.len()}else{0};
     let todos=if st.cfg.home.todo{st.todos.iter().filter(|t|t.day==st.day).count()}else{0};
-    let cap=(((height-base-32.).max(0.)/48.) as usize).min(st.cfg.home.center_rows.min(9) as usize).min(notes+todos);
-    (base,cap,notes,todos)
+    let fit=(((height-base-CENTER_HEAD).max(0.)/CENTER_ROW) as usize).max(usize::from(calendar>0));
+    let cap=fit.min(st.cfg.home.center_rows.min(9) as usize).min(calendar+notes+todos);
+    (base,cap,calendar+notes,todos)
 }
+fn center_height(cap:usize)->f32{if cap==0{0.}else{CENTER_HEAD+CENTER_ROW*cap as f32}}
+
 pub fn date_size(st:&State,ctx:Ctx)->(f32,f32){
     let (base,cap,_,_)=center_rows(st,ctx.h-24.);
-    (396f32.min(ctx.w-24.),(base+if cap==0{0.}else{32.+48.*cap as f32}).min(ctx.h-24.))
+    (396f32.min(ctx.w-24.),(base+center_height(cap)).min(ctx.h-24.))
 }
-fn center(ui:&mut Ui,a:&mut Rect){
+fn calendar_notice(ui:&mut Ui, mut r:Rect, index:usize){
+    let n=&ui.st.calendar_notices[index];
+    let detail=crate::calendar_alerts::center_phase(n,ui.st.now_utc);
+    // Reuse the normal code-masking presentation preference, without offering
+    // calendar content as a clipboard login code or opening external URLs.
+    let title=crate::calendar_alerts::displayed_title(&n.title,ui.st.cfg.alerts.mask_codes);
+    let c=ui.c;
+    let spot=ui.spot(r.inset(0.,2.),&format!("{title}. {detail}"),10.,Act::CalendarNotice(n.key.clone()));
+    spot.detail=detail.clone();
+    r.cut_left(8.);
+    let icon=r.cut_left(32.).center(28.,28.);
+    ui.p.fill(icon,9.,c.accent.alpha(0.13));
+    ui.p.icon(g::CALENDAR,icon,15.,c.accent);
+    r.cut_left(9.);
+    ui.text(title,rect(r.x,r.y+4.,r.w,22.),13.,600,c.text);
+    ui.text(&detail,rect(r.x,r.y+24.,r.w,18.),12.,400,c.dim);
+}
+fn home_calendar_notices(ui:&mut Ui,a:&mut Rect){
     let st=ui.st;
-    let (_,cap,notes,todos)=center_rows(st,ui.p.area().h+0.5);
-    if cap==0{return}
+    let fit=(((a.h-calendar_height(st)-CENTER_HEAD).max(0.)/CENTER_ROW) as usize)
+        .min(calendar_notice_count(st)).min(2);
+    if fit==0{return;}
+    let mut head=a.cut_top(CENTER_HEAD);
+    ui.icon_button(head.cut_right(30.).center(26.,26.),g::RIGHT,tr("Open calendar"),Act::Open(What::Calendar));
+    ui.text(tr("Calendar reminders"),head,13.,600,ui.c.dim);
+    for n in 0..fit {calendar_notice(ui,a.cut_top(CENTER_ROW),n);}
+}
+fn center(ui:&mut Ui,a:&mut Rect,cap:usize,notes:usize,todos:usize){
+    if cap==0{return;}
+    let st=ui.st;let calendar=calendar_notice_count(st);
     let pages=(notes+todos).div_ceil(cap);
     let page=st.center_page.min(pages-1);
-    let mut head=a.cut_top(32.);
+    let mut head=a.cut_top(CENTER_HEAD);
     if pages>1{
         ui.icon_button(head.cut_right(30.),g::RIGHT,tr("Later"),Act::CenterPage((page+1)%pages));
         ui.icon_button(head.cut_right(30.),g::LEFT,tr("Earlier"),Act::CenterPage((page+pages-1)%pages));
         ui.right(&format!("{} / {}",page+1,pages),head.cut_right(62.),12.,500,ui.c.dim);
     }
-    let label=match (notes,todos){(0,_)=>tr("To do").to_owned(),(_,0)=>tr("Notifications").to_owned(),_=>format!("{} · {}",tr("Notifications"),tr("To do"))};
+    let label=if calendar>0 && notes==calendar && todos==0 {tr("Calendar reminders").to_owned()}
+        else {match (notes,todos){(0,_)=>tr("To do").to_owned(),(_,0)=>tr("Notifications").to_owned(),_=>format!("{} · {}",tr("Notifications"),tr("To do"))}};
     ui.text(&label,head,13.,600,ui.c.dim);
     let mut tasks=st.todos.iter().enumerate().filter(|(_,t)|t.day==st.day).skip((page*cap).saturating_sub(notes));
-    for n in page*cap..(page+1)*cap{
-        let r=a.cut_top(48.);
-        if n<notes {notice(ui,r,n);}
+    for n in page*cap..((page+1)*cap).min(notes+todos){
+        let r=a.cut_top(CENTER_ROW);
+        if n<calendar {calendar_notice(ui,r,n);}
+        else if n<notes {notice(ui,r,n-calendar);}
         else if let Some((i,_))=tasks.next(){task(ui,r.center(r.w,36.),i);}
     }
 }
 pub fn date(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
-    let mut a = ui.p.area().inset(PAD, PAD);
+    let full=ui.p.area();
+    let mut a = full.inset(PAD, PAD);
     let mut head = a.cut_top(50.0);
     clock_header(ui, &mut head, 28.0, 10.0);
     ui.text(&capital(&long_date(st.today())), head, 16.0, 600, c.text);
     ui.spot(head, tr("Date and time settings"), 10.0, Act::Url("ms-settings:dateandtime".into()));
     a.cut_top(12.0);
-    center(ui,&mut a);
-    calendar(ui, a);
+    let (_,cap,notes,todos)=center_rows(st,full.h+0.5);
+    let body=calendar_height(st)+center_height(cap);
+    if body>a.h+0.75 && a.h>0. {
+        // Keep both the notice center and the existing grid/add-event
+        // controls reachable on short or scaled displays.
+        ui.out.body=Some((a,body));
+    }else{
+        center(ui,&mut a,cap,notes,todos);
+        calendar(ui,a);
+    }
+}
+pub fn date_body(ui:&mut Ui){
+    let mut a=ui.p.area();
+    let (_,cap,notes,todos)=center_rows(ui.st,a.h+PAD*2.+62.+0.5);
+    center(ui,&mut a,cap,notes,todos);
+    calendar(ui,a);
 }
 
 pub fn music_rows(st: &State, col: usize) -> Vec<(usize, &(String, String))> {

@@ -49,15 +49,18 @@ pub fn now() -> i64 {
 }
 const EPOCH: i64 = 11_644_473_600;
 /// Seconds of local time for a moment in UTC, daylight saving included.
-pub fn to_local(utc: i64) -> i64 {
+pub fn to_local(utc: i64) -> i64 { to_local_checked(utc).unwrap_or(utc) }
+/// Strict form for an alarm: a failed timezone lookup is not UTC evidence.
+pub fn to_local_checked(utc: i64) -> Option<i64> {
     unsafe {
-        let t = ((utc + EPOCH) * 10_000_000) as u64;
+        let t = u64::try_from(utc.checked_add(EPOCH)?).ok()?.checked_mul(10_000_000)?;
         let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
         let (mut s, mut l, mut out) = (SYSTEMTIME::default(), SYSTEMTIME::default(), FILETIME::default());
-        if FileTimeToSystemTime(&ft, &mut s).is_err() || SystemTimeToTzSpecificLocalTime(None, &s, &mut l).is_err() || SystemTimeToFileTime(&l, &mut out).is_err() {
-            return utc;
-        }
-        ((out.dwHighDateTime as u64) << 32 | out.dwLowDateTime as u64) as i64 / 10_000_000 - EPOCH
+        FileTimeToSystemTime(&ft, &mut s).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &s, &mut l).ok()?;
+        SystemTimeToFileTime(&l, &mut out).ok()?;
+        i64::try_from((out.dwHighDateTime as u64) << 32 | out.dwLowDateTime as u64).ok()
+            .map(|t|t/10_000_000-EPOCH)
     }
 }
 pub fn local_now() -> i64 {

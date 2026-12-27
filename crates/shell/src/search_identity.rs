@@ -398,6 +398,26 @@ pub fn status_tray_access(st:&State,monitor:isize,spot:&crate::ui::Spot)->Option
     Some(ActivationKey(Activation::TrayGroup(TrayAccess { monitor, group: None, generation: st.tray_access_generation,
         membership: vec![], control: spot.drag.clone(), command: native_tray_command(st, index, false)? })))
 }
+pub fn status_access(monitor:isize,spot:&crate::ui::Spot)->Option<ActivationKey>{
+    let item=spot.status.as_ref()?;
+    let action=match &spot.act {
+        Act::None=>TrayCommand::Passive,
+        Act::ShowDesktop=>TrayCommand::ShowDesktop,
+        Act::Discord(v,e)=>TrayCommand::Discord(*v,*e),
+        Act::SwitchLayout=>TrayCommand::SwitchLayout,
+        Act::Open(w)=>TrayCommand::Open(w.clone()),
+        Act::Toggle(w)=>TrayCommand::Toggle(w.clone()),
+        _=>return None,
+    };
+    Some(ActivationKey(Activation::Status(StatusAccess{monitor,item:item.clone(),action})))
+}
+#[derive(Clone,PartialEq)]
+struct StatusAccess { monitor:isize,item:smooth_core::status_order::Item,action:TrayCommand }
+impl std::fmt::Debug for StatusAccess {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.debug_struct("StatusAccess").field("monitor",&self.monitor).finish_non_exhaustive()
+    }
+}
 pub fn tray_runtime_scope(key:Option<&ActivationKey>)->Option<(isize,u64)> {
     match key.map(|k|&k.0){
         Some(Activation::TrayGroup(access))=>Some((access.monitor,access.generation)),
@@ -429,6 +449,8 @@ enum TypedControl {
     Page(crate::state::Page),
     Autostart(bool),
     ShowAppAudioRouting(bool),
+    CalendarReminderEnabled(bool),
+    CalendarReminderLead(u16,bool),
 }
 impl TypedControl{
     fn of(act:&Act)->Option<Self>{
@@ -448,6 +470,8 @@ impl TypedControl{
             Act::Open(What::Settings(p))=>Self::Page(*p),
             Act::Autostart(on)=>Self::Autostart(*on),
             Act::ShowAppAudioRouting(on)=>Self::ShowAppAudioRouting(*on),
+            Act::CalendarReminderEnabled(on)=>Self::CalendarReminderEnabled(*on),
+            Act::CalendarReminderLead(minutes,on)=>Self::CalendarReminderLead(*minutes,*on),
             _=>return None,
         })
     }
@@ -467,8 +491,11 @@ enum Activation {
     MediaTrack(u64, smooth_platform::media::TransportAction),
     MediaSeek(u64),
     Taskbar(TaskbarCommand),
+    Discord(crate::discord::Voice,bool),
     Calendar(smooth_core::calendar_sync::CalendarTarget),
+    CalendarNotice(smooth_core::calendar_reminders::NoticeKey,bool),
     TrayGroup(TrayAccess),
+    Status(StatusAccess),
     DisplayProfile(smooth_core::display_profiles::Edit),
     BatteryPin(crate::views::device_battery::Edit),
     TypedControl(TypedControl),
@@ -476,13 +503,15 @@ enum Activation {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum TaskbarCommand {
-    Activate(String), Menu(String), Close(String), End(String), Window(isize), CloseWindow(isize),
+    Activate(String), Menu(String), DiscordMenu(String,smooth_platform::wins::WindowBirth),
+    Close(String), End(String), Window(isize), CloseWindow(isize),
 }
 impl TaskbarCommand {
     fn of(act: &Act) -> Option<Self> {
         Some(match act {
             Act::App(id) => Self::Activate(id.clone()),
             Act::Open(What::Menu(Menu::App(id))) => Self::Menu(id.clone()),
+            Act::Open(What::Menu(Menu::DiscordVoice(id,window))) => Self::DiscordMenu(id.clone(),*window),
             Act::CloseApp(id) => Self::Close(id.clone()),
             Act::EndTask(id) => Self::End(id.clone()),
             Act::Window(h) => Self::Window(*h),
@@ -504,6 +533,8 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::Menu(guard.clone(), ActionKey::of(act).unwrap_or(ActionKey::Unsupported))))
     } else if let Some(command)=TaskbarCommand::of(act) {
         Some(ActivationKey(Activation::Taskbar(command)))
+    } else if let Act::Discord(voice,ears)=act {
+        Some(ActivationKey(Activation::Discord(*voice,*ears)))
     } else if let Some(command)=NoteCommand::of(act) {
         Some(ActivationKey(Activation::Notification(command)))
     } else if let Some(command)=WifiCommand::of(act) {
@@ -526,6 +557,10 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::BatteryPin(edit.clone())))
     } else if let Act::DisplayProfile(edit)=act {
         Some(ActivationKey(Activation::DisplayProfile(edit.clone())))
+    } else if let Act::CalendarNotice(key)=act {
+        Some(ActivationKey(Activation::CalendarNotice(key.clone(),false)))
+    } else if let Act::CalendarNoticeDismiss(key)=act {
+        Some(ActivationKey(Activation::CalendarNotice(key.clone(),true)))
     } else if let Act::CalendarRemove(target)=act {
         Some(ActivationKey(Activation::Calendar(target.clone())))
     } else if let Act::Slide(Slide::Brightness(target))=act {
@@ -564,6 +599,8 @@ pub fn keyboard_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crat
         Some(PressKey{primary,alternate})
     }else if status_headset_spot(slot,spot) {
         Some(PressKey { primary: Some(status_tray_access(st,monitor,spot)?), alternate: activation_key(&spot.alt,guard) })
+    }else if slot==crate::overlay::Slot::Bar(smooth_core::config::Island::Status)&&spot.status.is_some(){
+        Some(PressKey{primary:Some(status_access(monitor,spot)?),alternate:activation_key(&spot.alt,guard)})
     }else if matches!(spot.act,Act::Tray(_)) {
         Some(PressKey {primary:Some(raw_tray_access(st,monitor,slot,spot,false)?),alternate:raw_tray_access(st,monitor,slot,spot,true)})
     }else{press_key(&spot.act,&spot.alt,guard)}
@@ -571,7 +608,7 @@ pub fn keyboard_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crat
 /// A native tray icon needs its exact render epoch and registration
 /// for pointer release too. Keep other controls' existing drag/click policy.
 pub fn pointer_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crate::ui::Spot,guard:Option<&MenuGuard>)->Option<PressKey>{
-    if matches!(spot.act,Act::Tray(_)) {
+    if matches!(spot.act,Act::Tray(_)) || spot.status.is_some() {
         keyboard_key(st,monitor,slot,spot,guard)
     } else { press_key(&spot.act,&spot.alt,guard) }
 }
@@ -615,6 +652,17 @@ mod tests {
             assert_ne!(press_key(&before, &Act::None, None), press_key(&after, &Act::None, None));
             let ask = crate::uia::Ask::Press(activation_key(&before, None), crate::ui::Role::Button);
             assert!(!ask.matches(&activation_key(&after, None), crate::ui::Role::Button));
+        }
+    }
+
+    #[test]
+    fn discord_press_binds_instance_state_and_operation() {
+        let v=crate::discord::Voice{hwnd:10,pid:5,muted:Some(false),deaf:Some(false),call:false,instance:None};
+        let action=Act::Discord(v,false);
+        let key=activation_key(&action,None).unwrap();
+        for other in [Act::Discord(v,true), Act::Discord(crate::discord::Voice{pid:6,..v},false),
+            Act::Discord(crate::discord::Voice{muted:Some(true),..v},false)] {
+            assert_ne!(activation_key(&other,None),Some(key.clone()));
         }
     }
 

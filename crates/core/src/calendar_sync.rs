@@ -120,6 +120,11 @@ impl<T> Snapshot<T> {
         }
     }
     pub fn events(&self) -> impl Iterator<Item = &T> { self.order.iter().filter_map(|url| self.sources.get(url)).flatten() }
+    /// The exact source remains private; local consumers may hash it for
+    /// occurrence identity without depending on a legacy 64-bit cache key.
+    pub fn by_source(&self) -> impl Iterator<Item = (&str, &[T])> {
+        self.order.iter().filter_map(|url| self.sources.get(url).map(|events|(url.as_str(),events.as_slice())))
+    }
 }
 
 pub(crate) fn unfold(text: &str) -> String {

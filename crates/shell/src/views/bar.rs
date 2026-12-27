@@ -11,6 +11,7 @@ use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, tr, weekday_short};
 use smooth_core::{rect, Rect};
+use smooth_core::status_order::Item as StatusItem;
 
 pub fn height(st: &State) -> f32 {
     if st.cfg.look.compact {
@@ -135,6 +136,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                         To::Sender => Act::NoteOpen(t.note.key(), t.native_lease),
                         To::Activity => Act::NoteDismiss(t.note.key(), None),
                         To::Thread(id) => Act::Agent(id.clone()),
+                        To::Calendar(key) => Act::CalendarNotice(key.clone()),
                         To::Tour=>Act::ReleaseTour(true),
                         To::Update => Act::Open(What::Update),
                     },
@@ -556,169 +558,166 @@ pub(crate) fn tray_source(st: &State, island: Island, idx: usize, marker: Option
 }
 
 fn voice_buttons(f:&mut Flow,st:&State,v:crate::discord::Voice,detached:bool){
-    for ears in [false,true]{
-        if !(if ears{st.cfg.bar.discord_ears}else{st.cfg.bar.discord_mic}) {continue}
-        let value=v.value(ears);
-        let caption=match (ears,value){
-            (_,None)=>tr("Discord controls unavailable"),
-            (true,Some(true))=>tr("Undeafen"),(true,_)=>tr("Deafen"),
-            (false,Some(true))=>tr("Unmute microphone"),(false,_)=>tr("Mute microphone"),
-        };
-        f.add(30.,|ui,r|{
-            let c=ui.c;
-            let col=match value{Some(true)=>c.bad,Some(false)=>c.text,None=>c.faint};
-            ui.p.icon(if ears{g::HEADPHONES}else{g::MIC},r,16.,col);
-            let s=ui.spot(r.center(30.,34.),caption,10.,if value.is_some(){Act::Discord(v,ears)}else{Act::None});
-            s.tip=Some(format!("Discord · {caption}"));
-            if detached{s.drag=Some("control:voice".into());s.alt=Act::Open(What::Menu(Menu::Bar));}
-        });
-    }
+    for ears in [false,true] {voice_button(f,st,v,ears,detached,false);}
+}
+fn voice_button(f:&mut Flow,st:&State,v:crate::discord::Voice,ears:bool,draggable:bool,status:bool){
+    if !(if ears{st.cfg.bar.discord_ears}else{st.cfg.bar.discord_mic}) {return}
+    let value=v.value(ears);
+    let caption=match (ears,value){
+        (_,None)=>tr("Discord controls unavailable"),
+        (true,Some(true))=>tr("Undeafen"),(true,_)=>tr("Deafen"),
+        (false,Some(true))=>tr("Unmute microphone"),(false,_)=>tr("Mute microphone"),
+    };
+    f.add(30.,|ui,r|{
+        let c=ui.c;
+        let col=match value{Some(true)=>c.bad,Some(false)=>c.text,None=>c.faint};
+        ui.p.icon(if ears{g::HEADPHONES}else{g::MIC},r,16.,col);
+        let s=ui.spot(r.center(30.,34.),caption,10.,if value.is_some(){Act::Discord(v,ears)}else{Act::None});
+        s.tip=Some(format!("Discord · {caption}"));
+        if draggable {s.drag=Some("control:voice".into());s.alt=Act::Open(What::Menu(Menu::Bar));}
+        if status {s.status=Some(if ears{StatusItem::DiscordEars}else{StatusItem::DiscordMic});}
+    });
 }
 fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
+    use StatusItem::*;
+    let bar=&st.cfg.bar;
     let c=f.c;
     let day=Date::of(st.now);
-            let chunk = |key: &str, f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
-                if !control_visible(&st.cfg.bar,key,only) { return; }
-                let from = f.x;
-                // The clickable area goes under what is drawn, so reserve it first.
-                let pad=if key=="control:headset" { 3.0 } else { 6.0 };
-                f.gap(pad);
-                draw(f);
-                f.gap(pad);
-                let r = rect(from, 4.0, f.x - from, f.h - 8.0);
-                if let Some(ui) = &mut f.ui {
-                    let s = ui.spot(r, label, 16.0, act);
-                    s.alt = Act::Open(What::Menu(Menu::Bar));
-                    s.detail = detail;
-                    s.drag = Some(key.into());
-                }
-            };
-            if let Some(w) = &st.weather {
-                chunk("control:weather", f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
+    let defaults=bar.default_status_order();
+    let ordered=if only.is_none(){bar.status_order.complete(&defaults)}else{defaults};
+    let accessories=control_visible(bar,"control:headset",only);
+    let badges=if accessories {device_battery::pinned(st)} else {Vec::new()};
+    let badge_key=|badge:&device_battery::Badge<'_>|StatusItem::battery(badge.pin.id.as_deref(),&badge.pin.name);
+    let (value_width,shown)=if badges.is_empty(){(0.,0)}else{
+        let mut measured=[false;101];
+        let mut value_width=["–","88%"].into_iter().map(|s|f.sh.measure(s,12.5,500,None).0).fold(0.0,f32::max);
+        for badge in &badges{
+            if let Some(charge)=badge.charge{
+                let i=usize::from(charge.percent);
+                if !measured[i]{measured[i]=true;value_width=value_width.max(f.sh.measure(&charge.text(),12.5,500,None).0);}
+            }
+        }
+        let value_width=value_width.ceil()+1.0;
+        let each=6.0+19.0+2.0+value_width;
+        let overflow=f.sh.measure(&format!("+{}",badges.len()),12.5,500,None).0.ceil()+1.0+18.0+16.0+4.0;
+        (value_width,device_battery::visible_badges(badges.len(),(monitor_width*0.32).max(overflow),each,overflow))
+    };
+    let visible_badges:std::collections::HashMap<_,_>=if shown==0{Default::default()}else{
+        let by_key:std::collections::HashMap<_,_>=badges.iter().map(|b|(badge_key(b),b)).collect();
+        ordered.iter().filter_map(|key|by_key.get(key).map(|&b|(key.clone(),b))).take(shown).collect()
+    };
+    let voice=st.discord.filter(|_|bar.discord_enabled);
+    let network_visible=control_visible(bar,"control:network",None);
+    for item in &ordered {
+        let key=item.detach_key().unwrap_or("control:headset");
+        if !control_visible(bar,key,only){continue;}
+        let chunk = |f:&mut Flow,label:&str,detail:String,act:Act,draw:&mut dyn FnMut(&mut Flow)| {
+            let from=f.x;
+            let pad=if key=="control:headset"{3.0}else{6.0};
+            f.gap(pad);draw(f);f.gap(pad);
+            let r=rect(from,4.0,f.x-from,f.h-8.0);
+            if let Some(ui)=&mut f.ui{
+                let spot=ui.spot(r,label,16.0,act);
+                spot.alt=Act::Open(What::Menu(Menu::Bar));
+                spot.detail=detail;
+                // Detached groups use their existing generic accessory key;
+                // inside Status these spots have an independent typed slot.
+                spot.drag=Some(key.into());
+                if only.is_none(){spot.status=Some(item.clone());}
+            }
+        };
+        match item {
+            Weather=>if let Some(w)=&st.weather{
+                chunk(f,tr("Weather"),degrees(st,w.temp),Act::Toggle(What::Weather),&mut |f|{
                     if !st.cfg.weather.temperature_only {
-                        f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
-                        f.gap(5.0);
+                        f.text(sky_glyph(w.sky,w.day),14.0,400,c.text);f.gap(5.0);
                     }
-                    f.text(&degrees(st, w.temp), 13.0, 600, c.text);
+                    f.text(&degrees(st,w.temp),13.0,600,c.text);
                 });
-            }
-            if st.cfg.bar.desktop_button {
-                chunk("control:desktop",f,tr("Show desktop"),String::new(),Act::ShowDesktop,&mut |f|f.icon('\u{E7F4}',15.0,c.text));
-            }
-            if let Some(v)=st.discord.filter(|_|st.cfg.bar.discord_enabled){
-                if st.cfg.bar.discord_mode==0 && control_visible(&st.cfg.bar,"control:voice",only){
-                    voice_buttons(f,st,v,true);
-                }
+            },
+            Desktop=>if bar.desktop_button{
+                chunk(f,tr("Show desktop"),String::new(),Act::ShowDesktop,&mut |f|f.icon('\u{E7F4}',15.0,c.text));
+            },
+            DiscordMic|DiscordEars=>if let Some(v)=voice.filter(|_|bar.discord_mode==0){
+                voice_button(f,st,v,*item==DiscordEars,true,only.is_none());
+            },
+            Discord=>if let Some(v)=voice{
                 let label=match v.muted{Some(false)=>tr("Unmuted"),Some(true)=>tr("Muted"),None=>tr("Discord controls unavailable")};
-                chunk("control:discord",f,tr("Discord status dot"),label.into(),Act::None,&mut |f|{
+                chunk(f,tr("Discord status dot"),label.into(),Act::None,&mut |f|{
                     f.add(17.,|ui,r|{
                         let (x,y)=(r.cx(),r.cy());
-                        ui.p.circle(x,y,7.5,match v.muted {
-                            Some(true)=>c.bad, Some(false) if st.discord_speaking=>c.good, _=>c.faint
+                        ui.p.circle(x,y,7.5,match v.muted{
+                            Some(true)=>c.bad,Some(false) if st.discord_speaking=>c.good,_=>c.faint,
                         });
-                        if v.muted==Some(true) {
-                            ui.p.segment((x-5.,y+5.),(x+5.,y-5.),2.,c.text);
-                        }
+                        if v.muted==Some(true){ui.p.segment((x-5.,y+5.),(x+5.,y-5.),2.,c.text);}
                     });
                 });
-            }
-            chunk("control:layout",f,tr("Keyboard layout"),st.layout_code.clone(),Act::SwitchLayout,&mut |f|{
+            },
+            Layout=>chunk(f,tr("Keyboard layout"),st.layout_code.clone(),Act::SwitchLayout,&mut |f|{
                 f.add(28.,|ui,r|ui.center(&st.layout_code,r,12.5,600,c.text));
-            });
-            chunk("control:tray", f, tr("Tray"), String::new(), Act::Toggle(What::Quick(Quick::Tray)), &mut |f| f.icon('\u{E70E}', 14.0, c.text));
-            let battery = st.battery.as_ref().map(|b| format!("{}%", b.percent));
-            chunk("control:power", f, tr("Power"), battery.clone().unwrap_or_default(), Act::Toggle(What::Quick(Quick::Power)), &mut |f| {
-                if let Some(b) = &st.battery {
-                    f.icon(battery_glyph(b), 17.0, if b.percent <= 10 && !b.plugged { c.bad } else { c.text });
-                    f.gap(3.0);
-                    f.sized(battery.as_deref().unwrap_or_default(), "88%", 12.5, 400, c.dim);
-                } else {
-                    f.icon(if st.mode == Some(smooth_platform::power::Mode::Efficiency) { g::LEAF } else { g::POWER }, 14.0, c.text);
-                }
-            });
-            if !st.cfg.bar.battery_pins.is_empty()&&control_visible(&st.cfg.bar,"control:headset",only){
-                // The device list has no saved-count cap. Bound only the
-                // displayed width so many pins cannot consume the taskbar;
-                // the +N button opens all rows in the scrollable panel.
-                let badges=device_battery::pinned(st);
-                // Measure stable digit samples and each distinct actual
-                // reading once, not every possible value on every redraw.
-                let mut measured=[false;101];
-                let mut value_width=["–","88%"].into_iter().map(|s|f.sh.measure(s,12.5,500,None).0).fold(0.0,f32::max);
-                for badge in &badges{
-                    if let Some(charge)=badge.charge{
-                        let i=usize::from(charge.percent);
-                        if !measured[i]{measured[i]=true;value_width=value_width.max(f.sh.measure(&charge.text(),12.5,500,None).0);}
-                    }
-                }
-                let value_width=value_width.ceil()+1.0;
-                let each=6.0+19.0+2.0+value_width;
-                let overflow=f.sh.measure(&format!("+{}",badges.len()),12.5,500,None).0.ceil()+1.0+18.0+16.0+4.0;
-                let budget=(monitor_width*0.32).max(overflow);
-                let shown=device_battery::visible_badges(badges.len(),budget,each,overflow);
-                for badge in badges.iter().take(shown){
-                    let value=badge.charge.map_or_else(||"–".into(),device_battery::Charge::text);
-                    let label=format!("{}: {}",tr("Device battery"),badge.name);
-                    chunk("control:headset",f,&label,badge.detail(),Act::Toggle(What::Quick(Quick::Bluetooth)),&mut |f|{
-                        let col=match badge.charge{
-                            Some(charge) if charge.last_known=>c.dim,
-                            Some(charge) if charge.charging=>c.good,
-                            Some(charge) if charge.percent<=15=>c.bad,
-                            Some(_)=>c.text,
-                            None=>c.dim,
-                        };
-                        f.add(19.0,|ui,r|if badge.radio{device_battery::bar_icon(ui,r,badge.kind,badge.charge)}else{
-                            ui.p.icon(g::HEADPHONES,r,14.0,col);
-                        });
-                        f.gap(2.0);
-                        f.add(value_width,|ui,r|ui.text(&value,r,12.5,500,col));
+            }),
+            Tray=>chunk(f,tr("Tray"),String::new(),Act::Toggle(What::Quick(Quick::Tray)),&mut |f|f.icon('\u{E70E}',14.0,c.text)),
+            Power=>{
+                let battery=st.battery.as_ref().map(|b|format!("{}%",b.percent));
+                chunk(f,tr("Power"),battery.clone().unwrap_or_default(),Act::Toggle(What::Quick(Quick::Power)),&mut |f|{
+                    if let Some(b)=&st.battery{
+                        f.icon(battery_glyph(b),17.0,if b.percent<=10&&!b.plugged{c.bad}else{c.text});
+                        f.gap(3.0);f.sized(battery.as_deref().unwrap_or_default(),"88%",12.5,400,c.dim);
+                    }else{f.icon(if st.mode==Some(smooth_platform::power::Mode::Efficiency){g::LEAF}else{g::POWER},14.0,c.text);}
+                });
+            },
+            Battery(_)|LegacyBattery(_)=>if let Some(badge)=visible_badges.get(item){
+                let value=badge.charge.map_or_else(||"–".into(),device_battery::Charge::text);
+                let label=format!("{}: {}",tr("Device battery"),badge.name);
+                chunk(f,&label,badge.detail(),Act::Toggle(What::Quick(Quick::Bluetooth)),&mut |f|{
+                    let col=match badge.charge{
+                        Some(charge) if charge.last_known=>c.dim,
+                        Some(charge) if charge.charging=>c.good,
+                        Some(charge) if charge.percent<=15=>c.bad,
+                        Some(_)=>c.text,None=>c.dim,
+                    };
+                    f.add(19.0,|ui,r|if badge.radio{device_battery::bar_icon(ui,r,badge.kind,badge.charge)}else{
+                        ui.p.icon(g::HEADPHONES,r,14.0,col);
                     });
-                }
-                if shown<badges.len(){
-                    let more=format!("+{}",badges.len()-shown);
-                    chunk("control:headset",f,tr("More device batteries"),more.clone(),Act::Toggle(What::Quick(Quick::Bluetooth)),&mut |f|{
-                        f.icon(g::MORE,14.0,c.dim);f.gap(4.0);f.sized(&more,&format!("+{}",badges.len()),12.5,500,c.text);
-                    });
-                }
-            }
-            else if st.cfg.bar.battery_pins.is_empty()&&control_visible(&st.cfg.bar,"control:headset",only){
+                    f.gap(2.0);f.add(value_width,|ui,r|ui.text(&value,r,12.5,500,col));
+                });
+            },
+            MoreBatteries=>if shown<badges.len(){
+                let more=format!("+{}",badges.len()-shown);
+                chunk(f,tr("More device batteries"),more.clone(),Act::Toggle(What::Quick(Quick::Bluetooth)),&mut |f|{
+                    f.icon(g::MORE,14.0,c.dim);f.gap(4.0);f.sized(&more,&format!("+{}",badges.len()),12.5,500,c.text);
+                });
+            },
+            HeadsetFallback=>if bar.battery_pins.is_empty(){
                 if let Some((n,level))=super::quick::wireless_headset(st){
-                    chunk("control:headset",f,tr("Headset battery"),format!("{level}%"),Act::Tray(n),&mut |f|{
-                        f.add(23.,|ui,r|super::quick::tray_art(ui,n,r));
-                    });
+                    chunk(f,tr("Headset battery"),format!("{level}%"),Act::Tray(n),&mut |f|f.add(23.,|ui,r|super::quick::tray_art(ui,n,r)));
                 }
-            }
-            let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
-            chunk("control:network", f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
-                if !st.in_use.microphone.is_empty() {
-                    f.icon(g::MIC, 13.0, c.warn);
-                    f.gap(7.0);
-                }
-                if !st.in_use.camera.is_empty() {
-                    f.icon(g::CAMERA, 13.0, c.good);
-                    f.gap(7.0);
-                }
-                f.icon(net_glyph(st), 15.0, if st.net.online { c.text } else { c.dim });
-                if !st.cfg.bar.split_controls && control_visible(&st.cfg.bar,"control:sound",None) {
-                    f.gap(8.0);
-                    f.icon(volume_glyph(st), 15.0, c.text);
-                }
-            });
-            if st.cfg.bar.split_controls || only.is_some() || !control_visible(&st.cfg.bar,"control:network",None) {
-                chunk("control:sound", f, tr("Sound"), percent(st.sound.volume), Act::Toggle(What::Quick(Quick::Sound)), &mut |f| f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text }));
-            }
-            let clock = st.current_clock();
-            let now = smooth_core::i18n::long_date(day) + ", " + &clock;
-            chunk("control:clock", f, tr("Calendar"), now, Act::Toggle(if st.cfg.bar.classic_home { What::Home } else { What::Calendar }), &mut |f| {
-                f.text(&format!("{} {}", weekday_short(day.weekday()), day.d), 13.0, 400, c.dim);
-                f.gap(7.0);
-                if st.cfg.general.clock_seconds {
-                    let w = current_clock_width(st, f.sh, &clock, 13.5, 600).ceil() + 1.0;
-                    f.add(w, |ui, r| ui.text(&clock, r, 13.5, 600, c.text));
-                } else {
-                    f.sized(&clock, &st.clock(20 * 60), 13.5, 600, c.text);
-                }
-            });
+            },
+            Network=>{
+                let now=format!("{}, {}",if st.net.name.is_empty(){tr("Not connected")}else{&st.net.name},percent(st.sound.volume));
+                chunk(f,tr("Quick settings"),now,Act::Toggle(What::Quick(Quick::Main)),&mut |f|{
+                    if !st.in_use.microphone.is_empty(){f.icon(g::MIC,13.0,c.warn);f.gap(7.0);}
+                    if !st.in_use.camera.is_empty(){f.icon(g::CAMERA,13.0,c.good);f.gap(7.0);}
+                    f.icon(net_glyph(st),15.0,if st.net.online{c.text}else{c.dim});
+                    if !bar.split_controls&&control_visible(bar,"control:sound",None){f.gap(8.0);f.icon(volume_glyph(st),15.0,c.text);}
+                });
+            },
+            Sound=>if bar.split_controls||only.is_some()||!network_visible{
+                chunk(f,tr("Sound"),percent(st.sound.volume),Act::Toggle(What::Quick(Quick::Sound)),&mut |f|f.icon(volume_glyph(st),15.0,if st.sound.muted{c.dim}else{c.text}));
+            },
+            Clock=>{
+                let clock=st.current_clock();
+                let now=smooth_core::i18n::long_date(day)+", "+&clock;
+                chunk(f,tr("Calendar"),now,Act::Toggle(if bar.classic_home{What::Home}else{What::Calendar}),&mut |f|{
+                    f.text(&format!("{} {}",weekday_short(day.weekday()),day.d),13.0,400,c.dim);f.gap(7.0);
+                    if st.cfg.general.clock_seconds{
+                        let w=current_clock_width(st,f.sh,&clock,13.5,600).ceil()+1.0;
+                        f.add(w,|ui,r|ui.text(&clock,r,13.5,600,c.text));
+                    }else{f.sized(&clock,&st.clock(20*60),13.5,600,c.text);}
+                });
+            },
+        }
+    }
 }
 fn background_apps(f: &mut Flow, st: &State, id: u16,monitor_width:f32) {
     let icons = super::quick::tray_group(st, id);
@@ -983,13 +982,14 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(8.0);
         }
         Pill::Toast => {
-            let Some(Toast { note: original, native_lease, .. }) = &st.toast else { return };
+            let Some(Toast { note: original, native_lease, to, .. }) = &st.toast else { return };
             let n=&*st.display_note(original);
             f.gap(16.0);
             f.add(32.0, |ui, r| match smooth_core::color::Color::parse(&n.body) {
                 _ if !n.aumid.is_empty() || n.face.is_some() => ui.sender(n, r.center(34.0, 34.0)),
                 Some(picked) => ui.p.fill(r.center(30.0, 30.0), 9.0, picked),
                 None if n.app == smooth_core::APP => super::welcome::mark(ui, r.center(26.0, 26.0)),
+                None if matches!(to, To::Calendar(_)) => ui.p.icon(g::CALENDAR, r, 20.0, c.dim),
                 None => ui.p.icon(g::BELL, r, 20.0, c.dim),
             });
             f.gap(13.0);
@@ -1005,7 +1005,9 @@ fn pill(f: &mut Flow, st: &State) {
             }
             f.gap(8.0);
             f.add(30.0, |ui, r| {
-                ui.icon_button(r.center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(original.key(), *native_lease));
+                let action=if let To::Calendar(key)=to{Act::CalendarNoticeDismiss(key.clone())}
+                    else{Act::NoteDismiss(original.key(),*native_lease)};
+                ui.icon_button(r.center(28.0, 28.0), g::CLOSE, tr("Dismiss"), action);
             });
             f.gap(12.0);
         }
@@ -1311,6 +1313,46 @@ mod tests {
         smooth_core::i18n::set_language(Lang::En);Ok(())
     }
 
+    #[test]
+    #[ignore="Windows native offscreen rendering; no real desktop or wireless devices"]
+    fn reordered_status_keeps_individual_battery_and_clock_actions_across_scales()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::reordered_status_keeps_individual_battery_and_clock_actions_across_scales")){return Ok(());}
+        use smooth_core::{config::{BatteryPin,Lang},feeds::Weather};
+        use smooth_platform::radio_battery::{Device,Kind,Source};
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.weather=Some(Weather{temp:1.,feels:1.,wind:0.,humidity:0.,sky:Sky::Clear,day:true,hours:vec![],days:vec![]});
+        st.radio_devices=Some(vec![("receiver:a",Kind::Mouse),("receiver:b",Kind::Headset)].into_iter().map(|(id,kind)|Device{
+            id:id.into(),name:"Same name".into(),kind,battery:Some(75),charging:Some(true),source:Source::Hidpp,container:None,estimated:false,
+        }).collect());
+        st.cfg.bar.battery_pins=st.radio_devices.as_ref().unwrap().iter().map(|d|BatteryPin{name:d.name.clone(),id:Some(d.id.clone())}).collect();
+        let (a,b)=(StatusItem::Battery("receiver:a".into()),StatusItem::Battery("receiver:b".into()));
+        let default=st.cfg.bar.default_status_order();
+        let prior=[StatusItem::Weather,StatusItem::Layout,StatusItem::Tray,a.clone(),b.clone(),StatusItem::Sound,StatusItem::Clock];
+        assert!(st.cfg.bar.status_order.move_before(&default,&prior,&b,Some(&StatusItem::Weather)));
+        let mut expected=vec![b.clone()];expected.extend(prior.into_iter().filter(|i|i!=&b));
+        for scale in [1.0f32,1.5,2.0]{
+            let ctx=Ctx{apps:0,monitor:1,w:1920.0,h:1080.0};
+            let (w,h)=size(&st,&gfx.shared,ctx,Island::Status);
+            gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Island::Status);
+                let spots:Vec<_>=ui.out.spots.iter().filter(|p|p.status.is_some()).collect();
+                assert_eq!(spots.iter().filter_map(|s|s.status.clone()).collect::<Vec<_>>(),expected);
+                assert!(spots.windows(2).all(|p|p[0].r.right()<=p[1].r.x+0.01));
+                for key in [&a,&b] {
+                    let spot=spots.iter().find(|p|p.status.as_ref()==Some(key)).unwrap();
+                    assert!(matches!(spot.act,Act::Toggle(What::Quick(Quick::Bluetooth))));
+                    assert!(spot.detail.contains("75%")&&spot.detail.contains(tr("Charging")));
+                }
+                assert!(matches!(spots.last().unwrap().act,Act::Toggle(What::Home|What::Calendar)));
+            })?;
+        }
+        Ok(())
+    }
     #[test]
     fn clock_can_detach_dock_and_return() {
         let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});

@@ -223,6 +223,7 @@ pub fn rows(st: &State) -> (Vec<Row<'_>>, Vec<Row<'_>>) {
 }
 
 pub struct Badge<'a> {
+    pub pin: &'a BatteryPin,
     pub name: &'a str,
     pub kind: Kind,
     pub radio: bool,
@@ -232,10 +233,13 @@ pub struct Badge<'a> {
 
 impl Badge<'_> {
     pub fn detail(&self) -> String {
-        let provider = if self.source == Some(Source::HeadsetControl) { " · HeadsetControl" } else { "" };
-        match self.charge {
+        Self::detail_for(self.name,self.charge,self.source)
+    }
+    fn detail_for(name:&str,charge:Option<Charge>,source:Option<Source>)->String{
+        let provider = if source == Some(Source::HeadsetControl) { " · HeadsetControl" } else { "" };
+        match charge {
             Some(charge) => {
-                let mut detail = format!("{}: {}", self.name, charge.text());
+                let mut detail = format!("{}: {}", name, charge.text());
                 if charge.last_known {detail += &format!(" · {}", tr("Last known battery level"));}
                 if charge.charging {
                     detail += &format!(" · {}", tr("Charging"));
@@ -246,7 +250,7 @@ impl Badge<'_> {
                 detail += provider;
                 detail
             }
-            None => format!("{}: {}{provider}", self.name, tr("Battery level unavailable")),
+            None => format!("{}: {}{provider}", name, tr("Battery level unavailable")),
         }
     }
 }
@@ -298,7 +302,7 @@ fn badge<'a>(st:&'a State,pin:&'a BatteryPin)->Badge<'a>{
     let name=pin.name.as_str();let id=pin.id.as_deref();
     let render=|name,kind,radio,row|{
         let v=observed_at(st,row,Instant::now());
-        Badge{name,kind,radio,charge:v.map(|v|v.0),source:v.and_then(|v|v.1)}
+        Badge{pin,name,kind,radio,charge:v.map(|v|v.0),source:v.and_then(|v|v.1)}
     };
     if let Some(id)=id.filter(|id|receiver_id(id)){
         return unique_radio(st,id).map_or_else(||render(name,Kind::Other,true,Row::Missing(pin)),|d|{
@@ -362,7 +366,7 @@ pub fn observed_status(st:&State,row:Row<'_>)->&'static str{
 
 pub fn observed_detail(st:&State,row:Row<'_>)->String{
     match observed_at(st,row,Instant::now()){
-        Some((charge,source)) if charge.last_known=>Badge{name:row.name(),kind:row.kind(),radio:row.radio(),charge:Some(charge),source}.detail(),
+        Some((charge,source)) if charge.last_known=>Badge::detail_for(row.name(),Some(charge),source),
         Some(_)=>row.detail(),
         None=>format!("{}: {}",row.name(),observed_status(st,row)),
     }
@@ -459,14 +463,9 @@ pub fn color(ui: &Ui, charge: Charge) -> Color {
 }
 
 pub fn bar_icon(ui: &Ui, r: Rect, kind: Kind, charge: Option<Charge>) {
-    let (x, y) = (r.cx(), r.cy());
-    icon(ui, rect(x - 10.0, y - 12.0, 20.0, 18.0), kind, if charge.is_some() { ui.c.text } else { ui.c.dim });
-    if let Some(charge) = charge {
-        ui.p.fill(rect(x - 8.0, y + 8.0, 16.0, 2.0), 1.0, ui.c.track);
-        if charge.percent > 0 {
-            ui.p.fill(rect(x - 8.0, y + 8.0, 16.0 * charge.percent as f32 / 100.0, 2.0), 1.0, color(ui, charge));
-        }
-    }
+    // The percentage already conveys the level. Center the glyph on the
+    // same row as the value and leave charging detail in the device panel.
+    icon(ui, r, kind, if charge.is_some() { ui.c.text } else { ui.c.dim });
 }
 
 #[cfg(test)]

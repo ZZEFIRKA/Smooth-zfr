@@ -17,6 +17,8 @@ pub struct Voice {
     pub muted: Option<bool>,
     pub deaf: Option<bool>,
     pub call: bool,
+    /// A successful native read from this particular window lifetime.
+    pub instance: Option<wins::WindowBirth>,
 }
 impl Voice {
     pub fn value(self, ears: bool) -> Option<bool> {
@@ -47,11 +49,16 @@ fn window() -> Option<Voice> {
     unsafe {
         EnumWindows(Some(add), LPARAM(&mut v as *mut _ as isize)).ok()?;
     }
-    v.into_iter().filter_map(|h| Some(Voice { hwnd: util::id(h), pid: owner(h)?, muted: None, deaf: None, call: false })).max_by_key(|v| unsafe { IsWindowVisible(util::hwnd(v.hwnd)).as_bool() })
+    v.into_iter().filter_map(|h| Some(Voice { hwnd: util::id(h), pid: owner(h)?, muted: None, deaf: None, call: false, instance: None })).max_by_key(|v| unsafe { IsWindowVisible(util::hwnd(v.hwnd)).as_bool() })
 }
 fn read(v: &mut Voice, command: Option<(Voice, bool)>) -> Option<()> {
     unsafe {
         let h = util::hwnd(v.hwnd);
+        v.instance = None;
+        let instance = wins::WindowBirth::capture(v.hwnd).filter(|window|window.pid()==v.pid);
+        if owner(h)? != v.pid || command.is_some_and(|(before,_)|
+            before.pid!=v.pid || before.hwnd!=v.hwnd
+                || before.instance.is_some_and(|proof|Some(proof)!=instance || !proof.live())) {return None;}
         let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
         let root = u.ElementFromHandle(h).ok()?;
         let find = |id: &str| root.FindFirst(TreeScope_Descendants, &u.CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(id)).ok()?).ok();
@@ -72,15 +79,34 @@ fn read(v: &mut Voice, command: Option<(Voice, bool)>) -> Option<()> {
                 root.FindFirst(TreeScope_Descendants, &cond).and_then(|b| b.CurrentControlType()).is_ok_and(|t| t == UIA_ButtonControlTypeId)
             });
         if let Some((before, headphones)) = command {
-            if before.pid != v.pid || before.hwnd != v.hwnd || before.value(headphones)? != v.value(headphones)? || owner(h)? != v.pid {
+            if before.value(headphones)? != v.value(headphones)?
+                || before.instance.is_some_and(|proof| !proof.live()) || owner(h)? != v.pid {
                 return None;
             }
             let p = if headphones { ears } else { mic }?;
             p.Toggle().ok()?;
         }
+        v.instance = instance.filter(wins::WindowBirth::live);
         Some(())
     }
 }
+/// Open a taskbar entry only for the exact observed native Discord window,
+/// never a matching title, launcher name, or another instance in that app.
+pub fn task_member(enabled:bool, has_controls:bool, target:(isize,u32), windows:impl Iterator<Item=(isize,u32)>)->bool {
+    enabled && has_controls && target.0 != 0 && target.1 != 0
+        && windows.filter(|window| *window == target).take(2).count() == 1
+}
+
+#[test]
+fn task_menu_is_gated_and_never_uses_another_window_or_client() {
+    let v=(123,7);
+    assert!(task_member(true,true,v,[(122,7),v,(125,9)].into_iter()));
+    assert!(!task_member(false,true,v,[v].into_iter()));
+    assert!(!task_member(true,false,v,[v].into_iter()));
+    assert!(!task_member(true,true,v,[(123,8),(124,7)].into_iter()));
+    assert!(!task_member(true,true,v,[v,v].into_iter()));
+}
+
 static LEVEL_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn monitor_level(link: &Link, voice: Option<Voice>) {
     let epoch = LEVEL_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;

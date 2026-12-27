@@ -365,6 +365,8 @@ pub struct Bar {
     pub panel_gap: u8,
     pub panel_radius: u8,
     pub tray_order: Vec<String>,
+    #[serde(skip_serializing_if="crate::status_order::Order::is_empty")]
+    pub status_order: crate::status_order::Order,
     pub tray_groups: Vec<TrayGroup>,
     /// Missing entries keep the old centred layout.
     pub positions: Vec<IslandPosition>,
@@ -421,6 +423,7 @@ pub struct SearchCfg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Alerts {
+    pub calendar_reminders: crate::calendar_reminders::Settings,
     pub messengers: BTreeMap<String, crate::messenger::Preview>,
     pub messenger_attention: bool,
     pub do_not_disturb: bool,
@@ -711,6 +714,7 @@ impl Default for Bar {
             panel_gap: 8,
             panel_radius: 24,
             tray_order: vec![],
+            status_order: Default::default(),
             tray_groups: vec![],
             positions: vec![IslandPosition{island:Status,anchor:IslandAnchor::Right}],
             wheel_audio:true,discord_enabled:true, discord_mode:0,discord_placed:false,discord_mic:false,discord_ears:true,
@@ -729,6 +733,10 @@ impl Default for Bar {
     }
 }
 impl Bar {
+    pub fn default_status_order(&self)->Vec<crate::status_order::Item>{
+        use crate::status_order::Item;
+        Item::defaults(self.battery_pins.iter().map(|pin|Item::battery(pin.id.as_deref(),&pin.name)))
+    }
     fn repair_battery_pins(&mut self) {
         let name=self.headset_battery.take();
         let id=self.headset_battery_id.take();
@@ -883,7 +891,7 @@ impl Default for SearchCfg {
 }
 impl Default for Alerts {
     fn default() -> Self {
-        Self { messengers:BTreeMap::new(), messenger_attention:true, do_not_disturb: false, in_pill: true, codes: true, mask_codes: false, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
+        Self { calendar_reminders: Default::default(), messengers:BTreeMap::new(), messenger_attention:true, do_not_disturb: false, in_pill: true, codes: true, mask_codes: false, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
     }
 }
 impl Default for Games {
@@ -1019,6 +1027,7 @@ impl Config {
         c
     }
     pub fn repair(&mut self) {
+        self.alerts.calendar_reminders.repair();
         self.general.shortcuts.repair();
         self.bar.repair_battery_pins();
         let mut seen_folders = std::collections::HashSet::new();

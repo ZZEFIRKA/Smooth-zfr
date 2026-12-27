@@ -143,6 +143,8 @@ pub struct Spot {
     pub tip: Option<String>,
     /// Can be dragged along the bar.
     pub drag: Option<String>,
+    /// Typed identity of a control inside the resting Status island.
+    pub status: Option<smooth_core::status_order::Item>,
     /// Something of the stash that can be dragged into other programs.
     pub take: Option<u64>,
     /// The sprite that gives way when this is pressed.
@@ -285,6 +287,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             value: 0.0,
             tip: None,
             drag: None,
+            status: None,
             take: None,
             pic: None,
         });

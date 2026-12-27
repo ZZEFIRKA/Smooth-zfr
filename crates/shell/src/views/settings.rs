@@ -704,7 +704,7 @@ fn page_rows(l: &mut List, p: Page) {
                 l.toggle(tr("Headphones button"),"",cfg.bar.discord_ears,|c|c.bar.discord_ears^=true);
             }
             l.section(tr("Clock and status"));
-            l.note(tr("Drag a control to detach it. Drop it on a panel to group it."));
+            l.note(tr("Drag status controls to reorder them. Drag an ordinary control to another panel to group it."));
             for (key,title) in [
                 ("control:discord",tr("Discord status dot")),("control:voice",tr("Discord widget")),
                 ("control:clock",tr("Date and time")),("control:layout",tr("Keyboard layout")),("control:weather",tr("Weather")),
@@ -854,6 +854,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Offer login codes"), tr("A code from a message is one click from the clipboard"), cfg.alerts.codes, |c| c.alerts.codes ^= true);
             l.toggle(tr("Hide login codes"),tr("Show ****** in Smooth and copy the full code"),cfg.alerts.mask_codes,|c|c.alerts.mask_codes^=true);
             l.toggle(tr("Screenshots"), tr("They wait in the pill for a moment, to be dragged where you need them"), cfg.alerts.shots, |c| c.alerts.shots ^= true);
+            calendar_reminders(l,&cfg.alerts.calendar_reminders);
             l.section(tr("Messengers"));
             l.toggle(tr("App activity"),tr("Show a hint when a chat app flashes its taskbar icon without a Windows banner"),cfg.alerts.messenger_attention,|c|c.alerts.messenger_attention^=true);
             l.note(tr("For message previews, enable Windows notifications in the messenger. App only hides the sender, picture and text in Smooth."));
@@ -1124,6 +1125,33 @@ fn page_rows(l: &mut List, p: Page) {
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
             l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
         }
+    }
+}
+
+fn calendar_reminders(l:&mut List, cfg:&smooth_core::calendar_reminders::Settings) {
+    use smooth_core::calendar_reminders::{MAX_LEADS,PRESETS};
+    l.section(tr("Calendar reminders"));
+    l.switch(tr("Event notifications"),tr("Show a reminder when an event begins"),cfg.enabled,Act::CalendarReminderEnabled(!cfg.enabled));
+    if !cfg.enabled {return;}
+    for (heading,choices) in [(tr("Before the event"),&PRESETS[..3]),(tr("Longer reminders"),&PRESETS[3..])] {
+        let labels:Vec<_>=choices.iter().map(|&m|crate::calendar_alerts::interval(m)).collect();
+        let items:Vec<_>=choices.iter().zip(&labels).map(|(&m,label)|{
+            let on=cfg.before_minutes.contains(&m);
+            (label.as_str(),on,if !on&&cfg.before_minutes.len()>=MAX_LEADS{Act::None}else{Act::CalendarReminderLead(m,!on)})
+        }).collect();
+        let from=l.ui.out.spots.len();
+        l.pick_actions(heading,"",&items);
+        for spot in &mut l.ui.out.spots[from..] {
+            if let Act::CalendarReminderLead(_,on)=spot.act {spot.role=Role::Toggle(!on);}
+        }
+    }
+    for &m in cfg.before_minutes.iter().filter(|n|!PRESETS.contains(n)) {
+        l.button(&crate::calendar_alerts::interval(m),tr("Custom reminder"),tr("Remove"),Act::CalendarReminderLead(m,false));
+    }
+    if cfg.before_minutes.len()<MAX_LEADS{
+        l.field(tr("Custom reminder"),tr("Enter 1–10080 minutes and press Enter"),Field::CalendarLead,tr("Minutes"));
+    }else{
+        l.note(tr("Remove an interval before adding another."));
     }
 }
 

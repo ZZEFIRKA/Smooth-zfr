@@ -10,6 +10,8 @@ pub struct Workspace {
     positions: Vec<IslandPosition>,
     groups: Vec<TrayGroup>,
     hidden: Vec<String>,
+    #[serde(default,skip_serializing_if="crate::status_order::Order::is_empty")]
+    status_order: crate::status_order::Order,
     edge: Edge,
     offset: u8,
     gap: u8,
@@ -37,6 +39,7 @@ impl Workspace {
             positions: b.positions.clone(),
             groups: b.tray_groups.clone(),
             hidden: b.hidden_controls.clone(),
+            status_order: b.status_order.clone(),
             edge: b.edge,
             offset: b.edge_offset,
             gap: b.panel_gap,
@@ -60,6 +63,7 @@ impl Workspace {
         b.positions = self.positions;
         b.tray_groups = self.groups;
         b.hidden_controls = self.hidden;
+        b.status_order = self.status_order;
         b.edge = self.edge;
         b.edge_offset = self.offset;
         b.panel_gap = self.gap;
@@ -78,6 +82,21 @@ impl Workspace {
 }
 
 impl Config {
+    /// Caller proved the legacy name's unique, current Bluetooth identity.
+    /// Layouts never add a pin, but remember its position across that upgrade.
+    pub fn promote_battery_pin(&mut self, old:&BatteryPin, id:String)->bool {
+        if old.id.is_some() || id.is_empty(){return false;}
+        let Some(pin)=self.bar.battery_pins.iter_mut().find(|pin|*pin==old)else{return false;};
+        use crate::status_order::Item;
+        let legacy=Item::battery(None,&pin.name);
+        let exact=Item::battery(Some(&id),&pin.name);
+        pin.id=Some(id);
+        self.bar.status_order.promote(&legacy,&exact);
+        for workspace in self.workspaces.values_mut().chain(self.previous_workspace.iter_mut()){
+            workspace.status_order.promote(&legacy,&exact);
+        }
+        true
+    }
     pub fn save_workspace(&mut self, name: String) {
         if valid_name(&name) {
             self.workspaces.insert(name, Workspace::capture(self));

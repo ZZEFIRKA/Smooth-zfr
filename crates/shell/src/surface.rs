@@ -1273,7 +1273,7 @@ mod hover_tests {
             native_tray: None,
             r: rect(2.0, y, 100.0, 50.0), act: Act::Paste(id), alt: Act::None, label: id.to_string(),
             detail: String::new(), role: Role::Radio(false), glow: Some(14.0), value: 0.0,
-            tip: None, drag: None, take: Some(id), pic: None,
+            tip: None, drag: None, status: None, take: Some(id), pic: None,
         };
         let mut spots = [row(7, 0.0), row(11, 55.0)];
         assert_eq!(clip_selection(&mut spots, Some(7)), Some((spots[0].r, 14.0)));

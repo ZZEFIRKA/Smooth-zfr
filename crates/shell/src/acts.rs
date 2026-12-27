@@ -120,6 +120,21 @@ impl App {
                 matches!(&a,Act::Toggle(What::Start)|Act::Open(What::Start)|Act::Open(What::Menu(Menu::Power))) {return;}
         }
         if !matches!(&a,Act::Tray(_)){self.cancel_pending_tray_toggle();}
+        // Voice controls from a taskbar button inherit that exact app and
+        // live native window, not whichever Discord client the next probe sees.
+        let menu = self.shown.menu.as_ref().map(|p|(&p.what,p.monitor));
+        let current_voice=|id:&str,proof:wins::WindowBirth|
+            !self.run.trial && !self.run.hands_off && self.display_focus_current()
+            && self.st.discord_on_task(id,at.monitor).is_some_and(|v|v.instance==Some(proof))
+            && proof.live();
+        if let Act::Open(What::Menu(Menu::DiscordVoice(id,proof)))=&a {
+            if at.slot!=Slot::Menu || !matches!(menu,Some((What::Menu(Menu::App(old)),m)) if old==id&&m==at.monitor)
+                || !current_voice(id,*proof){self.close_menu();return;}
+        }
+        if let (Act::Discord(v,ears),Some((What::Menu(Menu::DiscordVoice(id,proof)),m)))=(&a,menu) {
+            if at.slot==Slot::Menu && (m!=at.monitor || v.instance!=Some(*proof) || !current_voice(id,*proof)
+                || !(if *ears{self.st.cfg.bar.discord_ears}else{self.st.cfg.bar.discord_mic})) {self.close_menu();return;}
+        }
         // Closing a search-origin menu must not lose its exact target guard
         // before dispatch or before entering its uninstall confirmation.
         let inherited = if at.slot == Slot::Menu {
@@ -508,7 +523,7 @@ impl App {
                 let note = if lease.is_some() {
                     self.st.notes.iter().find(|n| n.key() == key)
                 } else { None }.or_else(|| self.st.toast.as_ref()
-                    .filter(|t| t.native_lease == lease && t.note.key() == key).map(|t| &t.note)).cloned();
+                    .filter(|t| !matches!(t.to,To::Calendar(_)) && t.native_lease == lease && t.note.key() == key).map(|t| &t.note)).cloned();
                 let Some(n) = note else { return };
                 self.dismiss(key, lease);
                 if let Some(link) = n.link.as_deref().filter(|s| lease.is_some() && smooth_core::toast::safe_link(s)) {
@@ -540,6 +555,33 @@ impl App {
                 }
             }
 
+            Act::CalendarNotice(key) => {
+                if !self.st.cfg.alerts.calendar_reminders.enabled || self.run.hands_off || self.run.trial {return;}
+                let Some(day)=self.calendar_notice_day(&key) else {return;};
+                if self.st.toast.as_ref().is_some_and(|t|t.to==To::Calendar(key)) {
+                    self.st.toast=None;self.dirty|=topic::NOTES;
+                }
+                if self.panel()!=Some(&What::Calendar) {self.open(What::Calendar,Some(at.monitor),None);}
+                self.st.day=day;self.st.agenda_page=0;
+                self.dirty|=topic::AGENDA|topic::VIEW;
+            }
+            Act::CalendarNoticeDismiss(key)=>{
+                if !self.run.hands_off && !self.run.trial &&
+                    self.st.toast.as_ref().is_some_and(|t|t.to==To::Calendar(key)) {
+                    self.st.toast=None;self.dirty|=topic::NOTES;
+                }
+            }
+            Act::CalendarReminderEnabled(on)=>{
+                if !self.run.hands_off && !self.run.trial && matches!(self.panel(),Some(What::Settings(_))) {
+                    self.set(|c|c.alerts.calendar_reminders.enabled=on);
+                }
+            }
+            Act::CalendarReminderLead(minutes,on)=>{
+                if !self.run.hands_off && !self.run.trial && matches!(self.panel(),Some(What::Settings(_)))
+                    && self.st.cfg.alerts.calendar_reminders.enabled {
+                    self.set(|c|{c.alerts.calendar_reminders.set(minutes,on);});
+                }
+            }
             Act::Day(d) => {
                 self.st.center_page=0;
                 self.st.day = d;
@@ -987,7 +1029,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 self.st.notes.retain(|n| n.key() != key);
             }
         }
-        if self.st.toast.as_ref().is_some_and(|t| t.native_lease == lease && t.note.key() == key) { self.st.toast = None; }
+        if self.st.toast.as_ref().is_some_and(|t| !matches!(t.to,To::Calendar(_)) && t.native_lease == lease && t.note.key() == key) { self.st.toast = None; }
         self.dirty |= topic::NOTES;
     }
     fn tray_icon(&mut self,i:usize,at:At,c:tray::Click,expected:Option<&crate::app::tray_popup::ClickKey>,repeated:bool)->TrayDispatch {
@@ -1052,12 +1094,14 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     fn save_calendar_visibility(&mut self, hidden: Vec<smooth_core::ics::HiddenEvent>) {
         if smooth_core::store::save(&crate::app::file("hidden-calendar-events.json"), &hidden).is_ok() {
             self.st.hidden_events = hidden;
+            self.calendar_inventory_changed();
             self.dirty |= topic::AGENDA | topic::VIEW;
         } else {
             self.say(tr("That did not work"), tr("Smooth could not save calendar visibility."));
         }
     }
     fn events_changed(&mut self) {
+        self.calendar_inventory_changed();
         self.unsaved.own = true;
         self.after(Tick::Save, 500);
         self.dirty |= topic::AGENDA;
@@ -1177,6 +1221,21 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                     Err(BindError::Duplicate)=>self.say(tr("Shortcut already assigned"),tr("Choose a different combination.")),
                 }
             },
+            Field::CalendarLead=>{
+                if self.st.field!=Some(f)||!self.settings_policy_field_current(f)||!self.st.cfg.alerts.calendar_reminders.enabled{return;}
+                let Some(minutes)=smooth_core::calendar_reminders::parse_lead(&text) else {
+                    if !text.is_empty() {self.say(tr("Invalid reminder time"),tr("Enter a whole number from 1 to 10080 minutes."));}
+                    return;
+                };
+                let mut next=self.st.cfg.alerts.calendar_reminders.clone();
+                if !next.set(minutes,true) {
+                    self.say(tr("Too many reminders"),tr("Remove an interval before adding another."));
+                    return;
+                }
+                self.set(|c|c.alerts.calendar_reminders=next);
+                clear(self);
+                self.set_field(None);
+            }
             Field::PaletteCode => self.set_field(None),
             Field::WorkspaceName => self.save_workspace(),
             Field::ThemeName=>self.save_theme(),

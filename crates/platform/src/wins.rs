@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[path="wins_tray_focus.rs"]
 mod tray_focus;
-pub use tray_focus::{TrayWindow,TrayReturn,sole_tray_window,messenger_attention};
+pub use tray_focus::{TrayWindow,TrayReturn,WindowBirth,sole_tray_window,messenger_attention};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Win {
