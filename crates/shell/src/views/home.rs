@@ -149,6 +149,19 @@ pub fn draw(ui: &mut Ui) {
     }
 }
 
+fn player_target(st: &State, source: &str) -> Option<Act> {
+    if source.is_empty() {
+        return None;
+    }
+    let windows = st.wins.iter().filter_map(|w| Some((st.owner.get(&w.hwnd)?.as_str(), w.aumid.as_str(), w.exe.as_str())));
+    if let Some(id) = smooth_core::tasks::media_owner(source, windows) {
+        return Some(Act::App(id.to_owned()));
+    }
+    let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
+    let idx = smooth_core::tasks::match_app(source, source, &apps)?;
+    Some(Act::Launch(st.apps[idx].id.clone()))
+}
+
 fn media(ui: &mut Ui, r: Rect) {
     let (st, c) = (ui.st, ui.c);
     let Some(t) = &st.track else { return };
@@ -168,6 +181,10 @@ fn media(ui: &mut Ui, r: Rect) {
     if t.sources > 1 {
         let b = top.cut_right(30.0);
         ui.icon_button(rect(b.x, b.y, 28.0, 28.0), g::CAST, tr("Another player"), Act::Media(smooth_platform::media::Cmd::Other));
+    }
+    if let Some(open)=player_target(st,&t.app){
+        ui.spot(cover,tr("Open player"),13.0,open.clone());
+        ui.spot(top,tr("Open player"),6.0,open);
     }
     ui.text(&t.title, rect(top.x, top.y, top.w, 21.0), 14.5, 600, c.text);
     ui.text(if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist }, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
@@ -605,6 +622,12 @@ pub fn music(ui: &mut Ui) {
     } else {
         ui.p.fill(art, 7.0, c.track);
         ui.p.icon(g::PLAY, art, 15.0, c.dim);
+    }
+    let open=if selected.is_some(){Some(Act::Url("spotify:".into()))}
+        else {st.track.as_ref().and_then(|t|player_target(st,&t.app))};
+    if let Some(open)=open{
+        ui.spot(art,tr("Open player"),7.0,open.clone());
+        ui.spot(title,tr("Open player"),5.0,open);
     }
     let like_action=command(Like);
     let can_like=!matches!(like_action,Act::None);

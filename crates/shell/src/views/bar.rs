@@ -577,6 +577,9 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
                 });
             }
+            if st.cfg.bar.desktop_button {
+                chunk("control:desktop",f,tr("Show desktop"),String::new(),Act::ShowDesktop,&mut |f|f.icon('\u{E7F4}',15.0,c.text));
+            }
             chunk("control:layout",f,tr("Keyboard layout"),st.layout_code.clone(),Act::SwitchLayout,&mut |f|{
                 f.add(28.,|ui,r|ui.center(&st.layout_code,r,12.5,600,c.text));
             });

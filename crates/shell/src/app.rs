@@ -331,7 +331,7 @@ fn settings_rebuild_keeps_uncommitted_draft_caret_and_cancels_provisional_scale(
     use smooth_core::settings_display::{self,Display,Saved,Session};
     let mut st=State::new(Config::default(),util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});
     st.cfg.general.name="Saved".into();
-    let draft=TextBox{text:"Uncommitted name".into(),caret:3,anchor:9};
+    let draft=TextBox{text:"Uncommitted name".into(),caret:3,anchor:9,preedit:None};
     st.drafts.insert(Field::Name,draft.clone());
     st.field=Some(Field::Name);
     st.settings_scale=Some(137);
@@ -572,6 +572,7 @@ pub struct App {
     tray_handoff: Option<tray_popup::TrayHandoff>,
     explorer_bar: Option<(isize, u32)>,
     active: bool,
+    pub space_used:bool,
     pub last_ime:Option<(isize,i32,i32,i32)>,
     outside_buttons: u8,
     tray_menu: Option<TrayMenu>,
@@ -594,6 +595,7 @@ pub struct App {
     native_move_size: bool,
     move_size_probes:u8,
     pub game: bool,
+    bubble:(isize,smooth_core::bubble::Bubble),
     visible: bool,
     stats_scope: crate::stats_scope::Visibility,
     power_scope: crate::power_scope::Visibility,
@@ -912,7 +914,7 @@ impl App {
         let migrate_codes = st.stash.discard_codes() && !run.trial && !run.hands_off;
         let migrate_codes = migrate_codes && store::save(&file("stash.json"), &st.stash).is_err();
         st.battery = power::battery();
-        let claude_access=jobs::ClaudeAccess::new(st.cfg.ai.claude&&!run.hands_off);
+        let claude_access=jobs::ClaudeAccess::new((st.cfg.ai.claude||st.cfg.ai.claude_desktop)&&!run.hands_off);
         let codex_access=jobs::ClaudeAccess::new(st.cfg.ai.codex&&!run.hands_off);
         st.claude_ready = st.cfg.ai.claude && !run.hands_off && crate::install::claude_ready();
         st.autostart = crate::install::autostart();
@@ -981,6 +983,7 @@ impl App {
             elevated_dispatch: None,
             explorer_bar: None,
             active: false,
+            space_used:false,
             last_ime:None,
             outside_buttons: 0,
             tray_menu: None,
@@ -991,6 +994,7 @@ impl App {
             native_move_size: false,
             move_size_probes:0,
             game: false,
+            bubble:Default::default(),
             visible: true,
             stats_scope: crate::stats_scope::Visibility::default(),
             power_scope: Default::default(),
@@ -1513,7 +1517,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             if dance {
                 let link = self.link.clone();
-                audio::listen(std::sync::Arc::new(move |values| link.send(Msg::Levels(generation, Instant::now(), values))));
+                audio::listen_for(self.st.track.as_ref().map(|t|t.app.clone()).unwrap_or_default(),std::sync::Arc::new(move |values| link.send(Msg::Levels(generation, Instant::now(), values))));
             } else {
                 audio::stop_listening();
             }
@@ -2558,6 +2562,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let was_external=st.external_media();
         let was_connect=st.spotify.connect_selected(st.track.is_some()).is_some();
         let was_local=st.spotify_local_fallback();
+        if st.track.as_ref().map(|t|&t.app)!=track.as_ref().map(|t|&t.app) && self.level_feed.transition(false).is_some(){
+            audio::stop_listening();
+            st.levels=[0.;audio::BANDS];
+        }
         st.track=track;
         let switched_connect=was_connect!=st.spotify.connect_selected(st.track.is_some()).is_some();
         let switched_local=was_local!=st.spotify_local_fallback();
@@ -2570,6 +2578,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.dirty|=topic::MEDIA;
     }
 
+    fn instead_of_bubble(&mut self) {
+        if self.visible && !self.game && keys::VOLUME.load(Relaxed)
+            && self.screens.iter().any(|s|s.side==Side::Here && self.st.bar_shows(s.m.id,Island::Pill)) {
+            wins::hide_bubble(self.bubble.0);
+            self.volume_shown();
+        }
+    }
     pub fn message(&mut self, m: Msg) {
         if let Msg::Track(event)=m {
             self.media_event(event);
@@ -2765,7 +2780,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                             _=>{},
                         }
                     }
+                    let turned=st.sound.device==s.device && (st.sound.volume,st.sound.muted)!=(s.volume,s.muted);
                     if st.sound!=s||catalog_changed{st.sound=s;self.dirty|=topic::SOUND;}
+                    if turned && self.bubble.1.volume(Instant::now()){self.instead_of_bubble();}
                 }
                 if let Some(error) = error {
                     self.say(tr("App output"), &error);
@@ -2875,6 +2892,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if self.to.notes.is_some() && self.to.notes_generation.accepts(generation) { self.notes(e); }
             },
             Msg::Tray(e) => self.tray(e),
+            Msg::Windows(wins::Change::Bubble(h))=>{
+                self.bubble.0=h;
+                if self.bubble.1.window(Instant::now()){self.instead_of_bubble();}
+            }
             Msg::Windows(wins::Change::List) => {
                 self.after(Tick::Windows, 40);
                 if self.tray_menu.is_some() { self.tray_foreground(false); }
@@ -4732,6 +4753,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn close(&mut self, back: bool) { self.close_inner(back, true); }
     pub(crate) fn close_after_switch(&mut self) { self.close_inner(false, false); }
     fn close_inner(&mut self, back: bool, cancel_switch: bool) {
+        if self.composing(){self.cancel_ime();}
         self.retire_battery_edits();
         self.cancel_pending_tray_toggle();
         self.clear_tray_menu();
@@ -5485,15 +5507,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         if !was.general.ctrl_esc_key && self.st.cfg.general.ctrl_esc_key {self.st.ctrl_esc_gate.reenable();}
         if was.general.ctrl_esc_key!=self.st.cfg.general.ctrl_esc_key {self.sync_discrete_shortcuts();}
-        let claude=self.st.cfg.ai.claude&&!self.run.hands_off&&!self.quit;
-        if was.ai.claude_desktop!=self.st.cfg.ai.claude_desktop {self.claude_access.set_enabled(false);}
-        if self.claude_access.set_enabled(claude) {
+        let claude=(self.st.cfg.ai.claude||self.st.cfg.ai.claude_desktop)&&!self.run.hands_off&&!self.quit;
+        let sources_changed=was.ai.claude_desktop!=self.st.cfg.ai.claude_desktop || was.ai.claude!=self.st.cfg.ai.claude;
+        if sources_changed {self.claude_access.set_enabled(false);}
+        if self.claude_access.set_enabled(claude) || sources_changed {
             // Old built-in rows may have shared the legacy Claude ID with T3.
             // Clear that projection now, not the independently authorized T3
             // source or its settings. The next current worker repopulates it.
             self.st.accounts.retain(|p| p.id!="claude"&&p.id!=usage::CLAUDE_HISTORY);
             self.used_up.retain(|(id,_,_),_| id!="claude"&&id!=usage::CLAUDE_HISTORY);
-            self.st.claude_ready=claude&&crate::install::claude_ready();
+            self.st.claude_ready=claude&&self.st.cfg.ai.claude&&crate::install::claude_ready();
             self.dirty|=topic::LIMITS|topic::VIEW;
         }
         let codex=self.st.cfg.ai.codex&&!self.run.hands_off&&!self.quit;

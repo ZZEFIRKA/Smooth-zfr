@@ -711,6 +711,14 @@ fn page_rows(l: &mut List, p: Page) {
                     })),
                 ]);
             }
+            let desktop=cfg.bar.desktop_button;
+            let key="control:desktop";
+            let group=cfg.bar.tray_groups.iter().find(|g|g.icons.iter().any(|k|k==key)).map(|g|g.id);
+            l.pick(tr("Show desktop"),"", &[
+                (tr("Off"),!desktop,Rc::new(move|c|{c.bar.desktop_button=false;if let Some(id)=group{c.bar.remove_tray_icon(id,key);}})),
+                (tr("Together"),desktop&&group.is_none(),Rc::new(move|c|{c.bar.desktop_button=true;if let Some(id)=group{c.bar.remove_tray_icon(id,key);}})),
+                (tr("Separate"),desktop&&group.is_some(),Rc::new(move|c|{c.bar.desktop_button=true;c.bar.place_tray_icon(key.into(),None,None);})),
+            ]);
             l.section(tr("Device battery"));
             for (index,pin) in cfg.bar.battery_pins.iter().enumerate(){
                 let same=cfg.bar.battery_pins.iter().filter(|p|p.name.eq_ignore_ascii_case(&pin.name)).count();
@@ -908,7 +916,7 @@ fn page_rows(l: &mut List, p: Page) {
             use smooth_core::custom_shortcuts::Action as Shortcut;
             for (action,title) in [
                 (Shortcut::Start,tr("Start and search")),(Shortcut::Quick,tr("Quick settings")),
-                (Shortcut::Tray,tr("Apps in the background")),(Shortcut::Clips,tr("What you copied")),
+                (Shortcut::Tray,tr("Tray")),(Shortcut::Clips,tr("What you copied")),
                 (Shortcut::Notifications,tr("Notifications")),(Shortcut::Sound,tr("Volume mixer")),
             ]{
                 l.field(title,"",Field::CustomShortcut(action),tr("Not assigned"));
@@ -920,7 +928,7 @@ fn page_rows(l: &mut List, p: Page) {
                 ("Win + 1…9", tr("Open or switch to an app on the bar")),
                 ("Win + Shift + 1…9", tr("New window of that app")),
                 ("Win + A", tr("Quick settings")),
-                ("Win + B", tr("Apps in the background")),
+                ("Win + B", tr("Tray")),
                 ("Win + V", tr("What you copied")),
                 ("Alt + Tab", tr("Switch windows")),
                 ("Ctrl + ↵", tr("Open a result as administrator")),
@@ -947,8 +955,8 @@ fn page_rows(l: &mut List, p: Page) {
                 }
             }
             l.toggle("Claude Code", tr("Reads your limits from its status line, never your account"), cfg.ai.claude, |c| c.ai.claude ^= true);
+            l.toggle("Claude Desktop", tr("Recorded usage, account unverified"), cfg.ai.claude_desktop, |c| c.ai.claude_desktop ^= true);
             if cfg.ai.claude {
-                l.toggle("Claude Desktop", tr("Recorded usage, account unverified"), cfg.ai.claude_desktop, |c| c.ai.claude_desktop ^= true);
                 if st.claude_ready {
                     l.row("Claude Code", tr("Connected: limits update while you use it"), 0.0);
                 } else {

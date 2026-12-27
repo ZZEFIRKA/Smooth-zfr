@@ -80,7 +80,7 @@ impl App {
         // input must win over a delayed Settings viewport restoration.
         let fresh_input=match &e {
             Ev::Press(h,..)|Ev::Wheel(h,..)=>self.index(*h).is_some(),
-            Ev::Key(_)|Ev::Char(_)=>self.index(wins::foreground()).is_some(),
+            Ev::Key(_)|Ev::Char(_)|Ev::Ime(..)=>self.index(wins::foreground()).is_some(),
             _=>false,
         };
         if fresh_input{
@@ -107,6 +107,7 @@ impl App {
             Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
             Ev::Key(k) => self.key_down(k),
             Ev::Char(c) => self.typed(c),
+            Ev::Ime(h,ime) => {if wins::foreground()==h && self.index(h).is_some(){self.ime(ime);}},
             _ => {}
         }
     }
@@ -1044,7 +1045,7 @@ impl App {
             if !self.st.icons.borrow().contains_key(key) {
                 let glyph=match key.as_str(){
                     "control:layout"=>g::KEYBOARD,"control:clock"=>g::CLOCK,"control:sound"=>g::VOLUME[3],"control:network"=>g::WIFI[4],
-                    "control:power"=>g::POWER,"control:headset"=>g::HEADPHONES,"control:weather"=>'\u{E706}',_=>'\u{E70E}',
+                    "control:desktop"=>'\u{E7F4}',"control:power"=>g::POWER,"control:headset"=>g::HEADPHONES,"control:weather"=>'\u{E706}',_=>'\u{E70E}',
                 };
                 let pal=self.st.island_palette();
                 let Ok(px)=self.gfx.offscreen(64,64,1.,|p|{
@@ -1178,7 +1179,7 @@ impl App {
         }
         self.volume_shown();
     }
-    fn volume_shown(&mut self) {
+    pub(crate) fn volume_shown(&mut self) {
         self.st.volume_until = Some(Instant::now() + Duration::from_millis(1500));
         self.dirty |= topic::SOUND | topic::PILL;
     }
@@ -1226,6 +1227,21 @@ impl App {
         !matches!(f,Field::CustomShortcut(_))||self.st.field==Some(f)
             &&self.custom_field_source_current(n,slot,f)&&self.custom_shortcut_field_current(f)
     }
+    pub(crate) fn composing(&self) -> bool {
+        self.st.field.and_then(|f| self.st.drafts.get(&f)).is_some_and(TextBox::composing)
+    }
+    pub(crate) fn cancel_ime(&mut self) {
+        if let Some(f) = self.st.field {
+            if let Some(t) = self.st.drafts.get_mut(&f) {
+                if t.preedit.take().is_some() {
+                    self.dirty |= topic::EDIT;
+                }
+            }
+        }
+        if let Some((n, _)) = self.front() {
+            win::cancel_ime(self.screens[n].input);
+        }
+    }
     pub fn set_field(&mut self, f: Option<Field>) {
         if let Some(field@Field::CustomShortcut(_))=f{
             if !self.custom_shortcut_field_current(field){
@@ -1242,6 +1258,7 @@ impl App {
         if self.st.field == f {
             return;
         }
+        self.cancel_ime();
         self.commit_field();
         self.last_ime=None;
         self.st.field = f;
@@ -1251,6 +1268,9 @@ impl App {
         self.dirty |= topic::EDIT;
     }
     fn place_caret(&mut self, n: usize, slot: Slot, f: Field, x: f32, select: bool) {
+        if self.composing() {
+            self.cancel_ime();
+        }
         let Some((left, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.x + s.rect.x, q))) else { return };
         let sh = self.gfx.shared.clone();
         let Some(t) = self.st.drafts.get_mut(&f) else { return };
@@ -1291,8 +1311,41 @@ impl App {
         self.dirty |= topic::EDIT;
         self.st.drafts[&f].text != before
     }
+    pub fn ime(&mut self, ime: win::Ime) {
+        if matches!(ime,win::Ime::End) && self.st.field.is_none(){return;}
+        if self.shown.menu.is_some() {
+            return;
+        }
+        if self.st.field.is_none() {
+            self.set_field(self.home_field());
+        }
+        let Some(f) = self.st.field else { return };
+        self.show_focus(None);
+        match ime {
+            win::Ime::Preedit(s, cursor) => {
+                self.st.drafts.entry(f).or_default().set_preedit(&s, cursor);
+                self.dirty |= topic::EDIT;
+            }
+            win::Ime::Commit(s) => {
+                let changed = !s.is_empty();
+                self.st.drafts.entry(f).or_default().commit_preedit(&s);
+                self.dirty |= topic::EDIT;
+                if changed {
+                    self.edited(f);
+                }
+            }
+            win::Ime::End => {
+                if let Some(t) = self.st.drafts.get_mut(&f) {
+                    if t.preedit.take().is_some() {
+                        self.dirty |= topic::EDIT;
+                    }
+                }
+            }
+        }
+    }
     pub fn typed(&mut self, c: char) {
         if matches!(self.grab,Grab::Scrollbar{..}) {return;}
+        if c==' ' && std::mem::take(&mut self.space_used){return;}
         if c.is_control() || win::held(VK_CONTROL) && !win::held(VK_MENU) {
             return;
         }
@@ -1341,7 +1394,9 @@ impl App {
     // The keyboard.
 
     fn key_down(&mut self, k: u16) {
+        self.space_used=false;
         let k = VIRTUAL_KEY(k);
+        if self.composing(){return;}
         if matches!(self.grab,Grab::Scrollbar{..}) {
             if k==VK_ESCAPE {win::capture(None);self.let_go();}
             return;
@@ -1417,7 +1472,7 @@ impl App {
                 }
                 return;
             }
-            VK_RETURN | VK_SPACE if self.focus.is_some() => return self.press_focus(false),
+            VK_RETURN | VK_SPACE if self.focus.is_some() => {self.space_used=k==VK_SPACE;return self.press_focus(false);},
             VK_APPS | VK_F10 if (k == VK_APPS || shift) && !menu => return self.press_focus(true),
             _ => {}
         }
@@ -2055,7 +2110,7 @@ impl App {
                 let value=t.into_string();
                 if f==Field::WifiPassword && value.len()>64{smooth_platform::net::discard_wifi_password(Some(value));return;}
                 let caret=value.chars().count();
-                let previous=self.st.drafts.insert(f,TextBox{text:value,caret,anchor:caret});
+                let previous=self.st.drafts.insert(f,TextBox{text:value,caret,anchor:caret,preedit:None});
                 if f==Field::WifiPassword{smooth_platform::net::discard_wifi_password(previous.map(|t|t.text));}
                 self.dirty|=topic::EDIT;self.edited(f);
             }

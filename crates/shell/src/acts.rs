@@ -613,6 +613,13 @@ impl App {
                 }
             }
 
+            Act::ScanWifi=>{
+                if self.panel()==Some(&What::Quick(Quick::Wifi)) && self.st.net.wifi==Some(true) && !self.st.net.blocked
+                    && self.st.net.wifi_scan!=net::WifiScan::Scanning && self.to.net.send(net::Cmd::Scan).is_ok() {
+                    self.st.net.wifi_scan=net::WifiScan::Scanning;
+                    self.dirty|=topic::NET;
+                }
+            }
             Act::Wifi(on) => {
                 self.forget_password();
                 if self.st.field==Some(Field::WifiPassword){self.set_field(None);}
@@ -706,6 +713,7 @@ impl App {
                 if sent!=TrayDispatch::Fallback{self.finish_tray_toggle(toggle,sent!=TrayDispatch::Failed);}
             }
             Act::TrayMenu(i) => { self.clear_tray_toggle();self.tray_icon(i, at, tray::Click::Right, None,false); }
+            Act::ShowDesktop=>self.show_desktop(wins::foreground()),
             Act::SwitchLayout=>{util::cycle_layout();self.after(Tick::KeyboardLayout,60);}
             Act::ClearSettingsSearch => {
                 self.st.drafts.insert(Field::SettingsSearch, TextBox::default());

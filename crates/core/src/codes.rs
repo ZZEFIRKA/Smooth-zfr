@@ -146,6 +146,36 @@ pub fn find(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     #[test]
+    fn telephone_numbers_are_no_codes() {
+        assert_eq!(find("Your verification code is 48291. Questions? Call 800 555 0199").as_deref(), Some("48291"));
+        assert_eq!(find("Twój kod: 7391. Infolinia 801 302 302").as_deref(), Some("7391"));
+        assert_eq!(find("Call +1 800-555-0199 if this login was not you"), None);
+        // A date after the code does not make it one.
+        assert_eq!(find("Login code 482913 24-12-2026 14:30").as_deref(), Some("482913"));
+        assert_eq!(find("Login code 482 913, valid until 24.12.2026").as_deref(), Some("482913"));
+    }
+    #[test]
+    fn a_code_may_look_like_a_year() {
+        for t in ["Your verification code is 2024", "Kod: 2024. Ważny 10 minut", "Twój kod to 2024", "Code:2024", "验证码：2024", "認証コードは2024です"] {
+            assert_eq!(find(t).as_deref(), Some("2024"), "{t}");
+        }
+        for t in ["Last login: 2024-12-25", "Login code: 2024-12-25", "New login in 2024", "Verify your account by May 2026", "Your code expires: 2026"] {
+            assert_eq!(find(t), None, "{t}");
+        }
+        assert_eq!(find("Your code is 4821, valid until 2026").as_deref(), Some("4821"));
+    }
+    #[test]
+    fn the_nearest_number_counts() {
+        for t in [
+            "Zgłoszenie żółć, źródło, świąteczną łączność: kod 482913, nr 771204",
+            "🔐🔐🔐🔐🔐 code 482913, ticket 771204",
+            "İİİİİİİİİİİİ code 482913, ticket 771204",
+            "Ticket 771204: your code is 482913",
+        ] {
+            assert_eq!(find(t).as_deref(), Some("482913"), "{t}");
+        }
+    }
+    #[test]
     fn finds() {
         assert_eq!(find("Your login code is 482913").as_deref(), Some("482913"));
         assert_eq!(find("482 913 to Twój kod weryfikacyjny").as_deref(), Some("482913"));

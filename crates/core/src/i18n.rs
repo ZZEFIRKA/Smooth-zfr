@@ -349,6 +349,7 @@ fn extra(lang:Lang,key:&str)->Option<&'static str>{
         "More messengers"=>("Другие мессенджеры","Inne komunikatory"),
         "App only"=>("Значок","Ikona"),
         "Message"=>("Текст","Tekst"),
+        "Open player"=>("Открыть проигрыватель","Otwórz odtwarzacz"),
         "New activity"=>("Новая активность","Nowa aktywność"),
         "Spotify Connect"=>("Spotify Connect","Spotify Connect"),
         "Extra shortcuts"=>("Дополнительные сочетания клавиш","Dodatkowe skróty klawiszowe"),

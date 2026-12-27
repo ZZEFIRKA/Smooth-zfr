@@ -832,9 +832,12 @@ pub(crate) fn limits(link: &Link, cfg: &smooth_core::config::Ai, access: &Claude
     let codex_ticket=codex_access.ticket();
     thread("limits", move || {
         let mut all: Vec<Plan> = cfg.claude.then(|| read_plan(&access,ticket,claude_file(),false)).flatten().into_iter().collect();
-        if cfg.claude && cfg.claude_desktop {all.extend(desktop_plan(&access,ticket));}
-        if cfg.codex && codex_access.allows(codex_ticket) {
-            all.extend(codex(&codex_access,codex_ticket));
+        if cfg.claude_desktop {all.extend(desktop_plan(&access,ticket));}
+        let home=if cfg.codex && codex_access.allows(codex_ticket){codex_home().filter(|p|claude_plain_profile(p))}else{None};
+        // Only file metadata is needed for the cutoff. Never parse sign-in data.
+        let since=home.as_ref().and_then(|p|sign_in_stamp(p));
+        if let Some(home)=&home {
+            all.extend(codex(&codex_access,codex_ticket,home.join("sessions"),since));
         }
         let files = t3_files();
         let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
@@ -861,7 +864,11 @@ pub(crate) fn limits(link: &Link, cfg: &smooth_core::config::Ai, access: &Claude
             "codex" | usage::CODEX_HISTORY => 1,
             _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
         });
-        if access.current(ticket)&&codex_access.current(codex_ticket) { link.send(Msg::Limits(ticket,codex_ticket, all, found)); }
+        if access.current(ticket)&&codex_access.current(codex_ticket) {
+            if home.as_ref().is_some_and(|p| !claude_plain_profile(p) || sign_in_stamp(p)!=since){
+                all.retain(|p|p.id!=usage::CODEX_HISTORY);
+            }
+            link.send(Msg::Limits(ticket,codex_ticket, all, found)); }
     });
 }
 /// A page, asked for at most every five minutes.
@@ -919,10 +926,17 @@ fn codex_tail(access:&ClaudeAccess,ticket:u64,path:&std::path::Path)->Option<Vec
         Some(bytes)
     })
 }
-fn codex(access:&ClaudeAccess,ticket:u64) -> Option<Plan> {
+fn codex_home()->Option<PathBuf>{
+    std::env::var_os("CODEX_HOME").filter(|p|!p.is_empty()).map(PathBuf::from)
+        .or_else(||Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".codex")))
+}
+fn sign_in_stamp(home:&std::path::Path)->Option<i64>{
+    let meta=std::fs::symlink_metadata(home.join("auth.json")).ok()?;
+    if !meta.is_file(){return None;}
+    meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs().try_into().ok()
+}
+fn codex(access:&ClaudeAccess,ticket:u64,root:PathBuf,since:Option<i64>) -> Option<Plan> {
     if !access.allows(ticket){return None;}
-    let root = PathBuf::from(std::env::var_os("USERPROFILE")?).join(r".codex\sessions");
-    // Only the existing local session tail path, no token/account discovery.
     // Fixed-width date-directory names and plain directory identities prevent
     // unrelated entry types or redirected paths from being read as sessions.
     let newest=|p:&std::path::Path,digits:usize,max:usize|->Option<Vec<PathBuf>>{
@@ -959,7 +973,7 @@ fn codex(access:&ClaudeAccess,ticket:u64) -> Option<Plan> {
         }
     }
     files.sort_by_key(|f|std::cmp::Reverse(f.0));files.truncate(12);
-    let plan=usage::newest_codex(&files,None,os::util::now(),|f|codex_tail(access,ticket,f));
+    let plan=usage::newest_codex(&files,since,os::util::now(),|f|codex_tail(access,ticket,f));
     if access.allows(ticket){plan}else{None}
 }
 #[test]

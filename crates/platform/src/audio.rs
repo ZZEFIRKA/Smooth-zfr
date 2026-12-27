@@ -418,12 +418,13 @@ fn listening(me:u64)->bool { visualizer::live_generation(me,LISTENING.load(SeqCs
 
 /// Visualize the existing default multimedia render endpoint only. No raw
 /// samples leave this worker, and no search for a different/louder output.
-pub fn listen(post: Post<[f32; BANDS]>) {
+pub fn listen(post: Post<[f32; BANDS]>) { listen_for(String::new(),post); }
+pub fn listen_for(app:String,post: Post<[f32; BANDS]>) {
     let Some(me)=next_listener() else { return; };
     crate::util::thread("levels", move || {
         let mut flat=true;
         while listening(me) {
-            let _=capture(me,&post,&mut flat);
+            let _=capture(me,&app,&post,&mut flat);
             if !listening(me) {break;}
             // A disappeared, changed, or unsupported endpoint is not another
             // device to probe. Clear once, then retry the current default.
@@ -476,34 +477,78 @@ fn default_is_current(e:&IMMDeviceEnumerator, here:&str, me:u64)->bool {
     visualizer::endpoint_matches(me,before,LISTENING.load(SeqCst),here,id.as_deref())
 }
 
-fn capture(me:u64,post:&Post<[f32;BANDS]>,flat:&mut bool)->Result<()> {
+// Resolve an explicitly routed player on the audio thread. Hold the exact
+// live session while the endpoint is in use, never switching to an unrelated
+// loud endpoint simply because the player happens to be quiet.
+fn matches_player(app:&str,exe:&str)->bool {
+    let Some(stem)=std::path::Path::new(exe).file_stem().and_then(|s|s.to_str()) else{return false;};
+    if stem.len()<3{return false;}
+    let id=app.rsplit(['\\','/']).next().unwrap_or_default();
+    id.eq_ignore_ascii_case(stem) || id.eq_ignore_ascii_case(&format!("{stem}.exe"))
+        || id.split(['.','!','_']).any(|s|s.eq_ignore_ascii_case(stem))
+        || (stem.eq_ignore_ascii_case("spotify") && crate::media::spotify_source(app))
+}
+#[test]
+fn routed_player_matches_an_executable_or_a_package_component(){
+    assert!(matches_player("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify",r"C:\Apps\Spotify.exe"));
+    assert!(matches_player("foo.exe",r"C:\Apps\Foo.exe"));
+    assert!(!matches_player("foobar.exe",r"C:\Apps\Foo.exe"));
+    assert!(!matches_player("spotify.exe",""));
+}
+fn player_output(e:&IMMDeviceEnumerator,app:&str,usual:&str)->Option<(IMMDevice,IAudioSessionControl2)>{
+    if app.is_empty(){return None;}
+    unsafe {
+        let all=e.EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE).ok()?;
+        let count=all.GetCount().ok()?;
+        if count<2{return None;}
+        let mut chosen=None;
+        for i in 0..count.min(64) {
+            let Ok(d)=all.Item(i) else{continue};
+            let Ok(rows)=controls(&d) else{continue};
+            if let Some((c,_,_,_))=rows.into_iter().find(|(c,_,exe,_)|matches_player(app,exe) && c.GetState().ok()==Some(AudioSessionStateActive)){
+                if take(d.GetId().ok()?)==usual || chosen.is_some(){return None;}
+                chosen=Some((d,c));
+            }
+        }
+        chosen
+    }
+}
+fn capture(me:u64,app:&str,post:&Post<[f32;BANDS]>,flat:&mut bool)->Result<()> {
     use visualizer::{Dance,Ring,N,SILENCE};
     unsafe {
         if !listening(me){return Ok(());}
         let e=enumerator()?;
-        let endpoint=e.GetDefaultAudioEndpoint(eRender,eMultimedia)?;
-        let here=take(endpoint.GetId()?);
-        if !default_is_current(&e,&here,me){return Ok(());}
+        let usual=e.GetDefaultAudioEndpoint(eRender,eMultimedia)?;
+        let here=take(usual.GetId()?);
+        let route=player_output(&e,app,&here);
+        let endpoint=route.as_ref().map_or(&usual,|(d,_)|d);
+        let current=||default_is_current(&e,&here,me) && route.as_ref().is_none_or(|(_,s)|s.GetState().ok()==Some(AudioSessionStateActive));
+        if !current(){return Ok(());}
         let c:IAudioClient=endpoint.Activate(CLSCTX_ALL,None)?;
         let mix=MixAllocation(c.GetMixFormat()?);
         let Some(format)=inspect_mix(mix.0) else{return Ok(());};
         // Validate the actual sample layout before even initializing a client.
-        if !default_is_current(&e,&here,me){return Ok(());}
+        if !current(){return Ok(());}
         c.Initialize(AUDCLNT_SHAREMODE_SHARED,AUDCLNT_STREAMFLAGS_LOOPBACK,2_000_000,0,mix.0,None)?;
         drop(mix);
         let capacity=c.GetBufferSize()?;
-        if !format.valid_capacity(capacity) || !default_is_current(&e,&here,me){return Ok(());}
+        if !format.valid_capacity(capacity) || !current(){return Ok(());}
         let cap:IAudioCaptureClient=c.GetService()?;
-        if !default_is_current(&e,&here,me){return Ok(());}
+        if !current(){return Ok(());}
         c.Start()?;
         let _started=Started(&c);
         let mut ring=Ring::default();
         let mut dance=Dance::default();
+        let mut checked=std::time::Instant::now();
         while listening(me) {
+            if route.is_none() && checked.elapsed()>=Duration::from_secs(3) {
+                checked=std::time::Instant::now();
+                if player_output(&e,app,&here).is_some(){return Ok(());}
+            }
             std::thread::sleep(Duration::from_millis(33));
             // A default endpoint change is not permission to keep listening to
             // the old endpoint. Reprove before processing each batch.
-            if !default_is_current(&e,&here,me){return Ok(());}
+            if !current(){return Ok(());}
             let mut any=false;
             let mut drained=false;
             // A lost/stuck device cannot turn packet draining into an unbounded
@@ -512,7 +557,7 @@ fn capture(me:u64,post:&Post<[f32;BANDS]>,flat:&mut bool)->Result<()> {
                 if !listening(me){return Ok(());}
                 let expected=cap.GetNextPacketSize()?;
                 if expected==0 {drained=true;break;}
-                if format.packet_bytes(expected,capacity).is_none() || !default_is_current(&e,&here,me){return Ok(());}
+                if format.packet_bytes(expected,capacity).is_none() || !current(){return Ok(());}
                 let (mut p,mut n,mut flags)=(std::ptr::null_mut(),0u32,0u32);
                 cap.GetBuffer(&mut p,&mut n,&mut flags,None,None)?;
                 // AUDCLNT_S_BUFFER_EMPTY carries no usable buffer; releasing
@@ -522,7 +567,7 @@ fn capture(me:u64,post:&Post<[f32;BANDS]>,flat:&mut bool)->Result<()> {
                 // GetBuffer can race a default-device change or a stop. A
                 // valid packet layout is not authority from a stale capture.
                 if n!=expected || format.packet_bytes(n,capacity).is_none()
-                    || !default_is_current(&e,&here,me){return Ok(());}
+                    || !current(){return Ok(());}
                 if flags&AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32!=0 {ring.clear();}
                 let silent=flags&AUDCLNT_BUFFERFLAGS_SILENT.0 as u32!=0;
                 if !silent && p.is_null(){return Ok(());}
@@ -544,10 +589,10 @@ fn capture(me:u64,post:&Post<[f32;BANDS]>,flat:&mut bool)->Result<()> {
                 // when it is longer than the FFT window, never partial release.
                 packet.consume()?;
             }
-            if !drained || !default_is_current(&e,&here,me){return Ok(());}
+            if !drained || !current(){return Ok(());}
             let db=if any{ring.spectrum(format.rate)}else{[SILENCE;BANDS]};
             if let Some(levels)=dance.step(db) {
-                if !default_is_current(&e,&here,me){return Ok(());}
+                if !current(){return Ok(());}
                 *flat=levels==[0.;BANDS];
                 post(levels);
             }

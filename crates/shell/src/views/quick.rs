@@ -373,7 +373,12 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let on = st.net.wifi.unwrap_or(false);
     head(ui, &mut a, "Wi-Fi", st.net.wifi.map(|on| (on, Act::Wifi(!on))));
-    let foot = a.cut_bottom(36.0);
+    let mut foot = a.cut_bottom(36.0);
+    if on && !st.net.blocked {
+        let refresh=foot.cut_right(36.0);
+        foot.cut_right(6.0);
+        ui.icon_button(refresh,g::RESTART,tr("Refresh"),Act::ScanWifi);
+    }
     ui.button(foot, None, tr("Network settings"), Kind::Normal, Act::Url("ms-settings:network-wifi".into()));
     a.cut_bottom(10.0);
     if !on {

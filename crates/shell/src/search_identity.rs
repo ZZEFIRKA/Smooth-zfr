@@ -341,7 +341,7 @@ impl std::fmt::Debug for SpotifyCommandKey{
 /// Exact detached panel generation, monitor, membership and command.
 #[derive(Clone,PartialEq)]
 enum TrayCommand {
-    Surface, Passive, SwitchLayout, Open(What), Toggle(What),
+    Surface, Passive, ShowDesktop, SwitchLayout, Open(What), Toggle(What),
     Icon {hwnd:isize,uid:u32,pid:u32,registration:u64,callback:smooth_platform::tray::CallbackIdentity,key:Option<String>,menu:bool},
 }
 #[derive(Clone,PartialEq)]
@@ -360,6 +360,7 @@ pub fn tray_access(st:&State,monitor:isize,group:u16,action:Option<&Act>,control
     let command=match action {
         None=>TrayCommand::Surface,
         Some(Act::None)=>TrayCommand::Passive,
+        Some(Act::ShowDesktop)=>TrayCommand::ShowDesktop,
         Some(Act::SwitchLayout)=>TrayCommand::SwitchLayout,
         Some(Act::Open(w))=>TrayCommand::Open(w.clone()),
         Some(Act::Toggle(w))=>TrayCommand::Toggle(w.clone()),

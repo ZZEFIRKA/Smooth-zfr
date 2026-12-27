@@ -418,10 +418,43 @@ pub fn pictures() -> Result<PathBuf> {
     Ok(PathBuf::from(take(path)))
 }
 
-/// Pass the file itself to an editor. Activating Snipping Tool with a fixed app ID can succeed
-/// without opening the picture on newer Windows builds. Prefer Paint's supported file argument;
-/// when Paint is unavailable, use the file type's registered Edit handler.
+fn open_with(path: &str, part: &str) -> bool {
+    let (path, part) = (path.to_string(), part.to_string());
+    // The handlers refuse to work on a thread that shares its objects with others.
+    let own = std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let done = invoke(&path, &part).is_ok();
+        if done {
+            // Leaving at once would take the request along.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        CoUninitialize();
+        done
+    });
+    own.join().unwrap_or(false)
+}
+fn invoke(path: &str, part: &str) -> Result<()> {
+    unsafe {
+        let ext = path.rfind('.').map(|i| &path[i..]).unwrap_or_default();
+        let all: IEnumAssocHandlers = SHAssocEnumHandlers(&HSTRING::from(ext), ASSOC_FILTER_NONE)?;
+        loop {
+            let (mut one, mut n) = ([None], 0);
+            if all.Next(&mut one, Some(&mut n)).is_err() || n == 0 {
+                return Err(E_FAIL.into());
+            }
+            let Some(h) = one[0].take() else { continue };
+            if h.GetName().map(take).is_ok_and(|name| name.to_lowercase().starts_with(part)) {
+                let data: IDataObject = item(path)?.BindToHandler(None, &BHID_DataObject)?;
+                return h.Invoke(&data);
+            }
+        }
+    }
+}
+/// Called on the edit worker for a separate, immutable-source editing copy.
 pub fn draw_on(path: &Path) -> bool {
+    if let Some(p)=path.to_str(){
+        if open_with(p,"microsoft.screensketch_8wekyb3d8bbwe!"){return true;}
+    }
     let paint = [
         std::env::var_os("SystemRoot").map(|p| PathBuf::from(p).join(r"System32\mspaint.exe")),
         std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(r"Microsoft\WindowsApps\mspaint.exe")),

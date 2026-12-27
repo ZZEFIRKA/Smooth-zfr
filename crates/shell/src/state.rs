@@ -356,6 +356,7 @@ impl std::fmt::Debug for SoundEdit {
 /// What happens when something is clicked.
 #[derive(Clone)]
 pub enum Act {
+    ShowDesktop,
     SwitchLayout,
     None,
     CancelMenu,
@@ -437,6 +438,7 @@ pub enum Act {
     Slide(Slide),
     Result(crate::search_identity::Invocation),
     Session(Session),
+    ScanWifi,
     Wifi(bool),
     Bluetooth(bool),
     Connect(u64, String, bool),
