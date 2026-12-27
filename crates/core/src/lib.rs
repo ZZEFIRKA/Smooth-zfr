@@ -6,6 +6,7 @@ pub mod calendar_sync;
 pub mod calendar_entries;
 pub mod codes;
 pub mod codex_usage;
+pub mod custom_shortcuts;
 pub mod workspace;
 pub mod palette_code;
 pub mod config;

@@ -129,9 +129,10 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             Pill::Toast => {
                 let t = st.toast.as_ref()?;
                 (
-                    format!("{}: {}. {}", t.note.app, t.note.title, t.note.body),
+                    format!("{}: {}. {}", st.note_label(&t.note), t.note.title, t.note.body),
                     match &t.to {
                         To::Sender => Act::NoteOpen(t.note.key(), t.native_lease),
+                        To::Activity => Act::NoteDismiss(t.note.key(), None),
                         To::Thread(id) => Act::Agent(id.clone()),
                         To::Update => Act::Open(What::Update),
                     },
@@ -143,7 +144,12 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             },
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
             Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode(st.code.as_ref()?.id)),
-            Pill::Media => (st.track.as_ref().map(|t| format!("{} – {}", t.title, t.artist))?, Act::Toggle(if st.cfg.bar.classic_home { What::Home } else { What::Music })),
+            Pill::Media => if let Some(t)=&st.track {
+                (format!("{} – {}",t.title,t.artist),Act::Toggle(if st.cfg.bar.classic_home{What::Home}else{What::Music}))
+            }else{
+                let d=st.pill_connect()?;
+                (format!("{} – {} · Spotify Connect ({})",d.title,d.artist,d.name),Act::Toggle(What::Music))
+            },
             Pill::Timer => (tr("Timer").into(), Act::Toggle(What::Home)),
             Pill::Next(_) => (tr("Calendar").into(), Act::Toggle(if st.cfg.bar.classic_home { What::Home } else { What::Calendar })),
             _ => (tr("Music").to_string(), Act::Toggle(if st.cfg.bar.classic_home { What::Home } else { What::Music })),
@@ -272,7 +278,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         }
         Island::Pill => return pill(f, st),
         Island::Apps => return apps(f, st, ctx),
-        Island::TrayGroup(id) => return background_apps(f, st, id),
+        Island::TrayGroup(id) => return background_apps(f, st, id,ctx.w),
         Island::Status => {
             f.gap(6.0);
             if st.time_only(ctx.monitor) {
@@ -283,7 +289,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     let spot=ui.spot(r,tr("Calendar"),16.,Act::Toggle(What::Calendar));
                     spot.alt=Act::Open(What::Menu(Menu::Bar));
                 });
-            } else { controls(f, st, None); }
+            } else { controls(f, st, None,ctx.w); }
             if f.x == 6.0 { f.x = 0.0; return; }
             f.gap(6.0);
             return;
@@ -538,7 +544,7 @@ pub(crate) fn tray_source(st: &State, island: Island, idx: usize, marker: Option
     let icon = st.tray.get(idx)?;
     let key = st.tray_keys.get(idx)?;
     if st.tray_keys.index(key) != Some(idx) { return None; }
-    let fallback = if marker == Some("control:headset") && device_battery::pinned(st).is_none() {
+    let fallback = if marker == Some("control:headset") && st.cfg.bar.battery_pins.is_empty() {
         super::quick::wireless_headset(st).map(|(n, _)| n)
     } else { None };
     tray_source_from_facts(&st.cfg.bar, island, idx, marker, key,
@@ -546,7 +552,7 @@ pub(crate) fn tray_source(st: &State, island: Island, idx: usize, marker: Option
         !icon.hidden || st.cfg.bar.show_hidden_tray, icon.of_windows())
 }
 
-fn controls(f:&mut Flow,st:&State,only:Option<&str>) {
+fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
     let c=f.c;
     let day=Date::of(st.now);
             let chunk = |key: &str, f: &mut Flow, label: &str, detail: String, act: Act, draw: &mut dyn FnMut(&mut Flow)| {
@@ -585,28 +591,56 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>) {
                     f.icon(if st.mode == Some(smooth_platform::power::Mode::Efficiency) { g::LEAF } else { g::POWER }, 14.0, c.text);
                 }
             });
-            if let Some(badge) = device_battery::pinned(st) {
-                let value = badge.charge.map_or_else(|| "–".into(), device_battery::Charge::text);
-                chunk("control:headset", f, tr("Device battery"), badge.detail(), Act::Toggle(What::Quick(Quick::Bluetooth)), &mut |f| {
-                    let col = match badge.charge {
-                        Some(charge) if charge.charging => c.good,
-                        Some(charge) if charge.percent <= 15 => c.bad,
-                        Some(_) => c.text,
-                        None => c.dim,
-                    };
-                    if badge.radio {
-                        f.add(21.0, |ui, r| device_battery::bar_icon(ui, r, badge.kind, badge.charge));
-                    } else {
-                        f.icon(g::HEADPHONES, 14.0, col);
+            if !st.cfg.bar.battery_pins.is_empty()&&control_visible(&st.cfg.bar,"control:headset",only){
+                // The device list has no saved-count cap. Bound only the
+                // displayed width so many pins cannot consume the taskbar;
+                // the +N button opens all rows in the scrollable panel.
+                let badges=device_battery::pinned(st);
+                // Measure stable digit samples and each distinct actual
+                // reading once, not every possible value on every redraw.
+                let mut measured=[false;101];
+                let mut value_width=["–","100%","88%"].into_iter().map(|s|f.sh.measure(s,12.5,500,None).0).fold(0.0,f32::max);
+                for badge in &badges{
+                    if let Some(charge)=badge.charge{
+                        let i=usize::from(charge.percent);
+                        if !measured[i]{measured[i]=true;value_width=value_width.max(f.sh.measure(&charge.text(),12.5,500,None).0);}
                     }
-                    f.gap(4.0);
-                    f.sized(&value, if badge.radio { "≈100%" } else { "100%" }, 12.5, 500, col);
-                });
+                }
+                let value_width=value_width.ceil()+1.0;
+                let each=18.0+21.0+4.0+value_width;
+                let overflow=f.sh.measure(&format!("+{}",badges.len()),12.5,500,None).0.ceil()+1.0+18.0+16.0+4.0;
+                let budget=(monitor_width*0.32).max(overflow);
+                let shown=device_battery::visible_badges(badges.len(),budget,each,overflow);
+                for badge in badges.iter().take(shown){
+                    let value=badge.charge.map_or_else(||"–".into(),device_battery::Charge::text);
+                    let label=format!("{}: {}",tr("Device battery"),badge.name);
+                    chunk("control:headset",f,&label,badge.detail(),Act::Toggle(What::Quick(Quick::Bluetooth)),&mut |f|{
+                        let col=match badge.charge{
+                            Some(charge) if charge.charging=>c.good,
+                            Some(charge) if charge.percent<=15=>c.bad,
+                            Some(_)=>c.text,
+                            None=>c.dim,
+                        };
+                        f.add(21.0,|ui,r|if badge.radio{device_battery::bar_icon(ui,r,badge.kind,badge.charge)}else{
+                            ui.p.icon(g::HEADPHONES,r,14.0,col);
+                        });
+                        f.gap(4.0);
+                        f.add(value_width,|ui,r|ui.text(&value,r,12.5,500,col));
+                    });
+                }
+                if shown<badges.len(){
+                    let more=format!("+{}",badges.len()-shown);
+                    chunk("control:headset",f,tr("More device batteries"),more.clone(),Act::Toggle(What::Quick(Quick::Bluetooth)),&mut |f|{
+                        f.icon(g::MORE,14.0,c.dim);f.gap(4.0);f.sized(&more,&format!("+{}",badges.len()),12.5,500,c.text);
+                    });
+                }
             }
-            else if let Some((n,level))=super::quick::wireless_headset(st) {
-                chunk("control:headset",f,tr("Headset battery"),format!("{level}%"),Act::Tray(n),&mut |f|{
-                    f.add(23.,|ui,r|super::quick::tray_art(ui,n,r));
-                });
+            else if st.cfg.bar.battery_pins.is_empty()&&control_visible(&st.cfg.bar,"control:headset",only){
+                if let Some((n,level))=super::quick::wireless_headset(st){
+                    chunk("control:headset",f,tr("Headset battery"),format!("{level}%"),Act::Tray(n),&mut |f|{
+                        f.add(23.,|ui,r|super::quick::tray_art(ui,n,r));
+                    });
+                }
             }
             let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
             chunk("control:network", f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
@@ -640,14 +674,14 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>) {
                 }
             });
 }
-fn background_apps(f: &mut Flow, st: &State, id: u16) {
+fn background_apps(f: &mut Flow, st: &State, id: u16,monitor_width:f32) {
     let icons = super::quick::tray_group(st, id);
     let Some(group)=st.cfg.bar.tray_group(id) else {return};
     // Wide empty ends give the island a separate drag/menu target from its tray icons.
     f.gap(10.0);
     for saved in &group.icons {
         if saved.starts_with("control:") {
-            controls(f,st,Some(saved));
+            controls(f,st,Some(saved),monitor_width);
             continue;
         }
         let Some(n)=st.tray_keys.index(st.tray_keys.resolve(saved)).filter(|i|icons.contains(i)) else {continue};
@@ -815,27 +849,29 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(18.0);
         }
         Pill::Media => {
-            let Some(t) = &st.track else { return };
+            let native=st.track.as_ref();let connect=st.pill_connect();
+            let (title,artist)=if let Some(t)=native{(t.title.as_str(),t.artist.as_str())}
+                else if let Some(d)=connect{(d.title.as_str(),if d.artist.is_empty(){tr("Spotify Connect")}else{d.artist.as_str()})}
+                else{return;};
             f.gap(8.0);
             f.add(30.0, |ui, r| {
                 let r = r.center(30.0, 30.0);
-                match &st.cover {
-                    Some(k) => ui.p.image(&k.1, r, 9.0, 1.0),
-                    None => ui.picture(&IconRef::App(t.app.clone()), r),
-                }
+                if let Some(t)=native{
+                    match &st.cover{Some(k)=>ui.p.image(&k.1,r,9.0,1.0),None=>ui.picture(&IconRef::App(t.app.clone()),r)};
+                }else{ui.p.icon(g::PLAY,r,15.0,c.dim);}
+
             });
             f.gap(10.0);
             let shown = st.cfg.bar.player_width.clamp(224, 320) as f32 - 104.0;
             f.add(shown, |ui, r| {
-                let (title, artist) = if t.artist.is_empty() { (r, None) } else { (rect(r.x, r.cy() - 17.0, r.w, 18.0), Some(rect(r.x, r.cy(), r.w, 16.0))) };
+                let (title_rect, artist_rect) = if artist.is_empty() { (r, None) } else { (rect(r.x, r.cy() - 17.0, r.w, 18.0), Some(rect(r.x, r.cy(), r.w, 16.0))) };
                 let style = Ui::style(13.0, 600, c.text, Align::Left);
-                ui.p.text(&t.title, title, style);
-                if let Some(a) = artist {
-                    ui.text(&t.artist, a, 11.5, 400, c.dim);
-                }
+                ui.p.text(title,title_rect,style);
+                if let Some(a)=artist_rect{ui.text(artist,a,11.5,400,c.dim);}
             });
             f.gap(14.0);
-            f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
+            f.add(26.0,|ui,r|if native.is_some(){ui.out.wave=Some((r.center(26.0,20.0),music_color(st)));}
+                else{ui.p.icon(if connect.is_some_and(|d|d.playing){g::PLAY}else{g::PAUSE},r,14.0,c.dim);});
             f.gap(16.0);
         }
         Pill::Timer => {
@@ -882,8 +918,8 @@ fn pill(f: &mut Flow, st: &State) {
             let body = n.body.replace('\n', " · ");
             let w = f.sh.measure(&n.title, 13.5, 600, None).0.max(f.sh.measure(&body, 12.5, 400, None).0).clamp(210.0, 330.0).ceil() + 2.0;
             f.add(w, |ui, r| {
-                ui.text(if n.title.is_empty() { &n.app } else { &n.title }, rect(r.x, 11.0, r.w, 20.0), 13.5, 600, c.text);
-                ui.text(if body.is_empty() { &n.app } else { &body }, rect(r.x, 31.0, r.w, 18.0), 12.5, 400, c.dim);
+                ui.text(if n.title.is_empty() { st.note_label(n) } else { &n.title }, rect(r.x, 11.0, r.w, 20.0), 13.5, 600, c.text);
+                ui.text(if body.is_empty() { st.note_label(n) } else { &body }, rect(r.x, 31.0, r.w, 18.0), 12.5, 400, c.dim);
             });
             f.gap(8.0);
             f.add(30.0, |ui, r| {
@@ -1157,6 +1193,42 @@ mod tests {
     }
 
     #[test]
+    #[ignore="Windows native offscreen rendering; synthetic wireless batteries only"]
+    fn multiple_device_battery_badges_render_and_overflow_on_small_displays()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::multiple_device_battery_badges_render_and_overflow_on_small_displays")){return Ok(());}
+        use smooth_core::config::{BatteryPin,Lang};
+        use smooth_platform::radio_battery::{Device,Kind,Source};
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.radio_devices=Some((0..40).map(|id|Device{id:format!("receiver:{id}"),name:format!("Fixture {id}"),kind:Kind::Mouse,
+            battery:(id!=2).then_some(78),charging:None,source:Source::Hidpp,container:None,estimated:true}).collect());
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);
+            for (count,width,expect_overflow) in [(3,1920.0,false),(40,860.0,true)]{
+                st.cfg.bar.battery_pins=st.radio_devices.as_ref().unwrap().iter().take(count).map(|d|BatteryPin{name:d.name.clone(),id:Some(d.id.clone())}).collect();
+                let ctx=Ctx{apps:0,monitor:1,w:width,h:740.0};
+                let (w,h)=size(&st,&gfx.shared,ctx,Island::Status);
+                gfx.offscreen(w.ceil()as u32,h.ceil()as u32,1.0,|p|{
+                    let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Island::Status);
+                    let spots:Vec<_>=ui.out.spots.iter().filter(|s|s.drag.as_deref()==Some("control:headset")).collect();
+                    assert!(!spots.is_empty());
+                    assert_eq!(spots.iter().any(|s|s.label==tr("More device batteries")),expect_overflow);
+                    if !expect_overflow{assert_eq!(spots.len(),count);}
+                    else{assert!(spots.len()<count);}
+                    assert!(spots.iter().all(|s|s.r.x>=0.0&&s.r.right()<=w+0.1&&matches!(s.act,Act::Toggle(What::Quick(Quick::Bluetooth)))));
+                    assert!(spots.iter().all(|s|!s.detail.contains('≈')));
+                })?;
+                assert_eq!(st.cfg.bar.battery_pins.len(),count);
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
+    }
+
+    #[test]
     fn clock_can_detach_dock_and_return() {
         let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});
         let sh=smooth_compose::Gfx::fonts().unwrap();
@@ -1178,7 +1250,7 @@ mod tests {
         let mut st = State::new(Default::default(), SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
         let sh = smooth_compose::Gfx::fonts().unwrap();
         let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
-        st.track = Some(Track { app: "Example".into(), title: "An intentionally long title".into(), artist: "Artist".into(), cover: None, playing: true, position: 0.0, duration: 100.0, at: Instant::now(), can_next: true, can_prev: true, can_seek: true, sources: 1 });
+        st.track = Some(Track { app: "Example".into(), title: "An intentionally long title".into(), artist: "Artist".into(), cover: None, playing: true, position: 0.0, duration: 100.0, at: Instant::now(), can_next: true, can_prev: true,can_toggle:true, can_seek: true, sources: 1 });
         st.stash.push(StashKind::Image("synthetic.png".into()), 10, Some(Picture { w: 3440, h: 1440, shot: true, ..Default::default() }));
         let id = st.stash.items[0].id;
         for compact in [true, false] {

@@ -192,7 +192,7 @@ fn media(ui: &mut Ui, r: Rect) {
     }
     use smooth_platform::media::Cmd;
     let source=st.media_source;
-    transport_keys(ui, keys, t.playing, t.can_prev.then_some(Cmd::Prev.bind(source)), Some(Cmd::Toggle.bind(source)), t.can_next.then_some(Cmd::Next.bind(source)));
+    transport_keys(ui, keys, t.playing, t.can_prev.then_some(Cmd::Prev.bind(source)), t.can_toggle.then_some(Cmd::Toggle.bind(source)), t.can_next.then_some(Cmd::Next.bind(source)));
 }
 
 pub(super) fn transport_keys(
@@ -331,19 +331,20 @@ pub fn body(ui: &mut Ui) {
         }
         Tab::Notes => {
             for n in &st.notes {
-                let title=if smooth_core::messenger::identify(&n.aumid,&n.app).is_some() && !n.title.is_empty() && n.title!=n.app {
-                    format!("{} · {}",n.app,n.title)
+                let label=st.note_label(n);
+                let title=if smooth_core::messenger::identify(&n.aumid,&n.app).is_some() && !n.title.is_empty() && n.title!=label {
+                    format!("{label} · {}",n.title)
                 }else{n.title.clone()};
                 let mut r = a.cut_top(h);
                 let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
-                ui.spot(hit, &format!("{}: {}. {}", n.app, n.title, n.body), 12.0, Act::NoteOpen(n.key(), st.notes_lease));
+                ui.spot(hit, &format!("{label}: {}. {}", n.title, n.body), 12.0, Act::NoteOpen(n.key(), st.notes_lease));
                 r.cut_left(8.0);
                 ui.sender(n, r.cut_left(34.0).center(32.0, 32.0));
                 r.cut_left(10.0);
                 ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.key(), st.notes_lease));
                 ui.right(&ago(st, n.at), rect(r.right() - 60.0, r.y + 8.0, 56.0, 16.0), 11.5, 400, c.faint);
                 ui.text(&title, rect(r.x, r.y + 6.0, r.w - 64.0, 20.0), 13.0, 600, c.text);
-                let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
+                let body = if n.body.is_empty() { label.to_owned() } else { n.body.replace('\n', " ") };
                 ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
             }
             if let Some(lease) = st.notes_lease {
@@ -482,7 +483,10 @@ pub fn music(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let green = rgb(0x1ed760);
     let q = &st.spotify;
-    let command=|cmd|Act::Spotify(cmd,q.provider);
+    let native=st.track.is_some();
+    let command=|cmd|q.rendered_command(cmd,native).map_or(Act::None,|cmd|Act::Spotify(cmd,q.provider));
+    let connect=q.connect.as_ref().filter(|_|q.web && q.provider.is_some_and(|p|p.web));
+    let selected=q.connect_selected(native);
     let layout=smooth_core::player_layout::Player::new(ui.p.area());
     let footer=layout.footer;
     let mut top=layout.header;
@@ -494,14 +498,13 @@ pub fn music(ui: &mut Ui) {
     ui.p.icon(g::PLAY, rect(brand.x + 4.0, brand.cy() - 13.0, 26.0, 26.0), 11.0, rgb(0x101010));
     let mut brand_text=brand;
     if footer.compact {brand_text.cut_left(37.0);}else{brand_text=brand.inset(37.0,0.0);}
-    let connect=q.desktop_device.is_some() && q.web && q.provider.is_some_and(|p|p.web);
-    if connect {
+    if let Some(connect)=connect {
         let h=brand_text.h;
         ui.text("Spotify",brand_text.cut_top(h*0.55),14.0,700,c.text);
-        ui.text(&q.desktop_name,brand_text,10.5,500,green);
+        ui.text(&connect.name,brand_text,10.5,500,green);
     } else {ui.text("Spotify", brand_text, 16.0, 700, c.text);}
     let open=ui.spot(brand,tr("Open Spotify"),10.0,Act::Url("spotify:".into()));
-    if connect {open.tip=Some(format!("Spotify Connect · {}",q.desktop_name));}
+    if let Some(connect)=connect {open.tip=Some(format!("Spotify Connect · {}",connect.name));}
     ui.icon_button(top.cut_right(34.0), g::RESTART, tr("Refresh"), command(Read));
     top.cut_right(8.0);
     ui.field(top, Field::MusicFilter, tr("Filter here or press Enter to search Spotify"), Some(g::SEARCH), 13.0);
@@ -560,7 +563,9 @@ pub fn music(ui: &mut Ui) {
         }
         for (i, (name, artist)) in rows.into_iter().skip(off).take(cap) {
             let mut row = list.cut_top(column.row_height).inset(0.0, 1.0);
-            let selected = if col == 0 { *name == q.heading } else { st.track.as_ref().is_some_and(|t| t.title == *name) };
+            let selected = if col == 0 { *name == q.heading } else if let Some(d)=selected {
+                q.ids.get(&(col,i)).is_some_and(|id|d.uri.as_ref()==Some(id))
+            } else { st.track.as_ref().is_some_and(|t| t.title == *name) };
             if selected {
                 ui.p.fill(row, 7.0, c.track);
             }
@@ -569,10 +574,11 @@ pub fn music(ui: &mut Ui) {
                 1 => Pick(if artist.is_empty() { name.clone() } else { format!("{name} by {artist}") }),
                 _ => Play(i, name.clone()),}
             };
-            ui.spot(row, name, 8.0, command(act)).tip = Some(name.clone());
+            let act=command(act);
+            if !matches!(act,Act::None){ui.spot(row,name,8.0,act).tip=Some(name.clone());}
             let cell=row.cut_left(38.0f32.min(column.row_height));
             let tile=cell.center(29.0f32.min(cell.w).min(cell.h),29.0f32.min(cell.w).min(cell.h));
-            let cover = if selected && col != 0 { st.cover.as_ref().map(|k| k.1.clone()) } else { None };
+            let cover = if selected && col != 0 && q.connect_selected(native).is_none() { st.cover.as_ref().map(|k| k.1.clone()) } else { None };
             if let Some(image) = cover.or_else(|| q.art.get(&(col, i)).and_then(|key| st.icon(key))) {
                 ui.p.image(&image, tile, 4.0, 1.0);
             } else {
@@ -589,24 +595,37 @@ pub fn music(ui: &mut Ui) {
         }
     }
     let (art,mut title,like)=footer.track_parts();
-    if let Some(k) = &st.cover {
+    let web_art=selected.and_then(|d|d.uri.as_ref()).and_then(|uri|q.ids.iter().find_map(|(key,id)|{
+        if id==uri{q.art.get(key).and_then(|key|st.icon(key))}else{None}
+    }));
+    if let Some(image)=web_art {
+        ui.p.image(&image,art,7.0,1.0);
+    }else if let Some(k) = st.cover.as_ref().filter(|_|selected.is_none()) {
         ui.p.image(&k.1, art, 7.0, 1.0);
     } else {
         ui.p.fill(art, 7.0, c.track);
         ui.p.icon(g::PLAY, art, 15.0, c.dim);
     }
-    ui.p.circle(like.cx(), like.cy(), 9.0, if q.liked { green } else { c.track });
-    ui.p.icon(if q.liked { g::CHECK } else { g::ADD }, like, 11.0, if q.liked { rgb(0x111111) } else { c.text });
-    ui.spot(like, tr("Save to library"), 14.0, command(Like)).tip = Some(q.library_label.clone());
+    let like_action=command(Like);
+    let can_like=!matches!(like_action,Act::None);
+    let liked=q.liked&&can_like;
+    ui.p.circle(like.cx(), like.cy(), 9.0, if liked { green } else { c.track });
+    ui.p.icon(if liked { g::CHECK } else { g::ADD }, like, 11.0, if liked { rgb(0x111111) } else if can_like{c.text}else{c.dim});
+    if can_like{ui.spot(like,tr("Save to library"),14.0,like_action).tip=Some(q.library_label.clone());}
     let t = st.track.as_ref();
     let title_h=20.0f32.min(title.h*0.55);
-    ui.text(t.map_or("Spotify", |s| &s.title), title.cut_top(title_h), 12.0, 600, c.text);
-    ui.text(t.map_or(tr("Not playing"), |s| &s.artist), title, 11.0, 400, c.dim);
-    let local=q.desktop_device.as_ref().filter(|_|connect
-        && t.is_none_or(|s|smooth_platform::media::spotify_source(&s.app)));
-    let playback=crate::spotify::playback(t.filter(|_|local.is_none()).map(|s|s.playing),q.web,q.playing);
+    let (song,artist)=if let Some(d)=selected {
+        (if d.title.is_empty(){"Spotify"}else{d.title.as_str()},if d.artist.is_empty(){tr("Spotify Connect")}else{d.artist.as_str()})
+    }else{
+        (t.map_or("Spotify",|s|s.title.as_str()),t.map_or(tr("Not playing"),|s|s.artist.as_str()))
+    };
+    ui.text(song,title.cut_top(title_h),12.0,600,c.text);
+    ui.text(artist,title,11.0,400,c.dim);
+    let playback=crate::spotify::playback(t.filter(|_|selected.is_none()).map(|t|t.playing),selected.is_some(),selected.is_some_and(|d|d.playing));
     let playing=playback.playing();
-    let transport=|cmd|if let Some(id)=local{command(Device(cmd,id.clone()))}else if matches!(playback,crate::spotify::Playback::Web(_)){command(Transport(cmd))}else{Act::Media(cmd.bind(st.media_source))};
+    let transport=|cmd|if selected.is_some(){command(Transport(cmd))}
+        else if t.is_some_and(|t|match cmd{Cmd::Prev=>t.can_prev,Cmd::Toggle=>t.can_toggle,Cmd::Next=>t.can_next,_=>false}){Act::Media(cmd.bind(st.media_source))}
+        else{Act::None};
     for ((gl,label,act,on),k) in [
         ('\u{E8B1}', tr("Shuffle"), command(Shuffle), q.shuffle),
         (g::PREV, tr("Previous"), transport(Cmd::Prev), false),
@@ -614,6 +633,8 @@ pub fn music(ui: &mut Ui) {
         (g::NEXT, tr("Next"), transport(Cmd::Next), false),
         ('\u{E8EE}', tr("Repeat"), command(Repeat), q.repeat),
     ].into_iter().zip(footer.key_cells()) {
+        let enabled=!matches!(act,Act::None);
+        let on=on&&enabled;
         let main = gl == g::PLAY || gl == g::PAUSE;
         if main {
             ui.p.circle(k.cx(), k.cy(), 16.0f32.min((k.w.min(k.h)/2.0-1.0).max(1.0)), c.text);
@@ -622,7 +643,7 @@ pub fn music(ui: &mut Ui) {
             gl,
             k,
             14.0,
-            if main {
+            if !enabled{c.dim}else if main {
                 if c.dark {
                     rgb(0x101010)
                 } else {
@@ -634,16 +655,28 @@ pub fn music(ui: &mut Ui) {
                 c.text
             },
         );
-        if on {ui.p.circle(k.cx(),k.bottom()-3.,2.,green);}ui.spot(k, label, 17.0, act).tip = Some(label.into());
+        if on {ui.p.circle(k.cx(),k.bottom()-3.,2.,green);}
+        if enabled{ui.spot(k,label,17.0,act).tip=Some(label.into());}
     }
-    if let Some(t)=t.filter(|t|t.duration>0.0) {
+    if let Some((pos,len))=selected.and_then(|d|d.progress) {
+        // Read-only progress from this actual Connect player. A native seek
+        // belongs to a different source and cannot act on this bar.
+        let (now,seek,end)=footer.progress_parts();
+        ui.center(&countdown((pos/1000) as i64),now,10.5,400,c.dim);
+        ui.center(&countdown((len/1000) as i64),end,10.5,400,c.dim);
+        let b=seek.center(seek.w,3.0);
+        ui.p.fill(b,1.5,c.track);
+        ui.p.fill(rect(b.x,b.y,b.w*(pos as f64/len as f64) as f32,b.h),1.5,c.dim);
+    }else if let Some(t)=t.filter(|t|selected.is_none()&&t.duration>0.0) {
         let (now,seek,end)=footer.progress_parts();
         ui.center(&countdown(t.now() as i64),now,10.5,400,c.dim);
         ui.center(&countdown(t.duration as i64),end,10.5,400,c.dim);
-        player_line(ui,seek,(t.now()/t.duration) as f32,Slide::Seek(st.media_source),tr("Seek"));
+        if t.can_seek{player_line(ui,seek,(t.now()/t.duration) as f32,Slide::Seek(st.media_source),tr("Seek"));}
+        else{let b=seek.center(seek.w,3.0);ui.p.fill(b,1.5,c.track);ui.p.fill(rect(b.x,b.y,b.w*(t.now()/t.duration) as f32,b.h),1.5,c.dim);}
     }
     use crate::spotify_volume::Display;
-    if let Display::Adjustable(source, actual) = crate::spotify_volume::display(st.spotify_control(), q.read_only_volume) {
+    let reported=q.read_only_volume.filter(|_|crate::spotify::current_volume_proof(q)&&(!q.web||selected.is_some()));
+    if let Display::Adjustable(source, actual) = crate::spotify_volume::display(st.spotify_control(), reported) {
         let percent = st.spotify_volume.shown(source, actual);
         let v = f32::from(percent) / 100.0;
         let volume=footer.volume_parts(source.is_windows());
@@ -651,7 +684,7 @@ pub fn music(ui: &mut Ui) {
             // The Windows scalar is distinct from Spotify's playback/Connect
             // control, and changing it never clears an independent mute.
             ui.p.icon(if st.spotify_local_muted{g::MUTE}else{g::VOLUME[(v*3.0).ceil() as usize]},volume.icon,14.0,c.dim);
-            let text=if st.spotify_local_muted{tr("Windows app muted")}else{tr("Windows app volume")};
+            let text=if st.spotify_local_muted{tr("Windows app muted")}else{tr("Local Windows app volume")};
             ui.right(&format!("{percent}%"),volume.percent,11.0,500,c.dim);
             ui.text(text,volume.name,10.5,400,c.dim);
             player_line(ui,volume.slider,v,Slide::SpotifyVolume(source.clone()),tr("Spotify Windows app volume"));
@@ -665,7 +698,7 @@ pub fn music(ui: &mut Ui) {
     } else {
         let mut right=footer.volume;right.cut_left(if footer.compact{4.0}else{14.0});
         ui.p.icon(g::VOLUME[0], right.cut_left(32.0), 14.0, c.dim);
-        match crate::spotify_volume::display(st.spotify_control(), q.read_only_volume) {
+        match crate::spotify_volume::display(st.spotify_control(), reported) {
             Display::ReadOnly(value) => {
                 ui.text(&format!("{value}% · {}", tr("Read-only")), right.cut_top(18.0), 11.5, 500, c.dim);
                 ui.text(tr("Adjust in Spotify"), right.cut_top(18.0), 10.5, 400, c.dim);
@@ -705,7 +738,7 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
         let track=Track{
             app:"synthetic Spotify".into(),title:"A longer song".into(),artist:"Artist".into(),
             cover:None,playing:true,position:60.0,duration:300.0,at:Instant::now(),
-            can_next:true,can_prev:true,can_seek:true,sources:2,
+            can_next:true,can_prev:true,can_toggle:true,can_seek:true,sources:2,
         };
         st.spotify.ready=true;
         st.spotify.playing=true;
@@ -714,26 +747,27 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
         st.spotify.items=(0..8).map(|i|(format!("Queue track {i}"),"Singer".into())).collect();
         st.spotify.ids.insert((2,0),"synthetic:queue:0".into());
         st.spotify.library_label="Save track".into();
-        for (mode,native_track,verified) in [(Mode::Web,true,true),(Mode::Web,true,false),(Mode::Web,false,false),(Mode::Windows,true,false),(Mode::Off,true,false)]{
-            st.spotify.desktop_device=verified.then(||"synthetic-device".into());
+        for (mode,native_track,device) in [(Mode::Web,true,Some(true)),(Mode::Web,true,Some(false)),(Mode::Web,false,Some(false)),(Mode::Web,false,None),(Mode::Windows,true,None),(Mode::Off,true,None)]{
+            st.spotify.connect=device.map(|computer|crate::spotify::ConnectPlayer{id:"synthetic-device".into(),name:"Exact PC".into(),computer,title:"Connect song".into(),artist:"Connect artist".into(),uri:Some("spotify:track:item".into()),playing:false,liked:Some(false),progress:Some((1500,3000))});
             st.track=native_track.then(||track.clone());
-            if verified {st.track.as_mut().unwrap().app="Spotify.exe".into();}
+            if native_track {st.track.as_mut().unwrap().app="Spotify.exe".into();}
+            let selected=device.is_some_and(|computer|computer||!native_track);
             st.media_source=if native_track{42}else{0};
             let epoch=spotify::control_mode(mode,true);
             let provider=ProviderKey{web:mode==Mode::Web,view:42,revision:7};
-            st.spotify.web=mode==Mode::Web;st.spotify.provider=Some(provider);
+            st.spotify.web=mode==Mode::Web;st.spotify.provider=Some(provider);st.spotify.control_view=spotify::view_epoch();
             st.spotify.volume=None;st.spotify.local_volume_allowed=false;st.spotify_local_volume=None;
             st.spotify.read_only_volume=None;
             let source=match mode{
-                Mode::Web=>{
+                Mode::Web if device.is_some()=>{
                     let source=Source::Web("synthetic-device".into(),epoch);
-                    st.spotify.volume=Some((source.clone(),37));Some(source)
+                    st.spotify.volume=Some((source.clone(),37));selected.then_some(source)
                 }
                 Mode::Windows=>{
                     let source=Source::Windows{epoch,ticket:23};
-                    st.spotify.local_volume_allowed=true;st.spotify_local_volume=Some((source.clone(),37));Some(source)
+                    st.spotify.local_volume_allowed=true;st.spotify_local_volume=Some((source.clone(),37));st.spotify_local_observed_at=Some(std::time::Instant::now());Some(source)
                 }
-                Mode::Off=>{st.spotify.read_only_volume=Some(37);None}
+                Mode::Off|Mode::Web=>{st.spotify.read_only_volume=Some(37);None}
             };
             for (physical_w,physical_h,scale,edge_offset) in [(1920.0,1080.0,1.25,5),(1280.0,720.0,2.0,5),(768.0,1366.0,2.0,5),
                 (1080.0,1920.0,2.5,5),(1366.0,768.0,2.8,5),(1280.0,720.0,2.8,5),(1280.0,720.0,2.8,36)] {
@@ -764,21 +798,29 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
                         assert_eq!(mute.len(),1);
                         assert!(matches!(&mute[0].act,Act::SpotifyVolume(actual,0) if actual==expected));
                     }else{assert!(mute.is_empty());}
+                    use crate::spotify::ConnectAction;
                     for wanted in [Command::Like,Command::Shuffle,Command::Repeat,Command::Queue,Command::History] {
-                        assert!(spots.iter().any(|s|matches!(&s.act,Act::Spotify(cmd,Some(key)) if *key==provider&&cmd==&wanted)));
+                        let expected=st.spotify.rendered_command(wanted,native_track);
+                        if let Some(expected)=expected{
+                            assert!(spots.iter().any(|s|matches!(&s.act,Act::Spotify(cmd,Some(key)) if *key==provider&&cmd==&expected)));
+                        }
                     }
                     for wanted in [Cmd::Prev,Cmd::Toggle,Cmd::Next] {
-                        assert!(spots.iter().any(|s|if verified{
-                            matches!(&s.act,Act::Spotify(Command::Device(cmd,id),Some(key)) if *cmd==wanted&&*key==provider&&id=="synthetic-device")
-                        }else if mode==Mode::Web&&!native_track{
-                            matches!(&s.act,Act::Spotify(Command::Transport(cmd),Some(key)) if *cmd==wanted&&*key==provider)
-                        }else{matches!(&s.act,Act::Media(cmd) if *cmd==wanted.bind(st.media_source))}));
+                        let matching=spots.iter().any(|s|if selected{
+                            matches!(&s.act,Act::Spotify(Command::Device(ConnectAction::Transport(cmd),id),Some(key)) if *cmd==wanted&&*key==provider&&id=="synthetic-device")
+                        }else{matches!(&s.act,Act::Media(cmd) if *cmd==wanted.bind(st.media_source))});
+                        assert_eq!(matching,selected||native_track);
                     }
-                    assert!(spots.iter().any(|s|matches!(&s.act,Act::Spotify(Command::Select(2,0,id),Some(key)) if id=="synthetic:queue:0"&&*key==provider)));
+                    let row=st.spotify.rendered_command(Command::Select(2,0,"synthetic:queue:0".into()),native_track);
+                    if let Some(row)=row{
+                        assert!(spots.iter().any(|s|matches!(&s.act,Act::Spotify(cmd,Some(key)) if *cmd==row&&*key==provider)));
+                    }
+                    assert_eq!(spots.iter().any(|s|matches!(&s.act,Act::Slide(Slide::Seek(_)))),native_track&&!selected);
+                    assert!(!spots.iter().any(|s|matches!(&s.act,Act::Spotify(Command::Transport(_),_))));
                     // The real renderer's clickable rectangles must stay
                     // visible and mutually exclusive across the dense footer.
                     let targets:Vec<_>=spots.iter().filter(|s|matches!(&s.act,
-                        Act::Spotify(Command::Like|Command::Shuffle|Command::Repeat|Command::Transport(_)|Command::Device(..),_)|
+                        Act::Spotify(Command::Like|Command::Shuffle|Command::Repeat|Command::Transport(_)|Command::Device(ConnectAction::Transport(_)|ConnectAction::Like(..)|ConnectAction::Shuffle|ConnectAction::Repeat,_),_)|
                         Act::Media(Cmd::Bound(_, _))|Act::Slide(Slide::Seek(_)|Slide::SpotifyVolume(_))|Act::SpotifyVolume(_,_)
                     )).collect();
                     for (i,a) in targets.iter().enumerate(){

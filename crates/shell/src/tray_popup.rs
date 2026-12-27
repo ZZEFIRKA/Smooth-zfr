@@ -41,13 +41,6 @@ impl RenderedTray {
     }
 }
 
-/// The toggle is only a close/minimize affordance for a window which is
-/// actually in front now, never for a cached window behind a game.
-pub(crate) fn can_toggle_minimize(candidate:isize, owner:u32, root:isize, front_pid:u32,
-    candidate_pid:u32, live_visible:bool)->bool {
-    candidate!=0 && owner!=0 && candidate==root && owner==front_pid && owner==candidate_pid && live_visible
-}
-
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ClickKey {
     monitor: isize, input: isize, slot: Slot, generation: u64,
@@ -70,6 +63,38 @@ impl ClickKey {
         (i.hwnd==self.window && i.uid==self.uid && tray::owner_pid(i)==self.pid && i.callback_identity()==self.callback &&
             tray::registration(i)==Some(self.registration)).then_some(i)
     }
+}
+
+/// A first callback only earns a receipt after actual foreground proof.
+/// A subsequent same-registration click may use the app's own native
+/// action first, then one ordinary minimize if its exact window remains.
+const TOGGLE_OPEN_LIMIT:Duration=Duration::from_secs(4);
+const TOGGLE_FALLBACK_LIMIT:Duration=Duration::from_secs(1);
+const TOGGLE_CLOSE_DELAY:Duration=Duration::from_millis(220);
+const TOGGLE_CLOSE_LIMIT:Duration=Duration::from_millis(650);
+pub(crate) struct ToggleIntent {
+    key:ClickKey,owner:tray::PopupOwner,stamp:u32,
+    borrow:Option<(isize,wins::TrayReturn)>,target:Option<wins::TrayWindow>,
+}
+impl ToggleIntent{
+    pub(crate) fn repeated(&self)->bool{self.target.is_some()}
+}
+pub(crate) enum TrayToggle {
+    Opening(ToggleIntent,Instant),
+    /// A denied native first click has a separately authorized exact normal
+    /// focus request. Only its actual successful completion may arm it.
+    OpeningFallback{key:ClickKey,owner:tray::PopupOwner,stamp:u32,target:wins::TrayWindow,began:Instant},
+    Open{key:ClickKey,owner:tray::PopupOwner,target:wins::TrayWindow},
+    Closing(ToggleIntent,Instant),
+}
+pub(crate) fn native_repeat_click(again:bool,confirmed:bool)->tray::Click{
+    if again&&!confirmed{tray::Click::Double}else{tray::Click::Left}
+}
+pub(crate) fn repeated_denied_action(confirmed:bool,click:tray::Click,no_delivery:bool)->bool{
+    confirmed&&click==tray::Click::Left&&no_delivery
+}
+fn toggle_deadline(scope:bool,same_input:bool,elapsed:Duration,limit:Duration)->bool{
+    scope&&same_input&&elapsed<limit
 }
 
 /// A real inline Quick tray is a panel, even if it occupies the Status
@@ -244,6 +269,109 @@ impl App {
         }
     }
 
+    pub(crate) fn clear_tray_toggle(&mut self){
+        self.last_tray_open=None;
+        self.cancel(Tick::TrayToggle);
+    }
+    /// New actual focus/panel/input intent retires deferred operations.
+    /// A confirmed open receipt is only evidence, never a delayed action.
+    pub(crate) fn cancel_pending_tray_toggle(&mut self){
+        if matches!(&self.last_tray_open,Some(TrayToggle::Opening(..)|TrayToggle::OpeningFallback{..}|TrayToggle::Closing(..))){
+            self.clear_tray_toggle();
+        }
+    }
+    pub(crate) fn begin_denied_tray_open(&mut self,key:&ClickKey,owner:tray::PopupOwner,stamp:u32,target:&wins::TrayWindow){
+        if !self.st.cfg.bar.tray_toggle{return;}
+        self.last_tray_open=Some(TrayToggle::OpeningFallback{key:key.clone(),owner,stamp,target:target.clone(),began:Instant::now()});
+        self.after(Tick::TrayToggle,TOGGLE_FALLBACK_LIMIT.as_millis()as u64);
+    }
+    /// Take only the first denied-open receipt for this exact focus lease.
+    /// This lets its deliberate Quick close retire every competing intent
+    /// without losing the one already proven completion.
+    pub(crate) fn take_denied_tray_open(&mut self,key:&ClickKey,owner:&tray::PopupOwner,stamp:u32,target:&wins::TrayWindow)->bool{
+        let matching=matches!(&self.last_tray_open,Some(TrayToggle::OpeningFallback{
+            key:prior,owner:previous,stamp:input,target:window,began
+        }) if prior==key&&previous==owner&&*input==stamp&&window==target&&began.elapsed()<TOGGLE_FALLBACK_LIMIT);
+        if matching{self.clear_tray_toggle();}
+        matching
+    }
+    pub(crate) fn confirm_denied_tray_open(&mut self,key:&ClickKey,owner:&tray::PopupOwner,stamp:u32,target:&wins::TrayWindow){
+        if !self.st.cfg.bar.tray_toggle||!self.display_focus_current()||!self.tray_loan_scene(key){return;}
+        let Some(icon)=self.tray_fallback_icon(key)else{return;};
+        if tray::popup_owner(icon).as_ref()==Some(owner)&&tray::popup_sample(icon,owner)==smooth_core::tray_menu::PopupSample::Idle
+            &&target.focused()&&win::last_input_stamp()==Some(stamp){
+            self.last_tray_open=Some(TrayToggle::Open{key:key.clone(),owner:*owner,target:target.clone()});
+        }
+    }
+
+    /// Capture the second click's actual native provenance before dispatch
+    /// can borrow/release foreground. Quick icons need no persisted pin ID.
+    pub(crate) fn tray_toggle_intent(&mut self,key:&ClickKey,at:At)->Option<ToggleIntent>{
+        let old=self.last_tray_open.take();self.cancel(Tick::TrayToggle);
+        if !self.st.cfg.bar.tray_toggle||self.run.hands_off||self.run.trial{return None;}
+        let stamp=self.tray_release_stamp(key,at,tray::Click::Left)?;
+        let icon=key.current_icon(&self.st)?;
+        let owner=tray::popup_owner(icon)?;
+        if owner.pid()==std::process::id()||wins::is_shell(owner.pid()){return None;}
+        let borrow=self.tray_borrow(key);
+        let target=match old{
+            Some(TrayToggle::Open{key:previous,owner:prior,target}) if previous==*key&&prior==owner=>
+                target.reprove_toggle(icon,&owner,stamp,borrow),
+            _=>None,
+        };
+        Some(ToggleIntent{key:key.clone(),owner,stamp,borrow,target})
+    }
+    pub(crate) fn finish_tray_toggle(&mut self,intent:Option<ToggleIntent>,accepted:bool){
+        if let Some(intent)=intent.filter(|_|accepted&&self.st.cfg.bar.tray_toggle){
+            let now=Instant::now();
+            if intent.repeated(){
+                self.last_tray_open=Some(TrayToggle::Closing(intent,now));
+                self.at(Tick::TrayToggle,now+TOGGLE_CLOSE_DELAY);
+            }else{
+                self.last_tray_open=Some(TrayToggle::Opening(intent,now));
+                self.tick_tray_toggle();
+            }
+        }
+    }
+    pub(crate) fn tick_tray_toggle(&mut self){
+        let Some(state)=self.last_tray_open.take()else{return;};
+        let (intent,began,closing)=match state{
+            TrayToggle::Opening(intent,began)=>(intent,began,false),
+            TrayToggle::Closing(intent,began)=>(intent,began,true),
+            // Existing exact denied-open focus request owns completion; any
+            // untouched marker expires instead of polling another target.
+            TrayToggle::OpeningFallback{..}=>return,
+            held@TrayToggle::Open{..}=>{self.last_tray_open=Some(held);return;},
+        };
+        let limit=if closing{TOGGLE_CLOSE_LIMIT}else{TOGGLE_OPEN_LIMIT};
+        let scene=self.tray_loan_scene(&intent.key);
+        let scope=self.st.cfg.bar.tray_toggle&&self.display_focus_current()&&self.visible&&!self.run.hands_off&&!self.run.trial&&scene;
+        if !toggle_deadline(scope,win::last_input_stamp()==Some(intent.stamp),began.elapsed(),limit){return;}
+        let Some(icon)=self.tray_fallback_icon(&intent.key) else{return;};
+        if tray::popup_owner(icon).as_ref()!=Some(&intent.owner){return;}
+        if closing{
+            // The application's native left action may already have hidden
+            // or minimized it. Only a still-active exact target may fall back.
+            if let Some(target)=&intent.target{
+                let _=target.minimize_tray_toggle(icon,&intent.owner,intent.stamp,intent.borrow);
+            }
+            return;
+        }
+        if tray::popup_sample(icon,&intent.owner)==smooth_core::tray_menu::PopupSample::Idle{
+            if let Some(target)=wins::TrayWindow::from_tray_foreground(icon,&intent.owner){
+                // Native owner/window metadata may take time. A newer input
+                // cannot retrospectively confirm this earlier click.
+                if tray::popup_owner(icon).as_ref()==Some(&intent.owner)&&target.focused()&&
+                    win::last_input_stamp()==Some(intent.stamp)&&began.elapsed()<TOGGLE_OPEN_LIMIT{
+                    self.last_tray_open=Some(TrayToggle::Open{key:intent.key,owner:intent.owner,target});
+                }
+                return;
+            }
+        }
+        self.last_tray_open=Some(TrayToggle::Opening(intent,began));
+        self.after(Tick::TrayToggle,50);
+    }
+
     pub(crate) fn tray_dispatch_allowed(&self, idx:usize, at:At, key:Option<&ClickKey>)->bool {
         key.is_some_and(|k|k.index==idx&&k.monitor==at.monitor&&k.slot==at.slot&&k.current_icon(&self.st).is_some())
     }
@@ -380,13 +508,23 @@ mod tests {
 
 #[cfg(test)]
 #[test]
-fn tray_toggle_never_minimizes_a_window_behind_another_app() {
-    assert!(can_toggle_minimize(10,21,10,21,21,true));
-    assert!(!can_toggle_minimize(10,21,30,31,21,true)); // Arknights in foreground
-    assert!(!can_toggle_minimize(10,21,10,31,21,true)); // other owner of popup
-    assert!(!can_toggle_minimize(10,21,10,21,31,true)); // recycled HWND
-    assert!(!can_toggle_minimize(10,21,10,21,21,false)); // no longer a live visible target
-    assert!(!can_toggle_minimize(0,0,0,0,0,true));
+fn tray_toggle_preserves_native_double_until_first_open_is_proven(){
+    assert!(matches!(native_repeat_click(false,false),tray::Click::Left));
+    assert!(matches!(native_repeat_click(true,false),tray::Click::Double));
+    assert!(matches!(native_repeat_click(true,true),tray::Click::Left));
+    assert!(matches!(native_repeat_click(false,true),tray::Click::Left));
+    assert!(repeated_denied_action(true,tray::Click::Left,true));
+    assert!(!repeated_denied_action(true,tray::Click::Left,false)); // partial/unknown delivery
+    assert!(!repeated_denied_action(false,tray::Click::Left,true)); // first denied keeps open fallback
+    assert!(!repeated_denied_action(true,tray::Click::Double,true));
+    let now=Duration::from_millis(220);
+    assert!(toggle_deadline(true,true,now,TOGGLE_CLOSE_LIMIT));
+    assert!(!toggle_deadline(false,true,now,TOGGLE_CLOSE_LIMIT)); // target/surface retired or toggle off
+    assert!(!toggle_deadline(true,false,now,TOGGLE_CLOSE_LIMIT)); // newer user input
+    assert!(!toggle_deadline(true,true,TOGGLE_CLOSE_LIMIT,TOGGLE_CLOSE_LIMIT));
+    assert!(toggle_deadline(true,true,now,TOGGLE_OPEN_LIMIT));
+    assert!(!toggle_deadline(true,true,TOGGLE_OPEN_LIMIT,TOGGLE_OPEN_LIMIT));
+    assert!(!toggle_deadline(true,true,TOGGLE_FALLBACK_LIMIT,TOGGLE_FALLBACK_LIMIT));
 }
 
 #[cfg(test)]

@@ -594,6 +594,54 @@ mod tests {
         assert!(provider.get(|_|()).is_err());assert!(next.get(|_|()).is_ok());SNAPS.with_borrow_mut(|s|s.remove(&win));
     }
     #[test]
+    fn typed_settings_field_and_slider_providers_reject_positional_replacement(){
+        use crate::state::{ColourSetting,Page,SettingSlider,Slide};
+        use crate::search_identity::{activation_key,press_key};
+        let win=-91;let id=encode(Slot::Sheet,Place::Body(0)).unwrap();
+        let make=|act:&Act,role:Role|Node{id,parent:1,name:"Same label".into(),role:Some(role),
+            search:activation_key(act,None),r:Rect::default(),value:0.5,text:None,secret:false,hidden:false};
+        let pairs=[
+            (Act::Field(Field::Github),Act::Field(Field::Calendar),Role::Field),
+            (Act::Slide(Slide::Setting(SettingSlider::Scale)),Act::Slide(Slide::Setting(SettingSlider::Blur)),Role::Slider),
+            (Act::Slide(Slide::Colour(ColourSetting::Accent,0)),Act::Slide(Slide::Colour(ColourSetting::Glass,0)),Role::Slider),
+            (Act::Slide(Slide::Colour(ColourSetting::Accent,0)),Act::Slide(Slide::Colour(ColourSetting::Accent,1)),Role::Slider),
+            (Act::Slide(Slide::Tint),Act::Slide(Slide::Setting(SettingSlider::GlassOpacity)),Role::Slider),
+            (Act::Submit(Field::Github),Act::Submit(Field::Calendar),Role::Button),
+            (Act::Open(What::Settings(Page::General)),Act::Open(What::Settings(Page::Bar)),Role::Button),
+            (Act::SettingsColour(ColourSetting::Accent,"#111111".into()),Act::SettingsColour(ColourSetting::Accent,"#222222".into()),Role::Radio(false)),
+            (Act::Autostart(true),Act::Autostart(false),Role::Toggle(false)),
+        ];
+        for (old_act,new_act,role) in pairs {
+            let old=make(&old_act,role);
+            let current_same=make(&old_act,role);
+            let replacement=make(&new_act,role);
+            assert!(old.search.is_some()&&replacement.search.is_some());
+            assert_ne!(old.search,replacement.search);
+            assert_ne!(press_key(&old_act,&Act::None,None),press_key(&new_act,&Act::None,None));
+            let provider=Item::new(win,&old);
+            let focus=Ask::Focus(old.search.clone(),role);
+            let queued=match role {
+                Role::Field=>Ask::Text(old.search.clone(),TextValue::new("synthetic-value".into())),
+                Role::Slider=>Ask::Value(old.search.clone(),0.9),
+                _=>Ask::Press(old.search.clone(),role),
+            };
+            assert!(queued.matches(&current_same.search,role));
+            assert!(!queued.matches(&replacement.search,role));
+            assert!(!focus.matches(&replacement.search,role));
+            SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap{nodes:vec![old],focus:id})));
+            assert!(provider.get(|_|()).is_ok());
+            let next=Item::new(win,&replacement);
+            SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap{nodes:vec![replacement],focus:id})));
+            assert!(provider.get(|_|()).is_err());
+            assert!(provider.again().get(|_|()).is_err());
+            assert!(next.get(|_|()).is_ok());
+            SNAPS.with_borrow_mut(|s|s.remove(&win));
+        }
+        let plain=Act::SettingsColour(ColourSetting::Accent,"synthetic-private-value".into());
+        assert!(!format!("{:?}",activation_key(&plain,None)).contains("synthetic-private-value"));
+        assert!(activation_key(&Act::Field(Field::WifiPassword),None).is_none());
+    }
+    #[test]
     fn stale_accessibility_slider_value_does_not_retarget_brightness_after_topology(){
         use crate::state::Slide;
         use smooth_platform::power::Target;

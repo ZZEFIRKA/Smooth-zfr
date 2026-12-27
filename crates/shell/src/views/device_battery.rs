@@ -2,11 +2,11 @@
 use crate::state::{Act, State};
 use crate::ui::{Ui, g};
 use smooth_core::color::Color;
+use smooth_core::config::BatteryPin;
 use smooth_core::i18n::tr;
 use smooth_core::{Rect, rect};
 use smooth_platform::net::Bluetooth;
 use smooth_platform::radio_battery::{Device, Kind, Source};
-use std::rc::Rc;
 
 pub fn receiver_id(id: &str) -> bool {
     id.starts_with("receiver:")
@@ -21,7 +21,7 @@ pub struct Charge {
 
 impl Charge {
     pub fn text(self) -> String {
-        format!("{}{}%", if self.estimated { "≈" } else { "" }, self.percent)
+        format!("{}%", self.percent)
     }
 }
 
@@ -41,7 +41,7 @@ fn bluetooth_charge(d: &Bluetooth) -> Option<Charge> {
 pub enum Row<'a> {
     Receiver(&'a Device),
     Bluetooth(&'a Bluetooth),
-    MissingReceiver { id: &'a str, name: &'a str },
+    Missing(&'a BatteryPin),
 }
 
 impl<'a> Row<'a> {
@@ -49,7 +49,7 @@ impl<'a> Row<'a> {
         match self {
             Self::Receiver(d) => &d.id,
             Self::Bluetooth(d) => &d.id,
-            Self::MissingReceiver { id, .. } => id,
+            Self::Missing(pin) => pin.id.as_deref().unwrap_or(""),
         }
     }
 
@@ -57,7 +57,7 @@ impl<'a> Row<'a> {
         match self {
             Self::Receiver(d) => &d.name,
             Self::Bluetooth(d) => &d.name,
-            Self::MissingReceiver { name, .. } => name,
+            Self::Missing(pin) => &pin.name,
         }
     }
 
@@ -65,7 +65,7 @@ impl<'a> Row<'a> {
         match self {
             Self::Receiver(d) => d.kind,
             Self::Bluetooth(_) => Kind::Headset, // preserve the existing Bluetooth bar symbol
-            Self::MissingReceiver { .. } => Kind::Other,
+            Self::Missing(pin) => if pin.id.as_deref().is_some_and(receiver_id){Kind::Other}else{Kind::Headset},
         }
     }
 
@@ -73,22 +73,21 @@ impl<'a> Row<'a> {
         match self {
             Self::Receiver(d) => receiver_charge(d),
             Self::Bluetooth(d) => bluetooth_charge(d),
-            Self::MissingReceiver { .. } => None,
+            Self::Missing(_) => None,
         }
     }
 
     pub fn radio(self) -> bool {
-        !matches!(self, Self::Bluetooth(_))
+        match self{Self::Receiver(_)=>true,Self::Bluetooth(_)=>false,Self::Missing(pin)=>pin.id.as_deref().is_some_and(receiver_id)}
     }
 
     pub fn status(self) -> &'static str {
         match self {
             Self::Receiver(d) if d.charging == Some(true) => tr("Charging"),
             Self::Receiver(d) if receiver_charge(d).is_none() => tr("Battery level unavailable"),
-            Self::Receiver(d) if d.estimated => tr("Estimate"),
             Self::Receiver(d) if d.source == Source::HeadsetControl => "HeadsetControl",
             Self::Receiver(_) => tr("USB"),
-            Self::MissingReceiver { .. } => tr("Device unavailable"),
+            Self::Missing(_) => tr("Device unavailable"),
             Self::Bluetooth(d) if !d.connected => tr("Paired"),
             Self::Bluetooth(d) if bluetooth_charge(d).is_none() => tr("Connected · battery unavailable"),
             Self::Bluetooth(_) => tr("Connected"),
@@ -103,8 +102,8 @@ impl<'a> Row<'a> {
         let provider = if self.source() == Some(Source::HeadsetControl) && self.status() != "HeadsetControl" { " · HeadsetControl" } else { "" };
         let value = self.charge().map(Charge::text);
         if let Some(value) = value {
-            let status = if self.charge().is_some_and(|c| c.estimated && !c.charging) { tr("Estimated battery level") } else { self.status() };
-            return format!("{}: {value} · {status}{provider}", self.name());
+            let accuracy=if self.charge().is_some_and(|c|c.estimated){format!(" · {}",tr("Reported battery level; accuracy may vary"))}else{String::new()};
+            return format!("{}: {value} · {}{provider}{accuracy}", self.name(),self.status());
         }
         format!("{}: {}{provider}", self.name(), self.status())
     }
@@ -125,6 +124,7 @@ fn other_radio<'a>(st: &'a State, container_id: &str) -> Option<&'a Device> {
         return None;
     }
     only(radios(st).iter().filter(|r| r.container.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(container_id))))
+        .filter(|r|radios(st).iter().filter(|other|other.id==r.id).count()==1)
 }
 
 fn other_bluetooth<'a>(st: &'a State, radio: &Device) -> Option<&'a Bluetooth> {
@@ -150,17 +150,20 @@ pub fn rows(st: &State) -> (Vec<Row<'_>>, Vec<Row<'_>>) {
             receiver.push(Row::Receiver(d));
         }
     }
-    if let (Some(id), Some(name)) = (&st.cfg.bar.headset_battery_id, &st.cfg.bar.headset_battery) {
-        if receiver_id(id) && !radios(st).iter().any(|d| &d.id == id) {
-            receiver.push(Row::MissingReceiver { id, name });
-        }
-    }
     if bluetooth_on {
         for d in &st.net.devices {
             let counterpart = other_radio(st, &d.id).filter(|r| other_bluetooth(st, r).is_some_and(|b| std::ptr::eq(b, d)));
             if !counterpart.is_some_and(|r| preferred(true, r, d).radio()) {
                 bluetooth.push(Row::Bluetooth(d));
             }
+        }
+    }
+    // Disconnected/ambiguous pins stay independently removable even while
+    // either radio is off. Never borrow a same-name device's percentage.
+    for pin in &st.cfg.bar.battery_pins {
+        if !receiver.iter().chain(&bluetooth).any(|row|matches_pin(st,pin,*row)){
+            let missing=Row::Missing(pin);
+            if missing.radio(){receiver.push(missing);}else{bluetooth.push(missing);}
         }
     }
     (receiver, bluetooth)
@@ -184,7 +187,7 @@ impl Badge<'_> {
                     detail += &format!(" · {}", tr("Charging"));
                 }
                 if charge.estimated {
-                    detail += &format!(" · {}", tr("Estimated battery level"));
+                    detail += &format!(" · {}", tr("Reported battery level; accuracy may vary"));
                 }
                 detail += provider;
                 detail
@@ -200,55 +203,136 @@ fn linked_radio<'a>(st: &'a State, id: &str) -> Option<&'a Device> {
 }
 
 pub fn track_pinned_receiver(st: &State) -> bool {
-    st.cfg.bar.headset_battery.is_some() && st.cfg.bar.headset_battery_id.as_deref().is_some_and(|id| receiver_id(id) || linked_radio(st, id).is_some())
+    st.cfg.bar.battery_pins.iter().any(|p|p.id.as_deref().is_some_and(|id|receiver_id(id)||linked_radio(st,id).is_some()))
 }
 
-pub fn pinned(st: &State) -> Option<Badge<'_>> {
-    let name = st.cfg.bar.headset_battery.as_deref()?;
-    let id = st.cfg.bar.headset_battery_id.as_deref();
-    let bluetooth_on = st.net.bluetooth == Some(true);
-    if let Some(id) = id.filter(|id| receiver_id(id)) {
-        let found = only(radios(st).iter().filter(|d| d.id == id));
-        return Some(found.map_or(Badge { name, kind: Kind::Other, radio: true, charge: None, source: None }, |d| {
-            let choice = other_bluetooth(st, d).map_or(Row::Receiver(d), |b| preferred(bluetooth_on, d, b));
-            Badge { name: &d.name, kind: d.kind, radio: true, charge: choice.charge(), source: choice.source() }
-        }));
-    }
-    let bluetooth = st.net.selected_bluetooth(id, name);
-    let container = id.or_else(|| bluetooth.map(|d| d.id.as_str()));
-    if let Some(radio) = container.and_then(|id| linked_radio(st, id)) {
-        let choice = bluetooth.map_or(Row::Receiver(radio), |d| preferred(bluetooth_on, radio, d));
-        return Some(Badge { name: &radio.name, kind: radio.kind, radio: true, charge: choice.charge(), source: choice.source() });
-    }
-    Some(Badge { name: bluetooth.map_or(name, |d| d.name.as_str()), kind: Kind::Headset, radio: false, charge: bluetooth.filter(|_| bluetooth_on).and_then(bluetooth_charge), source: None })
+fn unique_radio<'a>(st:&'a State,id:&str)->Option<&'a Device>{
+    only(radios(st).iter().filter(|d|d.id==id))
 }
 
-pub fn row_pinned(st: &State, row: Row<'_>) -> bool {
-    let Some(name) = &st.cfg.bar.headset_battery else { return false };
-    let id = st.cfg.bar.headset_battery_id.as_deref();
-    let chosen = id.or_else(|| st.net.selected_bluetooth(None, name).map(|d| d.id.as_str()));
-    let Some(chosen) = chosen else { return false };
-    if chosen == row.id() {
-        return true;
+/// Resolve the same old single-device semantics independently for each pin.
+fn badge<'a>(st:&'a State,pin:&'a BatteryPin)->Badge<'a>{
+    let name=pin.name.as_str();let id=pin.id.as_deref();
+    let bluetooth_on=st.net.bluetooth==Some(true);
+    if let Some(id)=id.filter(|id|receiver_id(id)){
+        return unique_radio(st,id).map_or(Badge{name,kind:Kind::Other,radio:true,charge:None,source:None},|d|{
+            let choice=other_bluetooth(st,d).map_or(Row::Receiver(d),|b|preferred(bluetooth_on,d,b));
+            Badge{name:&d.name,kind:d.kind,radio:true,charge:choice.charge(),source:choice.source()}
+        });
     }
-    match row {
-        Row::Receiver(d) => linked_radio(st, chosen).is_some_and(|r| r.id == d.id),
-        Row::Bluetooth(d) => other_radio(st, &d.id).filter(|r| other_bluetooth(st, r).is_some_and(|b| std::ptr::eq(b, d))).is_some_and(|r| r.id == chosen),
-        Row::MissingReceiver { .. } => false,
+    let bluetooth=st.net.selected_bluetooth(id,name);
+    let container=id.or_else(||bluetooth.map(|d|d.id.as_str()));
+    if let Some(radio)=container.and_then(|id|linked_radio(st,id)){
+        let choice=bluetooth.map_or(Row::Receiver(radio),|d|preferred(bluetooth_on,radio,d));
+        return Badge{name:&radio.name,kind:radio.kind,radio:true,charge:choice.charge(),source:choice.source()};
     }
+    Badge{name:bluetooth.map_or(name,|d|d.name.as_str()),kind:Kind::Headset,radio:false,
+        charge:bluetooth.filter(|_|bluetooth_on).and_then(bluetooth_charge),source:None}
 }
 
-pub fn pin_action(st: &State, row: Row<'_>) -> (bool, Act) {
-    let selected = row_pinned(st, row);
-    let name = row.name().to_owned();
-    let id = row.id().to_owned();
-    (
-        selected,
-        Act::Set(Rc::new(move |cfg| {
-            cfg.bar.headset_battery = if selected { None } else { Some(name.clone()) };
-            cfg.bar.headset_battery_id = if selected { None } else { Some(id.clone()) };
-        })),
-    )
+/// Same physical device may be pinned via either transport. Merge its badge
+/// only with current mutually unique container evidence; never erase saved
+/// selections merely because current connectivity changes.
+fn physical_id<'a>(st:&'a State,pin:&'a BatteryPin)->Option<&'a str>{
+    let id=pin.id.as_deref().or_else(||st.net.selected_bluetooth(None,&pin.name).map(|d|d.id.as_str()))?;
+    if receiver_id(id){return Some(id);}
+    Some(linked_radio(st,id).map_or(id,|d|d.id.as_str()))
+}
+pub fn pinned(st:&State)->Vec<Badge<'_>>{
+    let mut seen=std::collections::HashSet::new();
+    st.cfg.bar.battery_pins.iter().filter(|pin|physical_id(st,*pin).is_none_or(|id|seen.insert(id)))
+        .map(|pin|badge(st,pin)).collect()
+}
+
+fn unique_row(st:&State,row:Row<'_>)->bool{
+    match row{
+        Row::Receiver(d)=>unique_radio(st,&d.id).is_some_and(|r|std::ptr::eq(r,d)),
+        Row::Bluetooth(d)=>st.net.bluetooth==Some(true)&&st.net.selected_bluetooth(Some(&d.id),&d.name).is_some_and(|r|std::ptr::eq(r,d)),
+        Row::Missing(_)=>false,
+    }
+}
+fn matches_pin(st:&State,pin:&BatteryPin,row:Row<'_>)->bool{
+    if let Row::Missing(saved)=row{return pin==saved;}
+    if !unique_row(st,row){return false;}
+    let chosen=pin.id.as_deref().or_else(||st.net.selected_bluetooth(None,&pin.name).map(|d|d.id.as_str()));
+    let Some(chosen)=chosen else{return false;};
+    if chosen==row.id(){return true;}
+    match row{
+        Row::Receiver(d)=>linked_radio(st,chosen).is_some_and(|r|r.id==d.id),
+        Row::Bluetooth(d)=>other_radio(st,&d.id).filter(|r|other_bluetooth(st,r).is_some_and(|b|std::ptr::eq(b,d))).is_some_and(|r|r.id==chosen),
+        Row::Missing(_)=>false,
+    }
+}
+#[cfg(test)]
+fn row_pinned(st:&State,row:Row<'_>)->bool{st.cfg.bar.battery_pins.iter().any(|p|matches_pin(st,p,row))}
+pub fn observed_charge(st:&State,row:Row<'_>)->Option<Charge>{unique_row(st,row).then(||row.charge()).flatten()}
+pub fn observed_status(st:&State,row:Row<'_>)->&'static str{
+    if matches!(row,Row::Missing(_))||unique_row(st,row){row.status()}else{tr("Battery level unavailable")}
+}
+
+/// The exact visible row, desired change and transient scene generation. A
+/// later identical sheet or pin list must not revive an old accessibility or
+/// pointer command. Saved identities are kept out of debug traces.
+#[derive(Clone,PartialEq,Eq)]
+pub struct Edit{
+    generation:u64,
+    change:Change,
+}
+#[derive(Clone,PartialEq,Eq)]
+enum Change{
+    Pin(BatteryPin),
+    Unpin{row:Option<BatteryPin>,pins:Vec<BatteryPin>},
+}
+impl std::fmt::Debug for Edit{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        match &self.change{Change::Pin(_)=>f.write_str("BatteryPin"),Change::Unpin{pins,..}=>f.debug_tuple("BatteryUnpin").field(&pins.len()).finish()}
+    }
+}
+impl Edit{
+    fn new(st:&State,change:Change)->Self{Self{generation:st.battery_edit_generation,change}}
+    pub fn saved_unpin(st:&State,pin:&BatteryPin)->Self{Self::new(st,Change::Unpin{row:None,pins:vec![pin.clone()]})}
+    pub(crate) fn current(&self,st:&State)->bool{
+        self.generation!=u64::MAX&&self.generation==st.battery_edit_generation
+    }
+}
+fn row_identity(row:Row<'_>)->BatteryPin{
+    if let Row::Missing(pin)=row{return pin.clone();}
+    BatteryPin{name:row.name().to_owned(),id:Some(row.id().to_owned())}
+}
+fn pin_edit(st:&State,row:Row<'_>)->Option<Edit>{
+    let pins:Vec<_>=st.cfg.bar.battery_pins.iter().filter(|p|matches_pin(st,p,row)).cloned().collect();
+    if !pins.is_empty(){return Some(Edit::new(st,Change::Unpin{row:Some(row_identity(row)),pins}));}
+    (unique_row(st,row)&&!row.id().trim().is_empty()&&!row.name().trim().is_empty()).then(||Edit::new(st,Change::Pin(row_identity(row))))
+}
+pub fn pin_action(st:&State,row:Row<'_>)->Option<(bool,Act)>{
+    let edit=pin_edit(st,row)?;
+    Some((matches!(&edit.change,Change::Unpin{..}),Act::BatteryPin(edit)))
+}
+/// Reprove the exact row evidence at dispatch; Settings may remove one
+/// independently saved selection even when the device is unavailable.
+pub fn apply_edit(st:&State,edit:&Edit,quick:bool)->Option<Vec<BatteryPin>>{
+    if !edit.current(st){return None;}
+    let current=&st.cfg.bar.battery_pins;
+    let valid=if quick{
+        let (r,b)=rows(st);r.into_iter().chain(b).any(|row|pin_edit(st,row).as_ref()==Some(edit))
+    }else{
+        matches!(&edit.change,Change::Unpin{row:None,pins} if pins.len()==1&&current.contains(&pins[0]))
+    };
+    if !valid{return None;}
+    let mut next=current.clone();
+    match &edit.change{
+        Change::Pin(pin)=>next.push(pin.clone()),
+        Change::Unpin{pins,..}=>next.retain(|p|!pins.contains(p)),
+    }
+    (next!=*current).then_some(next)
+}
+
+/// No storage cap: show as many full badges as the monitor's battery
+/// budget permits and one count button to the scrollable full list.
+pub fn visible_badges(total:usize,budget:f32,each:f32,overflow:f32)->usize{
+    if total==0||!budget.is_finite()||!each.is_finite()||each<=0.0{return 0;}
+    if total as f32*each<=budget{return total;}
+    (((budget-overflow).max(0.0)/each).floor()as usize).min(total)
 }
 
 pub fn icon(ui: &Ui, r: Rect, kind: Kind, color: Color) {
@@ -293,7 +377,7 @@ mod tests {
     use smooth_core::config::Config;
 
     fn state() -> State {
-        State::new(Config::default(), smooth_platform::util::system_look())
+        State::new(Config::default(),smooth_platform::util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En})
     }
 
     fn device(id: &str, container: Option<&str>, battery: Option<u8>) -> Device {
@@ -317,21 +401,20 @@ mod tests {
     fn receiver_pin_survives_bluetooth_off_and_unplug_without_stale_percentage() {
         let mut st = state();
         st.net.bluetooth = Some(false);
-        st.cfg.bar.headset_battery = Some("Wireless mouse".into());
-        st.cfg.bar.headset_battery_id = Some("receiver:one".into());
+        st.cfg.bar.battery_pins=vec![BatteryPin{name:"Wireless mouse".into(),id:Some("receiver:one".into())}];
         st.radio_devices = Some(vec![device("one", None, Some(62))]);
         let (receiver, bluetooth) = rows(&st);
         assert_eq!(receiver.len(), 1);
         assert!(bluetooth.is_empty());
         assert!(row_pinned(&st, receiver[0]));
-        assert_eq!(pinned(&st).unwrap().charge.unwrap().percent, 62);
+        assert_eq!(pinned(&st).into_iter().next().unwrap().charge.unwrap().percent, 62);
         st.radio_devices = Some(vec![]);
         let (receiver, _) = rows(&st);
-        assert!(matches!(receiver.as_slice(), [Row::MissingReceiver { .. }]));
-        assert!(pinned(&st).unwrap().charge.is_none());
+        assert!(matches!(receiver.as_slice(), [Row::Missing(_)]));
+        assert!(pinned(&st).into_iter().next().unwrap().charge.is_none());
         st.net.bluetooth = Some(true);
         st.net.devices = vec![bt("container:unrelated", Some(95))];
-        assert!(pinned(&st).unwrap().charge.is_none(), "a product name must not transfer a charge");
+        assert!(pinned(&st).into_iter().next().unwrap().charge.is_none(), "a product name must not transfer a charge");
     }
 
     #[test]
@@ -343,24 +426,23 @@ mod tests {
         let (r, b) = rows(&st);
         assert_eq!((r.len(), b.len()), (1, 1));
         st.radio_devices = Some(vec![device("one", Some("container:one"), Some(35))]);
-        st.cfg.bar.headset_battery = Some("Wireless mouse".into());
-        st.cfg.bar.headset_battery_id = Some("container:ONE".into());
+        st.cfg.bar.battery_pins=vec![BatteryPin{name:"Wireless mouse".into(),id:Some("container:ONE".into())}];
         let (r, b) = rows(&st);
         assert_eq!((r.len(), b.len()), (1, 0));
         assert!(track_pinned_receiver(&st), "a verified dual-mode pin keeps receiving USB refreshes after closing the sheet");
-        assert_eq!(pinned(&st).unwrap().charge.unwrap().percent, 35);
+        assert_eq!(pinned(&st).into_iter().next().unwrap().charge.unwrap().percent, 35);
         assert!(row_pinned(&st, r[0]));
         st.net.bluetooth = Some(false);
         st.net.devices.clear();
         let (r, _) = rows(&st);
         assert!(row_pinned(&st, r[0]), "a saved exact Bluetooth container can still identify a receiver");
-        assert_eq!(pinned(&st).unwrap().charge.unwrap().percent, 35);
+        assert_eq!(pinned(&st).into_iter().next().unwrap().charge.unwrap().percent, 35);
         st.net.bluetooth = Some(true);
         st.net.devices = vec![bt("container:ONE", Some(81))];
         st.radio_devices.as_mut().unwrap()[0].estimated = true;
         let (r, b) = rows(&st);
         assert_eq!((r.len(), b.len()), (0, 1));
-        assert_eq!(pinned(&st).unwrap().charge.unwrap().percent, 81);
+        assert_eq!(pinned(&st).into_iter().next().unwrap().charge.unwrap().percent, 81);
         st.radio_devices.as_mut().unwrap().push(device("two", Some("container:one"), Some(37)));
         let (r, b) = rows(&st);
         assert_eq!((r.len(), b.len()), (2, 1), "a shared receiver container does not identify one physical battery");
@@ -375,17 +457,16 @@ mod tests {
         h.kind = Kind::Headset;
         h.source = Source::HeadsetControl;
         h.estimated = true;
-        st.cfg.bar.headset_battery = Some(h.name.clone());
-        st.cfg.bar.headset_battery_id = Some(h.id.clone());
+        st.cfg.bar.battery_pins=vec![BatteryPin{name:h.name.clone(),id:Some(h.id.clone())}];
         st.radio_devices = Some(vec![h, device("native", None, Some(44))]);
         let (receiver, _) = rows(&st);
         assert!(receiver[0].detail().contains("HeadsetControl"));
-        assert_eq!(pinned(&st).unwrap().source, Some(Source::HeadsetControl));
-        assert!(pinned(&st).unwrap().detail().contains("HeadsetControl"));
+        assert_eq!(pinned(&st).into_iter().next().unwrap().source, Some(Source::HeadsetControl));
+        assert!(pinned(&st).into_iter().next().unwrap().detail().contains("HeadsetControl"));
         crate::headsetcontrol::strip_adapter_rows(st.radio_devices.as_mut().unwrap());
-        assert!(pinned(&st).unwrap().charge.is_none());
+        assert!(pinned(&st).into_iter().next().unwrap().charge.is_none());
         assert_eq!(st.radio_devices.as_ref().unwrap().len(), 1);
-        assert!(rows(&st).0.iter().any(|r| matches!(r, Row::MissingReceiver { .. })));
+        assert!(rows(&st).0.iter().any(|r| matches!(r, Row::Missing(_))));
     }
 
     #[test]
@@ -394,7 +475,10 @@ mod tests {
         d.estimated = true;
         d.charging = Some(true);
         let c = receiver_charge(&d).unwrap();
-        assert_eq!(c.text(), "≈78%");
+        assert_eq!(c.text(), "78%");
+        assert!(c.estimated);
+        assert_eq!(Row::Receiver(&d).status(),tr("Charging"));
+        assert!(Row::Receiver(&d).detail().contains(tr("Reported battery level; accuracy may vary")));
         assert!(c.charging);
         d.battery = Some(255);
         assert!(receiver_charge(&d).is_none());
@@ -404,42 +488,94 @@ mod tests {
     }
 
     #[test]
-    fn button_saves_exact_receiver_id_and_unpins_even_when_the_receiver_is_gone() {
-        let mut st = state();
-        st.net.bluetooth = Some(false);
-        st.radio_devices = Some(vec![device("one", None, Some(19)), device("two", None, Some(77))]);
-        let (rows, _) = rows(&st);
-        let (selected, Act::Set(pin)) = pin_action(&st, rows[1]) else { panic!("pin button must set config") };
-        assert!(!selected);
-        pin(&mut st.cfg);
-        let scratch = std::env::temp_dir().join(format!("smooth-battery-pin-{}", std::process::id()));
-        std::fs::create_dir(&scratch).unwrap();
-        let config = scratch.join("config.toml");
-        st.cfg.save(&config).unwrap();
-        st.cfg = Config::load(&config).unwrap();
-        std::fs::remove_file(config).unwrap();
-        std::fs::remove_dir(scratch).unwrap();
-        assert_eq!(st.cfg.bar.headset_battery_id.as_deref(), Some("receiver:two"));
-        assert_eq!(pinned(&st).unwrap().charge.unwrap().percent, 77);
-        st.radio_devices = Some(vec![device("one", None, Some(19))]);
-        let (rows, _) = super::rows(&st);
-        assert!(pinned(&st).unwrap().charge.is_none());
-        let (selected, Act::Set(unpin)) = pin_action(&st, rows[1]) else { panic!("unpin button must set config") };
-        assert!(selected);
-        unpin(&mut st.cfg);
-        assert!(pinned(&st).is_none());
+    fn two_independent_pins_persist_and_unpin_only_requested_even_missing(){
+        let mut st=state();st.net.bluetooth=Some(false);
+        st.radio_devices=Some(vec![device("one",None,Some(19)),device("two",None,Some(77))]);
+        for id in ["receiver:one","receiver:two"]{
+            let (r,_)=rows(&st);let row=*r.iter().find(|r|r.id()==id).unwrap();
+            let Some((false,Act::BatteryPin(edit)))=pin_action(&st,row)else{panic!("new pin");};
+            st.cfg.bar.battery_pins=apply_edit(&st,&edit,true).unwrap();
+        }
+        st.cfg=Config::parse(&toml::to_string_pretty(&st.cfg).unwrap());
+        assert_eq!(st.cfg.bar.battery_pins.len(),2);
+        assert_eq!(pinned(&st).iter().map(|b|b.charge.unwrap().percent).collect::<Vec<_>>(),vec![19,77]);
+        st.radio_devices=Some(vec![device("one",None,Some(19))]);
+        let (r,_)=rows(&st);let missing=*r.iter().find(|r|r.id()=="receiver:two").unwrap();
+        assert!(matches!(missing,Row::Missing(_)));
+        assert!(pinned(&st)[1].charge.is_none());
+        let Some((true,Act::BatteryPin(edit)))=pin_action(&st,missing)else{panic!("unpin missing");};
+        st.cfg.bar.battery_pins=apply_edit(&st,&edit,true).unwrap();
+        assert_eq!(st.cfg.bar.battery_pins.len(),1);
+        assert_eq!(pinned(&st)[0].charge.unwrap().percent,19);
+        assert!(apply_edit(&st,&edit,true).is_none());
+    }
+
+    #[test]
+    fn mixed_transport_aliases_and_ambiguous_raw_id_do_not_duplicate_or_guess(){
+        let mut st=state();st.net.bluetooth=Some(true);st.net.devices_complete=true;
+        st.net.devices=vec![bt("container:one",Some(82)),bt("container:other",Some(96))];
+        st.radio_devices=Some(vec![device("one",Some("container:one"),Some(78)),device("two",None,None)]);
+        st.cfg.bar.battery_pins=vec![BatteryPin{name:"Wireless mouse".into(),id:Some("container:one".into())},
+            BatteryPin{name:"Wireless mouse".into(),id:Some("receiver:one".into())},
+            BatteryPin{name:"Wireless mouse".into(),id:Some("container:other".into())}];
+        assert_eq!(pinned(&st).len(),2);
+        let (r,_)=rows(&st);let chosen=*r.iter().find(|r|r.id()=="receiver:one").unwrap();
+        let Some((true,Act::BatteryPin(edit)))=pin_action(&st,chosen)else{panic!("matched alias");};
+        assert_eq!(apply_edit(&st,&edit,true).unwrap().len(),1);
+        // A later ambiguous receiver cannot inherit the old two-alias unpin.
+        st.radio_devices.as_mut().unwrap().push(device("one",Some("container:one"),Some(5)));
+        assert!(apply_edit(&st,&edit,true).is_none());
+        assert!(pinned(&st).iter().any(|b|b.charge.is_none()));
+        let (r,_)=rows(&st);assert!(r.iter().filter(|r|matches!(r,Row::Receiver(_))&&r.id()=="receiver:one").all(|r|pin_action(&st,*r).is_none()));
+        st.net.bluetooth=Some(false);st.net.devices.clear();
+        let (_,b)=rows(&st);assert!(b.iter().any(|r|matches!(r,Row::Missing(_))&&r.id()=="container:other"));
+    }
+
+    #[test]
+    fn old_pin_and_saved_unpin_do_not_revive_after_same_scene_or_list_aba(){
+        let mut st=state();st.net.bluetooth=Some(false);
+        st.radio_devices=Some(vec![device("one",None,Some(19))]);
+        let pin=|st:&State|pin_edit(st,rows(st).0[0]).unwrap();
+        let old=pin(&st);
+        assert!(apply_edit(&st,&old,true).is_some());
+        st.retire_battery_edits(); // close/reopen an identical panel
+        assert!(apply_edit(&st,&old,true).is_none());
+        let fresh=pin(&st);
+        st.cfg.bar.battery_pins=apply_edit(&st,&fresh,true).unwrap();
+        st.retire_battery_edits();
+        let saved=st.cfg.bar.battery_pins[0].clone();
+        let old_remove=Edit::saved_unpin(&st,&saved);
+        st.cfg.bar.battery_pins=apply_edit(&st,&old_remove,false).unwrap();
+        st.retire_battery_edits();
+        assert!(apply_edit(&st,&fresh,true).is_none());
+        st.cfg.bar.battery_pins=apply_edit(&st,&pin(&st),true).unwrap();
+        st.retire_battery_edits();
+        assert_eq!(st.cfg.bar.battery_pins,vec![saved.clone()]);
+        assert!(apply_edit(&st,&old_remove,false).is_none());
+        assert!(apply_edit(&st,&Edit::saved_unpin(&st,&saved),false).is_some());
+        // Saturation is fail-closed, not a recycled generation.
+        st.battery_edit_generation=u64::MAX;
+        assert!(apply_edit(&st,&Edit::saved_unpin(&st,&saved),false).is_none());
+    }
+
+    #[test]
+    fn many_pins_have_an_overflow_without_limiting_saved_count(){
+        assert_eq!(visible_badges(2,180.0,65.0,45.0),2);
+        assert_eq!(visible_badges(100,300.0,65.0,45.0),3);
+        assert_eq!(visible_badges(100,40.0,65.0,45.0),0);
+        assert_eq!(visible_badges(100,8000.0,65.0,45.0),100);
     }
 
     #[test]
     fn legacy_bluetooth_pin_uses_existing_unique_name_resolution() {
         let mut st = state();
-        st.cfg.bar.headset_battery = Some("Wireless mouse".into());
+        st.cfg.bar.battery_pins=vec![BatteryPin{name:"Wireless mouse".into(),id:None}];
         st.net.bluetooth = Some(true);
         st.net.devices_complete = true;
         st.net.devices = vec![bt("container:actual", Some(51))];
         st.radio_devices = Some(vec![device("same-name", None, Some(97))]);
-        assert_eq!(pinned(&st).unwrap().charge.unwrap().percent, 51);
+        assert_eq!(pinned(&st).into_iter().next().unwrap().charge.unwrap().percent, 51);
         st.net.bluetooth = Some(false);
-        assert!(pinned(&st).unwrap().charge.is_none());
+        assert!(pinned(&st).into_iter().next().unwrap().charge.is_none());
     }
 }
