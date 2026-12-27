@@ -54,6 +54,33 @@ fn folder(var: &str, rest: &str) -> PathBuf {
 fn home() -> PathBuf {
     folder("LOCALAPPDATA", r"Programs\Smooth-zfr")
 }
+/// Only an installed, non-elevated copy may offer the optional local development channel.
+fn dev_image() -> Option<PathBuf> {
+    let dir=home();
+    if !dir.is_absolute() || exe()!=dir.join("smooth.exe")
+        || smooth_platform::wins::confirmed_elevated(std::process::id())!=Some(false) {return None;}
+    Some(dir.join("Dev").join("smooth.exe"))
+}
+pub fn dev_available() -> bool {
+    static INSTALLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(||dev_image().is_some_and(|p|p.is_file() && p.with_extension("sha256").is_file()))
+}
+pub fn activate_dev()->std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path=dev_image().ok_or(std::io::ErrorKind::NotFound)?;
+    let mut image=std::fs::OpenOptions::new().read(true).share_mode(1).open(&path)?;
+    let digest=std::fs::read_to_string(path.with_extension("sha256"))?;
+    if digest.trim().len()!=64 || image.metadata()?.len()>128*1024*1024 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes=Vec::new();
+    image.read_to_end(&mut bytes)?;
+    if !util::sha256(&bytes).eq_ignore_ascii_case(digest.trim()) {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    std::process::Command::new(path).arg("--activate-dev").spawn()?;
+    Ok(())
+}
 fn shortcut() -> PathBuf {
     folder("APPDATA", r"Microsoft\Windows\Start Menu\Programs\Smooth-zfr.lnk")
 }

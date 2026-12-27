@@ -507,6 +507,7 @@ pub enum Act {
     RefreshTray,
     RestoreApps(bool),
     ReleaseTour(bool),
+    SwitchDev,
     LookForUpdate,
     Update,
     ColorPicker,

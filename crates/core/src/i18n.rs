@@ -378,6 +378,8 @@ fn extra(lang:Lang,key:&str)->Option<&'static str>{
         "Hide login codes"=>("Скрывать коды входа","Ukryj kody logowania"),
         "Show ****** in Smooth and copy the full code"=>("Показывать ****** в Smooth и копировать код целиком","Pokazuj ****** w Smooth i kopiuj pełny kod"),
         "Incoming call"=>("Входящий звонок","Połączenie przychodzące"),
+        "Switch to Dev"=>("Перейти на Dev","Przełącz na Dev"),
+        "Restart with the local development build"=>("Перезапустить с локальной сборкой разработчика","Uruchom lokalną wersję deweloperską"),
         "Show update tips"=>("Показывать обзор обновлений","Pokazuj nowości"),
         "Choose how many rows to show"=>("Выберите количество строк","Wybierz liczbę wierszy"),
         "Mute and deafen from the bar"=>("Микрофон и наушники на панели","Mikrofon i słuchawki na pasku"),

@@ -1096,6 +1096,9 @@ fn page_rows(l: &mut List, p: Page) {
         }
         Page::About => {
             l.section(smooth_core::APP);
+            if crate::install::dev_available() {
+                l.button("Smooth-zfr · Dev",tr("Restart with the local development build"),tr("Switch to Dev"),Act::SwitchDev);
+            }
             let u = &st.update;
             let title = format!("Smooth-zfr {} · Smooth {}", Version::own(), smooth_core::release::UPSTREAM);
             let last = || u.looked.map_or(String::new(), |t| format!("{} {}", tr("looked at"), st.clock(minutes(t))));

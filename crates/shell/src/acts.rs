@@ -887,6 +887,11 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 if show {self.open(What::Settings(Page::About),Some(at.monitor),None);}
                 else {self.set(|c|c.general.update_tips=false);}
             }
+            Act::SwitchDev => {
+                if !self.run.trial && !self.run.hands_off && !self.st.update.busy() && crate::install::activate_dev().is_err(){
+                    self.say(tr("That did not work"),"Smooth-zfr Dev");
+                }
+            }
             Act::LookForUpdate => self.look_for_update(),
             Act::Update => self.install_update(self.run.trial),
             Act::ColorPicker => {
