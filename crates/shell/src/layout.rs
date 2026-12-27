@@ -52,18 +52,15 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = bar::size(st, sh, *ctx, Island::Apps).0;
     }
-    let mut placed = anchored_row(&items, ctx.w, spacing, MARGIN, |i| {
-        use smooth_core::config::IslandAnchor;
-        if profile.is_some_and(|p|p.compact) {if i==Island::Status {IslandAnchor::Right}else{IslandAnchor::Center}}
-        else {st.cfg.bar.anchor(i)}
-    });
+    let mut placed = anchored_row(&items, ctx.w, spacing, MARGIN, |i|st.display_profiles.island_anchor(&st.cfg.bar,ctx.monitor,i));
     if let Some((i, s)) = grown {
         // A panel stays over its island, and one from the side opens away from the pill.
         let at = order.iter().position(|o| *o == i).unwrap_or(mid);
-        let hold = match at.cmp(&mid) {
-            Ordering::Less => 1.0,
-            Ordering::Equal => 0.5,
-            Ordering::Greater => 0.0,
+        let hold = match profile.filter(|p|!p.compact).and_then(|p|p.anchor_override(i)) {
+            Some(smooth_core::config::IslandAnchor::Left)=>0.0,
+            Some(smooth_core::config::IslandAnchor::Center)=>0.5,
+            Some(smooth_core::config::IslandAnchor::Right)=>1.0,
+            None=>match at.cmp(&mid){Ordering::Less=>1.0,Ordering::Equal=>0.5,Ordering::Greater=>0.0},
         };
         placed = grow(&placed, i, s.0, hold, ctx.w, spacing, MARGIN);
     }

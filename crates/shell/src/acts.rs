@@ -190,6 +190,9 @@ impl App {
             // Menu cancellation already closed the menu at the dispatch boundary.
             Act::None | Act::CancelMenu | Act::Slide(_) | Act::SettingsGrip => {}
             Act::SettingsChoice(k) => {
+                if k==SettingsChoice::MergeTrayPanels||self.st.settings_choice==Some(SettingsChoice::MergeTrayPanels){
+                    self.st.retire_panel_merge();
+                }
                 self.set_field(None);
                 self.st.settings_choice = (self.st.settings_choice != Some(k)).then_some(k);
                 self.dirty |= topic::VIEW;
@@ -878,6 +881,7 @@ impl App {
             Act::ApplyWorkspace(name) => {
                 if self.st.cfg.workspaces.contains_key(&name) {
                     self.st.retire_theme_share();
+                    self.st.retire_panel_merge();
                     // A Settings invocation keeps the sheet open, as before;
                     // a Start/search result closes it.
                     if !matches!(self.panel(),Some(What::Settings(_))) { self.close(true); }
@@ -887,6 +891,7 @@ impl App {
             Act::UndoWorkspace => {
                 if self.st.cfg.previous_workspace.is_some(){
                     self.st.retire_theme_share();
+                    self.st.retire_panel_merge();
                     self.set(smooth_core::config::Config::undo_workspace);
                 }
             }
@@ -911,6 +916,7 @@ impl App {
                     });
                 }
             }
+            act @ (Act::PanelMergeSelect(_)|Act::PanelMergeBack(_)|Act::PanelMerge(_)|Act::PanelMergeUndo(_))=>self.edit_panel_merge(act,at),
             Act::TraySplit(id) => self.set(|c| c.bar.split_tray_group(id)),
             Act::TrayRemove(id) => self.set(|c| c.bar.remove_tray_group(id)),
 

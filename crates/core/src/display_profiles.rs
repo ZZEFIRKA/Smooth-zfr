@@ -1,6 +1,6 @@
 //! Runtime proof of a named display profile and an exact rendered settings edit.
 //! No native enumeration or file operations; callers supply the current topology.
-use crate::config::{AppsOn, Bar, DisplayPanels, Island};
+use crate::config::{AppsOn, Bar, DisplayPanels, Island, IslandAnchor};
 use crate::status_order::Order;
 use std::sync::Arc;
 
@@ -46,6 +46,28 @@ impl StatusTarget {
         let order=local.unwrap_or(&mut bar.status_order);
         if order!=self.previous.as_ref(){return false;}
         *order=next;true
+    }
+}
+
+/// A local grip lease binds the complete current display profile and stable
+/// built-in island before capture. It cannot change a shared anchor/order.
+#[derive(Clone,PartialEq)]
+pub struct LocalAnchorTarget { proof:Edit, island:Island }
+impl std::fmt::Debug for LocalAnchorTarget {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.debug_struct("LocalAnchorTarget").field("island",&self.island).finish_non_exhaustive()
+    }
+}
+impl LocalAnchorTarget {
+    pub fn monitor(&self)->isize{self.proof.monitor}
+    pub fn island(&self)->Island{self.island}
+    /// The caller still owes current topology, screen geometry and capture.
+    pub fn apply_proven(self,bar:&mut Bar,anchor:IslandAnchor)->bool {
+        if !bar.order.contains(&self.island){return false;}
+        let Some(mut next)=self.proof.previous.clone()else{return false;};
+        if next.compact||!next.shows(self.island)||next.anchor_override(self.island).is_none()||
+            !next.set_anchor_override(self.island,Some(anchor)){return false;}
+        Edit{next:Some(next),..self.proof}.apply_proven(bar)
     }
 }
 
@@ -98,6 +120,30 @@ impl Topology {
         self.profile(bar,target.monitor).is_some_and(|p|p.status_order.is_some())==target.independent&&
         self.status_order(bar,target.monitor)==target.previous()
     }
+    pub fn island_anchor(&self,bar:&Bar,monitor:isize,island:Island)->IslandAnchor {
+        let profile=self.profile(bar,monitor);
+        if profile.is_some_and(|p|p.compact){
+            if island==Island::Status{IslandAnchor::Right}else{IslandAnchor::Center}
+        }else{profile.and_then(|p|p.anchor_override(island)).unwrap_or_else(||bar.anchor(island))}
+    }
+    /// A shared drag may compare only neighbors whose rendered side is the
+    /// same shared side. A local-left/global-right panel must not be a fake
+    /// next neighbor for another display's shared order.
+    pub fn shared_neighbor_anchor(&self,bar:&Bar,monitor:isize,island:Island)->Option<IslandAnchor>{
+        if !self.shows(bar,monitor,island)||self.profile(bar,monitor).is_some_and(|p|p.compact){return None;}
+        let raw=bar.anchor(island);
+        (self.island_anchor(bar,monitor,island)==raw).then_some(raw)
+    }
+    pub fn local_anchor_target(&self,bar:&Bar,monitor:isize,island:Island)->Option<LocalAnchorTarget>{
+        let profile=self.profile(bar,monitor)?;
+        if profile.compact||!profile.shows(island)||!bar.order.contains(&island)||profile.anchor_override(island).is_none(){return None;}
+        let proof=self.edit(bar,monitor,Some(profile.clone()))?;
+        Some(LocalAnchorTarget{proof,island})
+    }
+    pub fn local_anchor_current(&self,bar:&Bar,target:&LocalAnchorTarget)->bool{
+        self.valid(bar,&target.proof)&&bar.order.contains(&target.island)&&
+            self.profile(bar,target.monitor()).is_some_and(|p|!p.compact&&p.shows(target.island)&&p.anchor_override(target.island).is_some())
+    }
     pub fn shows(&self,bar:&Bar,monitor:isize,island:Island)->bool {
         bar.order.contains(&island) && self.profile(bar,monitor).is_none_or(|p|p.shows(island))
     }
@@ -144,6 +190,72 @@ impl Edit {
 mod tests {
     use super::*;
     use crate::config::Config;
+    #[test]
+    fn explicit_builtin_anchor_edits_only_one_display_and_never_its_status_order(){
+        use IslandAnchor::*;let mut c=Config::default();let mut t=Topology::default();
+        c.bar.set_anchor(Island::Status,Right);t.replace(vec![(1,"main".into()),(2,"other".into())]);
+        let mut profile=DisplayPanels::default();profile.hide_start=true;profile.status_order=Some(c.bar.status_order.clone());
+        assert!(profile.set_anchor_override(Island::Status,Some(Center)));
+        assert!(!profile.set_anchor_override(Island::TrayGroup(9),Some(Left))); // unstable group IDs
+        let e=t.edit(&c.bar,2,Some(profile)).unwrap();assert!(t.apply(&mut c.bar,e));
+        let before=c.clone();assert_eq!(t.island_anchor(&c.bar,1,Island::Status),Right);assert_eq!(t.island_anchor(&c.bar,2,Island::Status),Center);
+        assert!(t.local_anchor_target(&c.bar,1,Island::Status).is_none());
+        let drag=t.local_anchor_target(&c.bar,2,Island::Status).unwrap();assert!(t.local_anchor_current(&c.bar,&drag));
+        assert!(drag.clone().apply_proven(&mut c.bar,Left));assert!(!t.local_anchor_current(&c.bar,&drag));
+        assert_eq!(t.island_anchor(&c.bar,2,Island::Status),Left);assert_eq!(t.island_anchor(&c.bar,1,Island::Status),Right);
+        assert_eq!(t.shared_neighbor_anchor(&c.bar,1,Island::Status),Some(Right));
+        assert_eq!(t.shared_neighbor_anchor(&c.bar,2,Island::Status),None,"local-left is not a shared-right neighbor");
+        let mut expected=before.clone();expected.bar.displays.get_mut("other").unwrap().set_anchor_override(Island::Status,Some(Left));
+        assert_eq!(expected,c); // global order, anchor, pins, profile status order and settings untouched
+        let stale=t.local_anchor_target(&c.bar,2,Island::Status).unwrap();
+        let mut reset=c.bar.displays["other"].clone();assert!(reset.set_anchor_override(Island::Status,None));
+        let e=t.edit(&c.bar,2,Some(reset)).unwrap();assert!(t.apply(&mut c.bar,e));
+        assert!(!t.local_anchor_current(&c.bar,&stale));assert_eq!(t.island_anchor(&c.bar,2,Island::Status),Right);
+        assert!(c.bar.displays["other"].hide_start&&c.bar.displays["other"].status_order.is_some());
+    }
+    #[test]
+    fn dormant_local_anchors_roundtrip_and_survive_compact_reconnect_and_workspace(){
+        use crate::config::{Edge,IslandPosition};use IslandAnchor::*;
+        let mut c=Config::default();let mut t=Topology::default();
+        t.replace(vec![(1,"main".into()),(2,"other".into())]);
+        let mut p=DisplayPanels::default();p.set_anchor_override(Island::Status,Some(Center));p.set_anchor_override(Island::Apps,Some(Left));
+        p.anchor_overrides.push(IslandPosition{island:Island::Status,anchor:Right});
+        p.anchor_overrides.push(IslandPosition{island:Island::TrayGroup(42),anchor:Right});
+        c.bar.displays.insert("other".into(),p);c.repair();
+        assert_eq!(c.bar.displays["other"].anchor_overrides.len(),2);
+        let text=toml::to_string_pretty(&c).unwrap();let mut c=Config::parse(&text);
+        let saved=c.bar.displays.clone();assert_eq!(saved["other"].anchor_override(Island::Status),Some(Center));
+        let stale=t.local_anchor_target(&c.bar,2,Island::Status).unwrap();
+        c.bar.displays.get_mut("other").unwrap().compact=true;
+        assert_eq!(t.island_anchor(&c.bar,2,Island::Status),Right);assert_eq!(t.island_anchor(&c.bar,2,Island::Apps),Center);
+        assert!(t.local_anchor_target(&c.bar,2,Island::Status).is_none());assert!(!t.local_anchor_current(&c.bar,&stale));
+        assert_eq!(t.shared_neighbor_anchor(&c.bar,2,Island::Status),None,"compact forced anchors are not shared placement neighbors");
+        c.bar.displays.get_mut("other").unwrap().compact=false;assert_eq!(c.bar.displays,saved);
+        t.invalidate();assert!(!t.local_anchor_current(&c.bar,&stale));
+        t.replace(vec![(30,"main".into())]);assert_eq!(c.bar.displays,saved);
+        t.replace(vec![(40,"other".into()),(30,"main".into())]);assert_eq!(t.island_anchor(&c.bar,40,Island::Status),Center);assert!(!t.local_anchor_current(&c.bar,&stale));
+        c.bar.all_screens=false;assert_eq!(t.island_anchor(&c.bar,40,Island::Status),c.bar.anchor(Island::Status));c.bar.all_screens=true;
+        c.save_workspace("one".into());c.bar.edge=Edge::Top;c.bar.set_anchor(Island::Status,Left);
+        c.switch_workspace("one");assert_eq!(c.bar.displays,saved);c.undo_workspace();assert_eq!(c.bar.displays,saved);
+        t.replace(vec![(40,"other".into()),(41,"OTHER".into())]);assert_eq!(t.island_anchor(&c.bar,40,Island::Status),c.bar.anchor(Island::Status));
+        assert!(t.local_anchor_target(&c.bar,40,Island::Status).is_none());assert_eq!(c.bar.displays,saved);
+    }
+    #[test]
+    fn effective_local_anchors_feed_bounded_layout_and_keep_shared_order(){
+        use crate::layout::{anchored_row,grow,Item};use IslandAnchor::*;
+        let mut b=Bar::default();let mut t=Topology::default();t.replace(vec![(1,"main".into()),(2,"other".into())]);
+        b.set_anchor(Island::Status,Right);let mut p=DisplayPanels::default();p.set_anchor_override(Island::Status,Some(Left));b.displays.insert("other".into(),p);
+        let items=[Item{kind:Island::Status,w:60.},Item{kind:Island::Pill,w:100.},Item{kind:Island::Apps,w:120.}];
+        for width in [640.,1024.,3440.] {
+            let main=anchored_row(&items,width,8.,8.,|i|t.island_anchor(&b,1,i));
+            let local=anchored_row(&items,width,8.,8.,|i|t.island_anchor(&b,2,i));
+            let a=main.iter().find(|p|p.kind==Island::Status).unwrap();let v=local.iter().find(|p|p.kind==Island::Status).unwrap();
+            assert_eq!(a.x+a.w,width-8.);assert_eq!(v.x,8.);
+            let grown=grow(&local,Island::Status,230.,0.,width,8.,8.);
+            let g=grown.iter().find(|p|p.kind==Island::Status).unwrap();assert_eq!(g.x,8.);
+            assert!(grown.iter().all(|p|p.x>=8.&&p.x+p.w<=width-8.));assert!(grown.windows(2).all(|pair|pair[0].x+pair[0].w<=pair[1].x));
+        }
+    }
     #[test]
     fn independent_status_order_preserves_shared_pins_and_disconnected_scope(){
         use crate::status_order::{Item::*,Step,Direction};

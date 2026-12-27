@@ -42,6 +42,7 @@ pub mod switch_capture;
 pub mod store;
 pub mod tasks;
 pub mod toast;
+pub mod panel_merge;
 pub mod tray_keys;
 pub mod tray_menu;
 pub mod usage;

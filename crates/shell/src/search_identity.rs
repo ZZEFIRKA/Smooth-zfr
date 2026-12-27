@@ -440,7 +440,7 @@ struct StatusSelection(smooth_core::status_order::Item);
 impl std::fmt::Debug for StatusSelection {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("StatusSelection(<redacted>)")}
 }
-#[derive(Clone,Debug,PartialEq,Eq)]
+#[derive(Clone,Debug,PartialEq)]
 enum TypedControl {
     Field(Field),
     Submit(Field),
@@ -457,6 +457,10 @@ enum TypedControl {
     PaletteCopy(bool),
     PaletteImport(smooth_core::palette_code::Transfer),
     PaletteUndo(smooth_core::palette_code::Transfer),
+    PanelMergeSelect(smooth_core::panel_merge::Selection),
+    PanelMergeBack(smooth_core::panel_merge::Selection),
+    PanelMerge(smooth_core::panel_merge::Merge),
+    PanelMergeUndo(smooth_core::panel_merge::Undo),
     StatusSelect(smooth_core::display_profiles::StatusTarget,StatusSelection),
     StatusMove(smooth_core::display_profiles::StatusTarget,smooth_core::status_order::Step),
     CalendarReminderEnabled(bool),
@@ -484,6 +488,10 @@ impl TypedControl{
             Act::CopyTheme=>Self::PaletteCopy(true),
             Act::ApplyPalette(code)=>Self::PaletteImport(code.clone()),
             Act::UndoPalette(code)=>Self::PaletteUndo(code.clone()),
+            Act::PanelMergeSelect(source)=>Self::PanelMergeSelect(source.clone()),
+            Act::PanelMergeBack(source)=>Self::PanelMergeBack(source.clone()),
+            Act::PanelMerge(plan)=>Self::PanelMerge(plan.clone()),
+            Act::PanelMergeUndo(undo)=>Self::PanelMergeUndo(undo.clone()),
             Act::StatusSelect(target,item)=>Self::StatusSelect(target.clone(),StatusSelection(item.clone())),
             Act::StatusMove(target,step)=>Self::StatusMove(target.clone(),step.clone()),
             Act::CalendarReminderEnabled(on)=>Self::CalendarReminderEnabled(*on),

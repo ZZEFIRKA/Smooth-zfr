@@ -117,6 +117,8 @@ pub fn action_available(st: &State, act: &Act) -> bool {
             st.stash.fresh(*id,std::time::Instant::now()).is_some_and(|i|matches!(&i.kind, smooth_core::stash::StashKind::Code{code,from} if code==&c.digits && from==&c.from))),
         Act::StashClearSnapshot(ids)=>crate::views::clips::clear_snapshot(st,std::time::Instant::now()).as_ref()==Some(ids),
         Act::DisplayProfile(edit) => st.display_profiles.valid(&st.cfg.bar,edit),
+        Act::PanelMergeSelect(_)|Act::PanelMergeBack(_)|Act::PanelMerge(_)|Act::PanelMergeUndo(_)=>
+            crate::views::settings::panel_merge_action_current(st,act),
         Act::CopyPalette|Act::CopyTheme|Act::ApplyPalette(_)|Act::UndoPalette(_)=>
             crate::views::settings::theme_share_action_current(st,act),
         Act::StatusSelect(..)|Act::StatusMove(..)=>crate::views::settings::status_order_action_current(st,act),

@@ -13,7 +13,7 @@ use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_index, move_item};
 use smooth_core::status_order::Item as StatusItem;
-use smooth_core::display_profiles::StatusTarget;
+use smooth_core::display_profiles::{StatusTarget,LocalAnchorTarget};
 use smooth_core::{rect, Rect};
 use smooth_platform::{audio, clipboard, keys, util, wins};
 use std::time::{Duration, Instant};
@@ -56,6 +56,7 @@ pub enum Grab {
     /// The region above a panel or its blank margins are a panel drag handle.
     IslandPress { win: isize, island: Island, x: f32, y: f32 },
     Island(Island, f32),
+    LocalIsland(LocalAnchorDrag),
     TrayIcon { key: String, from: Option<u16> },
     Status(StatusDrag),
     /// A window hanging on the pointer by its picture.
@@ -88,6 +89,25 @@ pub struct StatusDrag {
     target:StatusTarget,
 }
 
+/// A held local anchor uses the original physical/logical monitor geometry,
+/// not a replacement overlay, and may commit only within its own strip.
+#[derive(PartialEq)]
+struct LocalAnchorFrame {
+    monitor:util::Monitor, input:isize, show:isize, scale:f32, w:f32, h:f32,
+}
+pub struct LocalAnchorDrag {
+    target:LocalAnchorTarget, frame:LocalAnchorFrame, button_mask:u8, grip:f32,
+}
+fn logical_left_mask()->u8{
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics,SM_SWAPBUTTON};
+    if unsafe{GetSystemMetrics(SM_SWAPBUTTON)}!=0{2}else{1}
+}
+fn local_anchor_drop_zone(strip:Rect,height:f32,x:f32,y:f32)->bool{
+    if ![strip.x,strip.y,strip.w,strip.h,height,x,y].into_iter().all(f32::is_finite)||strip.w<=0.||strip.h<=0.||height<=0.{return false;}
+    let top=(strip.y-12.).max(0.);let bottom=(strip.bottom()+12.).min(height);
+    bottom>top&&rect(strip.x,top,strip.w,bottom-top).contains(x,y)
+}
+
 /// Retain keyboard focus after an explicitly requested move, but never
 /// reinterpret the old neighbor's accessibility invocation as another move.
 pub(crate) struct StatusFocus {
@@ -97,6 +117,17 @@ pub(crate) struct StatusFocus {
 impl StatusFocus {
     pub(crate) fn new(win:isize,monitor:isize,step:&smooth_core::status_order::Step,target:StatusTarget)->Self{
         Self{win,monitor,item:step.item().clone(),direction:step.direction(),target}
+    }
+}
+
+/// Retain the logical focus after a successful keyboard merge/undo, never
+/// a recycled positional slot or a newly foregrounded unrelated window.
+pub(crate) struct PanelMergeFocus {
+    win:isize,monitor:isize,revision:u64,target:Act,
+}
+impl PanelMergeFocus {
+    pub(crate) fn new(win:isize,monitor:isize,revision:u64,target:Act)->Self{
+        Self{win,monitor,revision,target}
     }
 }
 
@@ -126,7 +157,7 @@ impl App {
             _=>false,
         };
         if fresh_input{
-            if !matches!(&e,Ev::Key(k) if VIRTUAL_KEY(*k)==VK_RETURN||VIRTUAL_KEY(*k)==VK_SPACE){self.status_focus_next=None;}
+            if !matches!(&e,Ev::Key(k) if VIRTUAL_KEY(*k)==VK_RETURN||VIRTUAL_KEY(*k)==VK_SPACE){self.status_focus_next=None;self.panel_merge_focus_next=None;}
             self.cancel_pending_tray_toggle();
             self.abandon_settings_resume_on_input();
             // A new physical click on the same live tray can be its second
@@ -242,7 +273,7 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, x);
                     }
-                    (Slot::Bar(i), None) if far > ISLAND_DRAG && (self.shown.panel.is_none() || self.soft) => {
+                    (Slot::Bar(i), None) if *win==h&&far > ISLAND_DRAG && (self.shown.panel.is_none() || self.soft) => {
                         let (i, place, down_x) = (*i, *place, *px);
                         self.squeeze(n, Slot::Bar(i), false);
                         self.feel(n, Slot::Bar(i), place, None);
@@ -306,6 +337,11 @@ impl App {
             Grab::Island(i, grip) => {
                 let (i, grip) = (*i, *grip);
                 self.drag_island(n, i, x - grip);
+            }
+            Grab::LocalIsland(drag)=>{
+                let (island,grip)=(drag.target.island(),drag.grip);
+                if drag.frame.input==h&&self.local_anchor_drag_current(drag){self.drag_island(n,island,x-grip);}
+                else{self.cancel_status_drag();}
             }
             Grab::Status(drag) => {
                 if h==drag.win && self.status_drag_current(drag) {self.paint_tray_drag();}
@@ -662,7 +698,7 @@ impl App {
     }
 
     fn release(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayUp>) {
-        if button!=Button::Left&&matches!(self.grab,Grab::Scrollbar{..}|Grab::Status(_)){return;}
+        if button!=Button::Left&&matches!(self.grab,Grab::Scrollbar{..}|Grab::Status(_)|Grab::LocalIsland(_)){return;}
         self.release_inner(h,button,x,y,native);
         self.clear_tray_release();
         self.finish_click_activation();
@@ -680,6 +716,7 @@ impl App {
         let spotify_captured = matches!(&self.grab, Grab::SpotifyVolume { win, .. }
             if *win == h && util::id(unsafe { GetCapture() }) == h);
         let status_captured=matches!(&self.grab,Grab::Status(drag) if drag.win==h&&self.status_drag_current(drag));
+        let local_captured=matches!(&self.grab,Grab::LocalIsland(drag) if drag.frame.input==h&&self.local_anchor_drag_current(drag));
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
@@ -777,6 +814,11 @@ impl App {
                 }
                 self.dirty |= topic::VIEW;
             }
+            Grab::LocalIsland(drag)=>{
+                self.shown.held=None;
+                if local_captured&&button==Button::Left{self.drop_local_anchor(n,drag,x,y);}
+                self.dirty|=topic::VIEW;
+            }
             Grab::Status(drag)=>{
                 self.end_tray_drag();
                 if status_captured&&button==Button::Left{self.drop_status(n,drag,x,y);}
@@ -824,7 +866,7 @@ impl App {
                     self.drop_app(n, &id);
                 }
             }
-            Grab::Island(..) => {
+            Grab::Island(..)|Grab::LocalIsland(_) => {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
             }
@@ -1079,8 +1121,51 @@ impl App {
             self.close(false);
         }
         self.hide_tip();
-        self.grab = Grab::Island(i, grip);
-        self.drag_island(n, i, x - grip);
+        let monitor=self.screens[n].m.id;
+        let profile=self.st.panels(monitor);
+        // A compact preset has forced anchors. Dragging its bar must not
+        // silently alter the shared main display or dormant local overrides.
+        if profile.is_some_and(|p|p.compact){win::capture(None);self.let_go();return;}
+        if profile.is_some_and(|p|p.anchor_override(i).is_some()){
+            let target=self.st.display_profiles.local_anchor_target(&self.st.cfg.bar,monitor,i);
+            let frame=self.local_anchor_frame(n,i);
+            let Some((target,frame))=target.zip(frame).filter(|(_,f)|util::id(unsafe{GetCapture()})==f.input)else{
+                win::capture(None);self.let_go();return;
+            };
+            let _=util::pressed(VK_ESCAPE);
+            self.grab=Grab::LocalIsland(LocalAnchorDrag{target,frame,button_mask:logical_left_mask(),grip});
+        }else{
+            self.grab=Grab::Island(i,grip);
+        }
+        self.drag_island(n,i,x-grip);
+        self.watch_outside();
+    }
+    fn local_anchor_frame(&self,n:usize,island:Island)->Option<LocalAnchorFrame>{
+        if !self.local_anchor_inputs_current()||self.shown.menu.is_some(){return None;}
+        let s=self.screens.get(n)?;
+        if !s.local_anchor_surface_current(&self.st,island){return None;}
+        let visible=|h|unsafe{
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic,IsWindowVisible};
+            IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()
+        };
+        if !visible(s.input)||!visible(s.show)||![s.scale,s.ctx.w,s.ctx.h].into_iter().all(|v|v.is_finite()&&v>0.){return None;}
+        Some(LocalAnchorFrame{monitor:s.m.clone(),input:s.input,show:s.show,scale:s.scale,w:s.ctx.w,h:s.ctx.h})
+    }
+    fn local_anchor_drag_current(&self,drag:&LocalAnchorDrag)->bool{
+        util::id(unsafe{GetCapture()})==drag.frame.input&&self.st.display_profiles.local_anchor_current(&self.st.cfg.bar,&drag.target)&&
+            self.index(drag.frame.input).and_then(|n|self.local_anchor_frame(n,drag.target.island())).as_ref()==Some(&drag.frame)
+    }
+    fn drop_local_anchor(&mut self,n:usize,drag:LocalAnchorDrag,x:f32,y:f32){
+        // Mouse-up capture was proved before release. Recheck the surviving
+        // screen/scope without capture now; never fall back to shared order.
+        if !self.st.display_profiles.local_anchor_current(&self.st.cfg.bar,&drag.target)||
+            self.local_anchor_frame(n,drag.target.island()).as_ref()!=Some(&drag.frame){return;}
+        let ctx=self.screens[n].ctx;
+        if !local_anchor_drop_zone(crate::layout::edge_strip(&self.st,ctx),ctx.h,x,y){return;}
+        let anchor=crate::layout::anchor_at(x,ctx.w);
+        if self.st.display_profiles.island_anchor(&self.st.cfg.bar,drag.target.monitor(),drag.target.island())==anchor{return;}
+        let mut applied=false;self.set(|c|{applied=drag.target.apply_proven(&mut c.bar,anchor);});
+        if applied{self.persist_pin_settings();}
     }
     fn drag_island(&mut self, n: usize, i: Island, x: f32) {
         self.shown.held = Some((self.screens[n].m.id, i, x));
@@ -1088,14 +1173,22 @@ impl App {
     }
     fn snap_anchor(&self,n:usize,x:f32,skip:Option<Island>)->IslandAnchor {
         let screen=&self.screens[n];
-        screen.bar.iter().filter(|(i,_)|Some(*i)!=skip && self.st.cfg.bar.anchor(*i)!=IslandAnchor::Center)
-            .map(|(i,s)|((x-s.rect.right()).max(s.rect.x-x).max(0.),self.st.cfg.bar.anchor(*i)))
+        screen.bar.iter().filter_map(|(i,s)|{
+            if Some(*i)==skip{return None;}
+            let anchor=self.st.display_profiles.shared_neighbor_anchor(&self.st.cfg.bar,screen.m.id,*i)?;
+            (anchor!=IslandAnchor::Center).then(||((x-s.rect.right()).max(s.rect.x-x).max(0.),anchor))
+        })
             .filter(|(d,_)|*d<=72.).min_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,a)|a)
             .unwrap_or_else(||crate::layout::anchor_at(x,screen.ctx.w))
     }
     fn place_island(&mut self, n: usize, i: Island, x: f32, anchor: IslandAnchor) {
+        if !win::display_inputs_current()||self.st.display_profiles.pending(){return;}
+        // This is the established shared placement path. A stale shared
+        // gesture may never overwrite a newly explicit built-in local anchor.
+        if Island::ALL.contains(&i)&&self.st.panels(self.screens[n].m.id).is_some_and(|p|p.compact||p.anchor_override(i).is_some()){return;}
+        let monitor=self.screens[n].m.id;
         let next = self.screens[n].bar.iter()
-            .filter(|b| b.0 != i && self.st.cfg.bar.anchor(b.0) == anchor && b.1.rect.cx() > x)
+            .filter(|b| b.0 != i && self.st.display_profiles.shared_neighbor_anchor(&self.st.cfg.bar,monitor,b.0)==Some(anchor) && b.1.rect.cx() > x)
             .min_by(|a, b| a.1.rect.x.total_cmp(&b.1.rect.x)).map(|b| b.0);
         self.set(|c| {
             c.bar.order.retain(|o| *o != i);
@@ -1143,8 +1236,7 @@ impl App {
                 // Do not mistake an earlier Escape for cancellation of this drag.
                 let _=util::pressed(VK_ESCAPE);
                 // The watchdog sees physical buttons; WM_LBUTTON is logical.
-                use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics,SM_SWAPBUTTON};
-                let button_mask=if unsafe{GetSystemMetrics(SM_SWAPBUTTON)}!=0{2}else{1};
+                let button_mask=logical_left_mask();
                 self.grab=Grab::Status(StatusDrag{win:h,key,button_mask,frame,target});
                 self.paint_tray_drag();
                 self.watch_outside();
@@ -1156,17 +1248,21 @@ impl App {
         util::id(unsafe{GetCapture()})==drag.win && self.st.display_profiles.status_current(&self.st.cfg.bar,&drag.target)
             && self.index(drag.win).and_then(|n|self.status_frame(n)).as_ref()==Some(&drag.frame)
     }
+    /// Retire either of the explicitly scoped layout gestures without any
+    /// fallback commit (display retirement, capture loss, new press, Escape).
     pub(crate) fn cancel_status_drag(&mut self)->bool{
-        if !matches!(self.grab,Grab::Status(_)){return false;}
+        if !matches!(self.grab,Grab::Status(_)|Grab::LocalIsland(_)){return false;}
         win::capture(None);self.let_go();true
     }
     pub(crate) fn status_overlay_lost(&mut self,h:isize){
-        if matches!(&self.grab,Grab::Status(drag) if drag.win==h||self.index(drag.win).is_some_and(|n|self.screens[n].show==h)){
+        if matches!(&self.grab,Grab::Status(drag) if drag.win==h||self.index(drag.win).is_some_and(|n|self.screens[n].show==h))||
+            matches!(&self.grab,Grab::LocalIsland(drag) if drag.frame.input==h||drag.frame.show==h){
             self.cancel_status_drag();
         }
     }
     pub(crate) fn check_status_drag(&mut self,down:u8){
-        if matches!(&self.grab,Grab::Status(drag) if down&drag.button_mask==0||util::pressed(VK_ESCAPE)||!self.status_drag_current(drag)){
+        if matches!(&self.grab,Grab::Status(drag) if down&drag.button_mask==0||util::pressed(VK_ESCAPE)||!self.status_drag_current(drag))||
+            matches!(&self.grab,Grab::LocalIsland(drag) if down&drag.button_mask==0||util::pressed(VK_ESCAPE)||!self.local_anchor_drag_current(drag)){
             self.cancel_status_drag();
         }
     }
@@ -1592,7 +1688,7 @@ impl App {
         self.space_used=false;
         let k = VIRTUAL_KEY(k);
         if self.composing(){return;}
-        if matches!(self.grab,Grab::Scrollbar{..}|Grab::Status(_)) {
+        if matches!(self.grab,Grab::Scrollbar{..}|Grab::Status(_)|Grab::LocalIsland(_)) {
             if k==VK_ESCAPE {win::capture(None);self.let_go();}
             return;
         }
@@ -1911,6 +2007,22 @@ impl App {
     }
     /// After repainting: places have new numbers or are gone, and pages may be new.
     pub fn check_focus(&mut self) {
+        if let Some(next)=self.panel_merge_focus_next.take(){
+            let current=self.st.settings_choice==Some(SettingsChoice::MergeTrayPanels)
+                && self.st.panel_merge_revision==next.revision
+                && crate::ui::action_available(&self.st,&next.target);
+            if current&&wins::foreground()==next.win&&self.shown.menu.is_none(){
+                if let Some((n,slot))=self.front().filter(|(n,slot)|*slot==Slot::Sheet&&self.screens[*n].input==next.win&&self.screens[*n].m.id==next.monitor){
+                    let key=crate::search_identity::activation_key(&next.target,None);
+                    let place=self.screens[n].surface(slot).and_then(|surface|surface.page.order().into_iter().find(|&p|{
+                        let Some(spot)=surface.page.spot(p)else{return false;};
+                        key.is_some()&&crate::ui::action_available(&self.st,&spot.act)
+                            &&crate::search_identity::activation_key(&spot.act,None)==key
+                    }));
+                    if let Some(place)=place{self.show_focus(Some((next.win,slot,place)));}
+                }
+            }
+        }
         if let Some(next)=self.status_focus_next.take(){
             let selected=self.st.status_selected.as_ref()==Some(&next.item);
             let current=self.st.settings_choice==Some(SettingsChoice::StatusOrder)&&self.st.display_profiles.status_current(&self.st.cfg.bar,&next.target);
@@ -2338,7 +2450,7 @@ impl App {
         let bound_tray = matches!(slot,Slot::Bar(Island::TrayGroup(_)))
             || crate::search_identity::status_headset_spot(slot,&s);
         if !what.matches(&actual,role)||bound_tray&&actual.is_none(){return;}
-        if !matches!(&what,Ask::Press(..)){self.status_focus_next=None;}
+        if !matches!(&what,Ask::Press(..)){self.status_focus_next=None;self.panel_merge_focus_next=None;}
         self.cancel_pending_tray_toggle();
         self.abandon_settings_resume_on_input();
         self.cancel_spotify_volume_drag();
@@ -2428,6 +2540,20 @@ fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<P
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn local_anchor_release_stays_on_the_same_taskbar_strip(){
+        use super::{local_anchor_drop_zone,rect};
+        let bottom=rect(0.,700.,1024.,20.);let top=rect(0.,0.,1024.,20.);
+        assert!(local_anchor_drop_zone(bottom,720.,10.,710.));
+        assert!(local_anchor_drop_zone(bottom,720.,10.,689.));
+        assert!(!local_anchor_drop_zone(bottom,720.,10.,687.));
+        assert!(!local_anchor_drop_zone(bottom,720.,1025.,710.));
+        assert!(!local_anchor_drop_zone(bottom,720.,10.,720.));
+        assert!(local_anchor_drop_zone(top,720.,10.,31.));
+        assert!(!local_anchor_drop_zone(top,720.,10.,32.));
+        assert!(!local_anchor_drop_zone(top,720.,10.,-1.));
+        assert!(!local_anchor_drop_zone(top,720.,f32::NAN,1.));
+    }
     use super::*;
 
     #[test]

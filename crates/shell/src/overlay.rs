@@ -1069,6 +1069,14 @@ impl Overlay {
     pub fn edge_strip_at(&self, st: &State, x: f32, y: f32) -> bool {
         self.side == Side::Here && !self.kept_off && layout::edge_strip(st, self.ctx).contains(x, y)
     }
+    /// Local anchor capture may outlive the click map's visibility. Keep
+    /// private auto-hide/game-input state in the owning overlay proof; a
+    /// still allocated or visible HWND is not enough to commit a placement.
+    pub(crate) fn local_anchor_surface_current(&self,st:&State,island:Island)->bool {
+        self.side==Side::Here&&!self.kept_off&&!self.game_input_hidden&&self.profile_inputs_ready()&&st.bar_shows(self.m.id,island)&&
+            self.surface(Slot::Bar(island)).is_some_and(|s|s.what==What::Island(island)&&
+                [s.rect.x,s.rect.y,s.rect.w,s.rect.h].into_iter().all(f32::is_finite)&&s.rect.w>0.&&s.rect.h>0.)
+    }
     pub fn island_grip_at(&self, st: &State, x: f32, y: f32) -> Option<Island> {
         if self.side != Side::Here || self.kept_off || !self.profile_inputs_ready() {
             return None;

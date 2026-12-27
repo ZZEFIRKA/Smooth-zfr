@@ -481,8 +481,8 @@ fn display_panels(l:&mut List) {
         let title=format!("{} {} · {}",tr("Display"),index+1,key.trim_start_matches(r"\\.\"));
         // Preserve the saved Status order through compact/full preset
         // changes. Only an explicit Shared/reset action discards it.
-        let compact=if profile.compact{profile.clone()}else{DisplayPanels{status_order:profile.status_order.clone(),..DisplayPanels::apps_and_time()}};
-        let custom=if profile.compact{DisplayPanels{status_order:profile.status_order.clone(),..DisplayPanels::default()}}else{profile.clone()};
+        let compact=if profile.compact{profile.clone()}else{DisplayPanels{status_order:profile.status_order.clone(),anchor_overrides:profile.anchor_overrides.clone(),..DisplayPanels::apps_and_time()}};
+        let custom=if profile.compact{DisplayPanels{status_order:profile.status_order.clone(),anchor_overrides:profile.anchor_overrides.clone(),..DisplayPanels::default()}}else{profile.clone()};
         l.pick_actions(&title,if *monitor==st.main{tr("Main display")}else{""},&[
             (tr("Shared"),current.is_none(),change(None)),
             // Re-selecting a preset does not silently reset its explicit
@@ -513,6 +513,51 @@ fn display_panels(l:&mut List) {
             l.switch(text,&title,on,change(Some(next)));
         }
     }
+    display_anchors(l);
+}
+
+fn display_anchors(l:&mut List){
+    use smooth_core::config::IslandAnchor;
+    let st=l.ui.st;
+    let title=tr("Panel anchors by display");
+    let help=tr("Choose each panel's left, centre or right anchor");
+    let open=st.settings_choice==Some(SettingsChoice::DisplayAnchors);
+    let matches=l.matches(title,help);
+    l.button(title,help,if open{tr("Hide")}else{tr("Choose")},Act::SettingsChoice(SettingsChoice::DisplayAnchors));
+    if !open&&l.query.is_empty(){return;}
+    let query=(open&&matches).then(||std::mem::take(&mut l.query));
+    let side=|anchor|match anchor{IslandAnchor::Left=>tr("Left"),IslandAnchor::Center=>tr("Centre"),IslandAnchor::Right=>tr("Right")};
+    for (index,(monitor,_)) in st.display_profiles.entries().iter().enumerate(){
+        let Some(key)=st.display_profiles.key(*monitor)else{continue;};
+        let profile=st.panels(*monitor).cloned().unwrap_or_default();
+        let display=format!("{} {} · {}",tr("Display"),index+1,key.trim_start_matches(r"\\.\"));
+        if profile.compact{
+            l.note(&format!("{display} · {}",tr("Full panels are needed to edit saved anchors")));continue;
+        }
+        // Built-ins have stable enum identity; detached numeric IDs may be
+        // reassigned to a different group by old Workspace restoration.
+        for &island in Island::ALL.iter().filter(|&&i|st.bar_shows(*monitor,i)||profile.anchor_override(i).is_some()){
+            let current=profile.anchor_override(island);
+            let label=format!("{} · {display}",island_name(island));
+            let effective=st.display_profiles.island_anchor(&st.cfg.bar,*monitor,island);
+            let sub=format!("{}: {} · {}",tr("Panel anchor"),side(effective),if current.is_some(){tr("This display only")}else{tr("Shared displays")});
+            let choose=|anchor|{
+                // The selected radio stays readable/invokable as a true
+                // no-op. Do not manufacture a custom profile for Shared.
+                let next=if current==anchor{st.panels(*monitor).cloned()}else{
+                    let mut next=profile.clone();if !next.set_anchor_override(island,anchor){return Act::None;}Some(next)
+                };
+                st.display_profiles.edit(&st.cfg.bar,*monitor,next).map_or(Act::None,Act::DisplayProfile)
+            };
+            l.pick_actions(&label,&sub,&[
+                (tr("Shared"),current.is_none(),choose(None)),
+                (tr("Left"),current==Some(IslandAnchor::Left),choose(Some(IslandAnchor::Left))),
+                (tr("Centre"),current==Some(IslandAnchor::Center),choose(Some(IslandAnchor::Center))),
+                (tr("Right"),current==Some(IslandAnchor::Right),choose(Some(IslandAnchor::Right))),
+            ]);
+        }
+    }
+    if let Some(query)=query{l.query=query;}
 }
 
 fn headsetcontrol(l: &mut List) {
@@ -766,6 +811,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
             l.section(tr("Background app panels"));
             l.note(tr("Drag an icon from Tray onto the bar, or onto another background app panel to group it."));
+            panel_merge(l);
             l.toggle(tr("High resolution icons"),tr("Use app artwork for small tray icons"),cfg.bar.sharp_tray,|c|c.bar.sharp_tray^=true);
             l.toggle(tr("Wireless Battery icons"),tr("Show device symbols with a charge bar"),cfg.bar.wireless_icons,|c|c.bar.wireless_icons^=true);
             l.toggle(tr("Show hidden tray icons"),"",cfg.bar.show_hidden_tray,|c|c.bar.show_hidden_tray^=true);
@@ -1323,6 +1369,110 @@ fn workspaces(l: &mut List) {
     }
 }
 
+/// The editor rearranges saved local panels, not running native tray
+/// registrations. Offline/hidden items stay part of the exact membership.
+pub(crate) fn panel_merge_action_current(st:&State,act:&Act)->bool{
+    if st.settings_choice!=Some(SettingsChoice::MergeTrayPanels){return false;}
+    let revision=st.panel_merge_preview_revision;
+    let bar=&st.cfg.bar;
+    match act{
+        Act::PanelMergeSelect(source)=>source.current(bar,revision),
+        Act::PanelMergeBack(source)=>st.panel_merge_source.as_ref()==Some(source)&&source.current(bar,revision),
+        Act::PanelMerge(plan)=>st.panel_merge_source.as_ref()==Some(plan.source())&&plan.current(bar,revision)
+            &&!smooth_core::panel_merge::known_alias_collision(bar,&st.tray_keys,plan.source().id(),plan.destination().id()),
+        Act::PanelMergeUndo(undo)=>st.panel_merge_undo.as_ref()==Some(undo)&&undo.current(bar,st.panel_merge_revision),
+        _=>false,
+    }
+}
+fn panel_merge_title(id:u16,count:usize)->String{
+    format!("{} {id} · {count} {}",tr("Panel"),tr("items"))
+}
+fn panel_merge_item_label(st:&State,id:u16,saved:&str)->String{
+    // Do not surface the saved raw tray key (it may contain an executable
+    // path). Use current, already-visible tray display names or a generic
+    // placeholder for every disconnected/hidden item.
+    if saved.starts_with("control:"){
+        if st.cfg.bar.hidden_controls.iter().any(|key|key==saved){return tr("Hidden item").into();}
+        return match saved {
+            "control:discord"=>tr("Discord status dot"),"control:voice"=>tr("Discord widget"),"control:clock"=>tr("Date and time"),
+            "control:layout"=>tr("Keyboard layout"),"control:weather"=>tr("Weather"),"control:sound"=>tr("Sound"),
+            "control:tray"=>tr("Tray"),"control:network"=>tr("Network"),"control:power"=>tr("Power"),
+            "control:headset"=>tr("Device battery"),"control:desktop"=>tr("Show desktop"),_=>tr("Control"),
+        }.into();
+    }
+    let key=st.tray_keys.resolve(saved);
+    if st.tray_keys.group_of(&st.cfg.bar,key)!=Some(id){return tr("Unavailable item").into();}
+    let Some(icon)=st.tray_keys.index(key).and_then(|n|st.tray.get(n)).filter(|i|!i.of_windows()&&(!i.hidden||st.cfg.bar.show_hidden_tray))else{return tr("Unavailable item").into();};
+    let label:String=icon.tip.lines().next().unwrap_or("").chars()
+        .filter(|c|!c.is_control()&&!matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        .take(40).collect();
+    let label=label.trim();
+    if label.is_empty()||label.contains('\\')||label.contains('/')||label.starts_with("guid:")||label.starts_with("path:") {tr("Background app").into()}else{label.into()}
+}
+fn panel_merge_summary(st:&State,id:u16)->String{
+    st.cfg.bar.tray_group(id).map(|g|g.icons.iter().map(|key|panel_merge_item_label(st,id,key)).collect::<Vec<_>>().join(", ")).unwrap_or_default()
+}
+fn panel_merge(l:&mut List){
+    use smooth_core::panel_merge::{Selection,Merge,Block};
+    let st=l.ui.st;
+    let bar=&st.cfg.bar;
+    let rev=st.panel_merge_preview_revision;
+    let undo=st.panel_merge_undo.as_ref().filter(|u|u.current(bar,st.panel_merge_revision));
+    let groups:Vec<_>=bar.order.iter().filter_map(|i|if let Island::TrayGroup(id)=i{
+        Selection::bind(bar,*id,rev)
+    }else{None}).collect();
+    if groups.len()<2&&undo.is_none(){return;}
+    let open=st.settings_choice==Some(SettingsChoice::MergeTrayPanels);
+    let title=tr("Merge panels");
+    let help=tr("Group background panels without dragging");
+    let matched=l.matches(title,help);
+    l.button(title,help,if open{tr("Hide")}else{tr("Choose")},Act::SettingsChoice(SettingsChoice::MergeTrayPanels));
+    if !open{return;}
+    let query=matched.then(||std::mem::take(&mut l.query));
+    if let Some(undo)=undo{
+        l.button(tr("Undo last panel merge"),"",tr("Undo"),Act::PanelMergeUndo(undo.clone()));
+    }
+    if groups.len()>=2{
+        let selected=st.panel_merge_source.as_ref().filter(|s|s.current(bar,rev));
+        l.note(tr("Select the source panel"));
+        for source in &groups{
+            let on=selected==Some(source);
+            let name=panel_merge_title(source.id(),source.count());
+            let summary=panel_merge_summary(st,source.id());
+            let start=l.ui.out.spots.len();
+            l.button(&name,&summary,if on{tr("Selected")}else{tr("Choose")},Act::PanelMergeSelect(source.clone()));
+            for spot in &mut l.ui.out.spots[start..]{spot.role=Role::Radio(on);}
+        }
+        if let Some(source)=selected{
+            l.button(tr("Source panel"),&panel_merge_title(source.id(),source.count()),tr("Clear"),Act::PanelMergeBack(source.clone()));
+            l.note(tr("The source panel disappears. Items are appended to the destination; its position and visibility are kept."));
+            for destination in groups.iter().filter(|d|d.id()!=source.id()){
+                let name=panel_merge_title(destination.id(),destination.count());
+                let summary=panel_merge_summary(st,destination.id());
+                match Merge::preview(bar,source,destination.id(),rev){
+                    Ok(plan) if smooth_core::panel_merge::known_alias_collision(bar,&st.tray_keys,source.id(),destination.id())=>{
+                        let _=plan;
+                        l.row(&name,tr("A tray item is already assigned to another panel"),0.);
+                    }
+                    Ok(plan)=>{
+                        let preview=format!("{} + {} = {}/12 · {summary}",destination.count(),source.count(),plan.count());
+                        l.button(&name,&preview,tr("Merge"),Act::PanelMerge(plan));
+                    }
+                    Err(reason)=>{
+                        let reason=match reason{
+                            Block::Full=>tr("Panel limit is 12 items"),
+                            Block::DifferentVisibility=>tr("Different display visibility; match it before merging"),
+                            _=>tr("Panel changed; select it again"),
+                        };
+                        l.row(&name,reason,0.);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(query)=query{l.query=query;}
+}
+
 pub(crate) fn theme_share_action_current(st:&State,act:&Act)->bool {
     use smooth_core::palette_code::ThemeShare;
     if st.settings_choice!=Some(SettingsChoice::PaletteShare)&&st.draft(Field::SettingsSearch).trim().is_empty(){return false;}
@@ -1615,6 +1765,83 @@ mod tests {
     use smooth_compose::Gfx;
     use smooth_platform::util::SystemLook;
     use windows::Win32::System::WinRT::*;
+
+    #[test]
+    fn panel_merge_editor_rejects_stale_selection_aba_and_hides_saved_keys(){
+        use smooth_core::panel_merge::{Selection,Merge};
+        let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        let a=st.cfg.bar.place_tray_icon("path:C:/PRIVATE/source.exe:1".into(),None,None).unwrap();
+        st.cfg.bar.place_tray_icon("control:clock".into(),Some(a),None).unwrap();
+        let b=st.cfg.bar.place_tray_icon("guid:PRIVATE-destination".into(),None,None).unwrap();
+        let c=st.cfg.bar.place_tray_icon("legacy:inactive".into(),None,None).unwrap();
+        assert!(!panel_merge_summary(&st,a).contains("PRIVATE"));
+        assert!(!panel_merge_summary(&st,b).contains("guid:"));
+        let source=Selection::bind(&st.cfg.bar,a,st.panel_merge_preview_revision).unwrap();
+        assert!(!panel_merge_action_current(&st,&Act::PanelMergeSelect(source)));
+        st.settings_choice=Some(SettingsChoice::MergeTrayPanels);st.select_panel_merge_source(a);
+        let source=st.panel_merge_source.clone().unwrap();
+        let old=Merge::preview(&st.cfg.bar,&source,b,st.panel_merge_preview_revision).unwrap();
+        let act=Act::PanelMerge(old.clone());assert!(panel_merge_action_current(&st,&act));
+        st.select_panel_merge_source(c);st.select_panel_merge_source(a);
+        assert!(!panel_merge_action_current(&st,&act),"source selection ABA retires the rendered action");
+        let plan=Merge::preview(&st.cfg.bar,st.panel_merge_source.as_ref().unwrap(),b,st.panel_merge_preview_revision).unwrap();
+        let next=Act::PanelMerge(plan.clone());
+        assert_ne!(crate::search_identity::activation_key(&act,None),crate::search_identity::activation_key(&next,None));
+        assert!(crate::ui::action_available(&st,&next));
+        let draft=plan.apply(&mut st.cfg.bar,st.panel_merge_preview_revision).unwrap();
+        st.retire_panel_merge();
+        let undo=draft.finish(&st.cfg.bar,st.panel_merge_revision).unwrap();st.panel_merge_undo=Some(undo.clone());
+        let rollback=Act::PanelMergeUndo(undo);
+        assert!(panel_merge_action_current(&st,&rollback));
+        st.select_panel_merge_source(c);assert!(panel_merge_action_current(&st,&rollback),"choosing another source does not overwrite the inverse");
+        st.settings_choice=None;assert!(!panel_merge_action_current(&st,&rollback));
+        st.settings_choice=Some(SettingsChoice::MergeTrayPanels);st.retire_panel_merge();
+        assert!(!panel_merge_action_current(&st,&rollback));
+    }
+
+    #[test]
+    #[ignore="Windows synthetic off-screen local panel merge editor"]
+    fn panel_merge_preview_and_undo_have_exact_localized_controls()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::panel_merge_preview_and_undo_have_exact_localized_controls")){return Ok(());}
+        use smooth_core::panel_merge::Merge;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;
+        for language in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(language);
+            let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language});
+            let a=st.cfg.bar.place_tray_icon("control:clock".into(),None,None).unwrap();
+            let b=st.cfg.bar.place_tray_icon("path:C:/PRIVATE/test.exe:1".into(),None,None).unwrap();
+            let c=st.cfg.bar.place_tray_icon("guid:PRIVATE-other".into(),None,None).unwrap();
+            st.cfg.bar.displays.insert("offline".into(),DisplayPanels{hidden:vec![Island::TrayGroup(c)],..Default::default()});
+            st.settings_choice=Some(SettingsChoice::MergeTrayPanels);st.select_panel_merge_source(a);
+            let plan=Merge::preview(&st.cfg.bar,st.panel_merge_source.as_ref().unwrap(),b,st.panel_merge_preview_revision).unwrap();
+            for w in [300,410,612]{
+                let before=st.cfg.clone();
+                gfx.offscreen(w,1300,1.0,|p|{
+                    let a=p.area();let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:960.,h:720.});
+                    panel_merge(&mut List{heading:None,ui:&mut ui,a,dry:false,query:String::new()});
+                    let merges:Vec<_>=ui.out.spots.iter().filter(|s|matches!(s.act,Act::PanelMerge(_))).collect();
+                    assert_eq!(merges.len(),1);
+                    assert!(matches!(&merges[0].act,Act::PanelMerge(current) if current==&plan));
+                    assert_eq!(merges[0].role,Role::Button);
+                    assert!(ui.out.spots.iter().any(|s|matches!(&s.act,Act::PanelMergeSelect(source) if source==plan.source())&&s.role==Role::Radio(true)));
+                    assert!(ui.out.spots.iter().all(|s|s.r.w>0.0&&s.r.x>=0.0&&s.r.right()<=w as f32+0.1&&!s.detail.contains("PRIVATE")));
+                })?;
+                assert_eq!(st.cfg,before,"preview never changes configuration");
+            }
+            let draft=plan.apply(&mut st.cfg.bar,st.panel_merge_preview_revision).unwrap();
+            st.retire_panel_merge();st.panel_merge_undo=draft.finish(&st.cfg.bar,st.panel_merge_revision);
+            gfx.offscreen(410,1300,1.0,|p|{
+                let a=p.area();let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:960.,h:720.});
+                panel_merge(&mut List{heading:None,ui:&mut ui,a,dry:false,query:String::new()});
+                assert!(ui.out.spots.iter().any(|s|matches!(&s.act,Act::PanelMergeUndo(undo) if st.panel_merge_undo.as_ref()==Some(undo))&&s.role==Role::Button));
+                assert!(!ui.out.spots.iter().any(|s|matches!(s.act,Act::PanelMerge(_))));
+            })?;
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
+    }
 
     #[test]
     fn theme_share_requires_the_exact_preview_and_undo_snapshot() {
@@ -1955,6 +2182,45 @@ mod tests {
             })?;
         }
         Ok(())
+    }
+
+    #[test]
+    #[ignore="Windows synthetic per-display anchor editor; run alone"]
+    fn local_builtin_anchors_render_exact_display_and_reset_without_tray_groups()->windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(),"::local_builtin_anchors_render_exact_display_and_reset_without_tray_groups")){return Ok(());}
+        use smooth_core::config::IslandAnchor;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;
+        for language in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(language);
+            let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language});
+            st.display_profiles.replace(vec![(1,"first-fixture".into()),(2,"second-fixture".into()),(3,"compact-fixture".into())]);
+            let group=st.cfg.bar.place_tray_icon("fixture-group".into(),None,None).unwrap();
+            let mut local=DisplayPanels::default();local.hide_start=true;local.set_anchor_override(Island::Status,Some(IslandAnchor::Left));
+            st.cfg.bar.displays.insert("second-fixture".into(),local);st.cfg.bar.displays.insert("compact-fixture".into(),DisplayPanels::apps_and_time());
+            st.settings_choice=Some(SettingsChoice::DisplayAnchors);
+            for width in [340u32,440,612] {
+                let mut reset=None;
+                gfx.offscreen(width,2400,1.0,|p|{
+                    let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:960.,h:720.});
+                    let a=ui.p.area();let query=tr("Panel anchors by display").to_lowercase();
+                    display_anchors(&mut List{ui:&mut ui,a,query,dry:false,heading:None});
+                    let spots=&ui.out.spots;
+                    let row=|s:&&crate::ui::Spot|s.detail.contains("second-fixture")&&s.detail.contains(island_name(Island::Status));
+                    let selected=spots.iter().filter(row).find(|s|s.role==Role::Radio(true)).unwrap();assert_eq!(selected.label,tr("Left"));
+                    reset=spots.iter().filter(row).find_map(|s|if s.label==tr("Shared"){if let Act::DisplayProfile(edit)=&s.act{Some(edit.clone())}else{None}}else{None});
+                    assert!(spots.iter().all(|s|s.r.x>=0.&&s.r.w>0.&&s.r.right()<=width as f32+0.1));
+                    assert!(!spots.iter().any(|s|s.detail.contains("compact-fixture")||s.detail.contains(island_name(Island::TrayGroup(group)))));
+                    assert!(spots.iter().filter_map(|s|if let Act::DisplayProfile(e)=&s.act{Some(e)}else{None}).all(|e|st.display_profiles.valid(&st.cfg.bar,e)));
+                })?;
+                let mut bar=st.cfg.bar.clone();assert!(st.display_profiles.apply(&mut bar,reset.expect("exact reset")));
+                assert_eq!(bar.displays["second-fixture"].anchor_override(Island::Status),None);assert!(bar.displays["second-fixture"].hide_start);
+                assert_eq!(bar.positions,st.cfg.bar.positions);assert_eq!(bar.order,st.cfg.bar.order);assert_eq!(bar.tray_groups,st.cfg.bar.tray_groups);
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
     }
 
     #[test]

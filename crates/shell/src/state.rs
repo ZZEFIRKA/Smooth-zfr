@@ -147,6 +147,7 @@ pub enum Field {
 pub enum SettingsChoice {
     Messengers,
     TrayApps,
+    MergeTrayPanels,
     PinReview,
     PaletteShare,
     Diagnostics,
@@ -154,6 +155,7 @@ pub enum SettingsChoice {
     Integrations,
     Workspaces,
     StatusOrder,
+    DisplayAnchors,
     Themes,
     Language,
     Colour(ColourSetting),
@@ -493,6 +495,10 @@ pub enum Act {
     TrayUnpin(u16, String),
     TraySplit(u16),
     TrayRemove(u16),
+    PanelMergeSelect(smooth_core::panel_merge::Selection),
+    PanelMergeBack(smooth_core::panel_merge::Selection),
+    PanelMerge(smooth_core::panel_merge::Merge),
+    PanelMergeUndo(smooth_core::panel_merge::Undo),
     Wallpaper(String),
     ScreenDay(i64),
     Url(String),
@@ -728,6 +734,10 @@ pub struct State {
     pub colour_edit: Option<(ColourSetting,String,(f32,f32,f32))>,
     pub settings_choice: Option<SettingsChoice>,
     pub status_selected: Option<smooth_core::status_order::Item>,
+    pub panel_merge_source: Option<smooth_core::panel_merge::Selection>,
+    pub panel_merge_undo: Option<smooth_core::panel_merge::Undo>,
+    pub panel_merge_revision:u64,
+    pub panel_merge_preview_revision:u64,
     pub settings_scale: Option<u16>,
     /// Centre of the moved settings panel as a fraction of its monitor.
     pub settings_at: Option<(isize, f32, f32)>,
@@ -933,6 +943,10 @@ impl State {
             colour_edit: None,
             settings_choice: None,
             status_selected: None,
+            panel_merge_source:None,
+            panel_merge_undo:None,
+            panel_merge_revision:1,
+            panel_merge_preview_revision:1,
             settings_scale: None,
             settings_at: None,
             now,
@@ -1082,6 +1096,19 @@ impl State {
     /// Only the live clock uses the seconds preference; event times use clock().
     pub fn current_clock(&self) -> String {
         smooth_core::date::wall_clock(self.now, self.h24(), self.cfg.general.clock_seconds)
+    }
+    pub fn retire_panel_merge(&mut self){
+        self.panel_merge_revision=self.panel_merge_revision.saturating_add(1);
+        self.clear_panel_merge_source();
+        self.panel_merge_undo=None;
+    }
+    pub fn clear_panel_merge_source(&mut self){
+        self.panel_merge_preview_revision=self.panel_merge_preview_revision.saturating_add(1);
+        self.panel_merge_source=None;
+    }
+    pub fn select_panel_merge_source(&mut self,id:u16){
+        self.clear_panel_merge_source();
+        self.panel_merge_source=smooth_core::panel_merge::Selection::bind(&self.cfg.bar,id,self.panel_merge_preview_revision);
     }
     pub fn retire_theme_share(&mut self) {
         self.theme_share_revisions.retire_all();

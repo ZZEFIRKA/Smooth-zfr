@@ -564,6 +564,7 @@ pub struct App {
     pub grab: crate::input::Grab,
     pub focus_tray: bool,
     pub(crate) status_focus_next: Option<crate::input::StatusFocus>,
+    pub(crate) panel_merge_focus_next:Option<crate::input::PanelMergeFocus>,
     pub focus: Option<(isize, Slot, Place)>,
     pub focus_search: Option<crate::search_identity::PressKey>,
     pub search_menu_guard: Option<crate::search_identity::MenuGuard>,
@@ -971,6 +972,7 @@ impl App {
             grab: crate::input::Grab::None,
             focus_tray: false,
             status_focus_next: None,
+            panel_merge_focus_next:None,
             focus: None,
             focus_search: None,
             search_menu_guard: None,
@@ -2086,6 +2088,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     pub(crate) fn display_focus_current(&self)->bool {
         win::display_inputs_current()&&!self.st.display_profiles.pending()
+    }
+    pub(crate) fn local_anchor_inputs_current(&self)->bool {
+        self.visible&&!self.run.hands_off&&!self.run.trial&&!self.quit&&self.display_focus_current()
     }
     /// Snapshot the actual foreground root and raw PID; never use the
     /// cached active task as proof of the current keyboard owner.
@@ -3429,7 +3434,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
+        self.st.retire_panel_merge();
         self.status_focus_next=None;
+        self.panel_merge_focus_next=None;
         self.cancel_status_drag();
         self.retire_battery_edits();
         self.clear_tray_toggle();
@@ -4523,6 +4530,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.cancel_tray_loan();
         if matches!(what,What::Settings(_)) || matches!(self.panel(),Some(What::Settings(_))) {
             self.st.display_profiles.retire_edits();
+            self.st.retire_panel_merge();
         }
         // A user opening something else supersedes a pending transient
         // display handover; never resurrect Settings over their new panel.
@@ -4619,6 +4627,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.cancel_tray_loan();
         if matches!(what,What::Settings(_)) || matches!(self.panel(),Some(What::Settings(_))) {
             self.st.display_profiles.retire_edits();
+            self.st.retire_panel_merge();
         }
         self.abandon_settings_resume();
         self.remember_foreground();
@@ -4910,6 +4919,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub(crate) fn close_after_switch(&mut self) { self.close_inner(false, false); }
     fn close_inner(&mut self, back: bool, cancel_switch: bool) {
         self.status_focus_next=None;
+        self.panel_merge_focus_next=None;
         self.cancel_status_drag();
         if self.composing(){self.cancel_ime();}
         self.retire_battery_edits();
@@ -4926,7 +4936,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.watch_outside();
             return;
         };
-        if matches!(p.what,What::Settings(_)){self.st.display_profiles.retire_edits();}
+        if matches!(p.what,What::Settings(_)){self.st.display_profiles.retire_edits();self.st.retire_panel_merge();}
         if p.what==What::Quick(Quick::Sound){self.st.retire_sound_controls();}
         if matches!(p.what,What::Home|What::Music){self.clear_media_refresh();}
         self.sync_power_scope(false);
@@ -5676,6 +5686,75 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         })
     }
 
+    /// Local panel grouping has the same current Settings sheet/rectangle
+    /// proof for pointer, keyboard and queued accessibility invocations.
+    pub(crate) fn edit_panel_merge(&mut self,act:Act,at:crate::acts::At){
+        if self.run.hands_off||self.run.trial||!self.visible||self.quit
+            ||!win::display_inputs_current()||self.st.display_profiles.pending()
+            ||self.shown.menu.is_some()||at.slot!=Slot::Sheet
+            ||!crate::views::settings::panel_merge_action_current(&self.st,&act){return;}
+        let Some(panel)=self.shown.panel.as_ref().filter(|p|p.monitor==at.monitor&&matches!(p.what,What::Settings(_)))else{return;};
+        let visible=|h|unsafe{IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&visible(s.input)&&visible(s.show))else{return;};
+        if self.front()!=self.screens.iter().position(|s|s.m.id==at.monitor).map(|n|(n,Slot::Sheet)){return;}
+        let Some(sheet)=screen.surface(Slot::Sheet).filter(|s|s.what==panel.what)else{return;};
+        let Some(key)=crate::search_identity::activation_key(&act,None)else{return;};
+        let Some(place)=sheet.page.order().into_iter().find(|&place|{
+            let (Some(spot),Some(r))=(sheet.page.spot(place),sheet.page.place(place))else{return false;};
+            crate::search_identity::activation_key(&spot.act,None).as_ref()==Some(&key)
+                &&(!matches!(place,Place::Body(_))||sheet.page.in_view(r))
+                &&r.offset(sheet.rect.x,sheet.rect.y)==at.from
+        })else{return;};
+        let input=screen.input;
+        let focused=at.keyboard&&self.focus==Some((input,Slot::Sheet,place))&&wins::foreground()==input;
+        self.set_field(None);
+        if !crate::views::settings::panel_merge_action_current(&self.st,&act){return;}
+        let revision=self.st.panel_merge_preview_revision;
+        let head=Act::SettingsChoice(SettingsChoice::MergeTrayPanels);
+        let mut focus_next=None;
+        match act {
+            Act::PanelMergeSelect(source)=>{
+                if self.st.panel_merge_source.as_ref()!=Some(&source){
+                    // Selection changes have their own epoch even if the
+                    // user later returns to exactly the same group.
+                    self.st.select_panel_merge_source(source.id());
+                    focus_next=self.st.panel_merge_source.clone().map(Act::PanelMergeSelect);
+                }
+            }
+            Act::PanelMergeBack(_)=>{
+                self.st.clear_panel_merge_source();focus_next=Some(head.clone());
+            }
+            Act::PanelMerge(plan)=>{
+                let next_revision=self.st.panel_merge_revision.saturating_add(1);
+                // No live edit until the scratch repaired configuration
+                // proves the exact inverse can be recorded unconditionally.
+                let Some((candidate,inverse))=plan.prepare_config(&self.st.cfg,revision,next_revision)else{return;};
+                self.set(|c|*c=candidate);
+                if inverse.current(&self.st.cfg.bar,self.st.panel_merge_revision){
+                    self.st.panel_merge_undo=Some(inverse);
+                    self.persist_pin_settings();
+                    focus_next=Some(self.st.panel_merge_undo.clone().map_or_else(||head.clone(),Act::PanelMergeUndo));
+                }
+            }
+            Act::PanelMergeUndo(undo)=>{
+                let layout_revision=self.st.panel_merge_revision;
+                let Some(candidate)=undo.prepare_config(&self.st.cfg,layout_revision)else{return;};
+                self.set(|c|*c=candidate);
+                self.st.panel_merge_undo=None;self.persist_pin_settings();focus_next=Some(head);
+            }
+            _=>return,
+        }
+        if let Some(target)=focus_next{
+            // The old action was removed. Focus the new exact selection,
+            // Undo or editor header after composition, only for the owner.
+            self.show_focus(None);
+            if focused{
+                self.panel_merge_focus_next=Some(crate::input::PanelMergeFocus::new(input,at.monitor,self.st.panel_merge_revision,target));
+            }
+        }
+        self.dirty|=topic::VIEW|topic::TRAY;
+    }
+
     /// An actual rendered profile command carries its exact display name,
     /// topology generation and previous value. A queued UIA action must not
     /// edit another screen after Windows changes display identities.
@@ -5766,6 +5845,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
         self.st.theme_share_changed(&was);
+        if smooth_core::panel_merge::layout_changed(&was.bar,&self.st.cfg.bar)
+            ||was.general.interface_percent()!=self.st.cfg.general.interface_percent()
+            ||was.general.clock_seconds!=self.st.cfg.general.clock_seconds||was.look.compact!=self.st.cfg.look.compact
+            ||was.look.font!=self.st.cfg.look.font||was.previous_workspace!=self.st.cfg.previous_workspace {
+            self.st.retire_panel_merge();
+        }
         if was.bar!=self.st.cfg.bar||was.general.interface_percent()!=self.st.cfg.general.interface_percent(){
             self.cancel_status_drag();
         }
@@ -5807,7 +5892,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             if self.focus.is_some_and(|(_,slot,_)|matches!(slot,Slot::Bar(_))){self.show_focus(None);}
             self.cancel_status_drag();
             use crate::input::Grab;
-            if matches!(self.grab,Grab::Press{slot:Slot::Bar(_),..}|Grab::App(..)|Grab::IslandPress{..}|Grab::Island(..)|Grab::TrayIcon{..}|Grab::Window){
+            if matches!(self.grab,Grab::Press{slot:Slot::Bar(_),..}|Grab::App(..)|Grab::IslandPress{..}|Grab::Island(..)|Grab::LocalIsland(_)|Grab::TrayIcon{..}|Grab::Window){
                 // Do not call let_go: it may commit a drag to the old layout.
                 self.grab=Grab::None;self.shown.held=None;self.shown.cargo=None;win::capture(None);
             }

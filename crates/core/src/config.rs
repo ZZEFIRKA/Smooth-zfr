@@ -147,6 +147,10 @@ pub struct DisplayPanels {
     /// None follows the shared Status order; Some is an explicit display-local layout.
     #[serde(skip_serializing_if="Option::is_none")]
     pub status_order: Option<crate::status_order::Order>,
+    /// Explicit local anchors for stable built-in islands. Center is a real
+    /// override (unlike the shared positions list); detached IDs are excluded.
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    pub anchor_overrides: Vec<IslandPosition>,
 }
 impl DisplayPanels {
     /// Main PR #7: mirror the complete strip (including Start and pins) by
@@ -159,6 +163,16 @@ impl DisplayPanels {
         else { !self.hidden.contains(&i) }
     }
     pub fn only_time(&self)->bool { self.compact || self.time_only }
+    pub fn anchor_override(&self,island:Island)->Option<IslandAnchor>{
+        if !Island::ALL.contains(&island){return None;}
+        self.anchor_overrides.iter().find(|p|p.island==island).map(|p|p.anchor)
+    }
+    pub fn set_anchor_override(&mut self,island:Island,anchor:Option<IslandAnchor>)->bool {
+        if !Island::ALL.contains(&island)||self.anchor_override(island)==anchor{return false;}
+        self.anchor_overrides.retain(|p|p.island!=island);
+        if let Some(anchor)=anchor{self.anchor_overrides.push(IslandPosition{island,anchor});}
+        true
+    }
 }
 
 impl Island {
@@ -1065,6 +1079,12 @@ impl Config {
         }
         let mut positions = std::collections::HashSet::new();
         self.bar.positions.retain(|p| p.anchor != IslandAnchor::Center && positions.insert(p.island));
+        // A numeric detached group may denote a different composition after
+        // a workspace restore. Never allow it into the local anchor model.
+        for profile in self.bar.displays.values_mut(){
+            let mut seen=std::collections::HashSet::new();
+            profile.anchor_overrides.retain(|p|Island::ALL.contains(&p.island)&&seen.insert(p.island));
+        }
         for (must, at) in [(Island::Pill, self.bar.order.len() / 2), (Island::Status, 0), (Island::Apps, usize::MAX)] {
             if !self.bar.order.contains(&must) {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);
