@@ -47,7 +47,7 @@ The first milestone shipped in 1.3.0. Later milestones describe planned work. Th
 
 ## 1.8 · Desktop controls
 
-- [x] Add Discord desktop status, per-app volume, a compact calendar inbox, local Markdown notes and opt-in session recovery at sign-in.
+- [x] Add Discord desktop status, per-app volume, a compact calendar inbox and optional session recovery at sign-in.
 - [ ] Verify game pointer recovery in exclusive fullscreen, Discord call detection across clients, and session restoration after a physical reboot.
 - [ ] Add Gmail and Yandex inboxes, masked codes and phone companion support for iOS and Android.
 - [ ] Check which messenger notifications allow a direct reply or native call action.

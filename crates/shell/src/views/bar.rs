@@ -601,9 +601,6 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
                 });
             }
-            if crate::notebook::available(){
-                chunk("control:notes",f,tr("Notes"),String::new(),Act::Notebook(false),&mut |f|f.icon(g::EDIT,16.,c.text));
-            }
             if st.cfg.bar.desktop_button {
                 chunk("control:desktop",f,tr("Show desktop"),String::new(),Act::ShowDesktop,&mut |f|f.icon('\u{E7F4}',15.0,c.text));
             }

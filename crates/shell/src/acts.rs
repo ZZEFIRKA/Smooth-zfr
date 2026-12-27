@@ -877,13 +877,6 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 self.st.claude_ready = crate::install::claude_ready();
                 self.dirty |= topic::VIEW | topic::LIMITS;
             }
-            Act::Notebook(choose)=>{
-                if !self.run.trial && !self.run.hands_off && crate::notebook::open(choose).is_err(){self.say(tr("That did not work"),tr("Notes"));}
-            }
-            Act::RemoveReminder(at,title)=>{
-                self.st.reminders.retain(|(t,s)|*t!=at||s!=&title);
-                self.dirty|=topic::NOTES;
-            }
             Act::RefreshTray=>{if !self.run.trial && !self.run.hands_off && self.st.cfg.general.replace_taskbar{smooth_platform::tray::refresh();}},
             Act::RestoreApps(yes)=>self.answer_session(yes),
             Act::ReleaseTour(show)=>{

@@ -26,6 +26,9 @@ jobs:
       - name: The tag, the program and the changelog agree
         run: |
           test ! -f crates/shell/src/files.rs
+          test ! -f crates/shell/src/notebook.rs
+          test ! -d crates/shell/notes
+          ! grep -Fq 'mod notebook' crates/shell/src/main.rs
           ! grep -Fq -- "--gallery" crates/shell/src/main.rs
           v="${TAG#v}"
           grep -qx "version = \"$v\"" Cargo.toml

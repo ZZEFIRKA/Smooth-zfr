@@ -1,15 +1,14 @@
 # Smooth-zfr
 
-A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.8.0**, maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA), builds on [Smooth 0.6.0 by fursonek](https://github.com/fursonek/smooth/releases/tag/v0.6.0).
+A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.8.1**, maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA), builds on [Smooth 0.6.0 by fursonek](https://github.com/fursonek/smooth/releases/tag/v0.6.0).
 
 [**Download smooth.exe**](https://github.com/ZZEFIRKA/Smooth-zfr/releases/latest/download/smooth.exe)
 
-## New in 1.8.0
+## New in 1.8.1
 
 - **Win+N** opens the calendar and notifications on new profiles. Choose the number of rows under Extra tools. Select the month heading for a week.
 - **Win+V** copies the selected item. Paste it yourself when ready.
 - **Panels** controls Discord status, voice buttons and per-app volume. With the pointer over an app, turn the wheel once to show the slider, then scroll to adjust it.
-- **Notes** stores UTF-8 Markdown in a local folder or an existing Obsidian vault. Ctrl+N creates a note, Ctrl+F searches and F5 reloads from disk. Changes are saved automatically. Use a backed-up folder when testing external edits.
 - **General** can offer to reopen recognised apps after sign-in. It does not restore documents, window positions or command lines.
 
 [Release notes](CHANGELOG.md) · [Accessory battery support](docs/BATTERY-COMPATIBILITY.md)

@@ -465,7 +465,7 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
 }
 fn center_rows(st:&State,height:f32)->(f32,usize,usize,usize){
     let base=PAD*2.+62.+56.+weeks(st) as f32*40.+16.+agenda_height(st)+40.;
-    let notes=if st.cfg.home.notifications{st.notes.len()+st.reminders.len()}else{0};
+    let notes=if st.cfg.home.notifications{st.notes.len()}else{0};
     let todos=if st.cfg.home.todo{st.todos.iter().filter(|t|t.day==st.day).count()}else{0};
     let cap=(((height-base-32.).max(0.)/48.) as usize).min(st.cfg.home.center_rows.min(9) as usize).min(notes+todos);
     (base,cap,notes,todos)
@@ -491,14 +491,7 @@ fn center(ui:&mut Ui,a:&mut Rect){
     let mut tasks=st.todos.iter().enumerate().filter(|(_,t)|t.day==st.day).skip((page*cap).saturating_sub(notes));
     for n in page*cap..(page+1)*cap{
         let r=a.cut_top(48.);
-        if n<notes && n<st.reminders.len(){
-            let (at,title)=&st.reminders[n];
-            let mut line=r.inset(4.,4.);
-            ui.spot(line,title,10.,Act::Notebook(false));
-            ui.icon_button(line.cut_right(30.).center(26.,26.),g::CLOSE,tr("Dismiss"),Act::RemoveReminder(*at,title.clone()));
-            ui.text(title,line.cut_top(26.),13.,600,ui.c.text);
-            ui.text(&clock(minutes(*at),st.h24()),line,12.,400,ui.c.dim);
-        }else if n<notes {notice(ui,r,n-st.reminders.len());}
+        if n<notes {notice(ui,r,n);}
         else if let Some((i,_))=tasks.next(){task(ui,r.center(r.w,36.),i);}
     }
 }

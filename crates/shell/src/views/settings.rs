@@ -705,7 +705,6 @@ fn page_rows(l: &mut List, p: Page) {
             l.section(tr("Clock and status"));
             l.note(tr("Drag a control to detach it. Drop it on a panel to group it."));
             for (key,title) in [
-                ("control:notes",tr("Notes")),
                 ("control:discord",tr("Discord status dot")),("control:voice",tr("Discord widget")),
                 ("control:clock",tr("Date and time")),("control:layout",tr("Keyboard layout")),("control:weather",tr("Weather")),
                 ("control:sound",tr("Sound")),("control:tray",tr("Tray")),
@@ -773,10 +772,6 @@ fn page_rows(l: &mut List, p: Page) {
         }
         Page::Home => {
             l.section(tr("Extra tools"));
-            if crate::notebook::available(){
-                l.button(tr("Notes"),tr("Markdown folder or Obsidian vault"),tr("Open"),Act::Notebook(false));
-                l.button(tr("Change vault"),"",tr("Choose"),Act::Notebook(true));
-            }
             l.toggle(tr("Music"), "", cfg.home.media, |c| c.home.media ^= true);
             l.toggle(tr("Timer and focus"), "", cfg.home.timer, |c| c.home.timer ^= true);
             l.toggle(tr("Stash"), tr("Remembers what you copied"), cfg.home.stash, |c| c.home.stash ^= true);

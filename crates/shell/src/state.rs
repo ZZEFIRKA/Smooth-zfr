@@ -504,8 +504,6 @@ pub enum Act {
     Autostart(bool),
     ClaudeSetup,
     /// Ask for a new version now.
-    Notebook(bool),
-    RemoveReminder(i64,String),
     RefreshTray,
     RestoreApps(bool),
     ReleaseTour(bool),
@@ -795,7 +793,6 @@ pub struct State {
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
 
-    pub reminders:Vec<(i64,String)>,
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
     pub notes_lease: Option<u64>,
@@ -976,7 +973,6 @@ impl State {
             cpu: Default::default(),
             traffic: Default::default(),
             top: vec![],
-            reminders:vec![],
             notes: vec![],
             notes_denied: false,
             notes_lease: None,

@@ -1053,7 +1053,7 @@ impl App {
             use crate::ui::g;
             if !self.st.icons.borrow().contains_key(key) {
                 let glyph=match key.as_str(){
-                    "control:notes"=>g::EDIT,"control:voice"=>g::HEADPHONES,"control:discord"=>g::MIC,"control:layout"=>g::KEYBOARD,"control:clock"=>g::CLOCK,"control:sound"=>g::VOLUME[3],"control:network"=>g::WIFI[4],
+                    "control:voice"=>g::HEADPHONES,"control:discord"=>g::MIC,"control:layout"=>g::KEYBOARD,"control:clock"=>g::CLOCK,"control:sound"=>g::VOLUME[3],"control:network"=>g::WIFI[4],
                     "control:desktop"=>'\u{E7F4}',"control:power"=>g::POWER,"control:headset"=>g::HEADPHONES,"control:weather"=>'\u{E706}',_=>'\u{E70E}',
                 };
                 let pal=self.st.island_palette();

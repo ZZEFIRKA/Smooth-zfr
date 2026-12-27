@@ -1607,23 +1607,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Tick::Minute => {
-                let previous=self.st.now;
                 self.st.set_now(util::now());
-                let now=self.st.now;
-                if !self.run.hands_off && !self.run.trial && self.st.cfg.home.notifications {
-                    let mut due=None;
-                    for e in &self.st.own {
-                        if e.start>previous.min(now-now.rem_euclid(60)-1).max(now-3600) && e.start<=now && e.title.starts_with("✎ ") && !e.is_all_day(){
-                            let item=(e.start,e.title.clone());
-                            if !self.st.reminders.contains(&item){self.st.reminders.insert(0,item);due=Some(e.title.clone());}
-                        }
-                    }
-                    if let Some(title)=due{
-                        self.st.reminders.truncate(50);
-                        self.dirty|=topic::NOTES;
-                        if self.st.cfg.alerts.in_pill && !self.quiet(){self.say(tr("Notes"),&title);}
-                    }
-                }
                 self.dirty |= topic::CLOCK | topic::AGENDA;
                 self.power();
                 self.screen_time();
