@@ -8,9 +8,14 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+#[path="keys_custom.rs"] mod custom;
+pub use custom::{CustomEvent,configure_custom};
+use smooth_core::custom_shortcuts::{Capture as CustomCapture,Decision as CustomDecision,Sample as CustomSample};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
+    /// One physically captured, explicitly configured medium-only chord.
+    Custom(CustomEvent),
     /// The Windows key on its own.
     Win,
     /// Local physical Ctrl+Esc with the exact eligible foreground HWND/PID.
@@ -122,6 +127,7 @@ struct Machine {
     native_discrete: [bool;256],
     native_discrete_seen: [bool;256],
     discrete_at: [u32;256],
+    custom:CustomCapture,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum AltRoute { #[default] Idle, Native, Smooth }
@@ -138,7 +144,7 @@ impl Default for Machine {
         Self { win: false, sampled_win:false, win_by_hand: false, win_async: false, win_at: 0,
             win_armed: false, win_modified: false, used: false, kept: false, alt: false, shift: false, ctrl: false, physical_alt:[false;3], physical_shift:[false;3],
             physical_alt_context:false, alt_route:AltRoute::Idle, alt_kept: false, down: [false; 256], eaten: [false; 256], discrete: [false; 256], native_discrete:[false;256],
-            native_discrete_seen:[false;256], discrete_at:[0;256] }
+            native_discrete_seen:[false;256], discrete_at:[0;256],custom:CustomCapture::default() }
     }
 }
 #[derive(Debug, PartialEq, Default)]
@@ -650,6 +656,30 @@ fn ctrl_escape_origin() -> Option<(isize,u32)> {
 /// A delayed local Ctrl+Esc cannot open Smooth over an unrelated or now
 /// unproved foreground. The native editor gate is checked separately by UI.
 pub fn ctrl_escape_current(h:isize,pid:u32)->bool {ctrl_escape_origin()==Some((h,pid))}
+/// Extra shortcuts stay local/medium and do not overtake a new fullscreen
+/// app before the asynchronous shell game-policy update reaches the hook.
+fn custom_origin()->Option<(isize,u32)>{
+    let (h,pid)=ctrl_escape_origin()?;
+    let root=crate::wins::root_owner(h);
+    if root==0{return None;}
+    let owner=crate::wins::pid(crate::util::hwnd(root));
+    if owner!=pid&&!crate::elevated_input::medium_can_send_to(owner){return None;}
+    if pid!=std::process::id()&&(crate::wins::fullscreen(h).is_some()||crate::wins::fullscreen(root).is_some()){return None;}
+    (unsafe{let front=GetForegroundWindow();crate::util::id(front)==h&&crate::wins::pid(front)==pid}
+        &&crate::wins::root_owner(h)==root&&crate::wins::pid(crate::util::hwnd(root))==owner).then_some((h,pid))
+}
+/// UI delivery is still this exact binding, physical event and medium
+/// foreground; an old queued action never inherits a new map or app.
+pub fn custom_current(e:CustomEvent)->bool{
+    !PHYSICAL_ONLY.load(SeqCst)&&WANTED.load(SeqCst)&&custom::current(e)
+        &&(unsafe{GetTickCount64()}as u32).wrapping_sub(e.at)<=1200
+        &&custom_origin()==Some((e.hwnd,e.pid))
+        &&custom::current(e)
+}
+fn custom_hook_current(e:CustomEvent)->bool{
+    !PHYSICAL_ONLY.load(SeqCst)&&WANTED.load(SeqCst)&&custom::current(e)
+        &&unsafe{let h=GetForegroundWindow();crate::util::id(h)==e.hwnd&&crate::wins::pid(h)==e.pid}
+}
 
 /// Open the real Windows menu only for an explicit click inside our own
 /// foreground medium UI. Ctrl+Esc is Microsoft's documented native shortcut;
@@ -756,6 +786,9 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 crate::shell_trace::note("win.event", [vk.0 as i64, w.0 as i64, injected as i64, (k.dwExtraInfo == OURS) as i64, 0]);
                 crate::shell_trace::focused("win.origin");
             }
+            if !privileged&&injected&&k.dwExtraInfo==OURS{
+                STATE.with_borrow_mut(|(m,_)|{m.custom.modifier(vk.0,false,true);});
+            }
             if k.dwExtraInfo != OURS && !(privileged && injected) {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let mut on = On {
@@ -771,7 +804,10 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 };
                 let mut verdict = STATE.with_borrow_mut(|(m, post)| {
                     if privileged && !m.elevated_relevant(vk.0) { return Verdict::default(); }
-                    if m.ignore_injected_alt_context(vk.0,injected){return Verdict::default();}
+                    if m.ignore_injected_alt_context(vk.0,injected){
+                        if !privileged{m.custom.modifier(vk.0,down,injected);}
+                        return Verdict::default();
+                    }
                     let held = |v: VIRTUAL_KEY| GetAsyncKeyState(v.0 as i32) < 0;
                     let v = vk;
                     let (l_win, r_win) = (held(VK_LWIN), held(VK_RWIN));
@@ -818,8 +854,35 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         let origin=ctrl_escape_origin();
                         if WANTED.load(SeqCst)&&CTRL_ESCAPE.load(SeqCst){on.ctrl_escape=origin;}
                     }
+                    if !privileged{
+                        let sample=CustomSample{ctrl:held(VK_CONTROL),shift:held(VK_SHIFT),
+                            alt:sampled_alt||k.flags.contains(LLKHF_ALTDOWN)||m.alt,
+                            win:l_win||r_win||m.win||m.sampled_win,target_down:held(v),
+                            competing:on.switching!=0};
+                        let decision=m.custom.event(v.0,down,injected,sample,|chord|{
+                            if !WANTED.load(SeqCst)||post.is_none(){return None;}
+                            custom::candidate(chord,k.time,custom_origin)
+                        });
+                        custom::set_held(m.custom.has_capture());
+                        match decision{
+                            CustomDecision::Pass=>{},
+                            CustomDecision::Keep=>{
+                                m.kept|=m.win;
+                                return Verdict{swallow:true,..Default::default()};
+                            }
+                            CustomDecision::Fire(event)=>return Verdict{swallow:true,mask:false,key:Some(Key::Custom(event))},
+                        }
+                    }
                     m.step_at(v.0, down, &on, k.time, injected)
                 });
+                if let Some(Key::Custom(event))=verdict.key{
+                    if !custom_hook_current(event){
+                        STATE.with_borrow_mut(|(m,_)|{
+                            m.custom.refuse_initial(vk.0);custom::set_held(m.custom.has_capture());
+                        });
+                        verdict=Verdict::default();
+                    }
+                }
                 // The editor/opt-out can revoke our local capture while the
                 // hook is checking foreground evidence or before it posts.
                 // An initial not-yet-consumed Esc can still pass natively;
@@ -876,6 +939,9 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if is_win && crate::shell_trace::enabled() {
                     crate::shell_trace::note("win.verdict", [verdict.swallow as i64, verdict.mask as i64, matches!(verdict.key, Some(Key::Win)) as i64, matches!(verdict.key, Some(Key::WinBlocked(_))) as i64, on.win as i64]);
                 }
+                // When the last configured local hook was disabled during a
+                // captured chord, let its actual release finish before unhooking.
+                if !privileged&&!WANTED.load(SeqCst)&&!custom::held(){PostQuitMessage(0);}
                 if verdict.swallow {
                     return LRESULT(1);
                 }
@@ -906,6 +972,7 @@ pub fn start(post: Post<Key>) {
         }
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         STATE.set((Machine::default(), Some(post)));
+        custom::set_held(false);
         let mut m = MSG::default();
         // PostThreadMessage(WM_QUIT) must work even if disable follows installation immediately.
         let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
@@ -922,6 +989,7 @@ pub fn start(post: Post<Key>) {
             while GetMessageW(&mut m, None, 0, 0).0 > 0 {}
         }
         let _ = UnhookWindowsHookEx(h);
+        custom::set_held(false);
         THREAD.store(0, SeqCst);
     });
     let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
@@ -946,8 +1014,17 @@ pub fn start_elevated(post: Post<Key>) -> bool {
 pub fn needs_start() -> bool {
     WANTED.load(SeqCst) && THREAD.load(SeqCst) == 0 && !STARTING.load(SeqCst)
 }
-/// Remove the hook entirely, for example while a game runs.
+/// Runtime policy changes revoke new custom capture immediately. If its
+/// old physical target is still held (and all other hooks are disabled), let
+/// the matching real release run on the hook thread before exiting.
+pub fn stop_when_custom_idle(){
+    WANTED.store(false,SeqCst);
+    cancel_switching();
+    if !custom::held(){stop();}
+}
+/// Remove the hook entirely, for example during shutdown or handover.
 pub fn stop() {
+    configure_custom(smooth_core::custom_shortcuts::Map::EMPTY);
     WANTED.store(false, SeqCst);
     cancel_switching();
     let t = THREAD.load(SeqCst);

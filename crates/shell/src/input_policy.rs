@@ -9,6 +9,7 @@ pub(crate) struct HookPolicy {
     pub alt_tab: bool,
     pub volume: bool,
     pub ctrl_escape: bool,
+    pub custom:smooth_core::custom_shortcuts::Map,
 }
 impl HookPolicy {
     pub fn current(cfg: &Config, on: bool, game: bool) -> Self {
@@ -25,6 +26,13 @@ impl HookPolicy {
             alt_tab: normal && g.alt_tab,
             volume: normal && g.media_keys,
             ctrl_escape: normal && g.win_key && g.ctrl_esc_key,
+            // The mapping itself is a separate explicit opt-in; its
+            // original Windows shortcut may be off. Feature consent remains.
+            custom:g.shortcuts.effective(|a|normal&&match a{
+                smooth_core::custom_shortcuts::Action::Clips=>cfg.feeds.clipboard,
+                smooth_core::custom_shortcuts::Action::Notifications=>cfg.home.notifications,
+                _=>true,
+            }),
         }
     }
     pub fn local_menu(self, elevated_owns: bool) -> Policy {
@@ -35,6 +43,7 @@ impl HookPolicy {
         use Key::*;
         let local = self.local_menu(elevated_owns);
         match key {
+            Custom(e)=>self.custom.get(e.action)==Some(e.chord),
             VolumeUp | VolumeDown | Mute => self.volume,
             Switch(..) | SwitchDone(..) | SwitchKey(..) => self.alt_tab,
             WinBlocked(_) => local.win,
@@ -75,6 +84,29 @@ mod tests {
     }
     const MENUS: [Key; 5] = [Key::Win, Key::Search, Key::Quick, Key::Tray, Key::App(2, true)];
 
+    #[test]
+    fn extra_shortcuts_are_independent_local_opt_ins_and_keep_feature_consent(){
+        use smooth_core::custom_shortcuts::Action;
+        let mut cfg=enabled();
+        assert!(!HookPolicy::current(&cfg,true,false).custom.any());
+        cfg.general.win_key=false;cfg.general.clips_key=false;cfg.general.notifications_key=false;
+        cfg.general.shortcuts.set(Action::Quick,"Ctrl+Shift+K").unwrap();
+        cfg.general.shortcuts.set(Action::Clips,"Ctrl+Shift+C").unwrap();
+        cfg.general.shortcuts.set(Action::Notifications,"Ctrl+Shift+N").unwrap();
+        cfg.feeds.clipboard=true;cfg.home.notifications=true;
+        let p=HookPolicy::current(&cfg,true,false);
+        assert!(!p.menu.win&&!p.menu.clips&&!p.menu.notifications);
+        assert!(p.custom.get(Action::Quick).is_some());
+        assert!(p.custom.get(Action::Clips).is_some());
+        assert!(p.custom.get(Action::Notifications).is_some());
+        cfg.feeds.clipboard=false;cfg.home.notifications=false;
+        let p=HookPolicy::current(&cfg,true,false);
+        assert!(p.custom.get(Action::Quick).is_some());
+        assert!(p.custom.get(Action::Clips).is_none());
+        assert!(p.custom.get(Action::Notifications).is_none());
+        assert!(!HookPolicy::current(&cfg,true,true).custom.any());
+        assert!(!HookPolicy::current(&cfg,false,false).custom.any());
+    }
     #[test]
     fn queued_individual_opt_out_is_not_the_brokers_broad_permission() {
         let mut cfg = enabled();

@@ -49,6 +49,121 @@ pub fn pins_first(order: &mut [String], pins: &[String]) {
     order.sort_by_key(|id| pins.iter().position(|p| p == id).unwrap_or(pins.len()));
 }
 
+/// Valve's AppId_t is a positive u32. Do not normalize noncanonical
+/// text, an extended GameID, arguments or another URI into an AppID.
+pub fn steam_app_id(digits:&str)->Option<u32> {
+    if digits.is_empty() || digits.len()>10 || digits.starts_with('0') || !digits.bytes().all(|b|b.is_ascii_digit()) {return None;}
+    digits.parse::<u32>().ok()
+}
+pub fn manifest_steam_id(id:&str)->Option<u32> {steam_app_id(id.strip_prefix("steam://rungameid/")?)}
+pub fn steam_manifest_file(name:&str)->Option<u32>{
+    steam_app_id(name.strip_prefix("appmanifest_")?.strip_suffix(".acf")?)
+}
+/// A manifest's authoritative AppID must agree with its canonical file name;
+/// ambiguous/missing/repeated appid records cannot generate a launch URI.
+pub fn steam_manifest_id(name:&str,values:&[&str])->Option<u32>{
+    let id=steam_manifest_file(name)?;
+    let [value]=values else{return None;};
+    (steam_app_id(value)==Some(id)).then_some(id)
+}
+
+
+/// Bounded, quoted KeyValues envelope used only for Steam files. Return
+/// direct pairs at the requested object depth, never nested appid text
+/// from a malformed or truncated file. Preserve raw string escapes.
+enum SteamToken<'a>{Text(&'a str),Open,Close}
+fn steam_token<'a>(text:&'a str,at:&mut usize)->Result<Option<SteamToken<'a>>,()>{
+    let b=text.as_bytes();
+    loop{
+        while *at<b.len()&&b[*at].is_ascii_whitespace(){*at+=1;}
+        if b.get(*at..).is_some_and(|t|t.starts_with(b"//")){
+            while *at<b.len()&&b[*at]!=b'\n'{*at+=1;}
+        }else{break;}
+    }
+    let Some(c)=b.get(*at).copied() else{return Ok(None);};
+    *at+=1;
+    match c{
+        b'{'=>Ok(Some(SteamToken::Open)),
+        b'}'=>Ok(Some(SteamToken::Close)),
+        b'"'=>{
+            let start=*at;
+            while *at<b.len(){
+                match b[*at]{
+                    b'"'=>{let end=*at;*at+=1;return Ok(Some(SteamToken::Text(&text[start..end])));}
+                    b'\\'=>{*at+=1;if *at>=b.len(){return Err(());}*at+=1;}
+                    _=>*at+=1,
+                }
+            }
+            Err(())
+        }
+        _=>Err(()),
+    }
+}
+pub fn steam_vdf_pairs<'a>(text:&'a str,root:&str,wanted:usize)->Option<Vec<(&'a str,&'a str)>>{
+    let text=text.trim_start_matches('\u{feff}');
+    let mut at=0;
+    let SteamToken::Text(name)=steam_token(text,&mut at).ok()?? else{return None;};
+    if !name.eq_ignore_ascii_case(root)||!matches!(steam_token(text,&mut at).ok()??,SteamToken::Open){return None;}
+    let mut depth=1usize;
+    let mut pairs=Vec::new();
+    while depth>0{
+        match steam_token(text,&mut at).ok()??{
+            SteamToken::Close=>depth-=1,
+            SteamToken::Text(key)=>match steam_token(text,&mut at).ok()??{
+                SteamToken::Text(value)=>{if depth==wanted{pairs.push((key,value));}}
+                SteamToken::Open=>{depth+=1;if depth>32{return None;}}
+                SteamToken::Close=>return None,
+            },
+            SteamToken::Open=>return None,
+        }
+    }
+    steam_token(text,&mut at).ok()?.is_none().then_some(pairs)
+}
+
+/// Start's native catalogue is authoritative for every existing row, even
+/// distinct custom shortcuts with the same title or ambiguous old rows.
+/// Add only generated manifests with new exact Steam AppIDs. A matching
+/// native URI keeps its original title, identity and metadata; no guessing
+/// by titles/targets, replacing a shortcut, or enriching its location.
+pub fn add_steam_catalog<T>(native:&mut Vec<T>,generated:impl IntoIterator<Item=T>,id:impl Fn(&T)->&str){
+    let mut seen:std::collections::HashSet<_>=native.iter().filter_map(|row|manifest_steam_id(id(row))).collect();
+    native.extend(generated.into_iter().filter(|row|manifest_steam_id(id(row)).is_some_and(|game|seen.insert(game))));
+}
+
+/// A failed native enumeration has no authority to replace last-known
+/// launchers. With a complete native sample, unavailable Steam libraries
+/// may retain generated manifest rows only, never stale native shortcuts.
+/// In neither partial case may missing rows drive persisted pin repairs.
+#[derive(Debug,PartialEq,Eq)]
+pub enum CatalogUpdate<T>{Keep,Partial(Vec<T>),Complete(Vec<T>)}
+/// Keep denied identities independently of rows presented from a partial
+/// sample. A cached/manual pin may still reference an omitted duplicate.
+pub fn duplicate_raw_ids<T>(rows:&[T],id:impl Fn(&T)->&str)->std::collections::HashSet<String>{
+    let mut seen=std::collections::HashSet::new();
+    let mut duplicate=std::collections::HashSet::new();
+    for row in rows{
+        let key=id(row).to_ascii_lowercase();
+        if !seen.insert(key.clone()){duplicate.insert(key);}
+    }
+    duplicate
+}
+pub fn catalog_update<T:Clone>(previous:&[T],sample:Option<(Vec<T>,bool,bool)>,
+    id:impl Fn(&T)->&str,generated:impl Fn(&T)->bool)->CatalogUpdate<T>{
+    let Some((mut rows,native_complete,steam_complete))=sample else{return CatalogUpdate::Keep;};
+    if rows.is_empty()&&!previous.is_empty(){return CatalogUpdate::Keep;}
+    if !native_complete {
+        if !previous.is_empty(){return CatalogUpdate::Keep;}
+        // Cold partial observations can still be displayed and launched,
+        // but never introduce a conflicting raw launcher ID.
+        let duplicate=duplicate_raw_ids(&rows,&id);
+        rows.retain(|row|!duplicate.contains(&id(row).to_ascii_lowercase()));
+        return CatalogUpdate::Partial(rows);
+    }
+    if steam_complete{return CatalogUpdate::Complete(rows);}
+    add_steam_catalog(&mut rows,previous.iter().filter(|row|generated(row)).cloned(),id);
+    CatalogUpdate::Partial(rows)
+}
+
 /// Finds the installed app a window belongs to. `apps` are `(id, program behind the shortcut)`.
 pub fn match_app(aumid: &str, exe: &str, apps: &[(&str, &str)]) -> Option<usize> {
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
@@ -263,5 +378,127 @@ mod tests {
         assert_eq!(match_app("", r"C:\L\Discord\app-1.0\Tool.exe", &apps), None);
         assert_eq!(match_app("Unknown", r"C:\L\tool.exe", &apps), None);
         assert_eq!(match_app("", "", &[("a", "")]), None);
+    }
+}
+
+#[cfg(test)]
+mod steam_catalog_tests {
+    use super::*;
+    #[derive(Clone,Debug,PartialEq,Eq)]
+    struct Row {id:&'static str,title:&'static str,metadata:&'static str}
+    fn row(id:&'static str,title:&'static str,metadata:&'static str)->Row{Row{id,title,metadata}}
+    #[test]
+    fn same_exact_id_keeps_native_title_metadata_and_distinct_same_titles(){
+        let native_row=row("steam://rungameid/100","Game (Steam shortcut)","kept original");
+        let custom=row(r"C:\User\Custom.lnk","Game","custom args");
+        let another=row("steam://rungameid/200","Game","another native game");
+        let mut native=vec![native_row.clone(),custom.clone(),another.clone()];
+        let generated=vec![row("steam://rungameid/100","Game","manifest folder"),
+            row("steam://rungameid/200","Game ","manifest folder"),
+            row("steam://rungameid/300","Game","different id"),
+            row("steam://rungameid/300","Changed title","duplicate manifest")];
+        add_steam_catalog(&mut native,generated,|a|a.id);
+        assert_eq!(native,vec![native_row,custom,another,row("steam://rungameid/300","Game","different id")]);
+    }
+    #[test]
+    fn malformed_generated_ids_reject_without_rewriting_native_rows(){
+        let mut native=vec![row("steam://rungameid/0123","noncanonical user row","preserve"),
+            row("steam://rungameid/4294967296","custom GameID","preserve"),
+            row("steam://run/123","different user URI","preserve"),
+            row("Steam://rungameid/123","different URI spelling","preserve"),
+            row("steam://rungameid/123?arg=x","custom arguments","preserve")];
+        let before=native.clone();
+        let generated=["steam://rungameid/0","steam://rungameid/","steam://rungameid/0123",
+            "steam://rungameid/4294967296","steam://rungameid/123?arg=x","steam://rungameid/12/3",
+            "steam://rungameid/+123","steam://rungameid/１２３","steam://rungameid/123 ","Steam://rungameid/123",
+            "steam://run/123","steam://rungameid/123","steam://rungameid/4294967295"]
+            .into_iter().map(|id|row(id,"Game","manifest"));
+        add_steam_catalog(&mut native,generated,|a|a.id);
+        assert_eq!(&native[..before.len()],before.as_slice());
+        assert_eq!(&native[before.len()..],&[row("steam://rungameid/123","Game","manifest"),row("steam://rungameid/4294967295","Game","manifest")]);
+    }
+    #[test]
+    fn repeated_native_id_does_not_authorize_replacing_any_row_or_adding_third(){
+        let mut native=vec![row("steam://rungameid/123","First","original 1"),row("steam://rungameid/123","Second","original 2")];
+        let before=native.clone();
+        add_steam_catalog(&mut native,[row("steam://rungameid/123","Third","manifest")],|a|a.id);
+        assert_eq!(native,before);
+    }
+}
+
+
+#[cfg(test)]
+mod catalog_status_tests{
+    use super::*;
+    #[derive(Clone,Debug,PartialEq,Eq)]
+    struct Row{identity:&'static str,launcher:&'static str,title:&'static str}
+    fn row(identity:&'static str,launcher:&'static str,title:&'static str)->Row{Row{identity,launcher,title}}
+    #[test]
+    fn manifest_id_requires_canonical_filename_and_single_matching_appid(){
+        for n in ["appmanifest_1.acf","appmanifest_4294967295.acf"]{
+            let id=steam_manifest_file(n).unwrap();
+            let digits=id.to_string();
+            assert_eq!(steam_manifest_id(n,&[digits.as_str()]),Some(id));
+        }
+        for n in ["appmanifest_0.acf","appmanifest_0123.acf","appmanifest_4294967296.acf",
+            "appmanifest_+123.acf","appmanifest_１２３.acf","appmanifest_123.acf.bak",
+            "appmanifest_12/3.acf","AppManifest_123.acf"]{
+            assert!(steam_manifest_id(n,&["123"]).is_none());
+        }
+        for ids in [&[][..],&["124"][..],&["0123"][..],&["123","123"][..],&["123","124"][..],&["123?x"][..]]{
+            assert!(steam_manifest_id("appmanifest_123.acf",ids).is_none());
+        }
+        assert_eq!(steam_manifest_id("appmanifest_123.acf",&["123"]),Some(123));
+    }
+    #[test]
+    fn manifest_keys_are_direct_and_complete_not_nested_or_truncated(){
+        let text=r#""AppState" { "appid" "123" "name" "Game" "MountedDepots" { "appid" "987" } }"#;
+        assert_eq!(steam_vdf_pairs(text,"AppState",1).unwrap(),vec![("appid","123"),("name","Game")]);
+        let nested=r#""AppState" { "Other" { "appid" "123" } "name" "Game" }"#;
+        assert!(!steam_vdf_pairs(nested,"AppState",1).unwrap().iter().any(|(k,_)|*k=="appid"));
+        for invalid in [r#""AppState" { "appid" "123""#,r#""AppState" { "appid" }"#,
+            r#""AppState" { "appid" "123" } "Other" { }"#,r#""Other" { "appid" "123" }"#]{
+            assert!(steam_vdf_pairs(invalid,"AppState",1).is_none());
+        }
+        let libs=r#""libraryfolders" { "0" { "path" "C:\\Steam" "apps" { "path" "not a library" } } "1" { "path" "D:\\Games" } }"#;
+        assert_eq!(steam_vdf_pairs(libs,"libraryfolders",2).unwrap(),vec![("path",r"C:\\Steam"),("path",r"D:\\Games")]);
+    }
+    #[test]
+    fn failed_native_source_preserves_whole_previous_catalogue(){
+        let old_native=row("native1","exact shortcut 1","Game");
+        let old_steam=row("steam://rungameid/5","","Game");
+        let prior=vec![old_native,old_steam];
+        fn id(r:&Row)->&str{r.identity}
+        fn generated(r:&Row)->bool{r.launcher.is_empty()}
+        assert_eq!(catalog_update(&prior,None,id,generated),CatalogUpdate::Keep);
+        assert_eq!(catalog_update(&prior,Some((vec![],true,true)),id,generated),CatalogUpdate::Keep);
+        let fresh=row("native1","different command","Renamed");
+        assert_eq!(catalog_update(&prior,Some((vec![fresh.clone()],false,true)),id,generated),CatalogUpdate::Keep);
+        assert_eq!(catalog_update(&prior,Some((vec![fresh.clone()],true,true)),id,generated),CatalogUpdate::Complete(vec![fresh]));
+    }
+    #[test]
+    fn cold_partial_only_accepts_unambiguous_raw_ids(){
+        let a=row("same","one","Original");
+        let b=row("SAME","two","Separate command");
+        let good=row("other","three","Observed");
+        let observed=vec![a,b,good.clone()];
+        assert_eq!(duplicate_raw_ids(&observed,|r|r.identity),std::collections::HashSet::from(["same".to_string()]));
+        let result=catalog_update(&[],Some((observed,false,true)),|r|r.identity,|r|r.launcher.is_empty());
+        assert_eq!(result,CatalogUpdate::Partial(vec![good]));
+    }
+    #[test]
+    fn incomplete_steam_never_retains_stale_native_launcher_or_replaces_current_native(){
+        let native=row("native1","old shortcut","Old");
+        let old_native_steam=row("steam://rungameid/8","Old native shortcut","Native");
+        let retained=row("steam://rungameid/5","","Missing library");
+        let duplicate=row("steam://rungameid/6","","Old manifest");
+        let old=vec![native,old_native_steam,retained.clone(),duplicate];
+        let fresh=row("native1","fresh shortcut","Current");
+        let current_native=row("steam://rungameid/6","Current native shortcut","Current native");
+        let generated=row("steam://rungameid/7","","Current manifest");
+        let now=vec![fresh,current_native,generated];
+        assert_eq!(catalog_update(&old,Some((now.clone(),true,false)),|r|r.identity,|r|r.launcher.is_empty()),
+            CatalogUpdate::Partial(now.iter().cloned().chain([retained]).collect()));
+        assert_eq!(catalog_update(&old,Some((now.clone(),true,true)),|r|r.identity,|r|r.launcher.is_empty()),CatalogUpdate::Complete(now));
     }
 }

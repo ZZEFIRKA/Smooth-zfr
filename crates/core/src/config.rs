@@ -206,9 +206,13 @@ pub struct General {
     pub sound_key: bool,
     /// Local Ctrl+Esc replacement only; native Start remains the default.
     pub ctrl_esc_key: bool,
+    /// Explicit local-only extra shortcuts; Windows defaults are separate.
+    pub shortcuts:crate::custom_shortcuts::Bindings,
     pub clock: Clock,
     /// Draw real seconds on current-time clocks, independently of agenda times.
     pub clock_seconds: bool,
+    /// Simple mixer by default; only the per-app route controls are hidden.
+    pub show_app_audio_routing: bool,
     pub week_starts_monday: bool,
     pub welcomed: bool,
     /// Ask GitHub for new versions.
@@ -261,6 +265,14 @@ pub struct IslandPosition {
 pub struct HeadsetControlApproval {
     pub path: String,
     pub sha256: String,
+}
+
+/// An independently pinned wireless battery. Only migrated name-only
+/// selections have no stable identity yet; new pins always carry one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatteryPin {
+    pub name: String,
+    pub id: Option<String>,
 }
 
 pub const APP_ICON_MIN: u16 = 16;
@@ -325,9 +337,13 @@ pub struct Bar {
     pub badge: bool,
     pub icon_size: u16,
     pub spotify_only: bool,
-    /// Display name for the optional device charge badge; also the legacy Bluetooth selector.
+    /// All independently selected device batteries, in the user's pin order.
+    pub battery_pins: Vec<BatteryPin>,
+    /// Migration-only old single battery fields. Clear after migration so
+    /// explicitly unpinning the last device cannot resurrect it on restart.
+    #[serde(skip_serializing_if="Option::is_none")]
     pub headset_battery: Option<String>,
-    /// Stable Bluetooth or USB receiver identity. Old name-only selections only resolve to a unique Bluetooth device.
+    #[serde(skip_serializing_if="Option::is_none")]
     pub headset_battery_id: Option<String>,
     pub headsetcontrol: Option<HeadsetControlApproval>,
     pub folders_enabled: bool,
@@ -453,8 +469,10 @@ impl Default for General {
             notifications_key: false,
             sound_key: false,
             ctrl_esc_key: false,
+            shortcuts:Default::default(),
             clock: Clock::Auto,
             clock_seconds: false,
+            show_app_audio_routing: false,
             week_starts_monday: true,
             welcomed: false,
             updates: true,
@@ -625,6 +643,7 @@ impl Default for Bar {
             badge: false,
             icon_size: 28,
             spotify_only: false,
+            battery_pins: vec![],
             headset_battery: None,
             headset_battery_id: None,
             headsetcontrol: None,
@@ -656,6 +675,23 @@ impl Default for Bar {
     }
 }
 impl Bar {
+    fn repair_battery_pins(&mut self) {
+        let name=self.headset_battery.take();
+        let id=self.headset_battery_id.take();
+        if self.battery_pins.is_empty() {
+            if let Some(name)=name.filter(|n|!n.trim().is_empty()) {
+                self.battery_pins.push(BatteryPin{name,id});
+            }
+        }
+        // Identity, not a product name, distinguishes current pins. A
+        // name-only legacy fallback remains unresolved until a complete
+        // unique Bluetooth observation can bind it.
+        let (mut ids,mut legacy)=(std::collections::HashSet::new(),std::collections::HashSet::new());
+        self.battery_pins.retain(|p|!p.name.trim().is_empty() && match &p.id {
+            Some(id)=>ids.insert(id.clone()),
+            None=>legacy.insert(p.name.to_lowercase()),
+        });
+    }
     pub fn dock_pin_excluded(&self, id: &str) -> bool {
         self.dock_unpinned.iter().any(|h| h.eq_ignore_ascii_case(id))
     }
@@ -905,10 +941,18 @@ impl Config {
             c.bar.start_restore_v2_once = Some(c.bar.start_local_hidden.clone());
         }
         if policy < 3 { c.bar.pin_policy_version = 3; }
+        // A valid new list, including [], is authoritative over any old
+        // single-pin fields left by a previous version. Never reimport them.
+        if t.get("bar").and_then(|b|b.get("battery_pins"))
+            .is_some_and(|v|v.clone().try_into::<Vec<BatteryPin>>().is_ok()) {
+            c.bar.headset_battery=None;c.bar.headset_battery_id=None;
+        }
         c.repair();
         c
     }
     pub fn repair(&mut self) {
+        self.general.shortcuts.repair();
+        self.bar.repair_battery_pins();
         let mut seen_folders = std::collections::HashSet::new();
         self.search.project_folders.retain(|p| !p.is_empty() && seen_folders.insert(p.to_lowercase()));
         self.workspaces.retain(|name, _| crate::workspace::valid_name(name));
@@ -1139,6 +1183,31 @@ mod tests {
         assert!(c.general.notifications_key && c.general.sound_key && c.general.ctrl_esc_key);
     }
     #[test]
+    fn per_app_audio_routing_controls_are_hidden_by_default_and_opt_in_persists() {
+        assert!(!Config::default().general.show_app_audio_routing);
+        assert!(!Config::parse("[general]\nwin_key=true\n").general.show_app_audio_routing);
+        let c=Config::parse("[general]\nshow_app_audio_routing=true\n");
+        assert!(c.general.show_app_audio_routing);
+        assert!(Config::parse(&toml::to_string_pretty(&c).unwrap()).general.show_app_audio_routing);
+    }
+    #[test]
+    fn extra_shortcuts_are_empty_by_default_and_round_trip_without_changing_native_toggles(){
+        use crate::custom_shortcuts::Action;
+        let mut c=Config::parse("[general]\nwin_key=false\nnotifications_key=false\n");
+        assert!(!c.general.shortcuts.effective(|_|true).any());
+        c.general.shortcuts.set(Action::Quick,"shift+ctrl+k").unwrap();
+        c.general.shortcuts.set(Action::Notifications,"Ctrl+Shift+F2").unwrap();
+        let restored=Config::parse(&toml::to_string_pretty(&c).unwrap());
+        assert_eq!(restored.general.shortcuts,c.general.shortcuts);
+        assert!(!restored.general.win_key&&!restored.general.notifications_key);
+        let invalid=Config::parse("[general]\nwin_key=false\n[general.shortcuts]\nstart=\"Ctrl+Shift+Esc\"\nquick=\"Ctrl+Shift+K\"\ntray=\"ctrl+shift+k\"\nsound=\"Ctrl+Shift+F5\"\n");
+        assert_eq!(invalid.general.shortcuts.text(Action::Start),"");
+        assert_eq!(invalid.general.shortcuts.text(Action::Quick),"");
+        assert_eq!(invalid.general.shortcuts.text(Action::Tray),"");
+        assert_eq!(invalid.general.shortcuts.text(Action::Sound),"Ctrl+Shift+F5");
+        assert!(!invalid.general.win_key);
+    }
+    #[test]
     fn seconds_on_current_clock_is_opt_in_and_round_trips_without_changing_hour_format() {
         assert!(!Config::default().general.clock_seconds);
         for (choice, hour_format) in [("auto", Clock::Auto), ("h24", Clock::H24), ("h12", Clock::H12)] {
@@ -1156,16 +1225,18 @@ mod tests {
     }
     #[test]
     fn headset_battery_selection_is_opt_in_and_persists() {
-        assert_eq!(Config::parse("[bar]\n").bar.headset_battery, None);
-        let mut config = Config::default();
-        config.bar.headset_battery = Some("Headphones".into());
-        let old = toml::to_string_pretty(&config).unwrap();
-        assert_eq!(Config::parse(&old).bar.headset_battery.as_deref(), Some("Headphones"));
-        assert_eq!(Config::parse(&old).bar.headset_battery_id, None);
-        config.bar.headset_battery_id = Some("container:sample".into());
-        let parsed = Config::parse(&toml::to_string_pretty(&config).unwrap());
-        assert_eq!(parsed.bar.headset_battery.as_deref(), Some("Headphones"));
-        assert_eq!(parsed.bar.headset_battery_id.as_deref(), Some("container:sample"));
+        assert!(Config::parse("[bar]\n").bar.battery_pins.is_empty());
+        let old=Config::parse("[bar]\nheadset_battery='Headphones'\n");
+        assert_eq!(old.bar.battery_pins,vec![BatteryPin{name:"Headphones".into(),id:None}]);
+        assert_eq!(old.bar.headset_battery,None);
+        let mut parsed=Config::parse("[bar]\nheadset_battery='Headphones'\nheadset_battery_id='container:sample'\n");
+        assert_eq!(parsed.bar.battery_pins,vec![BatteryPin{name:"Headphones".into(),id:Some("container:sample".into())}]);
+        parsed.bar.battery_pins.extend((0..40).map(|id|BatteryPin{name:"Device".into(),id:Some(format!("receiver:{id}"))}));
+        let expected=parsed.bar.battery_pins.clone();
+        assert_eq!(Config::parse(&toml::to_string_pretty(&parsed).unwrap()).bar.battery_pins,expected);
+        assert!(Config::parse("[bar]\nbattery_pins=[]\nheadset_battery='Old'\nheadset_battery_id='container:sample'\n").bar.battery_pins.is_empty());
+        parsed.bar.battery_pins.clear();
+        assert!(Config::parse(&toml::to_string_pretty(&parsed).unwrap()).bar.battery_pins.is_empty());
     }
 
     #[test]
@@ -1174,7 +1245,7 @@ mod tests {
         assert_eq!(old.bar.headsetcontrol, None);
         let malformed = Config::parse("[bar]\nheadset_battery='Headphones'\n[bar.headsetcontrol]\npath='C:/headsetcontrol.exe'\n");
         assert_eq!(malformed.bar.headsetcontrol, None);
-        assert_eq!(malformed.bar.headset_battery.as_deref(), Some("Headphones"));
+        assert_eq!(malformed.bar.battery_pins,vec![BatteryPin{name:"Headphones".into(),id:None}]);
         let mut cfg = old;
         cfg.bar.headsetcontrol = Some(HeadsetControlApproval {
             path: r"C:\Tools\headsetcontrol.exe".into(),

@@ -27,7 +27,7 @@ pub struct At {
 }
 
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum TrayDispatch {Queued, Fallback, Failed}
+enum TrayDispatch {Queued, Fallback, ToggleDenied, Failed}
 
 /// Convert the menu action to the exact config transaction consumed by App::set.
 /// Kept separate so the production commit path can be regression-tested without a live shell.
@@ -71,6 +71,46 @@ impl App {
             Err(e)=>{self.say(tr("Spotify login"),&e);false}
         }
     }
+    fn sound_control(&mut self, edit: SoundEdit, at: At) {
+        if self.run.hands_off || self.run.trial || self.shown.menu.is_some()
+            || !self.st.sound_control_current(&edit) ||
+            !self.shown.panel.as_ref().is_some_and(|p|p.what==What::Quick(Quick::Sound)&&p.monitor==at.monitor) {
+            return;
+        }
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone) else{return;};
+        if self.st.display_profiles.pending() || matches!(at.slot,Slot::Bar(i) if !screen.side.shows(i)){return;}
+        let visible=|h|unsafe{
+            windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(util::hwnd(h)).as_bool()
+        };
+        if !visible(screen.show)||!visible(screen.input){return;}
+        let Some(surface)=screen.surface(at.slot).filter(|s|s.what==What::Quick(Quick::Sound)) else{return;};
+        // Every pointer, keyboard, and UIA action must still be the same
+        // visible rendered choice on this mixer, not a retiring body row.
+        let rendered=surface.page.order().into_iter().any(|place|{
+            let Some(spot)=surface.page.spot(place) else{return false;};
+            let Some(r)=surface.page.place(place) else{return false;};
+            matches!(&spot.act,Act::SoundControl(current) if current==&edit) &&
+                (!matches!(place,crate::surface::Place::Body(_))||surface.page.in_view(r)) &&
+                r.offset(surface.rect.x,surface.rect.y)==at.from
+        });
+        if !rendered{return;}
+        self.st.retire_sound_controls();
+        match edit.choice {
+            SoundChoice::EndpointMenu(kind,true)=>self.st.sound_endpoint_menu=Some(kind),
+            SoundChoice::EndpointMenu(_,false)|SoundChoice::AppMenu(_,false)=>{},
+            SoundChoice::Endpoint(kind,id)=>{
+                // Choosing the selected Windows default only closes the list.
+                if self.st.sound.selected_endpoint(kind)!=id.as_str(){
+                    let _=self.to.audio.send(audio::Cmd::Device(kind,id));
+                }
+            }
+            SoundChoice::AppMenu(exe,true)=>self.st.app_output_menu=Some(exe),
+            SoundChoice::AppRoute(exe,output)=>{
+                let _=self.to.audio.send(audio::Cmd::Route(exe,output));
+            }
+        }
+        self.dirty|=topic::SOUND;
+    }
     pub fn act(&mut self, a: Act, at: At) {
         // A retiring island or the hidden Start control is not a target,
         // even before the next composition rebuilds pointer/UIA maps.
@@ -79,6 +119,7 @@ impl App {
             if i==smooth_core::config::Island::Apps && self.st.hide_start(at.monitor) &&
                 matches!(&a,Act::Toggle(What::Start)|Act::Open(What::Start)|Act::Open(What::Menu(Menu::Power))) {return;}
         }
+        if !matches!(&a,Act::Tray(_)){self.cancel_pending_tray_toggle();}
         // Closing a search-origin menu must not lose its exact target guard
         // before dispatch or before entering its uninstall confirmation.
         let inherited = if at.slot == Slot::Menu {
@@ -219,10 +260,10 @@ impl App {
                 }
             }
             Act::Uninstall(id) => {
-                if self.st.known_browser_profile(&id) { return; }
-                self.expect();
-                self.close(false);
-                if let Some(a) = self.st.app(&id).cloned() {
+                if self.st.catalog_partial || self.st.known_browser_profile(&id) { return; }
+                if let Some(a) = self.st.app_action(&id).cloned() {
+                    self.expect();
+                    self.close(false);
                     if matches!(a.remove, Remove::Package(_)) {
                         self.say(&tr("Uninstalling {}").replace("{}", &a.name), "");
                     }
@@ -244,7 +285,7 @@ impl App {
                 c.bar.icons.remove(&id);
             }),
             Act::CloseApp(id) => {
-                if self.run.hands_off { return; }
+                if self.run.hands_off || !self.st.catalog_id_unambiguous(&id) { return; }
                 for w in self.st.windows_on(&id, at.monitor) {
                     if self.live_preview_pid(&id, w.hwnd, at.monitor).is_some()
                     {
@@ -254,7 +295,8 @@ impl App {
             }
             Act::EndTask(id) => {
                 // A close can be window-local, but killing a process cannot.
-                if self.run.hands_off || self.st.own_only(at.monitor) || self.st.profile_end_task_blocked(&id) { return; }
+                if self.run.hands_off || self.st.own_only(at.monitor) || self.st.profile_end_task_blocked(&id)
+                    || !self.st.catalog_id_unambiguous(&id) { return; }
                 let mut pids: Vec<u32> = self.st.wins.iter().filter(|w| self.st.owner.get(&w.hwnd) == Some(&id)
                     && wins::matches_listed_pid(w.hwnd, w.pid)).map(|w| w.pid).collect();
                 pids.sort_unstable();
@@ -305,19 +347,22 @@ impl App {
             Act::SpotifyVolume(source, percent) => self.set_spotify_volume(source, percent),
             Act::Spotify(cmd,provider) => {
                 use crate::spotify::Command as Sp;
-                if provider!=self.st.spotify.provider || (provider.is_none()&&!matches!(cmd,Sp::Read)){
-                    self.st.spotify.status=tr("Working…").into();
+                if self.panel()!=Some(&What::Music) || self.st.external_media() || self.run.hands_off || self.run.trial||!self.spotify_controls_current(){return;}
+                if provider!=self.st.spotify.provider || provider.is_some_and(|p|p.view!=crate::spotify::view_epoch())
+                    || (provider.is_none()&&!matches!(cmd,Sp::Read))
+                    || (self.st.spotify.web && self.st.spotify.auth!=crate::spotify_web::connection())
+                    || !self.st.spotify.current_command(&cmd,self.st.track.is_some()){
+                    self.st.spotify.status=tr("Playback moved to another device. Try again.").into();
                     self.dirty|=topic::MEDIA;
-                    if provider.is_some(){crate::spotify::request(&self.link,Sp::Read);}
+                    crate::spotify::request(&self.link,Sp::Read);
                     return;
                 }
-if self.st.spotify.web{
-let q=&mut self.st.spotify;
-q.status=tr("Working…").into();
-match &cmd{Sp::Like=>q.liked^=true,Sp::Shuffle=>q.shuffle^=true,Sp::Repeat=>q.repeat^=true,Sp::Queue=>q.history=false,Sp::History=>q.history=true,Sp::Device(media::Cmd::Toggle,_)|Sp::Transport(media::Cmd::Toggle)=>q.playing^=true,_=>{}}
-self.dirty|=topic::MEDIA;
-}
-if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
+                if self.st.spotify.web{
+                    // A queued mutation is not a confirmed playback result.
+                    self.st.spotify.status=tr("Working…").into();
+                    self.dirty|=topic::MEDIA;
+                }
+                if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     self.st.music_offset[1] = 0;
                     self.st.drafts.remove(&Field::MusicFilter);
                 }
@@ -340,23 +385,17 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                 }
                 if let media::Cmd::Bound(source,action)=c {
                     if !media::transport_source(source,self.st.media_source,true){return;}
-                    if action==media::TransportAction::Toggle {
-                        if let Some(t)=&mut self.st.track {
-                            (t.position,t.at,t.playing)=(t.now(),Instant::now(),!t.playing);
-                            self.dirty|=topic::MEDIA;
-                        }
-                    }
+                    if at.slot==Slot::Pop && self.panel()==Some(&What::Music) && self.st.spotify.connect_selected(self.st.track.is_some()).is_some(){return;}
+                    if !self.st.track.as_ref().is_some_and(|t|match action{
+                        media::TransportAction::Toggle=>t.can_toggle,media::TransportAction::Next=>t.can_next,
+                        media::TransportAction::Prev=>t.can_prev,media::TransportAction::Seek(_)=>t.can_seek,
+                    }){return;}
+                    // Do not display a changed playback state until the same
+                    // native session actually reports it.
                     // Native rendered commands stay native and exact; never
                     // reroute a stale control into the Web provider.
                     let _=self.to.media.send(c);
                     return;
-                }
-                let playback = crate::spotify::playback(self.st.track.as_ref().map(|t| t.playing), self.st.spotify.web, self.st.spotify.playing);
-                if self.panel() == Some(&What::Music)
-                    && matches!(playback, crate::spotify::Playback::Web(_))
-                    && matches!(c, media::Cmd::Toggle | media::Cmd::Prev | media::Cmd::Next | media::Cmd::Seek(_))
-                {
-                    return self.act(Act::Spotify(crate::spotify::Command::Transport(c),self.st.spotify.provider), at);
                 }
                 // Native Home/Music controls now always carry a rendered
                 // source. Other selection remains the original action.
@@ -454,6 +493,10 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
             }
             Act::NoteOpen(key, lease) => {
                 if self.run.hands_off || self.run.trial { return; }
+                // Synthetic activity hints are dismiss-only, even if an old
+                // action label tries to route one through NoteOpen.
+                if lease.is_none() && self.st.toast.as_ref().is_some_and(|t|
+                    t.to == To::Activity && t.note.key() == key) { self.dismiss(key, lease); return; }
                 if lease.is_some() && (self.st.notes_lease != lease || !self.notification_demand()) { return; }
                 let note = if lease.is_some() {
                     self.st.notes.iter().find(|n| n.key() == key)
@@ -579,6 +622,7 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                 self.dirty |= topic::NET;
             }
             Act::Bluetooth(on) => {
+                if self.st.net.bluetooth!=Some(on){self.retire_battery_edits();}
                 self.st.net.bluetooth = Some(on);
                 let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
                 self.dirty |= topic::NET;
@@ -601,18 +645,11 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
             Act::MuteMic => {
                 let _ = self.to.audio.send(audio::Cmd::ToggleMic);
             }
-            Act::AppOutputMenu(exe) => {
-                self.st.app_output_menu = if self.st.app_output_menu.as_ref() == Some(&exe) { None } else { Some(exe) };
-                self.dirty |= topic::SOUND;
-            }
-            Act::AppOutput(exe, output) => {
-                self.st.app_output_menu = None;
-                let _ = self.to.audio.send(audio::Cmd::Route(exe, output));
-                self.dirty |= topic::SOUND;
-            }
-            Act::Output(id) => {
-                let _ = self.to.audio.send(audio::Cmd::Device(id));
-                self.dirty |= topic::SOUND;
+            Act::SoundControl(edit) => self.sound_control(edit,at),
+            Act::ShowAppAudioRouting(on) => {
+                if self.st.cfg.general.show_app_audio_routing != on {
+                    self.set(|c|c.general.show_app_audio_routing=on);
+                }
             }
             Act::Mute => {
                 self.st.sound.muted ^= true;
@@ -647,45 +684,28 @@ if matches!(cmd, Sp::Browse(_)|Sp::Select(0,..)) {
                     self.say(tr("That did not work"),tr("Could not verify this tray icon. Open the app directly."));return;
                 }
                 let again = self.tray_click.take().is_some_and(|(k, t)| click_key.as_ref() == Some(&k) && t.elapsed() < tray::double_click_time());
-                if let Some((key,pid))=self.st.tray_keys.get(i).cloned().zip(self.st.tray.get(i).map(tray::owner_pid)) {
-                    if !again && self.st.cfg.bar.tray_toggle && pid!=0 {
-                        if let Some((old,owner,time,target))=self.last_tray_open.take() {
-                            let foreground=wins::foreground();
-                            let root=wins::root_owner(foreground);
-                            let candidate=target.or_else(||(time.elapsed().as_secs()<4).then_some(root));
-                            if key==old && owner==pid {
-                                if let Some(win)=self.st.wins.iter().find(|w|Some(w.hwnd)==candidate && w.pid==pid &&
-                                    crate::app::tray_popup::can_toggle_minimize(w.hwnd,pid,root,wins::pid(util::hwnd(foreground)),
-                                        wins::pid(util::hwnd(w.hwnd)),!w.minimized&&wins::exists(w.hwnd))){
-                                    // Native foreground and registration can change while enumerating
-                                    // cached windows. A failed recheck is an ordinary open click.
-                                    if wins::foreground()==foreground && wins::activation_status(win.hwnd)==wins::Activation::Focused &&
-                                        click_key.as_ref().and_then(|k|k.current_icon(&self.st)).is_some(){
-                                        wins::minimize(win.hwnd);
-                                        if self.panel()==Some(&What::Quick(Quick::Tray)){self.close(false);}
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    self.last_tray_open=Some((key,pid,Instant::now(),None));
+                let toggle=click_key.as_ref().and_then(|key|self.tray_toggle_intent(key,at));
+                let repeated=toggle.as_ref().is_some_and(|t|t.repeated());
+                let began=Instant::now();
+                let click=crate::app::tray_popup::native_repeat_click(again,repeated);
+                let sent=self.tray_icon(i,at,click,click_key.as_ref(),repeated);
+                // A proved repeat is its own native left/toggle gesture;
+                // do not make a subsequent third click part of a double.
+                if sent==TrayDispatch::Queued&&!again&&!repeated{
+                    self.tray_click=click_key.map(|key|(key,began));
+                    self.later(Tick::TrayClick,tray::double_click_time().as_millis()as u64);
                 }
-                let began = Instant::now();
-                let sent = self.tray_icon(i, at, if again { tray::Click::Double } else { tray::Click::Left }, click_key.as_ref());
-                if sent!=TrayDispatch::Queued {
-                    // A callback that could not be queued is not the first
-                    // half of a double click, nor a successful tray toggle.
-                    self.last_tray_open = None;
-                } else if !again {
-                    self.tray_click = click_key.map(|key| (key, began));
-                    self.later(Tick::TrayClick, tray::double_click_time().as_millis() as u64);
-                }
-                if sent==TrayDispatch::Queued && self.panel() == Some(&What::Quick(Quick::Tray)) {
+                if matches!(sent,TrayDispatch::Queued|TrayDispatch::ToggleDenied)&&self.panel()==Some(&What::Quick(Quick::Tray)){
                     self.close(false);
                 }
+                // Only this intentional close is exempt: form the new
+                // deferred operation after it, not before.
+                // Denied first-open fallback tracks its own exact focus
+                // completion (possibly already synchronous), never polls an
+                // arbitrary same-process foreground window.
+                if sent!=TrayDispatch::Fallback{self.finish_tray_toggle(toggle,sent!=TrayDispatch::Failed);}
             }
-            Act::TrayMenu(i) => { self.tray_icon(i, at, tray::Click::Right, None); }
+            Act::TrayMenu(i) => { self.clear_tray_toggle();self.tray_icon(i, at, tray::Click::Right, None,false); }
             Act::SwitchLayout=>{util::cycle_layout();self.after(Tick::KeyboardLayout,60);}
             Act::ClearSettingsSearch => {
                 self.st.drafts.insert(Field::SettingsSearch, TextBox::default());
@@ -811,6 +831,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             }
             Act::Set(f) => self.set(|c| f(c)),
             Act::DisplayProfile(edit) => self.edit_display_profile(edit,at),
+            Act::BatteryPin(edit) => self.edit_battery_pin(edit,at),
             Act::Autostart(on) => {
                 if let Err(e) = crate::install::set_autostart(on) {
                     self.say(tr("That did not work"), &e.message());
@@ -850,7 +871,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     }
 
     fn focus_app(&mut self, id: String, monitor: isize) {
-        if id.is_empty() || self.run.hands_off {
+        if id.is_empty() || self.run.hands_off || !self.st.catalog_id_unambiguous(&id) {
             return;
         }
         if let Some(h) = self.st.focus_app_window(&id).filter(|h| wins::exists(*h)) {
@@ -872,7 +893,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str, monitor: isize) {
-        if self.run.hands_off { return; }
+        if self.run.hands_off || !self.st.catalog_id_unambiguous(id) { return; }
         self.cancel_switch_for_action();
         let Some(task) = self.st.tasks_on(monitor).into_iter().find(|t| t.id == id) else { return };
         let w: Vec<_> = task.windows.iter().copied().filter(|h| self.live_preview_pid(id, *h, monitor).is_some()).collect();
@@ -925,7 +946,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         if self.st.toast.as_ref().is_some_and(|t| t.native_lease == lease && t.note.key() == key) { self.st.toast = None; }
         self.dirty |= topic::NOTES;
     }
-    fn tray_icon(&mut self,i:usize,at:At,c:tray::Click,expected:Option<&crate::app::tray_popup::ClickKey>)->TrayDispatch {
+    fn tray_icon(&mut self,i:usize,at:At,c:tray::Click,expected:Option<&crate::app::tray_popup::ClickKey>,repeated:bool)->TrayDispatch {
         use TrayDispatch::*;
         if self.run.hands_off{return Failed;}
         // Keyboard users can have their pointer on an entirely different monitor.
@@ -957,6 +978,9 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         // window and never forwards arbitrary messages across integrity.
         if c==tray::Click::Right{self.clear_tray_menu();}
         if result.denied_without_delivery(){
+            // The confirmed second click is a minimize intent. Do not
+            // launch the original denied-open focus fallback and race it.
+            if crate::app::tray_popup::repeated_denied_action(repeated,c,true){return ToggleDenied;}
             if self.tray_denied_fallback(i,at,c,result.delivery,&key,&owner,stamp,callback_front){return Fallback;}
             self.say(tr("That did not work"),tr("Windows blocked this tray action. Open the app directly."));
         }else if matches!(result.delivery,tray::Delivery::Partial{..}|tray::Delivery::Failed){
@@ -1092,6 +1116,20 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             a.dirty |= topic::EDIT;
         };
         match f {
+            Field::CustomShortcut(action)=>{
+                if self.st.field!=Some(f)||!self.custom_shortcut_field_current(f){return;}
+                use smooth_core::custom_shortcuts::BindError;
+                let mut next=self.st.cfg.general.shortcuts.clone();
+                match next.set(action,&text){
+                    Ok(())=>{
+                        self.set(|c|c.general.shortcuts=next);
+                        self.set_field(None);
+                        self.dirty|=topic::VIEW|topic::EDIT;
+                    },
+                    Err(BindError::Invalid)=>self.say(tr("Invalid extra shortcut"),tr("Use Ctrl+Shift with a letter, digit or F1–F12.")),
+                    Err(BindError::Duplicate)=>self.say(tr("Shortcut already assigned"),tr("Choose a different combination.")),
+                }
+            },
             Field::PaletteCode => self.set_field(None),
             Field::WorkspaceName => self.save_workspace(),
             Field::ThemeName=>self.save_theme(),
@@ -1229,6 +1267,11 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         if f==Field::WifiPassword{return;}
         let t = self.st.draft(f).trim().to_string();
         match f {
+            // Saving is explicit with Enter. Leaving an unfinished or
+            // invalid edit restores the last accepted binding.
+            Field::CustomShortcut(action)=>{
+                self.st.drafts.insert(f,TextBox::new(self.st.cfg.general.shortcuts.text(action)));
+            },
             Field::Background => {
                 if t.is_empty() || smooth_core::color::Color::parse(&t).is_some() {
                     self.set(|c| c.look.background = t)

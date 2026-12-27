@@ -3,7 +3,7 @@ use crate::acts::At;
 use crate::app::{App, Tick};
 use crate::overlay::{Cargo, Panel, Side, Slot};
 use crate::state::*;
-use crate::surface::{Place, Poke};
+use crate::surface::{PageKey,PageNavigation,Place,Poke};
 use crate::ui::Role;
 use crate::uia::Ask;
 use crate::views::topic;
@@ -37,6 +37,9 @@ pub enum Grab {
     },
     /// The slider and its box, and whether it is one of the thick ones.
     Slide(Slide, Rect, bool),
+    /// The absolute Spotify control is tied to the actual live rendered
+    /// source and input window for the entire held gesture.
+    SpotifyVolume { win: isize, slot: Slot, rect: Rect, pace: crate::spotify_volume::Drag },
     Text(Field, Slot, Option<WifiPrompt>),
     /// A captured independent body gutter, never a launch/control press.
     Scrollbar { win:isize, slot:Slot, what:What, key:crate::views::Key, grip:f32 },
@@ -81,10 +84,11 @@ impl App {
             _=>false,
         };
         if fresh_input{
+            self.cancel_pending_tray_toggle();
             self.abandon_settings_resume_on_input();
             // A new physical click on the same live tray can be its second
             // click; press() proves it. Every other new input retires the loan.
-            if !matches!(&e,Ev::Press(..)){self.cancel_tray_loan();}
+            if !matches!(&e,Ev::Press(..)){self.cancel_tray_loan();self.cancel_spotify_volume_drag();}
         }
         match e {
             Ev::Move(h, x, y) => self.moved(h, x, y),
@@ -213,13 +217,21 @@ impl App {
                 let (win,slot,what,key,grip)=(*win,*slot,what.clone(),key.clone(),*grip);
                 if win!=h || !self.drag_scrollbar(n,slot,&what,&key,y,grip) {win::capture(None);self.let_go();}
             }
+            Grab::SpotifyVolume { win, .. } => {
+                if *win == h && util::id(unsafe { GetCapture() }) == h {
+                    self.sample_spotify_volume_drag(x);
+                } else {
+                    self.cancel_spotify_volume_drag();
+                }
+            }
             Grab::Slide(s, r, thick) => {
                 let (s, r, thick) = (s.clone(), *r, *thick);
                 self.slide(&s, r, thick, x);
             }
             Grab::Text(f,slot,prompt) => {
                 let (f,slot)=(*f,*slot);
-                if f==Field::WifiPassword && !prompt.as_ref().is_some_and(|p|self.st.wifi_prompt_current(p)) {
+                if (f==Field::WifiPassword && !prompt.as_ref().is_some_and(|p|self.st.wifi_prompt_current(p)))
+                    || !self.custom_field_interaction_current(n,slot,f) {
                     win::capture(None);self.let_go();
                 }else{self.place_caret(n,slot,f,x,true);}
             }
@@ -412,6 +424,7 @@ impl App {
     fn press(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayDown>) {
         let Some(n)=self.index(h)else{return;};
         self.before_tray_pointer(h,button,x,y,native);
+        self.cancel_spotify_volume_drag();
         if matches!(self.grab,Grab::Scrollbar{..}) {return;}
         self.clear_bar_popup();
         if matches!(self.grab, Grab::Window) {
@@ -495,6 +508,30 @@ impl App {
             self.take_keyboard(h);
         }
         win::capture(Some(h));
+        if let (Act::Slide(Slide::SpotifyVolume(source)), Button::Left) = (&spot.act, button) {
+            if self.spotify_volume_rect(h, slot, source) == Some(r) {
+                let mut pace = crate::spotify_volume::Drag::new(source.clone());
+                if let Some(value) = pace.sample((x - r.x) / r.w) {
+                    if util::id(unsafe { GetCapture() }) == h {
+                        self.st.spotify_volume.preview(source.clone(), f32::from(value) / 100.0);
+                        self.dirty |= topic::MEDIA;
+                        self.grab = Grab::SpotifyVolume { win: h, slot, rect: r, pace };
+                        self.flush_spotify_volume_drag();
+                    } else {
+                        // A passive window can receive an explicit click but
+                        // be denied capture. That click is one-shot, not a held lease.
+                        self.grab = Grab::None;
+                        self.set_spotify_volume(source.clone(), value);
+                    }
+                } else {
+                    win::capture(None);
+                }
+            } else {
+                win::capture(None);
+            }
+            self.watch_outside();
+            return;
+        }
         self.grab = match (&spot.act, button) {
             (Act::SettingsGrip, Button::Left) => {
                 let s = self.screens[n].surface(Slot::Sheet).unwrap();
@@ -509,8 +546,8 @@ impl App {
                 let f=self.st.field_for_action(act).unwrap();
                 let prompt=match act{Act::WifiPasswordField(p)=>Some(p.clone()),_=>None};
                 if f==Field::Search && !self.st.browsing {self.st.browsing=true;self.edited(Field::Search);}
-                self.set_field(Some(f));
-                if self.st.field_for_action(act)==Some(f){self.place_caret(n,slot,f,x,win::held(VK_SHIFT));Grab::Text(f,slot,prompt)}
+                if self.custom_field_source_current(n,slot,f){self.set_field(Some(f));}
+                if self.st.field_for_action(act)==Some(f)&&self.custom_field_interaction_current(n,slot,f){self.place_caret(n,slot,f,x,win::held(VK_SHIFT));Grab::Text(f,slot,prompt)}
                 else{Grab::None}
             }
             _ => {
@@ -575,6 +612,10 @@ impl App {
         }
         let (x, y) = self.screens[n].point(x, y);
         let monitor = self.screens[n].m.id;
+        // A queued mouse-up may arrive before the queued capture-loss event.
+        // Snapshot the actual native capture before releasing it ourselves.
+        let spotify_captured = matches!(&self.grab, Grab::SpotifyVolume { win, .. }
+            if *win == h && util::id(unsafe { GetCapture() }) == h);
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
@@ -633,6 +674,10 @@ impl App {
             Grab::Scrollbar{win,slot,what,key,grip} => {
                 if win==h && button==Button::Left {self.drag_scrollbar(n,slot,&what,&key,y,grip);}
                 self.end_scrollbar(win,slot,&what,&key);
+            }
+            Grab::SpotifyVolume { win, slot, rect, pace } => {
+                let commit = spotify_captured && win == h && button == Button::Left;
+                self.end_spotify_volume_drag(win, slot, rect, pace, commit.then_some(x), commit);
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::Pin(id) => {
@@ -700,6 +745,11 @@ impl App {
                 }
             }
             Grab::Scrollbar{win,slot,what,key,..} => self.end_scrollbar(win,slot,&what,&key),
+            Grab::SpotifyVolume { win, slot, rect, pace } => {
+                // Capture loss is not a proved mouse-up for this gesture.
+                // Retire its unsent target; already queued writes are not replayed.
+                self.end_spotify_volume_drag(win, slot, rect, pace, None, false);
+            }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, win) => {
                 if let Some(n) = self.index(win) {
@@ -722,6 +772,98 @@ impl App {
             }
         }
         self.finish_click_activation();
+    }
+
+    /// Only the one visible, current Music slider is eligible; a retiring
+    /// overlay, changed provider/geometry, or another panel cannot inherit it.
+    fn spotify_volume_rect(&self, h: isize, slot: Slot, source: &crate::spotify_volume::Source) -> Option<Rect> {
+        if self.run.hands_off || self.shown.menu.is_some() || !win::display_inputs_current()
+            || self.st.display_profiles.pending() || self.st.spotify.auth != crate::spotify_web::connection()
+            || crate::spotify_web::login_pending() || !self.st.spotify_control().is_some_and(|(current, _)| current == source) {
+            return None;
+        }
+        let n = self.index(h)?;
+        let screen = &self.screens[n];
+        if self.front() != Some((n, slot)) || self.panel() != Some(&What::Music)
+            || screen.side == Side::Gone || !screen.profile_inputs_ready() {
+            return None;
+        }
+        let visible = |h| unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+            IsWindowVisible(util::hwnd(h)).as_bool() && !IsIconic(util::hwnd(h)).as_bool()
+        };
+        if !visible(h) || !visible(screen.show) { return None; }
+        let surface = screen.surface(slot).filter(|s| s.what == What::Music)?;
+        let mut actual = surface.page.order().into_iter().filter_map(|p| {
+            let (spot, r) = screen.spot(slot, p)?;
+            (matches!(&spot.act, Act::Slide(Slide::SpotifyVolume(s)) if s == source)
+                && spot.role == Role::Slider && r.w.is_finite() && r.w > 0.0
+                && screen.hit(&self.st, r.cx(), r.cy()) == Some((slot, Some(p)))).then_some(r)
+        });
+        let r = actual.next()?;
+        actual.next().is_none().then_some(r)
+    }
+    fn sample_spotify_volume_drag(&mut self, x: f32) {
+        let Grab::SpotifyVolume { win, slot, rect, pace } = &self.grab else { return };
+        let (win, slot, rect, source) = (*win, *slot, *rect, pace.source().clone());
+        if !self.st.spotify_volume.previewing(&source) || self.spotify_volume_rect(win, slot, &source) != Some(rect) {
+            self.cancel_spotify_volume_drag();
+            return;
+        }
+        let fraction = (x - rect.x) / rect.w;
+        let Grab::SpotifyVolume { pace, .. } = &mut self.grab else { return };
+        let previous = pace.desired();
+        if let Some(value) = pace.sample(fraction).filter(|v| Some(*v) != previous) {
+            self.st.spotify_volume.preview(source, f32::from(value) / 100.0);
+            self.dirty |= topic::MEDIA;
+        }
+        self.flush_spotify_volume_drag();
+    }
+    pub(crate) fn flush_spotify_volume_drag(&mut self) {
+        let Grab::SpotifyVolume { win, slot, rect, pace } = &self.grab else { return };
+        let (win, slot, rect, source) = (*win, *slot, *rect, pace.source().clone());
+        if !self.st.spotify_volume.previewing(&source) || self.spotify_volume_rect(win, slot, &source) != Some(rect) {
+            self.cancel_spotify_volume_drag();
+            return;
+        }
+        let Grab::SpotifyVolume { pace, .. } = &mut self.grab else { return };
+        let send = pace.take_due(Instant::now(), false);
+        let next = pace.next_due();
+        if let Some(value) = send { self.set_spotify_volume(source, value); }
+        self.cancel(Tick::SpotifyVolumeDrag);
+        if let Some(next) = next { self.at(Tick::SpotifyVolumeDrag, next); }
+    }
+    pub(crate) fn tick_spotify_volume_drag(&mut self) {
+        let Grab::SpotifyVolume { win, .. } = &self.grab else { return };
+        if util::id(unsafe { GetCapture() }) != *win {
+            self.cancel_spotify_volume_drag();
+        } else {
+            self.flush_spotify_volume_drag();
+        }
+    }
+    fn end_spotify_volume_drag(&mut self, win: isize, slot: Slot, rect: Rect, mut pace: crate::spotify_volume::Drag, x: Option<f32>, commit: bool) {
+        self.cancel(Tick::SpotifyVolumeDrag);
+        let source = pace.source().clone();
+        let current = self.st.spotify_volume.previewing(&source);
+        let _ = self.st.spotify_volume.take();
+        self.dirty |= topic::MEDIA;
+        if !commit || !current || self.spotify_volume_rect(win, slot, &source) != Some(rect) { return; }
+        if let Some(x) = x { if pace.sample((x - rect.x) / rect.w).is_none() { return; } }
+        if let Some(value) = pace.take_due(Instant::now(), true) { self.set_spotify_volume(source, value); }
+    }
+    pub(crate) fn cancel_spotify_volume_drag_for(&mut self, source: &crate::spotify_volume::Source) {
+        if matches!(&self.grab, Grab::SpotifyVolume { pace, .. } if pace.source() == source) {
+            self.cancel_spotify_volume_drag();
+        }
+    }
+    pub(crate) fn cancel_spotify_volume_drag(&mut self) {
+        self.cancel(Tick::SpotifyVolumeDrag);
+        let Grab::SpotifyVolume { win, .. } = &self.grab else { return };
+        let h = *win;
+        self.grab = Grab::None;
+        if util::id(unsafe { GetCapture() }) == h { win::capture(None); }
+        let _ = self.st.spotify_volume.take();
+        self.dirty |= topic::MEDIA;
     }
 
     fn slide(&mut self, s: &Slide, r: Rect, thick: bool, x: f32) {
@@ -766,8 +908,9 @@ impl App {
                 }
             }
             Slide::Seek(source) => {
+                if self.panel()==Some(&What::Music) && self.st.spotify.connect_selected(self.st.track.is_some()).is_some(){return;}
                 if !smooth_platform::media::transport_source(*source,self.st.media_source,true){return;}
-                if let Some(t) = &mut self.st.track {
+                if let Some(t)=self.st.track.as_mut().filter(|t|t.can_seek&&t.duration>0.0){
                     (t.position, t.at) = (t.duration * v as f64, Instant::now());
                     self.dirty |= topic::MEDIA;
                 }
@@ -795,7 +938,8 @@ impl App {
         if matches!(s, Slide::Brightness(_)) {
             let _=self.to.light.send(smooth_platform::power::Cmd::Refresh);
         }
-        // An absolute volume write is sent on commit, not on each pointer move.
+        // Keyboard/UIA absolute edits are one-shot. The physical held
+        // Spotify gesture uses its separate paced and source-bound path.
         if let Slide::SpotifyVolume(expected)=&s {
             if let Some((source, percent)) = self.st.spotify_volume.take().filter(|(source,_)|source==expected) {
                 self.set_spotify_volume(source, percent);
@@ -808,7 +952,8 @@ impl App {
         }
         // A song is moved once, when the finger lifts.
         if let (Slide::Seek(source), Some(t)) = (s, &self.st.track) {
-            if smooth_platform::media::transport_source(*source,self.st.media_source,true){
+            if self.panel()==Some(&What::Music) && self.st.spotify.connect_selected(self.st.track.is_some()).is_some(){return;}
+            if t.can_seek&&t.duration>0.0&&smooth_platform::media::transport_source(*source,self.st.media_source,true){
                 let cmd=smooth_platform::media::Cmd::Seek(t.position).bind(*source);
                 let _=self.to.media.send(cmd);
             }
@@ -817,12 +962,14 @@ impl App {
 
     pub fn set_spotify_volume(&mut self, source: crate::spotify_volume::Source, percent: u8) {
         self.dirty |= topic::MEDIA;
+        if self.run.hands_off || self.panel() != Some(&What::Music) || !self.spotify_controls_current()
+            || self.st.spotify.auth != crate::spotify_web::connection() || crate::spotify_web::login_pending() { return; }
         let Some((current, actual)) = self.st.spotify_control().cloned() else { return };
         if current != source {
             self.say(tr("Spotify volume"), tr("Playback moved to another device. Try again."));
             return;
         }
-        let id = crate::spotify::request_volume(&self.link, source.clone(), percent);
+        let id=crate::spotify::request_volume(&self.link,source.clone(),percent,self.st.spotify.control_view,self.st.spotify.auth,self.st.spotify.transient_deadline());
         self.st.spotify_volume.sent(id, source, percent, actual);
     }
 
@@ -1047,7 +1194,45 @@ impl App {
             _ => None,
         }
     }
+    /// Saving an extra globally intercepted chord is a persistent policy
+    /// change, not an ordinary draft edit. A search result on any Settings
+    /// page is valid, but a retiring or clipped field is not.
+    pub(crate) fn custom_shortcut_field_current(&self,f:Field)->bool{
+        if !matches!(f,Field::CustomShortcut(_))||self.run.hands_off||self.run.trial
+            ||self.shown.menu.is_some()||!win::display_inputs_current()||self.st.display_profiles.pending()
+            ||!matches!(self.panel(),Some(What::Settings(_))){return false;}
+        let Some((n,Slot::Sheet))=self.front()else{return false;};
+        let screen=&self.screens[n];
+        if !screen.profile_inputs_ready(){return false;}
+        let visible=|h|unsafe{
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic,IsWindowVisible};
+            IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()
+        };
+        if !visible(screen.show)||!visible(screen.input){return false;}
+        let Some(surface)=screen.surface(Slot::Sheet).filter(|s|Some(&s.what)==self.panel())else{return false;};
+        if surface.page.edit(f).is_none(){return false;}
+        surface.page.order().into_iter().any(|place|{
+            let Some((spot,r))=screen.spot(Slot::Sheet,place)else{return false;};
+            matches!(spot.act,Act::Field(current) if current==f)&&surface.rect.contains(r.cx(),r.cy())
+                &&screen.hit(&self.st,r.cx(),r.cy())==Some((Slot::Sheet,Some(place)))
+        })
+    }
+    /// A queued field request may still match the old action while the
+    /// setting itself is no longer the current field on this surface.
+    fn custom_field_source_current(&self,n:usize,slot:Slot,f:Field)->bool{
+        !matches!(f,Field::CustomShortcut(_))||self.front()==Some((n,slot))
+    }
+    fn custom_field_interaction_current(&self,n:usize,slot:Slot,f:Field)->bool{
+        !matches!(f,Field::CustomShortcut(_))||self.st.field==Some(f)
+            &&self.custom_field_source_current(n,slot,f)&&self.custom_shortcut_field_current(f)
+    }
     pub fn set_field(&mut self, f: Option<Field>) {
+        if let Some(field@Field::CustomShortcut(_))=f{
+            if !self.custom_shortcut_field_current(field){
+                if self.st.field==Some(field){self.set_field(None);}
+                return;
+            }
+        }
         if f.is_some() {
             // A passive popup only borrows the keyboard once the user chooses to type.
             if let Some(h) = self.shown.panel.as_ref().and_then(|p| self.screen(p.monitor)).map(|s| s.input) {
@@ -1191,6 +1376,11 @@ impl App {
                 return;
             }
             _ if self.clips_key(k, ctrl) => return,
+            VK_PRIOR | VK_NEXT | VK_HOME | VK_END if !menu && !ctrl && !shift && self.st.field.is_none()
+                && matches!(self.grab,Grab::None) && matches!(self.panel(),Some(What::Settings(_))) => {
+                let key=match k{VK_PRIOR=>PageKey::Up,VK_NEXT=>PageKey::Down,VK_HOME=>PageKey::Home,_=>PageKey::End};
+                if self.settings_page_key(key){return;}
+            }
             VK_PRIOR | VK_NEXT if !menu && self.st.field.is_none() && self.focus.is_none() => {
                 if let Some((n,slot))=self.front() {
                     let scrolled=self.screens[n].with(&self.st,self.motion,slot,|cx,s| {
@@ -1248,6 +1438,51 @@ impl App {
             _ => {}
         }
     }
+    fn settings_page_key(&mut self,key:PageKey)->bool{
+        let Some((n,slot))=self.front().filter(|(_,slot)|*slot==Slot::Sheet) else{return false;};
+        let win=self.screens[n].input;
+        let focus=match self.focus{
+            Some((h,s,p))=>{
+                if h!=win||s!=slot{return false;}
+                let Some((spot,_))=self.screens[n].spot(slot,p) else{self.show_focus(None);return false;};
+                if spot.navigation_role(&self.st)==Role::Field||!spot.navigation_role(&self.st).focusable()
+                    ||self.st.field_for_action(&spot.act).is_some()
+                    ||crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,spot,self.search_menu_for(slot))!=self.focus_search{
+                    self.show_focus(None);return false;
+                }
+                Some(p)
+            }
+            None=>None,
+        };
+        let moved=self.screens[n].with(&self.st,self.motion,slot,|cx,s|{
+            let what=s.what.clone();s.page.keyboard_page(cx,&what,key,focus)
+        });
+        let moved=match moved{
+            Some(Ok(v))=>v,
+            Some(Err(_))=>{self.show_focus(None);self.dirty|=topic::VIEW;return true;},
+            None=>return false,
+        };
+        match moved{
+            PageNavigation::Unavailable=>false,
+            PageNavigation::Scrolled=>{self.reveal=false;crate::uia::publish(self);true},
+            PageNavigation::ClearFocus=>{self.reveal=false;self.show_focus(None);crate::uia::publish(self);true},
+            PageNavigation::Focus(p)=>{
+                self.reveal=false;
+                // Reprove the actual post-paint visible control; the caller
+                // already owns the keyboard and has no field, so drawing
+                // the ring must not scroll/paint or change field/focus again.
+                let visible=self.screens[n].surface(slot).is_some_and(|surface|{
+                    surface.page.spot(p).is_some_and(|s|{
+                        let r=s.navigation_role(&self.st);r.focusable()&&r!=Role::Field&&self.st.field_for_action(&s.act).is_none()
+                    })&&surface.page.place(p).is_some_and(|r|surface.page.in_view(r))
+                });
+                if visible{self.show_focus_impl(Some((win,slot,p)),false);}
+                else{self.show_focus(None);crate::uia::publish(self);}
+                true
+            }
+        }
+    }
+
     /// An action started from the keyboard happens on the open panel.
     pub fn keyboard(&self) -> At {
         let monitor = self.shown.panel.as_ref().map_or(self.st.monitor, |p| p.monitor);
@@ -1308,7 +1543,10 @@ impl App {
             crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,spot,self.search_menu_for(slot)).is_none(){return;}
         let act=spot.act.clone();
         if let Some(f)=self.st.field_for_action(&act) {
-            self.show_focus(None);self.set_field(Some(f));self.reveal=false;
+            if !self.custom_field_source_current(n,slot,f){return;}
+            self.show_focus(None);self.set_field(Some(f));
+            if !self.custom_field_interaction_current(n,slot,f){return;}
+            self.reveal=false;
             if let Some(n)=self.index(win).filter(|&n|self.screens[n].spot(slot,p)
                 .is_some_and(|(s,_)|self.st.field_for_action(&s.act)==Some(f))) {
                 let _=self.screens[n].with(&self.st,self.motion,slot,|cx,s|{
@@ -1326,7 +1564,10 @@ impl App {
         self.take_keyboard(self.screens[n].input);
         self.show_focus(Some((self.screens[n].input, slot, p)));
     }
-    pub fn show_focus(&mut self, f: Option<(isize, Slot, Place)>) {
+    pub fn show_focus(&mut self,f:Option<(isize,Slot,Place)>){
+        self.show_focus_impl(f,true);
+    }
+    fn show_focus_impl(&mut self, f: Option<(isize, Slot, Place)>,reveal:bool) {
         if f.is_none() && self.focus.is_none() {
             self.focus_search = None;
             return;
@@ -1344,7 +1585,10 @@ impl App {
         self.focus = f;
         if let Some((w, slot, p)) = f {
             if let Some(n) = self.index(w) {
-                let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| s.page.focus(cx, &s.what.clone(), Some(p)));
+                let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
+                    let what=s.what.clone();
+                    if reveal{s.page.focus(cx,&what,Some(p))}else{s.page.focus_visible(cx,&what,Some(p))}
+                });
             }
         }
         crate::uia::focused(self);
@@ -1369,7 +1613,15 @@ impl App {
         let Some(n) = self.index(w) else { return false };
         let Some((spot,_))=self.screens[n].spot(slot,p) else{return false;};
         if crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,spot,self.search_menu_for(slot))!=self.focus_search{self.show_focus(None);return false;}
-        let (Act::Slide(s),v)=(spot.act.clone(),spot.value) else{return false;};
+        let (Act::Slide(s),mut v)=(spot.act.clone(),spot.value) else{return false;};
+        if let Slide::SpotifyVolume(source)=&s {
+            if self.spotify_volume_rect(w, slot, source).is_none() { return false; }
+            let Some((_, actual))=self.st.spotify_control() else{return false;};
+            // Repeated arrow messages may be queued before another frame is
+            // drawn. Advance from the latest optimistic value, not that frame.
+            v=f32::from(self.st.spotify_volume.shown(source,*actual))/100.0;
+            if (v+by).clamp(0.0,1.0)==v {return true;}
+        }
         self.slide_to(&s,(v+by).clamp(0.0,1.0));
         self.slide_end(&s);
         true
@@ -1422,8 +1674,21 @@ impl App {
     // Keys pressed anywhere, from the hook.
 
     pub fn key(&mut self, k: keys::Key) {
-        self.cancel_tray_loan();
         use keys::Key;
+        // Never reinterpret a stale or privileged Custom event as a built-in
+        // Win shortcut. These actions run in the same medium UI only.
+        let k=match k{
+            Key::Custom(e)=>{
+                if self.hook_policy().custom.get(e.action)!=Some(e.chord)||!keys::custom_current(e)
+                    ||!win::display_inputs_current()||self.st.display_profiles.pending(){return;}
+                use smooth_core::custom_shortcuts::Action::*;
+                match e.action{Start=>Key::Search,Quick=>Key::Quick,Tray=>Key::Tray,Clips=>Key::Clips,
+                    Notifications=>Key::Notifications,Sound=>Key::Sound}
+            },
+            other=>other,
+        };
+        self.cancel_pending_tray_toggle();
+        self.cancel_tray_loan();
         let toggle = |a: &mut App, w: What, any: bool| {
             let here = a.here();
             let open = a.shown.panel.as_ref().filter(|_| !a.soft).map(|p| (&p.what, p.monitor));
@@ -1434,6 +1699,7 @@ impl App {
             }
         };
         match k {
+            Key::Custom(_)=>return, // handled before dispatch
             Key::Win | Key::CtrlEsc(..) => {
                 if let Key::CtrlEsc(h,pid)=k {
                     if !keys::ctrl_escape_current(h,pid) {return;}
@@ -1769,7 +2035,9 @@ impl App {
         let bound_tray = matches!(slot,Slot::Bar(Island::TrayGroup(_)))
             || crate::search_identity::status_headset_spot(slot,&s);
         if !what.matches(&actual,role)||bound_tray&&actual.is_none(){return;}
+        self.cancel_pending_tray_toggle();
         self.abandon_settings_resume_on_input();
+        self.cancel_spotify_volume_drag();
         match (what,&s.act) {
             (Ask::Focus(_,_),_) if role.focusable()=>self.focus_on(n,slot,place),
             (Ask::Press(_,_),_) if role.pressable()=>{
@@ -1781,8 +2049,9 @@ impl App {
             }
             (Ask::Text(_,t),act)=>{
                 let Some(f)=self.st.field_for_action(act) else{return;};
+                if !self.custom_field_source_current(n,slot,f){return;}
                 self.set_field(Some(f));
-                if self.st.field_for_action(act)!=Some(f){return;}
+                if self.st.field_for_action(act)!=Some(f)||!self.custom_field_interaction_current(n,slot,f){return;}
                 let value=t.into_string();
                 if f==Field::WifiPassword && value.len()>64{smooth_platform::net::discard_wifi_password(Some(value));return;}
                 let caret=value.chars().count();

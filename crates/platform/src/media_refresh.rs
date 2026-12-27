@@ -83,6 +83,21 @@ pub fn transport_source(expected:u64,current:u64,live:bool)->bool {
     expected!=0 && expected==current && live
 }
 
+/// Exact reported capability, never an assumed media-key fallback.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ToggleMode{Toggle,Play,Pause}
+pub fn toggle_mode(playing:bool,toggle:bool,play:bool,pause:bool)->Option<ToggleMode>{
+    if toggle{Some(ToggleMode::Toggle)}else if playing&&pause{Some(ToggleMode::Pause)}else if !playing&&play{Some(ToggleMode::Play)}else{None}
+}
+#[test]
+fn advertized_explicit_play_pause_is_a_real_control(){
+    assert_eq!(toggle_mode(true,false,false,true),Some(ToggleMode::Pause));
+    assert_eq!(toggle_mode(false,false,true,false),Some(ToggleMode::Play));
+    assert_eq!(toggle_mode(false,true,false,false),Some(ToggleMode::Toggle));
+    assert_eq!(toggle_mode(true,false,true,false),None);
+    assert_eq!(toggle_mode(false,false,false,true),None);
+}
+
 /// Require a real visible/current composition, not a saved configuration or
 /// a title which happened to arrive earlier. An empty pill is a consumer too.
 pub fn visible_consumer(ready: bool, visible: bool, pill: bool, home_attached: bool, home_pop: bool, music_pop: bool) -> Option<Consumer> {

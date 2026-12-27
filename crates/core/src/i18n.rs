@@ -339,6 +339,8 @@ fn legacy_table(lang: Lang) -> Option<&'static HashMap<&'static str, &'static st
 
 fn extra(lang:Lang,key:&str)->Option<&'static str>{
     let (ru,pl)=match key {
+        "Recorded usage, account unverified"=>("История лимитов, аккаунт не подтверждён","Historia limitów, konto niepotwierdzone"),
+        "Recorded used"=>("Использовано по записи","Zużycie w zapisie"),
         "Include local usage history"=>("Учитывать локальную историю лимитов","Uwzględnij lokalną historię limitów"),
         "Messengers"=>("Мессенджеры","Komunikatory"),
         "App activity"=>("Активность приложений","Aktywność aplikacji"),
@@ -348,6 +350,25 @@ fn extra(lang:Lang,key:&str)->Option<&'static str>{
         "App only"=>("Значок","Ikona"),
         "Message"=>("Текст","Tekst"),
         "New activity"=>("Новая активность","Nowa aktywność"),
+        "Spotify Connect"=>("Spotify Connect","Spotify Connect"),
+        "Extra shortcuts"=>("Дополнительные сочетания клавиш","Dodatkowe skróty klawiszowe"),
+        "Type Ctrl+Shift+K, for example, and press Enter. Use a letter, digit or F1–F12; empty clears."=>(
+            "Введите, например, Ctrl+Shift+K и нажмите Enter. Допустимы буква, цифра или F1–F12; пустое поле удаляет сочетание.",
+            "Wpisz np. Ctrl+Shift+K i naciśnij Enter. Użyj litery, cyfry lub F1–F12; puste pole usuwa skrót."),
+        "These are additional local shortcuts. Windows defaults stay separate; unavailable in fullscreen or elevated apps."=>(
+            "Это дополнительные локальные сочетания. Стандартные сочетания Windows сохраняются; в полноэкранных приложениях и приложениях с правами администратора они недоступны.",
+            "To dodatkowe lokalne skróty. Domyślne skróty Windows pozostają osobne; niedostępne w trybie pełnoekranowym i aplikacjach z uprawnieniami administratora."),
+        "An extra shortcut takes precedence over the same combination in ordinary apps. Clipboard and notification permissions still apply."=>(
+            "Дополнительное сочетание имеет приоритет над таким же сочетанием в обычных приложениях. Разрешения для буфера обмена и уведомлений продолжают действовать.",
+            "Dodatkowy skrót ma pierwszeństwo przed tą samą kombinacją w zwykłych aplikacjach. Uprawnienia do schowka i powiadomień nadal obowiązują."),
+        "Not assigned"=>("Не назначено","Nie przypisano"),
+        "Invalid extra shortcut"=>("Недопустимое сочетание","Nieprawidłowy dodatkowy skrót"),
+        "Use Ctrl+Shift with a letter, digit or F1–F12."=>("Используйте Ctrl+Shift с буквой, цифрой или F1–F12.","Użyj Ctrl+Shift z literą, cyfrą lub F1–F12."),
+        "Shortcut already assigned"=>("Сочетание уже назначено","Skrót jest już przypisany"),
+        "Choose a different combination."=>("Выберите другое сочетание.","Wybierz inną kombinację."),
+        "Pin devices to show their reported batteries on the bar."=>("Закрепите устройства, чтобы видеть их заряд на панели.","Przypnij urządzenia, aby wyświetlić poziom ich baterii na pasku."),
+        "Reported battery level; accuracy may vary"=>("Заряд по данным устройства; точность может различаться","Poziom baterii podawany przez urządzenie; dokładność może się różnić"),
+        "More device batteries"=>("Другие устройства","Więcej baterii urządzeń"),
         _=>return None,
     };
     match lang {Lang::Ru=>Some(ru),Lang::Pl=>Some(pl),_=>None}
@@ -528,7 +549,7 @@ mod tests {
         // All 757 original PL and 1017 original RU values (including the
         // 158 differing RU translations) still win. The released main adds
         // exactly eight Polish and seven Russian display-profile labels;
-        // the tray bugfix appends exactly three diagnostics to each.
+        // The tray, Spotify volume and mixer reviews append only their exact labels.
         const PL_DISPLAY:&str=concat!(
             "Panels by display = Panele według ekranu\n",
             "Main display = Ekran główny\n",
@@ -554,19 +575,27 @@ mod tests {
             "Windows blocked this tray action. Open the app directly. = Windows заблокировала действие со значком в трее. Откройте приложение напрямую.\n",
             "The tray app did not accept the complete click. = Приложение в трее не приняло нажатие полностью.\n",
             "Could not verify this tray icon. Open the app directly. = Не удалось проверить значок в трее. Откройте приложение напрямую.\n");
-        for (lang, original_size, data, display, tray) in [(Lang::Pl,757,include_str!("pl.txt"),PL_DISPLAY,PL_TRAY),(Lang::Ru,1017,include_str!("ru.txt"),RU_DISPLAY,RU_TRAY)] {
-            let original=data.strip_suffix(tray).expect("exact tray diagnostics").strip_suffix(display).expect("exact main-only appended labels");
+        const PL_VOLUME:&str="Local Windows app volume = Głośność Spotify w Windows\n";
+        const RU_VOLUME:&str="Local Windows app volume = Громкость Spotify в Windows\n";
+        const PL_MIXER:&str=concat!(
+            "Show per-app audio routing = Pokaż wyjścia dźwięku aplikacji\n",
+            "Existing Windows output assignments are kept. = Dotychczasowe przypisania wyjść w Windows pozostają bez zmian.\n");
+        const RU_MIXER:&str=concat!(
+            "Show per-app audio routing = Показывать вывод звука по приложениям\n",
+            "Existing Windows output assignments are kept. = Текущие назначения устройств в Windows сохраняются.\n");
+        for (lang, original_size, data, display, tray, volume, mixer) in [(Lang::Pl,757,include_str!("pl.txt"),PL_DISPLAY,PL_TRAY,PL_VOLUME,PL_MIXER),(Lang::Ru,1017,include_str!("ru.txt"),RU_DISPLAY,RU_TRAY,RU_VOLUME,RU_MIXER)] {
+            let original=data.strip_suffix(mixer).expect("exact mixer labels").strip_suffix(volume).expect("exact Spotify volume label").strip_suffix(tray).expect("exact tray diagnostics").strip_suffix(display).expect("exact main-only appended labels");
             let old:HashMap<_,_>=original.lines().filter_map(|l|l.split_once(" = ")).filter(|(k,v)|!k.is_empty()&&!v.is_empty()).collect();
             assert_eq!(old.len(),original_size);
             let legacy = legacy_table(lang).unwrap();
-            assert_eq!(legacy.len(), original_size+display.lines().count()+tray.lines().count());
+            assert_eq!(legacy.len(), original_size+display.lines().count()+tray.lines().count()+volume.lines().count()+mixer.lines().count());
             set_language(lang);
             for (key,value) in old {
                 assert_eq!(tr(key),value,"{lang:?}: original {key}");
                 assert!(known(lang,key));
             }
-            for (key,value) in display.lines().chain(tray.lines()).map(|l|l.split_once(" = ").unwrap()) {
-                assert_eq!(tr(key),value,"{lang:?}: appended display/tray label {key}");
+            for (key,value) in display.lines().chain(tray.lines()).chain(volume.lines()).chain(mixer.lines()).map(|l|l.split_once(" = ").unwrap()) {
+                assert_eq!(tr(key),value,"{lang:?}: appended display/tray/volume/mixer label {key}");
                 assert!(known(lang,key));
             }
             let locale = current();
