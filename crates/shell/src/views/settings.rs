@@ -852,6 +852,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Show in the pill"), "", cfg.alerts.in_pill, |c| c.alerts.in_pill ^= true);
             l.pick(tr("For how long"), "", picks!(cfg.alerts.seconds, alerts.seconds; tr("4 s") => 4, tr("6 s") => 6, tr("10 s") => 10, tr("20 s") => 20));
             l.toggle(tr("Offer login codes"), tr("A code from a message is one click from the clipboard"), cfg.alerts.codes, |c| c.alerts.codes ^= true);
+            l.toggle(tr("Hide login codes"),tr("Show ****** in Smooth and copy the full code"),cfg.alerts.mask_codes,|c|c.alerts.mask_codes^=true);
             l.toggle(tr("Screenshots"), tr("They wait in the pill for a moment, to be dragged where you need them"), cfg.alerts.shots, |c| c.alerts.shots ^= true);
             l.section(tr("Messengers"));
             l.toggle(tr("App activity"),tr("Show a hint when a chat app flashes its taskbar icon without a Windows banner"),cfg.alerts.messenger_attention,|c|c.alerts.messenger_attention^=true);

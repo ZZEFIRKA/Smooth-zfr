@@ -5099,7 +5099,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if self.st.cfg.alerts.agents != Agents::Off && self.st.t3().is_some_and(|a| a.id == self.st.sender(&n)) {
             return;
         }
-        let secs = Duration::from_secs(self.st.cfg.alerts.seconds as u64);
+        let call=messenger.is_some() && smooth_core::messenger::incoming_call(&n.title,&n.body);
+        let secs = Duration::from_secs(if call {20}else{self.st.cfg.alerts.seconds as u64});
         if self.st.cfg.alerts.codes {
             if let Some(d) = smooth_core::codes::find(&format!("{}\n{}", n.title, n.body)) {
                 let from = if n.title.is_empty() { n.app.clone() } else { n.title.clone() };
@@ -5112,7 +5113,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         if self.st.cfg.alerts.in_pill && !self.quiet() {
             if let Some(app)=messenger {
-                if n.title.is_empty() {n.title=app.into();}
+                if call {
+                    let who=if smooth_core::messenger::incoming_call(&n.title,""){n.body.clone()}else{n.title.clone()};
+                    n.title=format!("☎  {app} · {}",tr("Incoming call"));
+                    n.body=who;
+                }else if n.title.is_empty() {n.title=app.into();}
                 else if n.title!=app {n.title=format!("{app} · {}",n.title);}
             }
             self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender, native_lease: if native_note { self.st.notes_lease } else { None } });

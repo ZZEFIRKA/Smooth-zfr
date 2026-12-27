@@ -426,6 +426,7 @@ pub struct Alerts {
     pub do_not_disturb: bool,
     pub in_pill: bool,
     pub codes: bool,
+    pub mask_codes: bool,
     pub seconds: u32,
     pub agents: Agents,
     /// Screenshots wait in the pill for a moment, to be dragged somewhere.
@@ -882,7 +883,7 @@ impl Default for SearchCfg {
 }
 impl Default for Alerts {
     fn default() -> Self {
-        Self { messengers:BTreeMap::new(), messenger_attention:true, do_not_disturb: false, in_pill: true, codes: true, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
+        Self { messengers:BTreeMap::new(), messenger_attention:true, do_not_disturb: false, in_pill: true, codes: true, mask_codes: false, seconds: 6, agents: Agents::Off, shots: true, muted: vec![] }
     }
 }
 impl Default for Games {

@@ -13,6 +13,19 @@ pub enum Preview {
     Off,
 }
 
+pub fn incoming_call(title:&str,body:&str)->bool {
+    [title, body].iter().any(|line| {
+        let line=line.trim().to_lowercase();
+        ["incoming call","incoming voice call","incoming video call","входящий звонок","входящий видеозвонок","входящий вызов"].iter()
+            .any(|s|line==*s || line.starts_with(&format!("{s}: ")) || line.starts_with(&format!("{s} from ")) || line.starts_with(&format!("{s} от ")))
+    })
+}
+#[test]
+fn call_notices_exclude_missed_calls_and_chat_text(){
+    assert!(incoming_call("Alice","Incoming video call"));
+    assert!(incoming_call("Входящий звонок от Анны",""));
+    assert!(!incoming_call("Missed call","Answer my incoming call"));
+}
 pub fn identify(id: &str, name: &str) -> Option<&'static str> {
     let file = id.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
     let package = file.split_once('!').map_or(file.as_str(), |(family, _)| family);

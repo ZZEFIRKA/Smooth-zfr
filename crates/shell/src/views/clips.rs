@@ -155,7 +155,7 @@ fn choice(ui: &mut Ui, i: &StashItem, q: Rect, radius: f32, n: usize) {
     if on {
         ui.out.ring = Some((q, radius));
     }
-    let label = format!("{}, {}", title(i), ago(ui.st, i.at));
+    let label = format!("{}, {}", title(i,ui.st.cfg.alerts.mask_codes), ago(ui.st, i.at));
     let s = ui.spot(q, &label, radius, Act::StashCopy(i.id));
     s.role = Role::Radio(on);
     s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
@@ -205,8 +205,8 @@ fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     }else if i.pinned {
         ui.p.icon(g::PIN, r.cut_right(18.0), 12.0, c.accent);
     }
-    ui.text(&title(i), rect(r.x, r.y + 8.0, r.w, 20.0), 13.0, if matches!(i.kind, StashKind::Text(_)) { 400 } else { 600 }, c.text);
-    let sub = [ago(st, i.at), about(i)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    ui.text(&title(i,ui.st.cfg.alerts.mask_codes), rect(r.x, r.y + 8.0, r.w, 20.0), 13.0, if matches!(i.kind, StashKind::Text(_)) { 400 } else { 600 }, c.text);
+    let sub = [ago(st, i.at), about(i,ui.st.cfg.alerts.mask_codes)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
     ui.text(&sub, rect(r.x, r.y + 28.0, r.w, 17.0), 11.5, 400, c.dim);
 }
 fn cell(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
@@ -228,14 +228,14 @@ fn cell(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     let w = ui.p.measure(&when, 11.0, 400) + 3.0;
     let mut line = line.inset(4.0, 0.0);
     ui.right(&when, line.cut_right(w), 11.0, 400, c.faint);
-    ui.text(&title(i), line, 11.5, 400, c.dim);
+    ui.text(&title(i,ui.st.cfg.alerts.mask_codes), line, 11.5, 400, c.dim);
 }
 
 fn base(path: &str) -> &str {
     path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(path)
 }
 /// What a copied thing is called.
-pub fn title(i: &StashItem) -> String {
+pub fn title(i: &StashItem,mask:bool) -> String {
     match &i.kind {
         StashKind::Text(_) => match i.link() {
             Some(l) => l.split_once("://").map_or(l, |x| x.1).trim_start_matches("www.").trim_end_matches('/').to_string(),
@@ -251,14 +251,14 @@ pub fn title(i: &StashItem) -> String {
         }
         StashKind::Image(_) if i.shot() => tr("Screenshot").into(),
         StashKind::Image(_) => tr("Picture").into(),
-        StashKind::Code { code, .. } => super::bar::spaced(code),
+        StashKind::Code { code, .. } => super::bar::spaced(if mask{"******"}else{code}),
     }
 }
 /// A few words more.
-pub fn about(i: &StashItem) -> String {
+pub fn about(i: &StashItem,mask:bool) -> String {
     match &i.kind {
         StashKind::Image(_) => i.picture.map_or(String::new(), |p| format!("{} × {}", p.w, p.h)),
-        StashKind::Code { from, .. } => format!("{} {from}", tr("Code from")),
+        StashKind::Code { from, .. } => if mask {String::new()}else{format!("{} {from}", tr("Code from"))},
         StashKind::Text(t) => match t.chars().filter(|c| !c.is_whitespace()).count() {
             n if n > 60 && i.link().is_none() => plural(n as u64, "character", "characters", ["znak", "znaki", "znaków"], ["символ", "символа", "символов"]),
             _ => String::new(),
@@ -312,14 +312,14 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     }
     a.cut_bottom(10.0);
 
-    let mut facts = vec![ago(st, i.at), about(i)];
+    let mut facts = vec![ago(st, i.at), about(i,ui.st.cfg.alerts.mask_codes)];
     if let Some(p) = i.picture.filter(|p| p.bytes > 0) {
         facts.push(bytes(p.bytes));
     }
     facts.retain(|f| !f.is_empty());
     ui.center(&facts.join(" · "), a.cut_bottom(18.0), 11.5, 400, c.dim);
     if !matches!(i.kind, StashKind::Text(_)) {
-        ui.center(&title(i), a.cut_bottom(22.0), 14.0, 600, c.text);
+        ui.center(&title(i,ui.st.cfg.alerts.mask_codes), a.cut_bottom(22.0), 14.0, 600, c.text);
     }
     a.cut_bottom(8.0);
 
@@ -345,7 +345,7 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
                 let mut a = a.center(w, 72.0 + 16.0 + 24.0 + 4.0 + h);
                 tile(ui, i, a.cut_top(72.0).center(72.0, 72.0), 20.0);
                 a.cut_top(16.0);
-                let site = title(i);
+                let site = title(i,ui.st.cfg.alerts.mask_codes);
                 ui.center(site.split(['/', '?', '#']).next().unwrap_or(&site), a.cut_top(24.0), 17.0, 600, c.text);
                 a.cut_top(4.0);
                 ui.p.clip(a);
@@ -432,7 +432,7 @@ pub fn shot(ui: &mut Ui) {
     foot.cut_left(8.0);
     foot.cut_right(4.0);
     ui.text(tr("Drag it anywhere"), rect(foot.x, foot.y + 3.0, foot.w, 19.0), 13.0, 600, c.text);
-    ui.text(&about(i), rect(foot.x, foot.y + 21.0, foot.w, 16.0), 11.5, 400, c.dim);
+    ui.text(&about(i,ui.st.cfg.alerts.mask_codes), rect(foot.x, foot.y + 21.0, foot.w, 16.0), 11.5, 400, c.dim);
 }
 
 #[cfg(test)]

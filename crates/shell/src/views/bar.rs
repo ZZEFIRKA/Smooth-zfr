@@ -128,8 +128,9 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Pill => Some(match st.pill() {
             Pill::Toast => {
                 let t = st.toast.as_ref()?;
+                let shown=st.display_note(&t.note);
                 (
-                    format!("{}: {}. {}", st.note_label(&t.note), t.note.title, t.note.body),
+                    format!("{}: {}. {}", st.note_label(&t.note), shown.title, shown.body),
                     match &t.to {
                         To::Sender => Act::NoteOpen(t.note.key(), t.native_lease),
                         To::Activity => Act::NoteDismiss(t.note.key(), None),
@@ -145,7 +146,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                 _ => ("T3 Code".into(), st.t3().map_or(Act::Toggle(What::Home), |a| Act::FocusApp(a.id.clone()))),
             },
             Pill::Shot => (tr("Screenshot").into(), Act::Open(What::Shot)),
-            Pill::Code => (format!("{}: {}", tr("Copy"), st.code.as_ref()?.digits), Act::CopyCode(st.code.as_ref()?.id)),
+            Pill::Code => (format!("{}: {}", tr("Copy"), if st.cfg.alerts.mask_codes {"******"}else{&st.code.as_ref()?.digits}), Act::CopyCode(st.code.as_ref()?.id)),
             Pill::Media => if let Some(t)=&st.track {
                 (format!("{} – {}",t.title,t.artist),Act::Toggle(if st.cfg.bar.classic_home{What::Home}else{What::Music}))
             }else{
@@ -982,7 +983,8 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(8.0);
         }
         Pill::Toast => {
-            let Some(Toast { note: n, native_lease, .. }) = &st.toast else { return };
+            let Some(Toast { note: original, native_lease, .. }) = &st.toast else { return };
+            let n=&*st.display_note(original);
             f.gap(16.0);
             f.add(32.0, |ui, r| match smooth_core::color::Color::parse(&n.body) {
                 _ if !n.aumid.is_empty() || n.face.is_some() => ui.sender(n, r.center(34.0, 34.0)),
@@ -1003,7 +1005,7 @@ fn pill(f: &mut Flow, st: &State) {
             }
             f.gap(8.0);
             f.add(30.0, |ui, r| {
-                ui.icon_button(r.center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.key(), *native_lease));
+                ui.icon_button(r.center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(original.key(), *native_lease));
             });
             f.gap(12.0);
         }
@@ -1036,7 +1038,7 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(18.0);
             f.icon(g::KEY, 14.0, c.dim);
             f.gap(9.0);
-            f.text(&spaced(&k.digits), 16.0, 600, c.text);
+            f.text(&spaced(if st.cfg.alerts.mask_codes{"******"}else{&k.digits}), 16.0, 600, c.text);
             f.gap(10.0);
             f.icon(if k.copied { g::CHECK } else { g::COPY }, 14.0, if k.copied { c.good } else { c.dim });
             f.gap(18.0);
@@ -1088,15 +1090,16 @@ pub fn code(ui: &mut Ui) {
     ui.icon_button(head.cut_right(24.0), g::CLOSE, tr("Close"), Act::Close);
     ui.p.icon(g::KEY, head.cut_left(18.0), 14.0, c.dim);
     head.cut_left(8.0);
-    ui.text(&format!("{} {}", tr("Code from"), k.from), head, 13.0, 400, c.dim);
+    ui.text(&if ui.st.cfg.alerts.mask_codes {tr("Copy").into()}else{format!("{} {}", tr("Code from"), k.from)}, head, 13.0, 400, c.dim);
     a.cut_top(16.0);
     let row = a.cut_top(60.0);
-    let n = k.digits.chars().count();
+    let digits=if ui.st.cfg.alerts.mask_codes {"******"}else{&k.digits};
+    let n = digits.chars().count();
     let half = if n >= 5 { n / 2 } else { n };
     let (w, gap, mid) = (((row.w - 16.0) / n as f32 - 6.0).min(48.0), 6.0, 14.0);
     let total = n as f32 * w + (n as f32 - 1.0) * gap + if half < n { mid - gap } else { 0.0 };
     let mut x = row.cx() - total / 2.0;
-    for (i, ch) in k.digits.chars().enumerate() {
+    for (i, ch) in digits.chars().enumerate() {
         let r = rect(x, row.y, w, row.h);
         ui.p.fill(r, 13.0, if k.copied { c.good.alpha(0.22) } else { c.card });
         ui.center(&ch.to_string(), r, 28.0, 600, if k.copied { c.good } else { c.text });

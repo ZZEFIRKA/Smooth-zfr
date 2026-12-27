@@ -508,7 +508,7 @@ impl App {
                 let k = (200.0 / b.w as f32).min(150.0 / b.h as f32).min(1.0);
                 ((b.w as f32 * k).max(24.0), (b.h as f32 * k).max(24.0))
             }
-            None => ((self.gfx.shared.measure(&clips::title(&item), 13.0, 400, None).0 + 62.0).clamp(90.0, 280.0), 44.0),
+            None => ((self.gfx.shared.measure(&clips::title(&item,self.st.cfg.alerts.mask_codes), 13.0, 400, None).0 + 62.0).clamp(90.0, 280.0), 44.0),
         };
         let (pw, ph) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
         let (st, monitor) = (&self.st, self.st.monitor);
@@ -526,7 +526,7 @@ impl App {
                     let mut r = a.inset(7.0, 7.0);
                     clips::tile(&ui, &item, r.cut_left(30.0), 9.0);
                     r.cut_left(9.0);
-                    ui.text(&clips::title(&item), rect(r.x, r.y, r.w, r.h), 13.0, 400, c.text);
+                    ui.text(&clips::title(&item,self.st.cfg.alerts.mask_codes), rect(r.x, r.y, r.w, r.h), 13.0, 400, c.text);
                     ui.out = Default::default();
                 }
             }

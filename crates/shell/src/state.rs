@@ -1100,6 +1100,15 @@ impl State {
     /// The app behind a notification. Some programs send theirs under a name of their own.
     /// Keep the original Windows identity for permission checks and dismissal.
     /// Redact before requesting an avatar, presenting an accessible label or detecting codes.
+    pub fn display_note<'a>(&self,n:&'a os::notify::Note)->std::borrow::Cow<'a,os::notify::Note>{
+        if self.cfg.alerts.mask_codes && smooth_core::codes::find(&format!("{}\n{}",n.title,n.body)).is_some(){
+            let mut shown=n.clone();
+            shown.title=n.app.clone();
+            shown.body="******".into();
+            return std::borrow::Cow::Owned(shown);
+        }
+        std::borrow::Cow::Borrowed(n)
+    }
     pub fn present_note(&self, n:&mut os::notify::Note)->bool {
         use smooth_core::messenger::{mode,Preview};
         let Some((app,preview))=mode(&self.cfg.alerts.messengers,&n.aumid,&n.app) else{return true;};
@@ -1931,6 +1940,11 @@ mod tests {
         let key=n.key();
         assert!(st.present_note(&mut n));
         assert_eq!(n.body,"Login code 123456");
+        st.cfg.alerts.mask_codes=true;
+        assert_eq!(st.display_note(&n).body,"******");
+        assert_eq!(n.body,"Login code 123456");
+        assert_eq!(n.key(),key);
+        st.cfg.alerts.mask_codes=false;
         st.cfg.alerts.messengers.insert("Telegram".into(),smooth_core::messenger::Preview::App);
         assert!(st.present_note(&mut n));
         assert!(n.link.is_none() && n.face.is_none() && !n.body.contains("123456"));

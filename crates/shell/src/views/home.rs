@@ -302,8 +302,8 @@ pub fn body(ui: &mut Ui) {
             for i in st.stash.live_items(std::time::Instant::now()) {
                 let mut r = a.cut_top(h);
                 let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
-                let title = super::clips::title(i);
-                let sub = if matches!(i.kind, StashKind::Code { .. }) { super::clips::about(i) } else { String::new() };
+                let title = super::clips::title(i,ui.st.cfg.alerts.mask_codes);
+                let sub = if matches!(i.kind, StashKind::Code { .. }) { super::clips::about(i,ui.st.cfg.alerts.mask_codes) } else { String::new() };
                 let s = ui.spot(hit, &format!("{}: {title}", tr("Copy")), 12.0, Act::StashCopy(i.id));
                 s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
                 s.take = i.can_keep().then_some(i.id);
@@ -357,18 +357,18 @@ fn task(ui:&mut Ui, mut r:Rect,i:usize){
     ui.text(&t.text, r, 13.0, 400, if t.done { c.faint } else { c.text });
 }
 fn notice(ui:&mut Ui,mut r:Rect,index:usize){
-    let (st,c)=(ui.st,ui.c);let n=&st.notes[index];let h=r.h;
+    let (st,c)=(ui.st,ui.c);let original=&st.notes[index];let n=&*st.display_note(original);let h=r.h;
     let label=st.note_label(n);
     let title=if smooth_core::messenger::identify(&n.aumid,&n.app).is_some() && !n.title.is_empty() && n.title!=label {
         format!("{label} · {}",n.title)
     }else{n.title.clone()};
 
     let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
-    ui.spot(hit, &format!("{label}: {}. {}", n.title, n.body), 12.0, Act::NoteOpen(n.key(), st.notes_lease));
+    ui.spot(hit, &format!("{label}: {}. {}", n.title, n.body), 12.0, Act::NoteOpen(original.key(), st.notes_lease));
     r.cut_left(8.0);
     ui.sender(n, r.cut_left(34.0).center(32.0, 32.0));
     r.cut_left(10.0);
-    ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.key(), st.notes_lease));
+    ui.icon_button(r.cut_right(30.0).center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(original.key(), st.notes_lease));
     ui.right(&ago(st, n.at), rect(r.right() - 60.0, r.y + 8.0, 56.0, 16.0), 11.5, 400, c.faint);
     ui.text(&title, rect(r.x, r.y + 6.0, r.w - 64.0, 20.0), 13.0, 600, c.text);
     let body = if n.body.is_empty() { label.to_owned() } else { n.body.replace('\n', " ") };
