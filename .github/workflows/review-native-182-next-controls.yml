@@ -1,0 +1,40 @@
+name: Review native Windows gate
+on:
+  push:
+    branches: [review/windows-native-ci-182-next-controls]
+permissions:
+  contents: read
+jobs:
+  native-tests:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Checkout exact review source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: '1d84bd6592dfe3026f5fa9856b24a70f92bdc8d3'
+          persist-credentials: false
+      - name: Verify the source tree
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne '1d84bd6592dfe3026f5fa9856b24a70f92bdc8d3') { throw 'source mismatch' }
+          if ((git rev-parse 'HEAD^{tree}').Trim() -ne 'b5ea2e5daddd77cbd4084273e2f9b255bae6dc42') { throw 'tree mismatch' }
+      - name: Install pinned Rust MSVC
+        run: rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal
+      - name: Check all Windows targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --locked --workspace --all-targets --no-default-features
+      - name: Test Windows workspace with synthetic profile
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-tests'
+          cargo +1.90.0-x86_64-pc-windows-msvc test --locked --workspace --no-default-features -- --test-threads=1
+      - name: Synthetic localized keyboard Status controls
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-tests-keyboard-status'
+          cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features -p smooth-shell views::settings::tests::keyboard_status_editor_renders_exact_localized_controls -- --ignored --exact --test-threads=1
