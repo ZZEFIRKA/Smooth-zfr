@@ -191,6 +191,8 @@ pub struct Config {
     pub look: Look,
     pub workspaces: BTreeMap<String, crate::workspace::Workspace>,
     pub previous_workspace: Option<crate::workspace::Workspace>,
+    #[serde(skip_serializing_if="crate::workspace_suggestions::Settings::is_default")]
+    pub workspace_suggestions: crate::workspace_suggestions::Settings,
     pub saved_themes: BTreeMap<String, Appearance>,
     pub bar: Bar,
     pub home: Home,
@@ -984,6 +986,7 @@ impl Config {
             look: section(&t, "look"),
             workspaces:section(&t,"workspaces"),
             previous_workspace:section(&t,"previous_workspace"),
+            workspace_suggestions:section(&t,"workspace_suggestions"),
             saved_themes:section(&t,"saved_themes"),
             bar: section(&t, "bar"),
             home: section(&t, "home"),
@@ -1044,6 +1047,7 @@ impl Config {
         c
     }
     pub fn repair(&mut self) {
+        self.workspace_suggestions.repair();
         self.alerts.calendar_reminders.repair();
         self.general.shortcuts.repair();
         self.bar.repair_battery_pins();

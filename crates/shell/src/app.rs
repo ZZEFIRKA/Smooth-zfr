@@ -3398,20 +3398,30 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         jobs::wallpaper(&self.link, main, v);
     }
 
-    fn monitors(&self) -> Vec<util::Monitor> {
-        let all = util::monitors();
+    fn monitors(&self) -> Vec<util::Monitor> {self.monitors_for(util::monitors())}
+    fn monitors_for(&self,all:Vec<util::Monitor>)->Vec<util::Monitor>{
         match self.run.screens {
             0 if self.st.cfg.bar.all_screens => all,
             0 => all.into_iter().take(1).collect(),
             bits => all.into_iter().enumerate().filter(|(n, _)| bits >> n & 1 == 1).map(|m| m.1).collect(),
         }
     }
+    fn workspace_observation(epoch:u64,all:&[util::Monitor])->Option<smooth_core::workspace_suggestions::Observation>{
+        use smooth_core::workspace_suggestions::{Display,Observation};
+        Observation::new(epoch,all.iter().map(|m|(m.id,Display{name:m.name.clone(),primary:m.primary,x:m.x,y:m.y,w:m.w,h:m.h,scale_bits:m.scale.to_bits()})).collect())
+    }
     fn build(&mut self) -> Result<()> {
         self.retire_battery_edits();
+        // Recreated input HWNDs cannot inherit an old Settings action even
+        // when the complete display observation is unchanged.
+        self.st.retire_workspace_suggestion_edits();
         self.st.display_profiles.invalidate();
         let epoch=win::display_epoch();
         self.screens.clear();
-        for m in self.monitors() {
+        // FULL connected set before the visible-bar filter. A one-screen bar
+        // on a two-screen desktop must never match a one-screen rule.
+        let (all,complete)=util::monitors_with_proof();let observation=complete.then(||Self::workspace_observation(epoch,&all)).flatten();
+        for m in self.monitors_for(all) {
             self.screens.push(Overlay::new(&self.gfx, &self.st, &m)?);
         }
         for s in &self.screens {
@@ -3421,6 +3431,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.st.main = self.screens.iter().find(|s|s.m.primary).map_or(self.st.monitor,|s|s.m.id);
         if win::prove_display_epoch(epoch) {
             self.st.display_profiles.replace(self.screens.iter().map(|s|(s.m.id,s.m.name.clone())).collect());
+            self.st.observe_workspace_topology(observation);
         } else {
             // DPI or a second display notification arrived during HWND
             // construction: leave inputs/data frozen until the next proof.
@@ -3434,6 +3445,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
+        self.st.observe_workspace_topology(None);
         self.st.retire_panel_merge();
         self.status_focus_next=None;
         self.panel_merge_focus_next=None;
@@ -3476,7 +3488,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // appears identical and no visual rebuild is needed.
         let _=self.to.light.send(power::Cmd::Refresh);
         let epoch=win::display_epoch();
-        let now=self.monitors();
+        let (all,complete)=util::monitors_with_proof();let observation=complete.then(||Self::workspace_observation(epoch,&all)).flatten();
+        let now=self.monitors_for(all);
         let same=now.len()==self.screens.len() && now.iter().zip(&self.screens).all(|(a,b)|*a==b.m);
         if same && (self.settings_resume.is_none() || self.failed==0) {
             if self.st.display_profiles.pending() || !win::display_inputs_current() {
@@ -3489,6 +3502,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.st.display_profiles.replace(now.iter().map(|m|(m.id,m.name.clone())).collect());
                 self.update_drop_access();self.dirty|=topic::ALL;
                 self.after(Tick::RadioBattery,0);
+            }
+            if win::display_epoch()==epoch&&win::display_inputs_current(){
+                if self.st.observe_workspace_topology(observation){self.dirty|=topic::VIEW;}
             }
             if self.gfx.recover() {
                 for s in &mut self.screens { s.invalidate_thumbs(); }
@@ -3623,6 +3639,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let Some(input)=self.screen(ready.placement.monitor).map(|s|s.input)else{return;};
         let saved=self.settings_resume.take().unwrap();
         self.st.display_profiles.retire_edits();
+        self.st.retire_workspace_suggestion_edits();
         self.retire_battery_edits();
         self.shown.panel=Some(Panel{what:What::Settings(ready.page),monitor:ready.placement.monitor,from:Rect::default()});
         apply_settings_resume(&mut self.st,&ready);
@@ -4530,7 +4547,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.cancel_tray_loan();
         if matches!(what,What::Settings(_)) || matches!(self.panel(),Some(What::Settings(_))) {
             self.st.display_profiles.retire_edits();
-            self.st.retire_panel_merge();
+            self.st.retire_panel_merge();self.st.retire_workspace_suggestion_edits();
         }
         // A user opening something else supersedes a pending transient
         // display handover; never resurrect Settings over their new panel.
@@ -4627,7 +4644,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.cancel_tray_loan();
         if matches!(what,What::Settings(_)) || matches!(self.panel(),Some(What::Settings(_))) {
             self.st.display_profiles.retire_edits();
-            self.st.retire_panel_merge();
+            self.st.retire_panel_merge();self.st.retire_workspace_suggestion_edits();
         }
         self.abandon_settings_resume();
         self.remember_foreground();
@@ -4936,7 +4953,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.watch_outside();
             return;
         };
-        if matches!(p.what,What::Settings(_)){self.st.display_profiles.retire_edits();self.st.retire_panel_merge();}
+        if matches!(p.what,What::Settings(_)){self.st.display_profiles.retire_edits();self.st.retire_panel_merge();self.st.retire_workspace_suggestion_edits();}
         if p.what==What::Quick(Quick::Sound){self.st.retire_sound_controls();}
         if matches!(p.what,What::Home|What::Music){self.clear_media_refresh();}
         self.sync_power_scope(false);
@@ -5686,6 +5703,55 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         })
     }
 
+    /// Preview-only display profile rules use the current actual Settings
+    /// row and a fresh full native enumeration, never the filtered overlay
+    /// list or a remembered display address. All mutations require a click.
+    pub(crate) fn edit_workspace_suggestion(&mut self,action:smooth_core::workspace_suggestions::Action,at:crate::acts::At){
+        use smooth_core::workspace_suggestions::Action;
+        let act=Act::WorkspaceSuggestion(action.clone());
+        if self.run.hands_off||self.run.trial||!self.visible||self.quit||!self.display_focus_current()||self.shown.menu.is_some()||at.slot!=Slot::Sheet||
+            !crate::views::settings::workspace_suggestion_action_current(&self.st,&act){return;}
+        let Some(panel)=self.shown.panel.as_ref().filter(|p|p.monitor==at.monitor&&matches!(p.what,What::Settings(_)))else{return;};
+        let visible=|h|unsafe{IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&visible(s.input)&&visible(s.show))else{return;};
+        if self.front()!=self.screens.iter().position(|s|s.m.id==at.monitor).map(|n|(n,Slot::Sheet)){return;}
+        let Some(sheet)=screen.surface(Slot::Sheet).filter(|s|s.what==panel.what)else{return;};
+        let Some(key)=crate::search_identity::activation_key(&act,None)else{return;};
+        let rendered=sheet.page.order().into_iter().any(|place|{
+            let (Some(spot),Some(r))=(sheet.page.spot(place),sheet.page.place(place))else{return false;};
+            crate::search_identity::activation_key(&spot.act,None).as_ref()==Some(&key)&&
+                (!matches!(place,Place::Body(_))||sheet.page.in_view(r))&&r.offset(sheet.rect.x,sheet.rect.y)==at.from
+        });
+        if !rendered{return;}
+        self.set_field(None);
+        if let Some(expected)=action.observation(){
+            let epoch=win::display_epoch();let (all,complete)=util::monitors_with_proof();let actual=complete.then(||Self::workspace_observation(epoch,&all)).flatten();
+            if win::display_epoch()!=epoch||!self.display_focus_current()||actual.as_ref()!=Some(expected)||self.st.workspace_observation.as_ref()!=Some(expected){return;}
+        }
+        if !crate::views::settings::workspace_suggestion_action_current(&self.st,&act){return;}
+        match action {
+            Action::Toggle{before,..}=>{
+                self.st.workspace_suggestion_dismissed=None;
+                self.set(|c|c.workspace_suggestions.enabled=!before);self.persist_pin_settings();
+            }
+            Action::Bind(binding)=>{
+                let mut applied=false;self.set(|c|{applied=binding.apply_proven(c);});
+                if applied{self.st.workspace_suggestion_dismissed=None;self.persist_pin_settings();}
+            }
+            Action::Remove{rule,..}=>{let mut removed=false;self.set(|c|{removed=c.workspace_suggestions.remove(&rule);});if removed{self.persist_pin_settings();}}
+            Action::Dismiss(plan)=>{
+                self.st.workspace_suggestion_dismissed=Some(plan.dismissed());self.st.retire_workspace_suggestion_edits();
+            }
+            Action::Apply(plan)=>{
+                // Existing workspace semantics, including one-step layout
+                // undo; no auto-save of a profile or mutation of live pins.
+                let mut applied=false;self.set(|c|{applied=plan.apply_proven(c);});
+                if applied{self.st.retire_theme_share();self.st.retire_panel_merge();self.st.workspace_suggestion_dismissed=Some(plan.dismissed());}
+            }
+        }
+        self.dirty|=topic::VIEW;
+    }
+
     /// Local panel grouping has the same current Settings sheet/rectangle
     /// proof for pointer, keyboard and queued accessibility invocations.
     pub(crate) fn edit_panel_merge(&mut self,act:Act,at:crate::acts::At){
@@ -5845,6 +5911,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
         self.st.theme_share_changed(&was);
+        if was.workspace_suggestions!=self.st.cfg.workspace_suggestions||
+            ((was.workspace_suggestions.enabled||self.st.cfg.workspace_suggestions.enabled)&&
+             (was.workspaces!=self.st.cfg.workspaces||was.bar.displays!=self.st.cfg.bar.displays||
+              smooth_core::workspace::Workspace::capture(&was)!=smooth_core::workspace::Workspace::capture(&self.st.cfg))){
+            self.st.retire_workspace_suggestion_edits();
+        }
         if smooth_core::panel_merge::layout_changed(&was.bar,&self.st.cfg.bar)
             ||was.general.interface_percent()!=self.st.cfg.general.interface_percent()
             ||was.general.clock_seconds!=self.st.cfg.general.clock_seconds||was.look.compact!=self.st.cfg.look.compact

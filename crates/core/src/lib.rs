@@ -10,6 +10,7 @@ pub mod codes;
 pub mod codex_usage;
 pub mod custom_shortcuts;
 pub mod workspace;
+pub mod workspace_suggestions;
 pub mod status_order;
 pub mod palette_code;
 pub mod config;

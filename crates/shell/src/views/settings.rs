@@ -750,6 +750,7 @@ fn page_rows(l: &mut List, p: Page) {
         }
         Page::Panels => {
             workspaces(l);
+            workspace_suggestions(l);
             l.toggle(tr("Scroll for app volume"),"",cfg.bar.wheel_audio,|c|c.bar.wheel_audio^=true);
             l.section("Discord");
             l.toggle("Discord","",cfg.bar.discord_enabled,|c|c.bar.discord_enabled^=true);
@@ -1369,6 +1370,80 @@ fn workspaces(l: &mut List) {
     }
 }
 
+/// Suggestions are visible local Settings previews, never a background
+/// trigger or automatic workspace switch. The typed button owns its exact
+/// saved target, current layout, topology observation and editor revision.
+pub(crate) fn workspace_suggestion_action_current(st:&State,act:&Act)->bool{
+    use smooth_core::workspace_suggestions::Action;
+    let Act::WorkspaceSuggestion(action)=act else{return false;};
+    if matches!(action,Action::Bind(_)|Action::Remove{..})&&st.settings_choice!=Some(SettingsChoice::WorkspaceSuggestions){return false;}
+    let obs=if st.display_profiles.pending(){None}else{st.workspace_observation.as_ref()};
+    action.current(&st.cfg,obs,st.workspace_suggestion_revision,st.workspace_suggestion_dismissed.as_ref())
+}
+fn suggestion_layout_label(sig:&smooth_core::workspace_suggestions::Signature)->String{
+    sig.displays().map(|d|format!("{}{} · {}×{} · {:.0}% · ({}, {})",d.name.trim_start_matches(r"\\.\"),if d.primary{" *"}else{""},d.w,d.h,
+        f32::from_bits(d.scale_bits)*100.,d.x,d.y)).collect::<Vec<_>>().join("; ")
+}
+fn workspace_suggestions(l:&mut List){
+    use smooth_core::workspace::{Workspace};
+    use smooth_core::workspace_suggestions::{Action,Binding,Dismissed,Preview,MAX_RULES};
+    let st=l.ui.st;let cfg=&st.cfg;let settings=&cfg.workspace_suggestions;let rev=st.workspace_suggestion_revision;
+    let obs=if st.display_profiles.pending(){None}else{st.workspace_observation.as_ref()};
+    let sha=&smooth_platform::util::sha256;
+    let act=Act::WorkspaceSuggestion;
+    l.switch(tr("Suggest profiles by display layout"),tr("Preview only. Never applies automatically."),settings.enabled,act(Action::Toggle{before:settings.enabled,revision:rev}));
+    if !settings.enabled&&settings.rules().is_empty(){return;}
+    if settings.enabled {
+        if let Some(obs)=obs {
+            if let Some(rule)=settings.matched(obs){
+                let dismissed=Dismissed::current(obs,rule);
+                if st.workspace_suggestion_dismissed.as_ref()==Some(&dismissed){l.note(tr("Current layout kept until displays change"));}
+                else if let Some(preview)=Preview::new(cfg,obs,rev,sha){
+                    let (edge,screens,count)=preview.summary();
+                    let detail=format!("{} · {} · {} · {count} {}",preview.workspace(),if edge==Edge::Top{tr("Top")}else{tr("Bottom")},
+                        if screens{tr("On every screen")}else{tr("Main display")},tr("panels"));
+                    l.button(tr("Suggested panel profile"),&detail,tr("Apply"),act(Action::Apply(preview.clone())));
+                    l.note(tr("Applies the saved shared layout. Individual display settings stay."));
+                    l.button(tr("Keep current layout"),tr("Until displays change"),tr("Dismiss"),act(Action::Dismiss(preview)));
+                }else if !rule.profile_current(cfg,sha){
+                    l.note(tr("Linked profile changed or was removed. Bind it again."));
+                }else if cfg.workspaces.get(rule.workspace())!=Some(&Workspace::capture(cfg)){
+                    l.note(tr("Saved profile cannot be previewed safely. Save it again."));
+                }
+            }
+        }else{l.note(tr("Waiting for a complete display layout"));}
+    }
+    let open=st.settings_choice==Some(SettingsChoice::WorkspaceSuggestions);
+    let title=tr("Display layout rules");let help=tr("Bind an existing panel profile to the connected displays");
+    let matches=l.matches(title,help);
+    l.button(title,help,if open{tr("Hide")}else{tr("Choose")},Act::SettingsChoice(SettingsChoice::WorkspaceSuggestions));
+    if !open{return;}
+    let query=matches.then(||std::mem::take(&mut l.query));
+    for rule in settings.rules(){
+        let summary=suggestion_layout_label(rule.signature());
+        l.button(rule.workspace(),&summary,tr("Remove"),act(Action::Remove{rule:rule.clone(),revision:rev}));
+    }
+    if settings.enabled {
+        if let Some(obs)=obs{
+            let summary=suggestion_layout_label(obs.signature());
+            l.note(&format!("{}: {summary}",tr("Connected displays")));
+            if cfg.workspaces.is_empty(){l.note(tr("Save a panel profile first"));}
+            else if settings.rules().len()>=MAX_RULES&&settings.matched(obs).is_none(){l.note(tr("Remove a display rule before adding another"));}
+            else{
+                let help=tr("Suggest on this exact display layout");
+                // Only hash visible candidates in the expanded editor. The
+                // user can search for any remaining workspace name.
+                let matching:Vec<_>=cfg.workspaces.keys().filter(|name|l.matches(name,help)).take(25).cloned().collect();
+                for name in matching.iter().take(24){
+                    if let Some(binding)=Binding::new(cfg,obs,name,rev,sha){l.button(name,help,tr("Bind"),act(Action::Bind(binding)));}
+                }
+                if matching.len()>24{l.note(tr("Search for another saved profile to bind it"));}
+            }
+        }
+    }
+    if let Some(query)=query{l.query=query;}
+}
+
 /// The editor rearranges saved local panels, not running native tray
 /// registrations. Offline/hidden items stay part of the exact membership.
 pub(crate) fn panel_merge_action_current(st:&State,act:&Act)->bool{
@@ -1765,6 +1840,72 @@ mod tests {
     use smooth_compose::Gfx;
     use smooth_platform::util::SystemLook;
     use windows::Win32::System::WinRT::*;
+
+    #[test]
+    fn workspace_suggestion_action_requires_exact_observed_full_topology_and_manual_override(){
+        use smooth_core::workspace_suggestions::{Action,Binding,Display,Observation,Preview};
+        let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.cfg.repair();st.cfg.bar.edge=Edge::Top;st.cfg.save_workspace("Docked".into());st.cfg.bar.edge=Edge::Bottom;
+        let full=|epoch|Observation::new(epoch,vec![(1,Display{name:"fixture1".into(),primary:true,x:0,y:0,w:1920,h:1080,scale_bits:1f32.to_bits()}),
+            (2,Display{name:"fixture2".into(),primary:false,x:1920,y:0,w:2560,h:1440,scale_bits:1.25f32.to_bits()})]).unwrap();
+        // The visible bar profile map intentionally has just one monitor.
+        st.display_profiles.replace(vec![(1,"fixture1".into())]);st.observe_workspace_topology(Some(full(0)));
+        assert!(!st.cfg.workspace_suggestions.enabled);
+        st.cfg.workspace_suggestions.enabled=true;st.settings_choice=Some(SettingsChoice::WorkspaceSuggestions);
+        let bind=Binding::new(&st.cfg,st.workspace_observation.as_ref().unwrap(),"Docked",st.workspace_suggestion_revision,&smooth_platform::util::sha256).unwrap();
+        assert!(workspace_suggestion_action_current(&st,&Act::WorkspaceSuggestion(Action::Bind(bind.clone()))));
+        assert!(bind.apply_proven(&mut st.cfg));st.retire_workspace_suggestion_edits();
+        let preview=Preview::new(&st.cfg,st.workspace_observation.as_ref().unwrap(),st.workspace_suggestion_revision,&smooth_platform::util::sha256).unwrap();
+        let action=Act::WorkspaceSuggestion(Action::Apply(preview));assert!(workspace_suggestion_action_current(&st,&action));
+        st.dismiss_current_workspace_suggestion();assert!(!workspace_suggestion_action_current(&st,&action));
+        let dismissed=st.workspace_suggestion_dismissed.clone();assert!(dismissed.is_some());
+        st.observe_workspace_topology(None);assert!(st.workspace_suggestion_dismissed==dismissed);
+        st.observe_workspace_topology(Some(full(0)));assert!(st.workspace_suggestion_dismissed==dismissed);
+        let plan=Preview::new(&st.cfg,st.workspace_observation.as_ref().unwrap(),st.workspace_suggestion_revision,&smooth_platform::util::sha256).unwrap();
+        assert!(!workspace_suggestion_action_current(&st,&Act::WorkspaceSuggestion(Action::Apply(plan))));
+        st.observe_workspace_topology(Some(full(1)));assert!(st.workspace_suggestion_dismissed.is_none());let plan=Preview::new(&st.cfg,st.workspace_observation.as_ref().unwrap(),st.workspace_suggestion_revision,&smooth_platform::util::sha256).unwrap();
+        let action=Act::WorkspaceSuggestion(Action::Apply(plan));assert!(workspace_suggestion_action_current(&st,&action));
+        st.display_profiles.invalidate();assert!(!workspace_suggestion_action_current(&st,&action));
+    }
+    #[test]
+    #[ignore="Windows synthetic off-screen profile suggestion editor"]
+    fn workspace_suggestion_editor_stays_off_and_renders_exact_explicit_actions()->windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(),"::workspace_suggestion_editor_stays_off_and_renders_exact_explicit_actions")){return Ok(());}
+        use smooth_core::workspace_suggestions::{Action,Binding,Display,Observation};
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;
+        for language in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(language);
+            let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language});
+            st.cfg.repair();st.cfg.bar.edge=Edge::Top;st.cfg.save_workspace("Docked".into());st.cfg.bar.edge=Edge::Bottom;
+            st.display_profiles.replace(vec![(1,"fixture1".into())]);
+            let obs=Observation::new(0,vec![(1,Display{name:"fixture1".into(),primary:true,x:0,y:0,w:1920,h:1080,scale_bits:1f32.to_bits()})]).unwrap();
+            st.observe_workspace_topology(Some(obs.clone()));st.settings_choice=Some(SettingsChoice::WorkspaceSuggestions);
+            for width in [340u32,440,612]{
+                gfx.offscreen(width,1600,1.0,|p|{
+                    let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:960.,h:720.});let a=ui.p.area();
+                    workspace_suggestions(&mut List{ui:&mut ui,a,query:String::new(),dry:false,heading:None});
+                    assert!(ui.out.spots.iter().any(|s|matches!(s.act,Act::WorkspaceSuggestion(Action::Toggle{before:false,..}))));
+                    assert!(!ui.out.spots.iter().any(|s|matches!(s.act,Act::WorkspaceSuggestion(Action::Bind(_)|Action::Apply(_)|Action::Dismiss(_)))));
+                })?;
+            }
+            st.cfg.workspace_suggestions.enabled=true;let bind=Binding::new(&st.cfg,&obs,"Docked",st.workspace_suggestion_revision,&smooth_platform::util::sha256).unwrap();
+            assert!(bind.apply_proven(&mut st.cfg));st.retire_workspace_suggestion_edits();let saved=st.cfg.clone();
+            for width in [340u32,440,612]{
+                gfx.offscreen(width,1600,1.0,|p|{
+                    let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:960.,h:720.});let a=ui.p.area();
+                    workspace_suggestions(&mut List{ui:&mut ui,a,query:String::new(),dry:false,heading:None});
+                    assert!(ui.out.spots.iter().any(|s|matches!(s.act,Act::WorkspaceSuggestion(Action::Toggle{before:true,..}))));
+                    assert!(ui.out.spots.iter().any(|s|matches!(s.act,Act::WorkspaceSuggestion(Action::Apply(_)))&&workspace_suggestion_action_current(&st,&s.act)));
+                    assert!(ui.out.spots.iter().any(|s|matches!(s.act,Act::WorkspaceSuggestion(Action::Dismiss(_)))));
+                    assert!(ui.out.spots.iter().all(|s|s.r.x>=0.0&&s.r.w>0.0&&s.r.right()<=width as f32+0.1));
+                })?;assert_eq!(st.cfg,saved);
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
+    }
 
     #[test]
     fn panel_merge_editor_rejects_stale_selection_aba_and_hides_saved_keys(){

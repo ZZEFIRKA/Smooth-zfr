@@ -263,36 +263,31 @@ pub struct Monitor {
     pub scale: f32,
     pub primary: bool,
 }
-pub fn monitors() -> Vec<Monitor> {
+pub fn monitors() -> Vec<Monitor> {monitors_with_proof().0}
+/// A full connected-set observation for optional display layout suggestions.
+/// Keep the existing best-effort overlay fallback, but never let a skipped
+/// monitor or unresolved DPI masquerade as an exact one-monitor/100% match.
+pub fn monitors_with_proof()->(Vec<Monitor>,bool){
+    struct Scan{rows:Vec<Monitor>,complete:bool}
     unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
         unsafe {
-            let out = &mut *(l.0 as *mut Vec<Monitor>);
-            let mut i = MONITORINFOEXW::default();
-            i.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-            if GetMonitorInfoW(m, &mut i as *mut _ as _).as_bool() {
-                let (mut dx, mut dy) = (96, 96);
-                let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-                let r = i.monitorInfo.rcMonitor;
-                out.push(Monitor {
-                    id: m.0 as isize,
-                    name: text(&i.szDevice),
-                    x: r.left,
-                    y: r.top,
-                    w: r.right - r.left,
-                    h: r.bottom - r.top,
-                    scale: dx as f32 / 96.0,
-                    primary: i.monitorInfo.dwFlags & 1 != 0,
-                });
-            }
+            let out=&mut *(l.0 as *mut Scan);
+            let mut i=MONITORINFOEXW::default();
+            i.monitorInfo.cbSize=size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(m,&mut i as *mut _ as _).as_bool(){
+                let (mut dx,mut dy)=(96,96);
+                if GetDpiForMonitor(m,MDT_EFFECTIVE_DPI,&mut dx,&mut dy).is_err()||dx==0||dy==0||dx!=dy{out.complete=false;}
+                let r=i.monitorInfo.rcMonitor;
+                out.rows.push(Monitor{id:m.0 as isize,name:text(&i.szDevice),x:r.left,y:r.top,w:r.right-r.left,h:r.bottom-r.top,scale:dx as f32/96.0,
+                    primary:i.monitorInfo.dwFlags&1!=0});
+            }else{out.complete=false;}
             true.into()
         }
     }
-    let mut v: Vec<Monitor> = vec![];
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut v as *mut _ as isize));
-    }
-    v.sort_by_key(|m| (!m.primary, m.x, m.y));
-    v
+    let mut scan=Scan{rows:vec![],complete:true};
+    if !unsafe{EnumDisplayMonitors(None,None,Some(add),LPARAM(&mut scan as *mut _ as isize))}.as_bool(){scan.complete=false;}
+    scan.rows.sort_by_key(|m|(!m.primary,m.x,m.y));
+    (scan.rows,scan.complete)
 }
 pub fn cursor() -> (i32, i32) {
     let mut p = POINT::default();

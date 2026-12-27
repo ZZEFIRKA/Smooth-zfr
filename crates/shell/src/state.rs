@@ -154,6 +154,7 @@ pub enum SettingsChoice {
     Projects,
     Integrations,
     Workspaces,
+    WorkspaceSuggestions,
     StatusOrder,
     DisplayAnchors,
     Themes,
@@ -486,6 +487,7 @@ pub enum Act {
     ChooseProject,
     OpenProject(String, crate::projects::Target),
     ApplyWorkspace(String),
+    WorkspaceSuggestion(smooth_core::workspace_suggestions::Action),
     UndoWorkspace,
     SaveWorkspace,
     ClearSettingsSearch,
@@ -734,6 +736,9 @@ pub struct State {
     pub colour_edit: Option<(ColourSetting,String,(f32,f32,f32))>,
     pub settings_choice: Option<SettingsChoice>,
     pub status_selected: Option<smooth_core::status_order::Item>,
+    pub workspace_observation:Option<smooth_core::workspace_suggestions::Observation>,
+    pub workspace_suggestion_dismissed:Option<smooth_core::workspace_suggestions::Dismissed>,
+    pub workspace_suggestion_revision:u64,
     pub panel_merge_source: Option<smooth_core::panel_merge::Selection>,
     pub panel_merge_undo: Option<smooth_core::panel_merge::Undo>,
     pub panel_merge_revision:u64,
@@ -943,6 +948,9 @@ impl State {
             colour_edit: None,
             settings_choice: None,
             status_selected: None,
+            workspace_observation:None,
+            workspace_suggestion_dismissed:None,
+            workspace_suggestion_revision:1,
             panel_merge_source:None,
             panel_merge_undo:None,
             panel_merge_revision:1,
@@ -1096,6 +1104,28 @@ impl State {
     /// Only the live clock uses the seconds preference; event times use clock().
     pub fn current_clock(&self) -> String {
         smooth_core::date::wall_clock(self.now, self.h24(), self.cfg.general.clock_seconds)
+    }
+    pub fn retire_workspace_suggestion_edits(&mut self){
+        self.workspace_suggestion_revision=self.workspace_suggestion_revision.saturating_add(1);
+    }
+    pub fn observe_workspace_topology(&mut self,next:Option<smooth_core::workspace_suggestions::Observation>)->bool {
+        if self.workspace_observation==next{return false;}
+        if let Some(obs)=next.as_ref(){
+            if self.workspace_suggestion_dismissed.as_ref().is_some_and(|d|!d.same_observation(obs)){self.workspace_suggestion_dismissed=None;}
+        }
+        // Unknown/partial observations freeze suggestions and retire old
+        // UI actions, but cannot undo the user's manual dismissal.
+        self.workspace_observation=next;
+        self.retire_workspace_suggestion_edits();true
+    }
+    /// Manual profile selection/undo wins until the native topology changes
+    /// or the user deliberately binds/enables the feature again.
+    pub fn dismiss_current_workspace_suggestion(&mut self){
+        use smooth_core::workspace_suggestions::Dismissed;
+        if let Some(obs)=&self.workspace_observation{if let Some(rule)=self.cfg.workspace_suggestions.matched(obs){
+            self.workspace_suggestion_dismissed=Some(Dismissed::current(obs,rule));
+        }}
+        self.retire_workspace_suggestion_edits();
     }
     pub fn retire_panel_merge(&mut self){
         self.panel_merge_revision=self.panel_merge_revision.saturating_add(1);

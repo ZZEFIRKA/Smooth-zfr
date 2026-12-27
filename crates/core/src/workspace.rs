@@ -31,6 +31,20 @@ pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && name.chars().count() <= 40 && !name.chars().any(char::is_control)
 }
 impl Workspace {
+    /// A preview may describe layout only, never raw saved group/app keys.
+    pub fn display_summary(&self)->(Edge,bool,usize){(self.edge,self.screens,self.order.len())}
+    /// Reversible preflight for an explicit suggested profile. Reject old
+    /// malformed layouts that would be repaired into another presentation,
+    /// or any change outside the existing Workspace allowlist + undo slot.
+    pub(crate) fn exact_switch(c:&Config,name:&str)->Option<Config>{
+        let target=c.workspaces.get(name)?;let before=Self::capture(c);
+        if target==&before{return None;}
+        let mut next=c.clone();next.switch_workspace(name);
+        if &Self::capture(&next)!=target{return None;}
+        let mut reverted=next.clone();before.restore(&mut reverted);
+        reverted.previous_workspace=c.previous_workspace.clone();
+        (reverted==*c).then_some(next)
+    }
     pub fn capture(c: &Config) -> Self {
         let b = &c.bar;
         Self {

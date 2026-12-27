@@ -339,6 +339,27 @@ fn legacy_table(lang: Lang) -> Option<&'static HashMap<&'static str, &'static st
 
 fn extra(lang:Lang,key:&str)->Option<&'static str>{
     let (ru,pl)=match key {
+        "Suggest profiles by display layout"=>("Предлагать профили по конфигурации экранов","Sugeruj profile według układu ekranów"),
+        "Applies the saved shared layout. Individual display settings stay."=>("Применяется общий сохранённый вид. Настройки отдельных экранов сохраняются.","Stosuje zapisany wspólny układ. Ustawienia poszczególnych ekranów pozostają."),
+        "Preview only. Never applies automatically."=>("Только предложение. Без автоматического применения.","Tylko podgląd. Nigdy nie stosuje automatycznie."),
+        "Current layout kept until displays change"=>("Текущая конфигурация сохранится до изменения экранов","Bieżący układ pozostanie do zmiany ekranów"),
+        "Suggested panel profile"=>("Предлагаемый профиль панелей","Sugerowany profil paneli"),
+        "Keep current layout"=>("Оставить текущую конфигурацию","Zachowaj bieżący układ"),
+        "Until displays change"=>("До изменения экранов","Do zmiany ekranów"),
+        "Dismiss"=>("Скрыть","Odrzuć"),
+        "Linked profile changed or was removed. Bind it again."=>("Связанный профиль изменён или удалён. Привяжите его заново.","Powiązany profil zmieniono lub usunięto. Powiąż ponownie."),
+        "Saved profile cannot be previewed safely. Save it again."=>("Не удалось безопасно проверить профиль. Сохраните его заново.","Nie można bezpiecznie sprawdzić profilu. Zapisz go ponownie."),
+        "Waiting for a complete display layout"=>("Ожидание полной конфигурации экранов","Oczekiwanie na pełny układ ekranów"),
+        "Display layout rules"=>("Правила конфигураций экранов","Reguły układu ekranów"),
+        "Bind an existing panel profile to the connected displays"=>("Привяжите сохранённый профиль панелей к подключённым экранам","Powiąż zapisany profil paneli z podłączonymi ekranami"),
+        "Connected displays"=>("Подключённые экраны","Podłączone ekrany"),
+        "Save a panel profile first"=>("Сначала сохраните профиль панелей","Najpierw zapisz profil paneli"),
+        "Remove a display rule before adding another"=>("Удалите правило экранов перед добавлением нового","Usuń regułę ekranów przed dodaniem następnej"),
+        "Suggest on this exact display layout"=>("Предлагать при этой точной конфигурации экранов","Sugeruj dla tego dokładnego układu ekranów"),
+        "Bind"=>("Привязать","Powiąż"),
+        "Search for another saved profile to bind it"=>("Найдите другой сохранённый профиль через поиск","Wyszukaj inny zapisany profil do powiązania"),
+        "panels"=>("панелей","paneli"),
+
         "Merge panels" => ("Объединить панели", "Połącz panele"),
         "Group background panels without dragging" => ("Группировка фоновых панелей без перетаскивания", "Grupuj panele aplikacji w tle bez przeciągania"),
         "Panel" => ("Панель", "Panel"),

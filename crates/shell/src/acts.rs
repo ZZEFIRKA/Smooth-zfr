@@ -190,6 +190,7 @@ impl App {
             // Menu cancellation already closed the menu at the dispatch boundary.
             Act::None | Act::CancelMenu | Act::Slide(_) | Act::SettingsGrip => {}
             Act::SettingsChoice(k) => {
+                if k==SettingsChoice::WorkspaceSuggestions||self.st.settings_choice==Some(SettingsChoice::WorkspaceSuggestions){self.st.retire_workspace_suggestion_edits();}
                 if k==SettingsChoice::MergeTrayPanels||self.st.settings_choice==Some(SettingsChoice::MergeTrayPanels){
                     self.st.retire_panel_merge();
                 }
@@ -880,7 +881,7 @@ impl App {
             }
             Act::ApplyWorkspace(name) => {
                 if self.st.cfg.workspaces.contains_key(&name) {
-                    self.st.retire_theme_share();
+                    self.st.dismiss_current_workspace_suggestion();self.st.retire_theme_share();
                     self.st.retire_panel_merge();
                     // A Settings invocation keeps the sheet open, as before;
                     // a Start/search result closes it.
@@ -890,12 +891,13 @@ impl App {
             }
             Act::UndoWorkspace => {
                 if self.st.cfg.previous_workspace.is_some(){
-                    self.st.retire_theme_share();
+                    self.st.dismiss_current_workspace_suggestion();self.st.retire_theme_share();
                     self.st.retire_panel_merge();
                     self.set(smooth_core::config::Config::undo_workspace);
                 }
             }
             Act::SaveWorkspace => self.save_workspace(),
+            Act::WorkspaceSuggestion(action)=>self.edit_workspace_suggestion(action,at),
             Act::SaveTheme=>self.save_theme(),
             Act::AdvancedLook=>{self.st.advanced_look^=true;self.dirty|=topic::VIEW;}
             Act::TrayPin(key) => {
