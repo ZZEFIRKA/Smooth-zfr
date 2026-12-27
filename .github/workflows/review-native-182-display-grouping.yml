@@ -1,0 +1,43 @@
+name: Review native Windows gate
+on:
+  push:
+    branches: [review/windows-native-ci-182-display-grouping]
+permissions:
+  contents: read
+jobs:
+  native-tests:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Checkout exact review source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: '34aa22e0786ae8414ac0cba493a29725d12f5c32'
+          persist-credentials: false
+      - name: Verify the source tree
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne '34aa22e0786ae8414ac0cba493a29725d12f5c32') { throw 'source mismatch' }
+          if ((git rev-parse 'HEAD^{tree}').Trim() -ne '52ad48562c0d57831baf5466fb1ed93d01fda14a') { throw 'tree mismatch' }
+      - name: Install pinned Rust MSVC
+        run: rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal
+      - name: Check all Windows targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --locked --workspace --all-targets --no-default-features
+      - name: Test Windows workspace with synthetic profile
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-tests'
+          cargo +1.90.0-x86_64-pc-windows-msvc test --locked --workspace --no-default-features -- --test-threads=1
+
+      - name: Explicit display anchor and panel grouping offscreen fixtures
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-tests'
+          cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features -p smooth-shell local_builtin_anchors_render_exact_display_and_reset_without_tray_groups -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features -p smooth-shell panel_merge_preview_and_undo_have_exact_localized_controls -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
