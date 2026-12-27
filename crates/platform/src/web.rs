@@ -163,6 +163,10 @@ mod tests {
                 assert!(at.elapsed() < Duration::from_secs(5), "loopback fixture not reached");
                 std::thread::sleep(Duration::from_millis(10));
             };
+            // On Windows an accepted socket can inherit the listener's nonblocking mode.
+            // Wait for the HTTP headers even when accept wins the race with the first write.
+            connection.set_nonblocking(false).unwrap();
+            connection.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
             connection.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut request = Vec::new();
             let mut chunk = [0; 1024];
