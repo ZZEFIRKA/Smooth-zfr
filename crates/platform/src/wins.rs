@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[path="wins_tray_focus.rs"]
 mod tray_focus;
-pub use tray_focus::{TrayWindow,TrayReturn,sole_tray_window};
+pub use tray_focus::{TrayWindow,TrayReturn,sole_tray_window,messenger_attention};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Win {
@@ -785,8 +785,35 @@ pub fn listed_game(exe: &str) -> bool {
     })
 }
 
+/// What Explorer puts its own surfaces in: the bubbles for volume and brightness, but also Alt+Tab and Task View.
+const ISLAND: &str = "XamlExplorerHostIslandWindow";
+/// Small enough for a bubble. The others cover the screen, or most of it.
+fn bubble_size(r: RECT, screen: RECT) -> bool {
+    let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+    let ((w, h), (sw, sh)) = (size(r), size(screen));
+    w > 0 && h > 0 && w * 3 < sw && h * 6 < sh
+}
+fn is_bubble(h: HWND) -> bool {
+    unsafe {
+        let mut r = RECT::default();
+        let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetWindowRect(h, &mut r).is_ok() && GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() && bubble_size(r, m.rcMonitor)
+    }
+}
+/// Hide it, if it is still what it was. Explorer shows it again by itself the next time, whether we are there or not.
+pub fn hide_bubble(h: isize) {
+    let h = hwnd(h);
+    unsafe {
+        if IsWindowVisible(h).as_bool() && class(h) == ISLAND && is_bubble(h) {
+            // Not waiting: if Explorer hangs, the bar must not hang with it.
+            let _ = ShowWindowAsync(h, SW_HIDE);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Change {
+    Bubble(isize),
     /// Something appeared, disappeared, moved between desktops or was minimised.
     List,
     /// The window in front moved or changed size; only with `FOLLOW`.
@@ -836,6 +863,7 @@ pub fn watch(post: Post<Change>) {
                 MOVED.set(Some(now));
                 Change::Moved
             }
+            EVENT_OBJECT_SHOW if class(h)==ISLAND && is_bubble(h)=>Change::Bubble(id(h)),
             EVENT_OBJECT_SHOW => return,
             _ => Change::List,
         };

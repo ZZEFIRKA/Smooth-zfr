@@ -68,7 +68,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         let name = args.first().map_or("bar", |s| s.as_str());
         if has("headset-battery") {
-            st.cfg.bar.headset_battery = Some("Headphones".into());
+            st.cfg.bar.battery_pins=vec![smooth_core::config::BatteryPin{name:"Headphones".into(),id:None}];
         }
         if has("device-batteries") {
             device_batteries(&mut st, !has("bluetooth-off"));
@@ -101,11 +101,11 @@ pub fn run(args: &[String]) -> Result<()> {
                 let device = &mut st.radio_devices.as_mut().expect("demo devices")[1];
                 device.source = os::radio_battery::Source::HeadsetControl;
                 device.estimated = true;
-                st.cfg.bar.headset_battery = Some(device.name.clone());
-                st.cfg.bar.headset_battery_id = Some(device.id.clone());
+                st.cfg.bar.battery_pins.push(smooth_core::config::BatteryPin{name:device.name.clone(),id:Some(device.id.clone())});
             }
         }
         if has("app-output") {
+            st.cfg.general.show_app_audio_routing = true;
             st.app_output_menu = st.sound.sessions.first().map(|s| s.exe.clone());
         }
         if name == "layers" {
@@ -169,8 +169,7 @@ fn device_batteries(st: &mut State, bluetooth_on: bool) {
             charging: None, source: Source::WindowsProperty, container: None, estimated: false },
     ]);
     st.net.bluetooth = Some(bluetooth_on);
-    st.cfg.bar.headset_battery = Some("Wireless Mouse".into());
-    st.cfg.bar.headset_battery_id = Some("receiver:preview-mouse".into());
+    st.cfg.bar.battery_pins=st.radio_devices.as_ref().unwrap().iter().map(|d|smooth_core::config::BatteryPin{name:d.name.clone(),id:Some(d.id.clone())}).collect();
 }
 
 fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
@@ -669,6 +668,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         at: Instant::now(),
         can_next: true,
         can_prev: true,
+        can_toggle:true,
         can_seek: true,
         sources: 2,
     });

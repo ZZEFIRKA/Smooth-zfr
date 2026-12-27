@@ -1,10 +1,12 @@
 # Smooth-zfr
 
-A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.5.0**, maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA), builds on [Smooth 0.5.0 by fursonek](https://github.com/fursonek/smooth/releases/tag/v0.5.0) with [selected later changes](https://github.com/fursonek/smooth/commit/f8599a8).
+A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.6.0**, maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA), builds on [Smooth 0.6.0 by fursonek](https://github.com/fursonek/smooth/releases/tag/v0.6.0).
 
 [**Download smooth.exe**](https://github.com/ZZEFIRKA/Smooth-zfr/releases/latest/download/smooth.exe)
 
 ## Features
+
+- Multiple wireless battery pins, compact device selectors, custom Ctrl+Shift shortcuts and a detachable Show desktop button.
 
 - Per-app messenger alerts in **Settings → Notifications → Messengers**. Choose full previews, app name only or silence for each app. Windows supplies previews. For Telegram and other apps with custom popups, enable Windows notifications in the app for message text. Taskbar flashes provide an optional activity hint without message content.
 - Windows Start pin sync, local folders, sortable search and a native Start editor shortcut. Taskbar pins stay separate.
@@ -38,5 +40,7 @@ Optional Spotify and Google Calendar connections are explained in the [setup gui
 [Report a bug](https://github.com/ZZEFIRKA/Smooth-zfr/issues) · [Suggest a feature](https://github.com/ZZEFIRKA/Smooth-zfr/discussions/1) · [Help and build instructions](SUPPORT.md) · [Changelog](CHANGELOG.md)
 
 See the [roadmap](ROADMAP.md) for per-monitor profiles, app integrations, audio scenes and accessibility work.
+
+[How to integrate upstream changes](docs/UPSTREAM.md)
 
 Original shell by fursonek and Smooth contributors. [GPL-3.0-only](LICENSE).

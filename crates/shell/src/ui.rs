@@ -117,6 +117,8 @@ pub fn action_available(st: &State, act: &Act) -> bool {
             st.stash.fresh(*id,std::time::Instant::now()).is_some_and(|i|matches!(&i.kind, smooth_core::stash::StashKind::Code{code,from} if code==&c.digits && from==&c.from))),
         Act::StashClearSnapshot(ids)=>crate::views::clips::clear_snapshot(st,std::time::Instant::now()).as_ref()==Some(ids),
         Act::DisplayProfile(edit) => st.display_profiles.valid(&st.cfg.bar,edit),
+        Act::SoundControl(edit) => st.sound_control_current(edit),
+        Act::ShowAppAudioRouting(on) => st.cfg.general.show_app_audio_routing != *on,
         _ => true,
     }
 }
@@ -375,14 +377,19 @@ impl<'a, 'p> Ui<'a, 'p> {
         let on = self.st.field == Some(f);
         let secret = f == Field::WifiPassword;
         // Avoid cloning the raw secret just to make a masked rendering.
-        let shown=if secret{"•".repeat(t.len())}else{t.text.clone()};
-        if shown.is_empty() {
-            self.text(placeholder, a, size, 400, self.c.faint);
-        }
-        let x=|at:usize|self.p.measure(&if secret{"•".repeat(at.min(t.len()))}else{t.before(at)},size,400);
-        let caret = x(t.caret);
-        let marked = t.selection();
-        let marked = (marked.0 != marked.1).then(|| (x(marked.0), x(marked.1)));
+        let composing=on && t.composing();
+        let caret_at=if composing {t.display_caret()}else{t.caret};
+        let shown=if secret {
+            let (a,b)=t.selection();
+            let len=if composing {t.len()-(b-a)+t.preedit.as_ref().map_or(0,|p|p.text.chars().count())}else{t.len()};
+            "•".repeat(len)
+        } else if composing {t.display_text()} else {t.text.clone()};
+        if shown.is_empty() { self.text(placeholder, a, size, 400, self.c.faint); }
+        let x=|at:usize|self.p.measure(&shown.chars().take(at).collect::<String>(),size,400);
+        let caret=x(caret_at);
+        let preedit=on.then(||t.preedit_range()).flatten().map(|(l,r)|(x(l),x(r)));
+        let (l,r)=t.selection();
+        let marked=(!composing && l!=r).then(||(x(l),x(r)));
         // Keep the caret in view.
         let shift = (caret - a.w + 4.0).max(0.0);
         self.out.edits.push((f, rect(a.x - shift, a.y, a.w + shift, a.h), size));
@@ -392,6 +399,10 @@ impl<'a, 'p> Ui<'a, 'p> {
         }
         if !shown.is_empty() {
             self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);
+        }
+        if let Some((l, r)) = preedit {
+            let y = a.cy() + size * 0.65;
+            self.p.fill(rect(a.x + l - shift, y, (r - l).max(2.0), 1.5), 0.75, self.c.accent.alpha(0.85));
         }
         self.p.unclip();
         if on {

@@ -1,6 +1,18 @@
 # Changelog
 
-For full notes, see the linked releases and [revision handoff](docs/REVISION.md). Smooth-zfr is based on [Smooth 0.5.0](https://github.com/fursonek/smooth/releases/tag/v0.5.0) with [selected later changes](https://github.com/fursonek/smooth/commit/f8599a8).
+## [1.6.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.6.0) - 2026-12-27
+
+Based on [Smooth 0.6.0 by fursonek and contributors](https://github.com/fursonek/smooth/releases/tag/v0.6.0).
+
+- Click the cover or song title to open its player. The Spotify pill keeps playback information ready while the library is closed. Controls stay tied to the displayed player.
+- Pin multiple wireless batteries. Choose headphones and microphone from compact selectors. Turn on **Show per-app audio routing** in General for the full mixer.
+- Add Ctrl+Shift shortcuts for Start, quick settings, Tray, clipboard, notifications and sound. Win+N, Win+Ctrl+V and Ctrl+Esc keep their individual switches.
+- Enable the movable **Show desktop** button in Panels. Existing layouts keep the corner shortcut. Refresh Wi-Fi directly in the network list.
+- Compose Chinese, Japanese and Korean text inside search fields. The screenshot editor tries Snipping Tool on an editing copy, with Paint as a fallback.
+- Use Claude Desktop usage history independently of Claude Code. Codex respects a custom home folder and ignores readings from before a sign-in change.
+- Improved tray registration and repeat clicks, Steam shortcuts, message privacy, keyboard navigation, audio visualization on secondary outputs and notification polling.
+
+Smooth-zfr keeps its separate music and calendar panels, Start folders, taskbar pins, per-display layouts, themes and update channel.
 
 ## [1.5.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.5.0) - 2026-12-27
 

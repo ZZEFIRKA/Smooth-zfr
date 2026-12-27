@@ -817,6 +817,13 @@ fn initial_import_never_flashes_known_deleted_apps_and_exclusions_survive_failed
     assert!(st.reconciled_start_config().is_none(), "wait until launch identities have arrived");
     assert_eq!(pinned(&st), ["keep", "folderOne", "folderTwo"]);
     st.apps = ["removed1", "removed2", "removed3", "folderOne", "folderTwo", "keep", "imported", "future", "dock"].iter().map(|s| smooth_platform::apps::App { id: (*s).into(), name: (*s).into(), ..Default::default() }).collect();
+    let prior=st.cfg.clone();
+    st.catalog_partial=true;
+    assert!(st.reconciled_start_config().is_none(),"partial app identities must not consume migration or rewrite history");
+    st.rebuild_native_start();
+    assert_eq!(st.cfg,prior);
+    assert_eq!(pinned(&st),["keep","folderOne","folderTwo"]);
+    st.catalog_partial=false;
     let apply = |st: &mut State| {
         if let Some(cfg) = st.reconciled_start_config() { st.cfg = cfg; st.rebuild_native_start(); }
     };

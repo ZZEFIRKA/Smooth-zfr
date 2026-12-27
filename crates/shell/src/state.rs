@@ -114,6 +114,7 @@ pub enum Rank {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
     SettingsSearch,
+    CustomShortcut(smooth_core::custom_shortcuts::Action),
     PaletteCode,
     WorkspaceName,
     ThemeName,
@@ -329,9 +330,33 @@ impl WifiPrompt {
     pub fn matches(&self,net:&os::net::Net)->bool{net.wifi==Some(true)&&net.wifi_adapter==Some(self.adapter)&&net.networks.iter().any(|w|w.ssid==self.ssid&&!w.connected)}
 }
 
+/// A Sound choice is bound to the current visible mixer generation, not
+/// supplied by a row index/friendly name or an earlier expanded dropdown.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SoundChoice {
+    EndpointMenu(os::audio::EndpointKind, bool),
+    Endpoint(os::audio::EndpointKind, String),
+    AppMenu(String, bool),
+    AppRoute(String, Option<String>),
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct SoundEdit { pub generation: u64, pub choice: SoundChoice }
+impl std::fmt::Debug for SoundEdit {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        let kind=match &self.choice {
+            SoundChoice::EndpointMenu(..)=>"endpoint menu",
+            SoundChoice::Endpoint(..)=>"endpoint",
+            SoundChoice::AppMenu(..)=>"app menu",
+            SoundChoice::AppRoute(..)=>"app route",
+        };
+        f.debug_struct("SoundEdit").field("generation",&self.generation).field("kind",&kind).finish()
+    }
+}
+
 /// What happens when something is clicked.
 #[derive(Clone)]
 pub enum Act {
+    ShowDesktop,
     SwitchLayout,
     None,
     CancelMenu,
@@ -354,6 +379,7 @@ pub enum Act {
     SpotifyDisconnect,
     Spotify(crate::spotify::Command,Option<crate::spotify_volume::ProviderKey>),
     SpotifyVolume(crate::spotify_volume::Source, u8),
+    BatteryPin(crate::views::device_battery::Edit),
     StartPin(String, bool),
     Folder(Option<String>),
     NameFolder(String, bool),
@@ -412,14 +438,14 @@ pub enum Act {
     Slide(Slide),
     Result(crate::search_identity::Invocation),
     Session(Session),
+    ScanWifi,
     Wifi(bool),
     Bluetooth(bool),
     Connect(u64, String, bool),
     Disconnect(u64, String),
     MuteMic,
-    Output(String),
-    AppOutputMenu(String),
-    AppOutput(String, Option<String>),
+    SoundControl(SoundEdit),
+    ShowAppAudioRouting(bool),
     Mute,
     MuteApp(String, bool),
     Mode(os::power::Mode),
@@ -517,6 +543,8 @@ pub struct Toast {
 pub enum To {
     /// Whoever sent it.
     Sender,
+    /// Content-free native taskbar activity, not launch authority.
+    Activity,
     /// A thread of T3 Code.
     Thread(String),
     Update,
@@ -674,6 +702,14 @@ pub struct State {
     pub naming: Option<(String, bool)>,
 
     pub apps: Vec<os::apps::App>,
+    /// An actual failed or incomplete catalogue read cannot authorize
+    /// persisted pin/history repair; positive rows still serve search.
+    pub catalog_partial:bool,
+    /// A complete native sample independently authorizes native taskbar aliases.
+    pub catalog_native_partial:bool,
+    /// Deny-only duplicate evidence survives incomplete samples, even if
+    /// duplicate rows were filtered out of the visible cold catalogue.
+    pub catalog_ambiguous:HashSet<String>,
     pub wins: Vec<os::wins::Win>,
     /// Window → app id.
     pub owner: HashMap<isize, String>,
@@ -700,6 +736,7 @@ pub struct State {
     pub spotify: crate::spotify::Snapshot,
     pub spotify_volume: crate::spotify_volume::Edit,
     pub spotify_local_volume:Option<(crate::spotify_volume::Source,u8)>,
+    pub spotify_local_observed_at:Option<Instant>,
     pub spotify_local_muted:bool,
     pub track: Option<os::media::Track>,
     /// Ephemeral exact selected native media session, never saved.
@@ -708,10 +745,15 @@ pub struct State {
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
+    pub sound_endpoint_menu: Option<os::audio::EndpointKind>,
     pub app_output_menu: Option<String>,
+    /// Transient mixer control generation; never persisted.
+    pub sound_control_generation: u64,
     pub net: os::net::Net,
     /// None until the first receiver scan (or after its readings expire).
     pub radio_devices: Option<Vec<os::radio_battery::Device>>,
+    /// Ephemeral generation for rendered device-pin edits, never persisted.
+    pub(crate) battery_edit_generation:u64,
     pub headsetcontrol_status: crate::headsetcontrol::Status,
     pub battery: Option<os::power::Battery>,
     pub screens: Vec<os::power::Screen>,
@@ -801,6 +843,9 @@ fn cached_native_start(bar: &smooth_core::config::Bar) -> Option<smooth_core::pi
 }
 
 impl State {
+    pub(crate) fn retire_battery_edits(&mut self){
+        self.battery_edit_generation=self.battery_edit_generation.saturating_add(1);
+    }
     pub fn bar_colour_default(&self) -> Color {
         use smooth_core::color::rgb;
         if self.pal.dark { Color::BLACK } else { rgb(0xe8eaf3) }
@@ -847,6 +892,9 @@ impl State {
             folder: None,
             naming: None,
             apps: vec![],
+            catalog_partial:false,
+            catalog_native_partial:false,
+            catalog_ambiguous:HashSet::new(),
             wins: vec![],
             owner: Default::default(),
             names: Default::default(),
@@ -868,16 +916,19 @@ impl State {
             music_offset: [0; 3],
             spotify: Default::default(),
             spotify_volume: Default::default(),
-            spotify_local_volume:None,spotify_local_muted:false,
+            spotify_local_volume:None,spotify_local_observed_at:None,spotify_local_muted:false,
             track: None,
             media_source: 0,
             players: vec![],
             cover: None,
             levels: Default::default(),
             sound: Default::default(),
+            sound_endpoint_menu: None,
             app_output_menu: None,
+            sound_control_generation: 1,
             net: Default::default(),
             radio_devices: None,
+            battery_edit_generation:1,
             headsetcontrol_status: Default::default(),
             battery: None,
             screens: vec![],
@@ -1015,7 +1066,6 @@ impl State {
     pub fn present_note(&self, n:&mut os::notify::Note)->bool {
         use smooth_core::messenger::{mode,Preview};
         let Some((app,preview))=mode(&self.cfg.alerts.messengers,&n.aumid,&n.app) else{return true;};
-        n.app=app.into();
         if preview!=Preview::Message {
             n.title=app.into();
             n.body=smooth_core::i18n::tr("New activity").into();
@@ -1023,6 +1073,11 @@ impl State {
             n.link=None;
         }
         preview!=Preview::Off
+    }
+    /// A canonical messenger name is presentation only. Keep the original
+    /// Windows app name and AUMID for existing sender resolution.
+    pub fn note_label<'a>(&self, n: &'a os::notify::Note) -> &'a str {
+        smooth_core::messenger::identify(&n.aumid, &n.app).map_or(n.app.as_str(), |app| app)
     }
     pub fn sender(&self, n: &os::notify::Note) -> String {
         let (id, name) = (&n.aumid, &n.app);
@@ -1100,6 +1155,32 @@ impl State {
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)
     }
+    /// Repeated raw launcher IDs may describe different commands. Keep
+    /// presentation rows intact, but never let first-match pick an action.
+    pub fn observe_catalog_authority(&mut self,observed:HashSet<String>,partial:bool,native_complete:bool){
+        if partial{self.catalog_ambiguous.extend(observed);}
+        else{self.catalog_ambiguous=observed;}
+        // Even a complete list may contain conflicting raw launchers.
+        // Never rewrite a saved pin or alias to an ambiguous action ID.
+        let conflict=!self.catalog_ambiguous.is_empty();
+        self.catalog_partial=partial||conflict;
+        self.catalog_native_partial=!native_complete||conflict;
+    }
+    pub fn catalog_id_unambiguous(&self,id:&str)->bool{
+        !self.catalog_ambiguous.contains(&id.to_ascii_lowercase()) &&
+            self.apps.iter().filter(|a|a.id.eq_ignore_ascii_case(id)).take(2).count()<=1
+    }
+    pub fn app_action(&self,id:&str)->Option<&os::apps::App>{
+        self.catalog_id_unambiguous(id).then(||self.app(id)).flatten()
+    }
+    /// Never collapse different windows under a conflict-bearing launcher
+    /// identity (including a raw AUMID omitted from a partial catalogue).
+    /// The existing neutral running-only item still supports window actions.
+    pub fn catalog_window_owner(&self,hwnd:isize,aumid:&str,owner:String)->String{
+        if !self.catalog_id_unambiguous(aumid)||!self.catalog_id_unambiguous(&owner){
+            format!("smooth:unresolved-window:{hwnd}")
+        }else{owner}
+    }
     pub fn pins(&self) -> &[String] {
         if self.cfg.bar.native_taskbar_pins && self.native_taskbar_loaded {
             &self.taskbar_pins
@@ -1167,7 +1248,7 @@ impl State {
     /// A cold start can receive the export before the installed catalogue.
     /// Until then actions on cached tiles must use their saved exact identities.
     pub fn using_cached_start(&self) -> bool {
-        self.native_start.is_none() || self.apps.is_empty() && self.cfg.bar.start_native_seen.is_some()
+        self.catalog_partial || self.native_start.is_none() || self.apps.is_empty() && self.cfg.bar.start_native_seen.is_some()
     }
     pub fn local_start_folders(&self) -> bool {
         !self.uses_native_start() || if self.using_cached_start() {
@@ -1261,7 +1342,7 @@ impl State {
     /// Derive the persisted history update only from a complete ordered native
     /// read and the installed catalog. App applies it via the normal save path.
     pub fn reconciled_start_config(&self) -> Option<smooth_core::config::Config> {
-        if !self.cfg.bar.native_start_pins || self.native_start_status != smooth_core::pins::ReadStatus::Read
+        if self.catalog_partial || !self.cfg.bar.native_start_pins || self.native_start_status != smooth_core::pins::ReadStatus::Read
             || self.apps.is_empty() { return None; }
         let source = self.native_start.as_ref()?;
         let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
@@ -1306,6 +1387,10 @@ impl State {
         // different workers. Rebuild from the last complete resolved observation
         // before a usable fresh source exists, including any intervening local edits.
         // Never treat those cached identities as a complete read for reconciliation.
+        if self.catalog_partial {
+            if let Some(cached)=cached_native_start(&self.cfg.bar){self.native_start_view=Some(cached);}
+            return;
+        }
         let proposed = self.reconciled_start_config();
         let bar = proposed.as_ref().map_or(&self.cfg.bar, |c| &c.bar);
         let cached = cached_native_start(bar);
@@ -1350,6 +1435,12 @@ impl State {
     }
     pub fn rebuild_native_taskbar(&mut self) {
         if !self.native_taskbar_loaded { return; }
+        if self.catalog_native_partial {
+            // Keep the last resolved native view. At cold start use only
+            // the actual native shortcut IDs, never a partial alias guess.
+            if self.taskbar_pins.is_empty(){self.taskbar_pins=self.shortcuts.iter().map(|(id,_)|id.clone()).collect();}
+            return;
+        }
         let apps: Vec<_> = self.apps.iter().filter(|a| !a.browser_profile_hint() && !self.browser_profiles.claimed(&a.id) && !self.browser_profiles.claimed(&a.native.shortcut)).map(|a| a.pin_identity()).collect();
         let source = smooth_core::pins::NativeStart {
             pins: self.shortcuts.iter().map(|(id, target)| smooth_core::pins::NativePin { id: id.clone(), target: if self.browser_profiles.claimed(id) { String::new() } else { target.clone() }, ..Default::default() }).collect(),
@@ -1357,9 +1448,78 @@ impl State {
         };
         self.taskbar_pins = source.resolved(&apps).into_iter().map(|(id, _)| id).collect();
     }
+    /// A Web result may only permit looking for a distinctly local Windows
+    /// session. With a configured account, require a current native Spotify
+    /// player as well; the session worker still proves audible exact identity.
+    pub fn spotify_local_fallback(&self)->bool{
+        !self.external_media()&&self.spotify.local_volume_allowed&&crate::spotify::current_volume_proof(&self.spotify)&&
+            (self.spotify.auth.is_none()||self.track.as_ref().is_some_and(|t|os::media::spotify_source(&t.app)))
+    }
+    pub fn app_audio_routing(&self) -> bool {
+        self.cfg.general.show_app_audio_routing && self.sound.routing
+    }
+    pub fn sound_edit(&self, choice: SoundChoice) -> Act {
+        Act::SoundControl(SoundEdit { generation: self.sound_control_generation, choice })
+    }
+    pub fn sound_session(&self, exe: &str) -> Option<&os::audio::Session> {
+        if exe.is_empty() { return None; }
+        let mut rows=self.sound.sessions.iter().filter(|s|s.exe.eq_ignore_ascii_case(exe));
+        let row=rows.next()?;
+        (rows.next().is_none() && row.exe == exe).then_some(row)
+    }
+    pub fn sound_control_current(&self, edit: &SoundEdit) -> bool {
+        if edit.generation != self.sound_control_generation || edit.generation == u64::MAX { return false; }
+        match &edit.choice {
+            SoundChoice::EndpointMenu(kind, open) =>
+                *open != (self.sound_endpoint_menu == Some(*kind)) &&
+                self.sound.endpoints(*kind).iter().any(|d|self.sound.endpoint(*kind,&d.id).is_some()),
+            SoundChoice::Endpoint(kind,id) =>
+                self.sound_endpoint_menu == Some(*kind) && self.sound.endpoint(*kind,id).is_some(),
+            SoundChoice::AppMenu(exe,open) =>
+                self.app_audio_routing() && self.sound_session(exe).is_some() &&
+                    *open != (self.app_output_menu.as_ref() == Some(exe)),
+            SoundChoice::AppRoute(exe,output) => self.app_audio_routing() &&
+                self.sound_session(exe).is_some_and(|s| s.output.as_ref() != output.as_ref()) &&
+                match output {
+                    None => true, // explicit reset button, even if old device is disconnected
+                    Some(id) => self.app_output_menu.as_ref() == Some(exe) &&
+                        self.sound.endpoint(os::audio::EndpointKind::Output,id).is_some(),
+                },
+        }
+    }
+    pub fn retire_sound_controls(&mut self) {
+        self.sound_control_generation = self.sound_control_generation.saturating_add(1);
+        self.sound_endpoint_menu = None;
+        self.app_output_menu = None;
+    }
+    /// Ignore scalar/mute refreshes for control identity; changes to actual
+    /// endpoint lists/defaults and visible app-route rows retire old actions.
+    pub fn sound_controls_changed(&self, next: &os::audio::Sound) -> bool {
+        self.sound.devices != next.devices || self.sound.inputs != next.inputs ||
+            self.sound.device != next.device || self.sound.input != next.input ||
+            self.cfg.general.show_app_audio_routing &&
+                (self.sound.routing != next.routing ||
+                 !self.sound.sessions.iter().map(|s|(&s.exe,&s.output))
+                     .eq(next.sessions.iter().map(|s|(&s.exe,&s.output))))
+    }
+
+    pub fn fresh_spotify_local(&self,now:Instant)->bool{
+        self.spotify_local_observed_at.is_some_and(|seen|crate::spotify::fresh_observation(seen,now,std::time::Duration::from_secs(4)))
+    }
+    /// A closed pill may show actual configured Connect metadata when GSMTC
+    /// is absent. This is not a fabricated native track or seek target.
+    pub fn pill_connect(&self)->Option<&crate::spotify::ConnectPlayer>{
+        if self.track.is_some()||self.spotify.control_view!=crate::spotify::view_epoch()||!self.spotify.fresh_player(Instant::now()){
+            return None;
+        }
+        self.spotify.connect_selected(false).filter(|d|!d.title.trim().is_empty())
+    }
     pub fn spotify_control(&self)->Option<&(crate::spotify_volume::Source,u8)>{
-        if self.external_media(){return None;}
-        self.spotify.volume.as_ref().or_else(||self.spotify.local_volume_allowed.then_some(self.spotify_local_volume.as_ref()).flatten()).filter(|(source,_)|crate::spotify::accepts(source))
+        if self.external_media()||self.spotify.control_view!=crate::spotify::view_epoch()||!crate::spotify::current_volume_proof(&self.spotify){return None;}
+        let web=self.spotify.connect_selected(self.track.is_some());
+        self.spotify.volume.as_ref().filter(|(source,_)|matches!(source,crate::spotify_volume::Source::Web(id,_) if web.is_some_and(|d|d.id==*id)))
+            .or_else(||(self.spotify_local_fallback()&&self.fresh_spotify_local(Instant::now())).then_some(self.spotify_local_volume.as_ref()).flatten())
+            .filter(|(source,_)|crate::spotify::accepts(source))
     }
     pub fn external_media(&self) -> bool {
         !self.cfg.bar.spotify_only && self.track.as_ref().is_some_and(|t| !os::media::spotify_source(&t.app))
@@ -1406,7 +1566,7 @@ impl State {
             Pill::Code
         } else if self.timer.is_some() {
             Pill::Timer
-        } else if self.track.is_some() {
+        } else if self.track.is_some()||self.pill_connect().is_some() {
             Pill::Media
         } else if let Some(i) = self.next_event() {
             Pill::Next(i)
@@ -1507,6 +1667,90 @@ pub struct AgendaEvent<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixer_actions_bind_exact_flow_id_generation_and_explicit_routing_opt_in(){
+        use os::audio::{Device,EndpointKind,Session};
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let d=|id:&str|Device{id:id.into(),name:"same name".into(),headphones:false};
+        st.sound.devices=vec![d("speaker-a"),d("speaker-b")];
+        st.sound.inputs=vec![d("mic-a")];
+        st.sound.device="speaker-b".into();st.sound.input="mic-a".into();
+        st.sound.routing=true;
+        st.sound.sessions=vec![Session{exe:"app.exe".into(),volume:0.5,muted:false,playing:true,output:Some("speaker-b".into())}];
+        let edit=|st:&State,choice|match st.sound_edit(choice){Act::SoundControl(e)=>e,_=>unreachable!()};
+        let menu=edit(&st,SoundChoice::EndpointMenu(EndpointKind::Output,true));
+        let route=edit(&st,SoundChoice::AppMenu("app.exe".into(),true));
+        assert!(st.sound_control_current(&menu));
+        assert!(!st.sound_control_current(&route));
+        assert_eq!(st.sound.sessions[0].output.as_deref(),Some("speaker-b"));
+        st.retire_sound_controls();st.sound_endpoint_menu=Some(EndpointKind::Output);
+        assert!(!st.sound_control_current(&menu));
+        let a=edit(&st,SoundChoice::Endpoint(EndpointKind::Output,"speaker-a".into()));
+        let b=edit(&st,SoundChoice::Endpoint(EndpointKind::Output,"speaker-b".into()));
+        let wrong=edit(&st,SoundChoice::Endpoint(EndpointKind::Input,"speaker-a".into()));
+        assert!(st.sound_control_current(&a)&&st.sound_control_current(&b));
+        assert!(!st.sound_control_current(&wrong));
+        let key=|e:SoundEdit|crate::search_identity::activation_key(&Act::SoundControl(e),None);
+        assert_ne!(key(a.clone()),key(b));
+        let mut incoming=st.sound.clone();incoming.volume=0.25;incoming.sessions[0].muted=true;
+        assert!(!st.sound_controls_changed(&incoming));
+        incoming.devices[0].id="replacement".into();
+        assert!(st.sound_controls_changed(&incoming));
+        st.retire_sound_controls();st.sound=incoming;
+        st.sound_endpoint_menu=Some(EndpointKind::Output);
+        assert!(!st.sound_control_current(&a));
+        let replacement=edit(&st,SoundChoice::Endpoint(EndpointKind::Output,"replacement".into()));
+        assert!(st.sound_control_current(&replacement));
+        assert_ne!(key(a),key(replacement));
+        st.cfg.general.show_app_audio_routing=true;st.retire_sound_controls();
+        let route=edit(&st,SoundChoice::AppMenu("app.exe".into(),true));
+        assert!(st.sound_control_current(&route));
+        st.retire_sound_controls();st.app_output_menu=Some("app.exe".into());
+        let target=edit(&st,SoundChoice::AppRoute("app.exe".into(),Some("replacement".into())));
+        assert!(st.sound_control_current(&target));
+        st.cfg.general.show_app_audio_routing=false;st.retire_sound_controls();
+        assert!(!st.sound_control_current(&target));
+        assert_eq!(st.sound.sessions[0].output.as_deref(),Some("speaker-b"));
+    }
+    #[test]
+    fn cached_pin_cannot_launch_a_known_duplicate_omitted_from_cold_partial_catalogue(){
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        assert!(st.apps.is_empty());
+        st.observe_catalog_authority(HashSet::from(["same".into()]),true,false);
+        assert!(!st.catalog_id_unambiguous("SAME"));
+        assert!(st.catalog_id_unambiguous("unknown-manual-pin"));
+        assert_eq!(st.catalog_window_owner(22,"SAME","fallback.exe".into()),"smooth:unresolved-window:22");
+        assert_eq!(st.catalog_window_owner(23,"","same".into()),"smooth:unresolved-window:23");
+        assert_eq!(st.catalog_window_owner(24,"other","ordinary.exe".into()),"ordinary.exe");
+        st.observe_catalog_authority(HashSet::new(),true,true);
+        assert!(!st.catalog_id_unambiguous("same"));
+        assert!(st.catalog_partial&&st.catalog_native_partial);
+        // Full enumerations are still not repair authority if identities conflict.
+        st.observe_catalog_authority(HashSet::from(["same".into()]),false,true);
+        assert!(st.catalog_partial&&st.catalog_native_partial);
+        assert!(!st.catalog_id_unambiguous("same"));
+        st.observe_catalog_authority(HashSet::new(),false,true);
+        assert!(st.catalog_id_unambiguous("same"));
+        assert!(!st.catalog_partial&&!st.catalog_native_partial);
+    }
+    #[test]
+    fn native_taskbar_alias_survives_unavailable_steam_without_persisted_repairs(){
+        use smooth_core::pins::ReadStatus;
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        st.cfg.bar.native_taskbar_pins=true;
+        st.catalog_partial=true;
+        st.catalog_native_partial=true;
+        let exe=r"C:\Mock\tool.exe";
+        st.apps.push(os::apps::App{id:"Current".into(),target:exe.into(),..Default::default()});
+        let before=st.cfg.clone();
+        st.accept_native_taskbar(vec![(r"C:\Mock\tool.lnk".into(),exe.into())],ReadStatus::Read);
+        assert_eq!(st.taskbar_pins,[r"C:\Mock\tool.lnk"]);
+        st.catalog_native_partial=false;
+        st.rebuild_native_taskbar();
+        assert_eq!(st.taskbar_pins,["Current"]);
+        assert_eq!(st.cfg,before);
+        assert!(st.reconciled_start_config().is_none());
+    }
     #[test]
     fn unresolved_window_is_never_an_idle_pin() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: false, animations: false, h24: true, language: smooth_core::config::Lang::En });
@@ -1633,7 +1877,7 @@ mod tests {
     #[test]
     fn private_messenger_preview_preserves_identity_without_message_data() {
         let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});
-        let mut n=os::notify::Note{id:9,arrival_ticks:10,at:1,app:"Telegram Desktop".into(),aumid:"Telegram.TelegramDesktop".into(),title:"Example".into(),body:"Login code 123456".into(),link:Some("https://example.org".into()),face:None};
+        let mut n=os::notify::Note{id:9,arrival_ticks:10,at:1,app:"Telegram Desktop".into(),aumid:"Telegram.TelegramDesktop".into(),title:"Example".into(),body:"Login code 123456".into(),link:Some("https://example.org".into()),face:Some(smooth_core::toast::Face{path:"fixture-face".into(),round:true})};
         let key=n.key();
         assert!(st.present_note(&mut n));
         assert_eq!(n.body,"Login code 123456");
@@ -1642,6 +1886,8 @@ mod tests {
         assert!(n.link.is_none() && n.face.is_none() && !n.body.contains("123456"));
         assert_eq!(n.title,"Telegram");
         assert_eq!(n.key(),key);
+        assert_eq!(n.app,"Telegram Desktop");
+        assert_eq!(st.note_label(&n),"Telegram");
         st.cfg.alerts.messengers.insert("Telegram".into(),smooth_core::messenger::Preview::Off);
         assert!(!st.present_note(&mut n));
     }

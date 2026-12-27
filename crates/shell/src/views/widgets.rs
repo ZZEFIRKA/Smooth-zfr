@@ -307,11 +307,12 @@ const LIMIT: f32 = 44.0;
 const LINE: f32 = 20.0;
 /// The worst that is about to happen to an account.
 fn trouble(p: &Plan, now: i64) -> Option<String> {
+    if p.historical(){return None;}
     let soon = p.windows.iter().filter(|w| w.used < 99.5).filter_map(|w| Some((w.runs_out(now)?, w)));
     soon.min_by_key(|s| s.0).map(|(s, w)| format!("{}: {} {}", window_name(w), tr("at this pace runs out in"), span(s)))
 }
 fn plan_height(p: &Plan, now: i64) -> f32 {
-    let lines = trouble(p, now).is_some() as u8 + (p.spare > 0) as u8;
+    let lines = trouble(p, now).is_some() as u8 + (p.spare > 0) as u8  + 2 * p.historical() as u8;
     26.0 + HEAD + p.windows.len() as f32 * LIMIT + lines as f32 * LINE + 10.0
 }
 fn plans_height(st: &State) -> f32 {
@@ -349,7 +350,7 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
         None => letter(ui.p, &c, &p.maker, icon),
     }
     h.cut_left(9.0);
-    if now - p.seen > 1800 {
+    if !p.historical() && now - p.seen > 1800 {
         let old = format!("{} {}", tr("Last seen"), span(now - p.seen));
         let w = ui.p.measure(&old, 11.5, 400) + 4.0;
         ui.right(&old, h.cut_right(w), 11.5, 400, c.faint);
@@ -359,16 +360,21 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
     if p.name != p.maker {
         ui.text(&p.maker, h, 12.0, 400, c.faint);
     }
+    if p.historical(){
+        ui.text(tr("Recorded usage, account unverified"),q.cut_top(LINE),11.5,400,c.faint);
+        let old=format!("{} {}",tr("Last seen"),span(now.saturating_sub(p.seen).max(0)));
+        ui.text(&old,q.cut_top(LINE),11.5,400,c.faint);
+    }
     for w in &p.windows {
         let mut l = q.cut_top(LIMIT);
-        let v = w.measured(now).map(|used| used / 100.0);
-        let shown = v.map(|v| st.cfg.ai.shown(v));
+        let v = (if p.historical(){w.observed()}else{w.measured(now)}).map(|used| used / 100.0);
+        let shown = v.map(|v| if p.historical(){v}else{st.cfg.ai.shown(v)});
         let mut t = l.cut_top(20.0);
         let value = shown.map(percent).unwrap_or_else(|| "—".into());
         let colour = v.map_or(c.dim, |v| if v > 0.8 { load_color(&c, v) } else { c.text });
         ui.right(&value, t.cut_right(42.0), 13.0, 600, colour);
         let left = w.resets_at - now;
-        let when = if v.is_none() { tr("Awaiting refresh").into() } else {
+        let when = if p.historical(){tr("Recorded used").into()}else if v.is_none() { tr("Awaiting refresh").into() } else {
             match left {
                 _ if w.resets_at <= 0 => String::new(),
                 1.. => format!("{} {}", tr("resets in"), span(left)),
@@ -384,7 +390,7 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
             ui.p.fill(rect(bar.x, bar.y, (bar.w * shown.min(1.0)).max(7.0), 7.0), 3.5, load_color(&c, v));
         }
         // Only measured windows have a meaningful pace marker.
-        if let Some(g) = v.and_then(|_| w.gone(now)) {
+        if let Some(g) = v.filter(|_|!p.historical()).and_then(|_| w.gone(now)) {
             let x = bar.x + bar.w * st.cfg.ai.shown(g);
             ui.p.fill(rect(x.clamp(bar.x + 1.0, bar.right() - 3.0), bar.y - 2.0, 2.0, 11.0), 1.0, c.text.alpha(0.55));
         }

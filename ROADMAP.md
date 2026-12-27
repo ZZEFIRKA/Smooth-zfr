@@ -26,6 +26,13 @@ The first milestone shipped in 1.3.0. Later milestones describe planned work. Th
 - [x] Improve tray focus, native track refresh, repeated Alt+Tab and edge snapping.
 - [ ] Verify custom popups and native banners with live messages across desktop and Store builds.
 
+## 1.6 · Smooth 0.6 and desktop controls
+
+- [x] Record the upstream tag and commit in Git ancestry for three-way updates.
+- [x] Integrate the 1.5 handoff for Spotify, shortcuts, tray, wireless batteries and audio.
+- [x] Port inline composition, Wi-Fi refresh, notification polling and player links.
+- [ ] Verify physical receiver reconnects, native IME candidate windows and mixed-DPI fullscreen transitions on additional devices.
+
 ## Next · Per-monitor controls
 
 - Allow independent ordering and anchors by display. Preview a move before applying it and provide a keyboard path back to the primary display.

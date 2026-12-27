@@ -569,6 +569,9 @@ fn page_rows(l: &mut List, p: Page) {
             l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, tr("24 h") => Clock::H24, tr("12 h") => Clock::H12));
             l.toggle(tr("Show seconds"), "", cfg.general.clock_seconds, |c| c.general.clock_seconds ^= true);
             l.toggle(tr("Week starts on Monday"), "", cfg.general.week_starts_monday, |c| c.general.week_starts_monday ^= true);
+            l.section(tr("Sound"));
+            l.switch(tr("Show per-app audio routing"),tr("Existing Windows output assignments are kept."),cfg.general.show_app_audio_routing,
+                Act::ShowAppAudioRouting(!cfg.general.show_app_audio_routing));
             l.section(tr("Windows"));
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
@@ -708,12 +711,21 @@ fn page_rows(l: &mut List, p: Page) {
                     })),
                 ]);
             }
+            let desktop=cfg.bar.desktop_button;
+            let key="control:desktop";
+            let group=cfg.bar.tray_groups.iter().find(|g|g.icons.iter().any(|k|k==key)).map(|g|g.id);
+            l.pick(tr("Show desktop"),"", &[
+                (tr("Off"),!desktop,Rc::new(move|c|{c.bar.desktop_button=false;if let Some(id)=group{c.bar.remove_tray_icon(id,key);}})),
+                (tr("Together"),desktop&&group.is_none(),Rc::new(move|c|{c.bar.desktop_button=true;if let Some(id)=group{c.bar.remove_tray_icon(id,key);}})),
+                (tr("Separate"),desktop&&group.is_some(),Rc::new(move|c|{c.bar.desktop_button=true;c.bar.place_tray_icon(key.into(),None,None);})),
+            ]);
             l.section(tr("Device battery"));
-            if let Some(device) = &cfg.bar.headset_battery {
-                l.button(tr("Device battery"), device, tr("Hide"), Act::Set(Rc::new(|c| { c.bar.headset_battery = None; c.bar.headset_battery_id = None; })));
-            } else {
-                l.button(tr("Device battery"), tr("Pin a Bluetooth or wireless USB device's battery"), tr("Choose"), Act::Open(What::Quick(Quick::Bluetooth)));
+            for (index,pin) in cfg.bar.battery_pins.iter().enumerate(){
+                let same=cfg.bar.battery_pins.iter().filter(|p|p.name.eq_ignore_ascii_case(&pin.name)).count();
+                let name=if same>1{format!("{} · {} {}",pin.name,tr("Device"),cfg.bar.battery_pins[..index].iter().filter(|p|p.name.eq_ignore_ascii_case(&pin.name)).count()+1)}else{pin.name.clone()};
+                l.button(tr("Device battery"),&name,tr("Unpin"),Act::BatteryPin(super::device_battery::Edit::saved_unpin(st,pin)));
             }
+            l.button(tr("Device battery"),tr("Pin a Bluetooth or wireless USB device's battery"),tr("Choose"),Act::Open(What::Quick(Quick::Bluetooth)));
             headsetcontrol(l);
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));
@@ -898,13 +910,25 @@ fn page_rows(l: &mut List, p: Page) {
                 cfg.general.clips_key,
                 |c| c.general.clips_key ^= true,
             );
+            l.section(tr("Extra shortcuts"));
+            l.note(tr("Type Ctrl+Shift+K, for example, and press Enter. Use a letter, digit or F1–F12; empty clears."));
+            l.note(tr("These are additional local shortcuts. Windows defaults stay separate; unavailable in fullscreen or elevated apps."));
+            use smooth_core::custom_shortcuts::Action as Shortcut;
+            for (action,title) in [
+                (Shortcut::Start,tr("Start and search")),(Shortcut::Quick,tr("Quick settings")),
+                (Shortcut::Tray,tr("Tray")),(Shortcut::Clips,tr("What you copied")),
+                (Shortcut::Notifications,tr("Notifications")),(Shortcut::Sound,tr("Volume mixer")),
+            ]{
+                l.field(title,"",Field::CustomShortcut(action),tr("Not assigned"));
+            }
+            l.note(tr("An extra shortcut takes precedence over the same combination in ordinary apps. Clipboard and notification permissions still apply."));
             l.section(tr("All shortcuts"));
             for (k, t) in [
                 ("Win", tr("Start and search")),
                 ("Win + 1…9", tr("Open or switch to an app on the bar")),
                 ("Win + Shift + 1…9", tr("New window of that app")),
                 ("Win + A", tr("Quick settings")),
-                ("Win + B", tr("Apps in the background")),
+                ("Win + B", tr("Tray")),
                 ("Win + V", tr("What you copied")),
                 ("Alt + Tab", tr("Switch windows")),
                 ("Ctrl + ↵", tr("Open a result as administrator")),
@@ -931,15 +955,15 @@ fn page_rows(l: &mut List, p: Page) {
                 }
             }
             l.toggle("Claude Code", tr("Reads your limits from its status line, never your account"), cfg.ai.claude, |c| c.ai.claude ^= true);
+            l.toggle("Claude Desktop", tr("Recorded usage, account unverified"), cfg.ai.claude_desktop, |c| c.ai.claude_desktop ^= true);
             if cfg.ai.claude {
-                l.toggle("Claude Desktop", tr("Include local usage history"), cfg.ai.claude_desktop, |c| c.ai.claude_desktop ^= true);
                 if st.claude_ready {
                     l.row("Claude Code", tr("Connected: limits update while you use it"), 0.0);
                 } else {
                     l.button("Claude Code", tr("Reads your limits from its status line, never your account"), tr("Connect"), Act::ClaudeSetup);
                 }
             }
-            l.toggle("Codex", tr("Reads what it writes down on this PC"), cfg.ai.codex, |c| c.ai.codex ^= true);
+            l.toggle("Codex", tr("Recorded usage, account unverified"), cfg.ai.codex, |c| c.ai.codex ^= true);
             for (i, s) in cfg.ai.sources.iter().enumerate() {
                 let name = if s.starts_with("https://") { short_url(s) } else { smooth_platform::util::file_stem(s) };
                 let sub = match st.found.own.get(i) {
@@ -958,14 +982,19 @@ fn page_rows(l: &mut List, p: Page) {
                     let used = p.main(cfg.ai.number, utc(st)).map_or(String::new(), |w| {
                         w.measured(utc(st)).map_or_else(|| tr("Awaiting refresh").into(), |used| limit(&cfg.ai, used))
                     });
-                    let sub = if p.maker == p.name { used } else { format!("{}, {used}", p.maker) };
+                    let sub = if p.historical(){tr("Recorded usage, account unverified").into()}
+                        else if p.maker == p.name { used } else { format!("{}, {used}", p.maker) };
                     let to = |s: Seat| -> Change {
                         let id = p.id.clone();
                         Rc::new(move |c: &mut Config| {
                             c.ai.accounts.insert(id.clone(), s);
                         })
                     };
-                    l.pick(&p.name, &sub, &[(tr("On the bar"), Seat::Bar), (tr("In the panel"), Seat::Panel), (tr("Hidden"), Seat::Hidden)].map(|(n, s)| (n, seat == s, to(s))));
+                    if p.historical(){
+                        l.pick(&p.name,&sub,&[(tr("In the panel"),Seat::Panel),(tr("Hidden"),Seat::Hidden)].map(|(n,s)|(n,seat==s,to(s))));
+                    }else{
+                        l.pick(&p.name, &sub, &[(tr("On the bar"), Seat::Bar), (tr("In the panel"), Seat::Panel), (tr("Hidden"), Seat::Hidden)].map(|(n, s)| (n, seat == s, to(s))));
+                    }
                 }
             }
             l.section(tr("On the bar"));

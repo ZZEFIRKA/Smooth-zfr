@@ -122,9 +122,9 @@ impl App {
         // Only the explicit fresh-notification path may create a code offer.
         if !k.is_code() { self.keep_as(k, None); }
     }
-    pub fn offer_code(&mut self, code: String, from: String, arrived: i64, native_note: bool) -> Option<(u64, Instant)> {
+    pub fn offer_code(&mut self, code: String, from: String, arrived: i64, native_note: bool, messenger: Option<&'static str>) -> Option<(u64, Instant)> {
         if !self.st.cfg.alerts.codes { return None; }
-        let offer = self.st.stash.offer_notification_code(code, from, arrived, util::now(), Instant::now(), native_note)?;
+        let offer = self.st.stash.offer_notification_code_from(code, from, arrived, util::now(), Instant::now(), native_note, messenger)?;
         self.code_list_changed();
         self.schedule_code_expiry();
         Some(offer)
@@ -152,6 +152,16 @@ impl App {
     /// Tray offers and ordinary remembered clipboard data are independent.
     pub fn clear_native_code_offers(&mut self) {
         if !self.st.stash.discard_native_codes() { return; }
+        if self.st.code.as_ref().is_some_and(|c| self.st.stash.get(c.id).is_none()) {
+            self.st.code = None;
+            if self.soft && self.panel() == Some(&What::Code) { self.close(false); }
+            self.dirty |= topic::PILL;
+        }
+        self.code_list_changed();
+        self.schedule_code_expiry();
+    }
+    pub fn clear_restricted_messenger_codes(&mut self) {
+        if !self.st.stash.discard_messenger_codes(&self.st.cfg.alerts.messengers) { return; }
         if self.st.code.as_ref().is_some_and(|c| self.st.stash.get(c.id).is_none()) {
             self.st.code = None;
             if self.soft && self.panel() == Some(&What::Code) { self.close(false); }

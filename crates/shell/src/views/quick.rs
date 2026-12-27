@@ -5,6 +5,7 @@ use crate::state::*;
 use crate::ui::*;
 use smooth_core::i18n::tr;
 use smooth_core::{rect, Rect};
+use smooth_platform::audio::EndpointKind;
 use smooth_platform::power::Mode;
 use std::rc::Rc;
 
@@ -131,21 +132,113 @@ pub fn draw(ui: &mut Ui, q: Quick) {
     }
 }
 
+const ENDPOINT_HEADER: f32 = 38.0;
+const ENDPOINT_OPTION: f32 = 40.0;
+
+fn selectable_endpoints(st: &State, kind: EndpointKind) -> impl Iterator<Item=&smooth_platform::audio::Device> {
+    st.sound.endpoints(kind).iter().filter(move |d|st.sound.endpoint(kind,&d.id).is_some())
+}
 fn sound_rows(st: &State) -> f32 {
     let s = &st.sound;
-    let devices = (s.inputs.len() + s.devices.len()) as f32 * 44.0;
+    let endpoints = 2.0 * ENDPOINT_HEADER + st.sound_endpoint_menu
+        .map_or(0, |kind| selectable_endpoints(st,kind).count()) as f32 * ENDPOINT_OPTION;
     let apps = s.sessions.len().max(1) as f32 * 56.0;
-    let routing = if s.routing {
-        let rows = s.sessions.iter().filter(|app| !app.exe.is_empty()).count();
-        let options = s.sessions.iter().find(|app| Some(&app.exe) == st.app_output_menu.as_ref()).map_or(0, |app| {
-            s.devices.iter().filter(|d| app.output.as_ref() != Some(&d.id)).count()
+    let routing = if st.app_audio_routing() {
+        let rows = s.sessions.iter().filter(|app| st.sound_session(&app.exe).is_some()).count();
+        let options = st.app_output_menu.as_deref().and_then(|exe|st.sound_session(exe)).map_or(0, |app| {
+            selectable_endpoints(st,EndpointKind::Output).filter(|d| app.output.as_ref() != Some(&d.id)).count()
         });
         rows as f32 * 37.0 + options as f32 * 38.0 + 24.0
     } else {
         0.0
     };
-    62.0 + 56.0 + devices + 44.0 + apps + routing
+    62.0 + 56.0 + endpoints + 44.0 + apps + routing
 }
+
+/// Keep both Windows defaults compact until the user expressly opens one
+/// selector. The displayed value is the actual current endpoint by ID.
+fn endpoint_dropdown(ui: &mut Ui, a: &mut Rect, label: &str, kind: EndpointKind) {
+    let st = ui.st;
+    let c = ui.c;
+    let selected_id = st.sound.selected_endpoint(kind);
+    let selected = st.sound.endpoint(kind,selected_id).map(|d|d.name.as_str())
+        .filter(|name| !name.is_empty()).unwrap_or(tr("Unavailable device"));
+    let expanded = st.sound_endpoint_menu == Some(kind);
+    let available = selectable_endpoints(st,kind).next().is_some();
+    ui.text(label,a.cut_top(28.0).inset(4.0,0.0),12.5,600,c.dim);
+    let row = a.cut_top(ENDPOINT_HEADER).inset(0.0,2.0);
+    ui.p.fill(row,9.0,c.card);
+    let mut inner = row.inset(12.0,0.0);
+    ui.p.icon(if expanded { '\u{E70E}' } else { g::DOWN },inner.cut_right(20.0),11.0,c.dim);
+    inner.cut_right(4.0);
+    ui.text(selected,inner,13.0,500,if available{c.text}else{c.dim});
+    if available {
+        let spot=ui.spot(row,&format!("{label}: {selected}"),9.0,st.sound_edit(SoundChoice::EndpointMenu(kind,!expanded)));
+        spot.role=Role::Toggle(expanded);
+        spot.tip=Some(selected.into());
+    }
+    if expanded {
+        for d in selectable_endpoints(st,kind) {
+            let option=a.cut_top(ENDPOINT_OPTION).inset(8.0,1.0);
+            choice(ui,option,&d.name,d.id==selected_id,st.sound_edit(SoundChoice::Endpoint(kind,d.id.clone())));
+        }
+    }
+}
+#[cfg(test)]
+fn synthetic_mixer() -> State {
+    use smooth_platform::audio::{Device,Session};
+    let mut st=State::new(smooth_core::config::Config::default(),smooth_platform::util::SystemLook{
+        dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En,
+    });
+    let device=|id:&str|Device{id:id.into(),name:"Duplicate friendly name".into(),headphones:false};
+    st.sound.devices=vec![device("out-one"),device("out-two")];
+    st.sound.inputs=vec![device("mic-one"),device("mic-two")];
+    st.sound.device="out-two".into();st.sound.input="mic-two".into();st.sound.routing=true;
+    st.sound.sessions=vec![Session{exe:"fixture.exe".into(),volume:0.5,muted:false,playing:true,output:Some("out-two".into())}];
+    st
+}
+#[test]
+fn compact_mixer_height_depends_on_expanded_options_not_installed_devices(){
+    let mut st=synthetic_mixer();
+    let closed=sound_rows(&st);
+    st.sound.devices.extend((0..20).map(|i|smooth_platform::audio::Device{id:format!("out-{i}"),name:"Another endpoint".into(),headphones:false}));
+    assert_eq!(sound_rows(&st),closed);
+    st.sound_endpoint_menu=Some(EndpointKind::Output);
+    assert_eq!(sound_rows(&st),closed+22.0*ENDPOINT_OPTION);
+    st.sound_endpoint_menu=None;
+    st.cfg.general.show_app_audio_routing=true;
+    assert_eq!(sound_rows(&st),closed+37.0+24.0);
+    st.cfg.general.show_app_audio_routing=false;
+    assert_eq!(sound_rows(&st),closed);
+    assert_eq!(st.sound.sessions[0].output.as_deref(),Some("out-two"));
+}
+#[test]
+#[ignore = "requires isolated Windows offscreen rendering; synthetic audio state only"]
+fn compact_mixer_actual_spots_show_only_current_requested_dropdown()->windows::core::Result<()>{
+    use windows::Win32::System::WinRT::*;
+    unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+    let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{
+        dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA,
+    })?};
+    let gfx=smooth_compose::Gfx::new()?;
+    let mut st=synthetic_mixer();
+    let ctx=Ctx{apps:1,monitor:1,w:1400.,h:900.};
+    for (open,routing) in [(None,false),(Some(EndpointKind::Output),false),(Some(EndpointKind::Input),false),(None,true)]{
+        st.retire_sound_controls();st.sound_endpoint_menu=open;st.cfg.general.show_app_audio_routing=routing;
+        gfx.offscreen(352,sound_rows(&st).ceil() as u32,1.0,|p|{
+            let mut ui=Ui::new(p,&st,ctx);body(&mut ui,Quick::Sound);
+            let choices:Vec<_>=ui.out.spots.iter().filter_map(|s|match &s.act{Act::SoundControl(e)=>Some(e),_=>None}).collect();
+            assert_eq!(choices.iter().filter(|e|matches!(&e.choice,SoundChoice::EndpointMenu(..))).count(),2);
+            let expected=open.map_or(0,|_|2);
+            assert_eq!(choices.iter().filter(|e|matches!(&e.choice,SoundChoice::Endpoint(..))).count(),expected);
+            assert!(choices.iter().all(|e|st.sound_control_current(e)));
+            assert_eq!(choices.iter().any(|e|matches!(&e.choice,SoundChoice::AppMenu(..)|SoundChoice::AppRoute(..))),routing);
+            assert!(ui.out.spots.iter().any(|s|matches!(&s.act,Act::Slide(Slide::App(exe)) if exe=="fixture.exe")));
+        })?;
+    }
+    Ok(())
+}
+
 fn head(ui: &mut Ui, a: &mut Rect, title: &str, switch: Option<(bool, Act)>) {
     head_to(ui, a, title, Quick::Main, switch.map(|(on, act)| (title, on, act)));
 }
@@ -280,7 +373,12 @@ fn wifi(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let on = st.net.wifi.unwrap_or(false);
     head(ui, &mut a, "Wi-Fi", st.net.wifi.map(|on| (on, Act::Wifi(!on))));
-    let foot = a.cut_bottom(36.0);
+    let mut foot = a.cut_bottom(36.0);
+    if on && !st.net.blocked {
+        let refresh=foot.cut_right(36.0);
+        foot.cut_right(6.0);
+        ui.icon_button(refresh,g::RESTART,tr("Refresh"),Act::ScanWifi);
+    }
     ui.button(foot, None, tr("Network settings"), Kind::Normal, Act::Url("ms-settings:network-wifi".into()));
     a.cut_bottom(10.0);
     if !on {
@@ -317,15 +415,15 @@ fn bluetooth(ui: &mut Ui, mut a: Rect) {
     ui.button(device, None, tr("Device settings"), Kind::Normal, Act::Url("ms-settings:bluetooth".into()));
     ui.button(foot, None, tr("Battery sources"), Kind::Normal, Act::HeadsetControlSettings);
     a.cut_bottom(10.0);
-    ui.text(tr("Pin a device to show its reported battery on the bar."), a.cut_top(20.0).inset(2.0, 0.0), 11.0, 400, ui.c.dim);
+    ui.text(tr("Pin devices to show their reported batteries on the bar."), a.cut_top(20.0).inset(2.0, 0.0), 11.0, 400, ui.c.dim);
     let (receiver, bluetooth) = device_battery::rows(st);
     let group = |count: usize| if count == 0 { DEVICE_NOTE } else { count as f32 * DEVICE_ROW };
     ui.out.body = Some((a, 2.0 * DEVICE_HEADING + DEVICE_GAP + group(receiver.len()) + group(bluetooth.len())));
 }
 
 fn radio_row(ui: &mut Ui, mut r: Rect, d: BatteryRow<'_>, peers: &[BatteryRow<'_>]) {
-    let (selected, toggle) = device_battery::pin_action(ui.st, d);
-    let charge = d.charge();
+    let toggle = device_battery::pin_action(ui.st, d);
+    let charge = device_battery::observed_charge(ui.st,d);
     let c = ui.c;
     let logo = r.cut_left(20.0);
     if d.radio() {
@@ -335,10 +433,12 @@ fn radio_row(ui: &mut Ui, mut r: Rect, d: BatteryRow<'_>, peers: &[BatteryRow<'_
         ui.p.icon(g::BLUETOOTH, logo, 15.0, if connected { c.accent } else { c.dim });
     }
     r.cut_left(12.0);
-    let label = if selected { tr("Unpin") } else { tr("Pin") };
-    let width = ui.p.shared().measure(label, 13.0, 500, None).0.ceil().max(53.0) + 18.0;
-    ui.button(r.cut_right(width + 2.0).center(width, 29.0), None, label, Kind::Normal, toggle).detail = format!("{label} {}: {}", tr("battery"), d.detail());
-    r.cut_right(8.0);
+    if let Some((selected,act))=toggle{
+        let label=if selected{tr("Unpin")}else{tr("Pin")};
+        let width=ui.p.shared().measure(label,13.0,500,None).0.ceil().max(53.0)+18.0;
+        ui.button(r.cut_right(width+2.0).center(width,29.0),None,label,Kind::Normal,act).detail=format!("{label} {}: {}",tr("battery"),d.detail());
+        r.cut_right(8.0);
+    }
     if let Some(charge) = charge {
         ui.right(&charge.text(), r.cut_right(48.0), 12.5, 600, if d.radio() { device_battery::color(ui, charge) } else { c.dim });
         r.cut_right(8.0);
@@ -351,7 +451,7 @@ fn radio_row(ui: &mut Ui, mut r: Rect, d: BatteryRow<'_>, peers: &[BatteryRow<'_
         d.name().to_owned()
     };
     ui.text(&name, rect(r.x, r.y + 4.0, r.w, 20.0), 13.0, 600, c.text);
-    ui.text(d.status(), rect(r.x, r.y + 22.0, r.w, 16.0), 11.5, 400, c.dim);
+    ui.text(device_battery::observed_status(ui.st,d),rect(r.x,r.y+22.0,r.w,16.0),11.5,400,c.dim);
 }
 
 fn wireless_device_rows(ui: &mut Ui, mut a: Rect) {
@@ -480,19 +580,12 @@ let n=&st.net;
     wide(ui, a.cut_top(54.0), g::BLUETOOTH, tr("Wireless devices"), sub, bt, toggle, Some(devices));
 
             a.cut_top(8.0);
-            for (label, devices, id) in [
-                (tr("Play through"), &st.sound.devices, &st.sound.device),
-                (tr("Microphone"), &st.sound.inputs, &st.sound.input),
-            ] {
-                ui.text(label, a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
-                for d in devices {
-                    choice(ui, a.cut_top(44.0).inset(0.0, 2.0), &d.name, d.id == *id, Act::Output(d.id.clone()));
-                }
-            }
+            endpoint_dropdown(ui,&mut a,tr("Audio output"),EndpointKind::Output);
+            endpoint_dropdown(ui,&mut a,tr("Microphone"),EndpointKind::Input);
             a.cut_top(12.0);
             ui.text(tr("Apps"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
             a.cut_top(4.0);
-            if st.sound.routing {
+            if st.app_audio_routing() {
                 ui.text(tr("Some apps switch when playback restarts."), a.cut_top(24.0).inset(4.0, 0.0), 11.0, 400, c.faint);
             }
             if st.sound.sessions.is_empty() {
@@ -522,29 +615,29 @@ let n=&st.net;
                 slider.role = Role::Slider;
                 slider.glow = None;
                 slider.value = v;
-                if st.sound.routing && !s.exe.is_empty() {
+                if st.app_audio_routing() && st.sound_session(&s.exe).is_some() {
                     let expanded = st.app_output_menu.as_ref() == Some(&s.exe);
                     let mut route = a.cut_top(37.0).inset(4.0, 3.0);
                     route.cut_left(44.0);
                     if s.output.is_some() {
                         let reset = route.cut_right(32.0);
-                        ui.icon_button(reset.center(27.0, 27.0), g::CLOSE, tr("Use Windows default output"), Act::AppOutput(s.exe.clone(), None));
+                        ui.icon_button(reset.center(27.0, 27.0), g::CLOSE, tr("Use Windows default output"), st.sound_edit(SoundChoice::AppRoute(s.exe.clone(), None)));
                         route.cut_right(4.0);
                     }
                     let label = match &s.output {
-                        Some(id) => st.sound.devices.iter().find(|d| d.id == *id).map_or(tr("Unavailable device"), |d| d.name.as_str()),
+                        Some(id) => st.sound.endpoint(EndpointKind::Output,id).map_or(tr("Unavailable device"), |d| d.name.as_str()),
                         None => tr("Windows default"),
                     };
                     ui.p.fill(route, 8.0, c.card);
                     let mut inner = route.inset(9.0, 0.0);
                     ui.p.icon(if expanded { '\u{E70E}' } else { g::DOWN }, inner.cut_right(20.0), 11.0, c.dim);
                     ui.text(label, inner, 11.5, 500, c.text);
-                    ui.spot(route, &format!("{name} · {}: {label}", tr("Audio output")), 8.0, Act::AppOutputMenu(s.exe.clone())).tip = Some(label.into());
+                    ui.spot(route, &format!("{name} · {}: {label}", tr("Audio output")), 8.0, st.sound_edit(SoundChoice::AppMenu(s.exe.clone(),!expanded))).tip = Some(label.into());
                     if expanded {
-                        for d in st.sound.devices.iter().filter(|d| s.output.as_ref() != Some(&d.id)) {
+                        for d in selectable_endpoints(st,EndpointKind::Output).filter(|d| s.output.as_ref() != Some(&d.id)) {
                             let mut option = a.cut_top(38.0).inset(4.0, 1.0);
                             option.cut_left(44.0);
-                            choice(ui, option, &d.name, false, Act::AppOutput(s.exe.clone(), Some(d.id.clone())));
+                            choice(ui, option, &d.name, false, st.sound_edit(SoundChoice::AppRoute(s.exe.clone(), Some(d.id.clone()))));
                         }
                     }
                 }

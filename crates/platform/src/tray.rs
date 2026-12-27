@@ -4,6 +4,7 @@ use crate::image::{self, Pixels};
 use crate::util::{hwnd, id, text};
 use crate::Post;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::{Mutex, atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering::{Relaxed, AcqRel, Acquire, Release}}};
 use windows::core::*;
 use windows::Win32::Foundation::*;
@@ -17,6 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 mod callback;
 #[path = "tray_popup.rs"]
 mod popup;
+#[path = "tray_registry_model.rs"]
+mod registry;
 pub use callback::{PopupOwner, ClickOutcome, Delivery, Failure, ForegroundGrant};
 pub use popup::sample as popup_sample;
 
@@ -30,6 +33,9 @@ pub struct Icon {
     pub hidden: bool,
     callback: u32,
     version: u32,
+    /// Exact native lifetime observed at ADD, even when no callback was
+    /// supplied. An unknown birth cannot acquire callback authority later.
+    native_birth:Option<callback::NativeOwner>,
     registration: Option<PopupOwner>,
 }
 
@@ -121,12 +127,8 @@ const SETVERSION: u32 = 4;
 
 fn by_guid(r: &Request) -> bool { r.flags & NIF_GUID.0 != 0 && r.guid != 0 }
 fn request_index(list: &[Icon], r: &Request) -> Option<Option<usize>> {
-    if by_guid(r) { return Some(list.iter().position(|i| i.guid == r.guid)); }
-    let mut matching = list.iter().enumerate().filter(|(_, i)| i.hwnd == r.hwnd && i.uid == r.uid);
-    let at = matching.next().map(|(n, _)| n);
-    // A non-GUID message cannot pick between two icons sharing HWND and UID.
-    if matching.next().is_some() { return None; }
-    Some(at)
+    let key=registry::Key::from_request(r.hwnd,r.uid,r.flags & NIF_GUID.0!=0,r.guid)?;
+    registry::find(list.iter().map(|i|registry::Key::stored(i.hwnd,i.uid,i.guid)),key)
 }
 /// Apply a request. Returns whether the list changed, or `None` if there was no such icon.
 fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>) -> Option<bool> {
@@ -144,20 +146,20 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             changed
         }),
         ADD | MODIFY => {
-            // A late, self-contained update can recover an ADD sent to Explorer during startup.
-            let complete = NIF_MESSAGE.0 | NIF_ICON.0;
-            if r.what == MODIFY && at.is_none() && (r.hwnd==0 || r.flags & complete != complete || r.callback==0 || r.hicon==0) {
-                return None;
-            }
+            // NIM_MODIFY can only update an observed ADD. A complete image
+            // and callback are not proof that Explorer actually registered
+            // this new UID/GUID, and the original wire version is unknown.
+            // Unknown updates pass through to the native receiver instead.
+            if !registry::may_create(r.what==ADD,at){return None;}
             let i = at.unwrap_or_else(|| {
-                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid: if by_guid(r) { r.guid } else { 0 }, tip: String::new(), image: None, hidden: false, callback: 0, version: 0, registration: None });
+                list.push(Icon { hwnd: r.hwnd, uid: r.uid, guid: if by_guid(r) { r.guid } else { 0 }, tip: String::new(), image: None, hidden: false, callback: 0, version: 0, native_birth:None, registration: None });
                 list.len() - 1
             });
             let before = list[i].clone();
             let o = &mut list[i];
             // A fresh ADD has not yet negotiated a wire version. It cannot
             // inherit a callback from a prior registration without NIF_MESSAGE.
-            if r.what == ADD { o.callback = 0; o.version = 0; }
+            if r.what == ADD { o.callback = 0; o.version = 0; o.native_birth=None; }
             // A program that names its icon by GUID may leave its window out of later requests.
             // Keep the one we know, or the icon is taken for dead and removed.
             if r.hwnd != 0 {
@@ -181,7 +183,7 @@ fn apply(list: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixe
             }
             Some(before != list[i] || at.is_none())
         }
-        _ => Some(false),
+        _ => None,
     }
 }
 
@@ -200,7 +202,7 @@ fn next_registration() -> Option<u64> {
 }
 fn publish_registrations(icons: &[Icon]) {
     if let Ok(mut live) = REGISTRATIONS.lock() {
-        *live = icons.iter().filter_map(|i| i.registration.filter(|p| p.wire == i.wire())).collect();
+        *live = icons.iter().filter_map(|i| i.registration.filter(|p| p.wire == i.wire()&&i.native_birth==Some(p.native))).collect();
     }
 }
 fn retire_registration(old: PopupOwner) {
@@ -215,57 +217,104 @@ fn current_registration(owner: PopupOwner) -> bool {
 /// currently received notification registration, never an elevation relay.
 pub fn popup_owner(i: &Icon) -> Option<PopupOwner> {
     let owner = i.registration?;
-    if !i.wire().valid() || owner.wire != i.wire() || !current_registration(owner) { return None; }
+    if !i.wire().valid() || owner.wire != i.wire() || i.native_birth!=Some(owner.native)||!current_registration(owner) { return None; }
     if popup::native_owner(i.hwnd) != Some(owner.native) { return None; }
     current_registration(owner).then_some(owner)
 }
 pub fn registration(i: &Icon) -> Option<u64> { popup_owner(i).map(|p| p.registration_id()) }
 
+/// A stale local row can be removed without accepting the incoming native
+/// request. Keep presentation changes separate from the reply authority.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Observation {changed:bool,retired:bool,handled:bool}
+#[cfg(test)]
+impl Observation {
+    fn handled(changed:bool,retired:bool)->Self{Self{changed,retired,handled:true}}
+}
 /// Revoke an old changed registration before potentially expensive icon/owner
 /// reads, then publish the exact observed replacement before any UI event.
 fn observed_request(icons: &mut Vec<Icon>, r: &Request, image: impl Fn(isize) -> Option<Pixels>,
-    native_owner: impl FnOnce(isize) -> Option<callback::NativeOwner>, next: impl FnOnce() -> Option<u64>,
-    retire: impl FnOnce(PopupOwner)) -> Option<(bool, bool)> {
-    let previous = request_index(icons, r)?.and_then(|n| icons[n].registration);
-    let reannounced = matches!(r.what, ADD | MODIFY) && r.flags & NIF_MESSAGE.0 != 0;
-    let potentially_changed = previous.is_some_and(|p| match r.what {
-        ADD | DELETE => true,
-        SETVERSION => r.version != p.wire.version,
-        MODIFY => (reannounced && r.callback != p.wire.callback)
-            || (r.hwnd != 0 && (r.hwnd, r.uid) != (p.wire.window, p.wire.uid)),
-        _ => false,
-    });
-    if potentially_changed { retire(previous.unwrap()); }
-    let mut changed = apply(icons, r, image)?;
-    if matches!(r.what, ADD | MODIFY | SETVERSION) {
-        if let Some(n) = request_index(icons, r).flatten() {
-            let i = &mut icons[n];
-            let wire = i.wire();
-            if potentially_changed || reannounced || previous.is_none() || previous.is_some_and(|p| p.wire != wire) {
-                // An unchanged explicit NIF_MESSAGE does not withdraw the
-                // previous exact lease and then revive its serial. Recheck
-                // the observed owner, retaining only an identical live proof.
-                // An actual changed wire was retired above before image reads.
-                // Inherit only the same *observed* live owner for GUID-only
-                // changes, or a request that explicitly supplies the window AND
-                // callback. A tooltip update cannot recover an unproved owner.
-                let explicit = reannounced && r.hwnd != 0 && r.hwnd == i.hwnd;
-                let native = if wire.valid() && (explicit || previous.is_some()) {
-                    native_owner(i.hwnd)
-                } else { None };
-                let replacement = callback::observe(previous, wire, native, explicit, r.what == ADD, next);
-                changed |= i.registration != replacement;
-                i.registration = replacement;
+    mut native_owner: impl FnMut(isize) -> Option<callback::NativeOwner>, next: impl FnOnce() -> Option<u64>,
+    retire: impl FnOnce(PopupOwner)) -> Option<Observation> {
+    let at=request_index(icons,r)?;
+    let previous=at.and_then(|n|icons[n].registration);
+    let birth=at.and_then(|n|icons[n].native_birth);
+    let reannounced=matches!(r.what,ADD|MODIFY)&&r.flags & NIF_MESSAGE.0!=0;
+    let mut verified_native=None;
+    if matches!(r.what,MODIFY|SETVERSION) {
+        if let Some(n)=at {
+            let window=icons[n].hwnd;
+            // A GUID-only update may omit HWND; keep the exact one from ADD.
+            // An actual HWND move requires native acceptance and a new exact
+            // callback proof. This mirror cannot establish that atomically,
+            // so forward the move and wait for an explicit re-ADD instead.
+            if r.what==MODIFY&&r.hwnd!=0&&r.hwnd!=window{
+                // The native receiver may accept that move during forward.
+                // Retire the old callback now; it must not remain clickable
+                // after the native icon has changed its window.
+                if let Some(old)=previous{retire(old);}
+                icons.remove(n);
+                return Some(Observation{changed:true,retired:previous.is_some(),handled:false});
+            }
+            if let Some(birth)=birth {
+                let current=native_owner(window);
+                if current.is_some_and(|now|now!=birth){
+                    // A recycled HWND is no longer the observed ADD, even
+                    // before the periodic cleanup. Never let a full MODIFY
+                    // create a fresh serial or locally acknowledge it now.
+                    if let Some(old)=previous{retire(old);}
+                    icons.remove(n);
+                    return Some(Observation{changed:true,retired:previous.is_some(),handled:false});
+                }
+                verified_native=current.filter(|now|*now==birth);
             }
         }
     }
-    Some((changed, potentially_changed))
+    let potentially_changed=previous.is_some_and(|p|match r.what {
+        ADD|DELETE => true,
+        SETVERSION => r.version!=p.wire.version,
+        MODIFY => (reannounced&&r.callback!=p.wire.callback)
+            ||(r.hwnd!=0&&(r.hwnd,r.uid)!=(p.wire.window,p.wire.uid)),
+        _=>false,
+    });
+    if potentially_changed{retire(previous.unwrap());}
+    let mut changed=apply(icons,r,image)?;
+    let mut handled=true;
+    if matches!(r.what,ADD|MODIFY|SETVERSION) {
+        if let Some(n)=request_index(icons,r).flatten(){
+            let i=&mut icons[n];
+            if r.what==ADD {
+                // Only an observed ADD can establish a new owner lifetime.
+                let current=if r.hwnd!=0{native_owner(i.hwnd)}else{None};
+                changed|=i.native_birth!=current;
+                i.native_birth=current;
+                verified_native=current;
+            }
+            let wire=i.wire();
+            if potentially_changed||reannounced||previous.is_none()||previous.is_some_and(|p|p.wire!=wire){
+                // An unchanged explicit NIF_MESSAGE retains only identical
+                // native proof. A later callback on a real ADD is allowed
+                // when its original observed lifetime is still exact.
+                let explicit=reannounced&&r.hwnd!=0&&r.hwnd==i.hwnd;
+                let native=verified_native.filter(|p|i.native_birth==Some(*p));
+                let replacement=callback::observe(previous,wire,native,explicit,r.what==ADD,next);
+                changed|=i.registration!=replacement;
+                i.registration=replacement;
+                // Keep presentation, but never invent native success for a
+                // callback update whose owner cannot be proved. The actual
+                // forward response will be returned to its sender.
+                if r.what==MODIFY&&reannounced&&replacement.is_none(){handled=false;}
+            }
+        }
+    }
+    Some(Observation{changed,retired:potentially_changed,handled})
 }
-fn apply_received(host: &mut Host, r: &Request) -> Option<bool> {
-    let (changed, retired) = observed_request(&mut host.icons, r, |i| image::from_hicon(HICON(i as _)),
-        |h| popup::native_owner(h).filter(|n| n.pid != std::process::id()), next_registration, retire_registration)?;
-    if changed || retired { publish_registrations(&host.icons); }
-    Some(changed)
+fn apply_received(host:&mut Host,r:&Request)->(bool,bool){
+    let Some(result)=observed_request(&mut host.icons,r,|i|image::from_hicon(HICON(i as _)),
+        |h|popup::native_owner(h).filter(|n|n.pid!=std::process::id()),next_registration,retire_registration)
+    else{return (false,false);};
+    if result.changed||result.retired{publish_registrations(&host.icons);}
+    (result.handled,result.changed)
 }
 
 fn explorer() -> Option<HWND> {
@@ -274,10 +323,10 @@ fn explorer() -> Option<HWND> {
 fn forward(m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let Some(h) = explorer() else { return LRESULT(0) };
     let mut out = 0usize;
-    unsafe {
-        SendMessageTimeoutW(h, m, w, l, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 1500, Some(&mut out));
-    }
-    LRESULT(out as isize)
+    let accepted=unsafe {
+        SendMessageTimeoutW(h,m,w,l,SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG,1500,Some(&mut out)).0!=0
+    };
+    LRESULT(registry::forwarded(accepted,out as isize))
 }
 
 /// Keep the ITaskbarList bridge on our receiver only. Explorer and its
@@ -309,20 +358,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
                 let bytes = std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize);
                 let Some(r) = parse(bytes) else { return forward(m, w, l) };
-                let mut ok = None;
+                let mut handled_locally=false;
                 let mut events = vec![];
                 HOST.with_borrow_mut(|host| {
                     let Some(host) = host else { return };
-                    match apply_received(host, &r) {
-                        Some(changed) => {
-                            ok = Some(LRESULT(1));
-                            if changed {
-                                events.push((host.post.clone(), Event::Icons(host.icons.clone())));
-                            }
-                        }
-                        None => ok = Some(LRESULT(0)),
-                    }
-                    if r.what <= MODIFY && r.flags & NIF_INFO.0 != 0 && !r.info.is_empty() {
+                    let (handled,changed)=apply_received(host,&r);
+                    handled_locally=handled;
+                    if changed{events.push((host.post.clone(),Event::Icons(host.icons.clone())));}
+                    if handled_locally && r.what <= MODIFY && r.flags & NIF_INFO.0 != 0 && !r.info.is_empty() {
                         events.push((host.post.clone(), Event::Balloon { hwnd: r.hwnd, title: r.title.clone(), body: r.info.clone() }));
                     }
                 });
@@ -334,7 +377,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 // A reentrant native request must not publish the older snapshot
                 // after this forwarding call returns.
                 let through = forward(m, w, l);
-                ok.unwrap_or(through)
+                LRESULT(registry::reply(handled_locally,through.0))
             }
             WM_TIMER => {
                 lend_tasks(h);
@@ -345,7 +388,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let dead = HOST.with_borrow_mut(|host| {
                     let host = host.as_mut()?;
                     let n = host.icons.len();
-                    host.icons.retain(|i| IsWindow(Some(hwnd(i.hwnd))).as_bool());
+                    // Window handles can be reused before the next timer.
+                    // Read a known callback owner's native proof at most once
+                    // per HWND; inaccessible metadata does not delete a row.
+                    let mut owners=HashMap::new();
+                    host.icons.retain(|i| {
+                        let exists=IsWindow(Some(hwnd(i.hwnd))).as_bool();
+                        let observed=i.native_birth;
+                        let current=if exists&&observed.is_some(){
+                            *owners.entry(i.hwnd).or_insert_with(||popup::native_owner(i.hwnd))
+                        }else{None};
+                        registry::retains(exists,observed,current)
+                    });
                     (n != host.icons.len()).then(|| {
                         publish_registrations(&host.icons);
                         (host.post.clone(), host.icons.clone())
@@ -564,12 +618,40 @@ mod tests {
         assert_eq!(apply_wire(&mut icons, change), Some(false), "same callback is not churn");
     }
     #[test]
-    fn recover_complete_update_only() {
+    fn complete_unseen_graph_updates_do_not_create_tray_icons(){
         let mut icons=vec![];
-        let mut req=parse(&wire(MODIFY,7,7,"App")).unwrap();
-        req.hicon=1;
-        assert_eq!(apply(&mut icons,&req,|_|None),Some(true));
-        assert_eq!(icons.len(),1);
+        let owner=callback::NativeOwner{pid:3,thread:4,process_created:5,thread_created:6};
+        let graph=|what,uid,n|{
+            let mut r=parse(&wire(what,uid,NIF_MESSAGE.0|NIF_TIP.0|NIF_ICON.0,"CPU usage")).unwrap();
+            r.hicon=n;
+            r
+        };
+        let art=|n:isize|Some(Pixels{w:1,h:1,bgra:vec![n as u8,0,0,255]});
+        // Unregistered changes never allocate a row, query image/owner or
+        // issue a callback serial, even if they look exactly like a real meter.
+        for uid in 1..=64{
+            let r=graph(MODIFY,uid,1);
+            assert_eq!(observed_request(&mut icons,&r,|_|panic!("unknown art"),|_|panic!("unknown owner"),||panic!("unknown registration"),|_|panic!()),None);
+        }
+        assert!(icons.is_empty());
+        let add=graph(ADD,7,1);
+        assert_eq!(observed_request(&mut icons,&add,art,|_|Some(owner),||Some(1),|_|panic!()),Some(Observation::handled(true,false)));
+        for n in 2..=64{
+            let change=graph(MODIFY,7,n);
+            assert_eq!(observed_request(&mut icons,&change,art,|_|Some(owner),||panic!("same serial"),|_|panic!()),Some(Observation::handled(true,false)));
+            assert_eq!(icons.len(),1);
+            assert_eq!(icons[0].registration_id(),1);
+            assert_eq!(icons[0].image.as_deref().unwrap().bgra[0],n as u8);
+            assert_eq!(apply(&mut icons,&graph(MODIFY,100+n as u32,n),|_|panic!("unknown art")),None);
+        }
+        // Real two icons of the same process, same HWND and same art have
+        // different explicit registered UIDs. Keep both; delete exactly one.
+        let other=graph(ADD,8,64);
+        assert_eq!(observed_request(&mut icons,&other,art,|_|Some(owner),||Some(2),|_|panic!()),Some(Observation::handled(true,false)));
+        assert_eq!(icons.len(),2);
+        assert_eq!(icons[0].image,icons[1].image);
+        assert_eq!(apply(&mut icons,&graph(DELETE,7,1),|_|panic!()),Some(true));
+        assert_eq!((icons.len(),icons[0].uid,icons[0].registration_id()),(1,8,2));
     }
     /// As Proton VPN does it: the window comes with the icon and is left out afterwards.
     #[test]
@@ -606,6 +688,16 @@ mod tests {
         assert_eq!(keys.resolve("C:/Apps/Example.exe:7"), "C:/Apps/Example.exe:7");
         assert_eq!(apply(&mut l, &parse(&wire(MODIFY, 7, NIF_TIP.0, "ambiguous")).unwrap(), |_| None), None);
         assert!(l.iter().all(|i| i.tip == "the same app"));
+        // The same raw HWND+UID is still a different protocol identity when
+        // it was explicitly registered in the legacy namespace. Do not
+        // rename or delete either GUID icon via a non-GUID request.
+        let legacy=parse(&wire(ADD,7,NIF_TIP.0,"legacy")).unwrap();
+        assert_eq!(apply(&mut l,&legacy,|_|None),Some(true));
+        assert_eq!(l.len(),3);
+        assert_eq!(apply(&mut l,&parse(&wire(MODIFY,7,NIF_TIP.0,"legacy updated")).unwrap(),|_|None),Some(true));
+        assert_eq!((l[0].tip.as_str(),l[1].tip.as_str(),l[2].tip.as_str()),("the same app","the same app","legacy updated"));
+        assert_eq!(apply(&mut l,&parse(&wire(DELETE,7,0,"")).unwrap(),|_|None),Some(true));
+        assert_eq!(l.len(),2);
     }
     #[test]
     fn observed_registration_is_retired_and_never_resurrected_by_a_tip() {
@@ -617,39 +709,83 @@ mod tests {
                 assert_eq!(Some(retired.registration_id()), expected);
             })
         };
-        assert_eq!(change(&mut icons, request(ADD, NIF_MESSAGE.0), 1, Some(owner), None), Some((true, false)));
+        assert_eq!(change(&mut icons, request(ADD, NIF_MESSAGE.0), 1, Some(owner), None), Some(Observation::handled(true,false)));
         assert_eq!(icons[0].registration_id(), 1);
-        assert_eq!(change(&mut icons, request(MODIFY, NIF_TIP.0), 2, None, None), Some((true, false)));
+        assert_eq!(change(&mut icons, request(MODIFY, NIF_TIP.0), 2, None, None), Some(Observation::handled(true,false)));
         assert_eq!(icons[0].registration_id(), 1, "artwork/tooltip cannot create a new owner");
         // Some clients reannounce identical callback bits with every status
         // change. An unchanged live proof is not revoked, nor reissued (ABA).
         assert_eq!(observed_request(&mut icons, &request(MODIFY, NIF_MESSAGE.0), |_| None, |_| Some(owner),
-            || panic!("unchanged registration must not spend a serial"), |_| panic!("unchanged lease must not be retired")), Some((false, false)));
+            || panic!("unchanged registration must not spend a serial"), |_| panic!("unchanged lease must not be retired")), Some(Observation::handled(false,false)));
         assert_eq!(icons[0].registration_id(), 1);
         let mut set = request(SETVERSION, 0);
         set.version = 4;
-        assert_eq!(change(&mut icons, set, 2, Some(owner), Some(1)), Some((true, true)));
+        assert_eq!(change(&mut icons, set, 2, Some(owner), Some(1)), Some(Observation::handled(true,true)));
         assert_eq!(icons[0].registration_id(), 2);
-        assert_eq!(change(&mut icons, request(DELETE, 0), 3, None, Some(2)), Some((true, true)));
+        assert_eq!(change(&mut icons, request(DELETE, 0), 3, None, Some(2)), Some(Observation::handled(true,true)));
         assert!(icons.is_empty());
         assert_eq!(change(&mut icons, request(MODIFY, NIF_TIP.0), 3, Some(owner), None), None);
-        assert_eq!(change(&mut icons, request(ADD, NIF_MESSAGE.0), 3, Some(owner), None), Some((true, false)));
+        assert_eq!(change(&mut icons, request(ADD, NIF_MESSAGE.0), 3, Some(owner), None), Some(Observation::handled(true,false)));
         assert_eq!(icons[0].registration_id(), 3);
         assert_eq!(icons[0].callback_identity().version, 0, "new ADD negotiates anew");
-        // Even a full reannouncement with a changed owner needs a fresh proof.
-        let new_owner = callback::NativeOwner { thread_created: 19, ..owner };
-        // The raw callback is unchanged; old live proof now fails native
-        // owner recheck, and publish replaces (never revives) its serial.
-        assert_eq!(change(&mut icons, request(MODIFY, NIF_MESSAGE.0), 4, Some(new_owner), None), Some((true, false)));
-        assert_eq!(icons[0].registration_id(), 4);
+        // Recycled raw HWND/UID before the timer is NOT an observed ADD.
+        // Even a full reannouncement cannot bootstrap a different birth.
+        let new_owner=callback::NativeOwner{thread_created:19,..owner};
+        assert_eq!(observed_request(&mut icons,&request(MODIFY,NIF_MESSAGE.0),|_|panic!("stale art"),
+            |_|Some(new_owner),||panic!("stale serial"),|old|assert_eq!(old.registration_id(),3)),
+            Some(Observation{changed:true,retired:true,handled:false}));
+        assert!(icons.is_empty());
+        assert_eq!(change(&mut icons,request(MODIFY,NIF_MESSAGE.0),4,Some(new_owner),None),None);
+        assert_eq!(change(&mut icons,request(ADD,NIF_MESSAGE.0),4,Some(new_owner),None),Some(Observation::handled(true,false)));
+        assert_eq!(icons[0].registration_id(),4);
         let mut callback_changed = request(MODIFY, NIF_MESSAGE.0);
         callback_changed.callback = 0x601;
-        assert_eq!(change(&mut icons, callback_changed, 5, Some(new_owner), Some(4)), Some((true, true)));
+        assert_eq!(change(&mut icons, callback_changed, 5, Some(new_owner), Some(4)), Some(Observation::handled(true,true)));
         assert_eq!(icons[0].registration_id(), 5);
         let mut callback_reverted = request(MODIFY, NIF_MESSAGE.0);
         callback_reverted.callback = 1234;
-        assert_eq!(change(&mut icons, callback_reverted, 6, Some(new_owner), Some(5)), Some((true, true)));
+        assert_eq!(change(&mut icons, callback_reverted, 6, Some(new_owner), Some(5)), Some(Observation::handled(true,true)));
         assert_eq!(icons[0].registration_id(), 6, "a reverted callback does not revive its old serial");
+    }
+    #[test]
+    fn callback_after_add_requires_the_same_observed_birth(){
+        let mut icons=vec![];
+        let owner=callback::NativeOwner{pid:3,thread:4,process_created:5,thread_created:6};
+        let add=parse(&wire(ADD,7,NIF_TIP.0,"Meter")).unwrap();
+        let callback=parse(&wire(MODIFY,7,NIF_MESSAGE.0,"Meter")).unwrap();
+        // An ADD with no callback can remember an exact lifetime. A later
+        // explicit message is safely activated only when it matches.
+        assert_eq!(observed_request(&mut icons,&add,|_|None,|_|Some(owner),||panic!(),|_|panic!()),Some(Observation::handled(true,false)));
+        assert_eq!(icons[0].native_birth,Some(owner));assert_eq!(icons[0].registration_id(),0);
+        assert_eq!(observed_request(&mut icons,&callback,|_|None,|_|Some(owner),||Some(1),|_|panic!()),Some(Observation::handled(true,false)));
+        assert_eq!(icons[0].registration_id(),1);
+        // ADD remains a new authoritative registration even when its owner
+        // is not readable. Later unknown identity must not grant callbacks.
+        assert_eq!(observed_request(&mut icons,&add,|_|None,|_|None,||panic!(),|old|assert_eq!(old.registration_id(),1)),Some(Observation::handled(true,true)));
+        assert_eq!(icons[0].native_birth,None);assert_eq!(icons[0].registration_id(),0);
+        assert_eq!(observed_request(&mut icons,&callback,|_|None,|_|panic!("cannot learn a new birth from MODIFY"),||panic!("no serial"),|_|panic!()),
+            Some(Observation{changed:true,retired:false,handled:false}));
+        assert_eq!(icons[0].native_birth,None);assert_eq!(icons[0].registration_id(),0);
+        let add_callback=parse(&wire(ADD,7,NIF_MESSAGE.0,"Meter")).unwrap();
+        assert_eq!(observed_request(&mut icons,&add_callback,|_|None,|_|Some(owner),||Some(2),|_|panic!()),Some(Observation::handled(true,false)));
+        assert_eq!(icons[0].registration_id(),2);
+    }
+    #[test]
+    fn guid_can_omit_its_known_window_but_cannot_move_it_without_re_add(){
+        let owner=callback::NativeOwner{pid:3,thread:4,process_created:5,thread_created:6};
+        let mut icons=vec![];
+        let mut add=parse(&wire(ADD,7,NIF_GUID.0|NIF_MESSAGE.0,"Meter")).unwrap();add.guid=77;
+        assert_eq!(observed_request(&mut icons,&add,|_|None,|_|Some(owner),||Some(1),|_|panic!()),Some(Observation::handled(true,false)));
+        let mut change=parse(&wire(MODIFY,7,NIF_GUID.0|NIF_TIP.0,"Changed")).unwrap();change.guid=77;change.hwnd=0;
+        assert_eq!(observed_request(&mut icons,&change,|_|None,|_|Some(owner),||panic!(),|_|panic!()),Some(Observation::handled(true,false)));
+        assert_eq!((icons[0].hwnd,icons[0].registration_id()),(add.hwnd,1));
+        change.hwnd=12;change.flags|=NIF_MESSAGE.0;
+        assert_eq!(observed_request(&mut icons,&change,|_|panic!(),|_|panic!(),||panic!(),|old|assert_eq!(old.registration_id(),1)),
+            Some(Observation{changed:true,retired:true,handled:false}));
+        assert!(icons.is_empty());
+        add.hwnd=12;
+        assert_eq!(observed_request(&mut icons,&add,|_|None,|_|Some(owner),||Some(2),|_|panic!()),Some(Observation::handled(true,false)));
+        assert_eq!((icons[0].hwnd,icons[0].registration_id()),(12,2));
     }
     #[test]
     fn exact_existing_mouse_sequence_is_preserved_once() {

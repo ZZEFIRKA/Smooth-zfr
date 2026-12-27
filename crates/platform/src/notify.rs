@@ -221,6 +221,12 @@ pub fn start_with_prompt(post: Post<Event>, may_prompt: bool, dismissed: Dismiss
         };
         if !live.load(Ordering::SeqCst) { return; }
         observe(&mut access, &mut cache, &post, initial);
+        let mut looks=smooth_core::looks::Looks::default();
+        let stamp=||{
+            let path=std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\Windows\Notifications\wpndatabase.db");
+            let info=|p:&Path|{let m=p.metadata().ok()?;Some((m.len(),m.modified().ok()?))};
+            Some((info(&path)?,info(&path.with_extension("db-wal"))))
+        };
         while live.load(Ordering::SeqCst) {
             // Every turn checks permission, including after a dropped command.
             let command = match rx.recv_timeout(Duration::from_millis(1500)) {
@@ -248,13 +254,16 @@ pub fn start_with_prompt(post: Post<Event>, may_prompt: bool, dismissed: Dismiss
                 cache.force = true;
             }
             if !refresh(&l, &mut access, &mut cache, &post, live) { continue; }
+            // Never skip access checks, initial reads, late rows or pending removals.
+            if cache.force || cache.late!=0 || access.initial() || !cache.pending.is_empty(){looks.again();}
+            if !looks.due(stamp()){continue;}
             let list = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join());
             if list.as_ref().err().is_some_and(access_denied) {
                 if live.load(Ordering::SeqCst) { observe(&mut access, &mut cache, &post, false); }
                 continue;
             }
             if !refresh(&l, &mut access, &mut cache, &post, live) { continue; }
-            let Ok(list) = list else { continue };
+            let Ok(list) = list else { looks.again();continue };
             let mut ids = vec![];
             let mut denied = false;
             let mut complete = true;
@@ -271,7 +280,7 @@ pub fn start_with_prompt(post: Post<Event>, may_prompt: bool, dismissed: Dismiss
                 continue;
             }
             // A partial/ambiguous observation is not a new identity or permission proof.
-            if !complete { continue; }
+            if !complete {looks.again(); continue; }
             cache.polls = cache.polls.saturating_add(1);
             if !access.initial() && !cache.force && cache.polls < 40
                 && ids.len() == cache.looked.len() && ids.iter().all(|i| cache.looked.contains(i)) {

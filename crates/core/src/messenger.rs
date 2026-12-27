@@ -42,6 +42,18 @@ pub fn identify(id: &str, name: &str) -> Option<&'static str> {
     Some(known)
 }
 
+/// Native attention has no message content; classify only native identity
+/// evidence. Conflicting recognized AUMID and executable are not a match.
+pub fn attention_app(aumid: &str, exe: &str) -> Option<&'static str> {
+    let a = identify(aumid, "");
+    let e = identify(exe, "");
+    match (a, e) {
+        (Some(a), Some(e)) if a != e => None,
+        (Some(a), _) | (_, Some(a)) => Some(a),
+        _ => None,
+    }
+}
+
 pub fn mode(rules: &BTreeMap<String, Preview>, id: &str, name: &str) -> Option<(&'static str, Preview)> {
     identify(id, name).map(|app| (app, rules.get(app).copied().unwrap_or_default()))
 }
@@ -60,6 +72,13 @@ mod tests {
         assert_eq!(mode(&rules, "org.whispersystems.signal-desktop", ""), Some(("Signal", Preview::Message)));
         assert_eq!(mode(&rules, "DiscordHelper.exe", "Discord Browser"), None);
         assert_eq!(mode(&rules, "Chrome", "Telegram — Google Chrome"), None);
+    }
+    #[test]
+    fn native_attention_identity_rejects_conflicting_or_unknown_apps() {
+        assert_eq!(attention_app("Telegram.TelegramDesktop", r"C:\Programs\Telegram.exe"), Some("Telegram"));
+        assert_eq!(attention_app("", r"C:\Programs\Discord.exe"), Some("Discord"));
+        assert_eq!(attention_app("Telegram.TelegramDesktop", "Discord.exe"), None);
+        assert_eq!(attention_app("Browser", "chrome.exe"), None);
     }
     #[test]
     fn settings_round_trip_and_old_profiles_keep_previews() {

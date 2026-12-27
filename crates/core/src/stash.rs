@@ -489,6 +489,7 @@ pub struct Stash {
 struct CodeOffer {
     until: Instant,
     native_note: bool,
+    messenger: Option<&'static str>,
 }
 fn persistent_items<S: serde::Serializer>(items: &[StashItem], serializer: S) -> Result<S::Ok, S::Error> {
     let mut seq = serializer.serialize_seq(Some(items.iter().filter(|i| i.can_keep()).count()))?;
@@ -520,14 +521,43 @@ impl Stash {
     /// old code. Reject missing/implausibly future timestamps, and retain at
     /// most the remaining part of the ten-minute monotonic session offer.
     pub fn offer_notification_code(&mut self, code: String, from: String, arrived: i64, utc_now: i64, now: Instant, native_note: bool) -> Option<(u64, Instant)> {
+        self.offer_notification_code_from(code, from, arrived, utc_now, now, native_note, None)
+    }
+    /// Messenger provenance is an in-memory policy label, never a sender
+    /// identity or persisted private message. Identical digits/from strings
+    /// from independent sources remain independent offers.
+    pub fn offer_notification_code_from(&mut self, code: String, from: String, arrived: i64,
+        utc_now: i64, now: Instant, native_note: bool, messenger: Option<&'static str>) -> Option<(u64, Instant)> {
         if arrived <= 0 || arrived > utc_now.saturating_add(5) { return None; }
         let age = Duration::from_secs(utc_now.saturating_sub(arrived).max(0) as u64);
         let left = Self::CODE_TTL.checked_sub(age).filter(|t| !t.is_zero())?;
-        self.push_at(StashKind::Code { code, from }, arrived, None, now);
-        let id = self.items.first()?.id;
         let until = now + left;
-        self.code_deadlines.insert(id, CodeOffer { until, native_note });
+        let id = self.push_code(StashKind::Code { code, from }, arrived, now,
+            CodeOffer { until, native_note, messenger })?;
         Some((id, until))
+    }
+    fn push_code(&mut self, kind: StashKind, at: i64, now: Instant, offer: CodeOffer) -> Option<u64> {
+        self.expire_codes(now);
+        let existing = self.items.iter().position(|i| i.kind == kind && self.code_deadlines.get(&i.id)
+            .is_some_and(|c| c.native_note == offer.native_note && c.messenger == offer.messenger));
+        let mut item = if let Some(i) = existing { self.items.remove(i) } else {
+            self.next = self.next.checked_add(1)?;
+            StashItem { id: self.next, at, pinned: false, kind, picture: None }
+        };
+        item.at = at;
+        item.pinned = false;
+        let id = item.id;
+        self.code_deadlines.insert(id, offer);
+        self.items.insert(0, item);
+        let mut n = 0;
+        self.items.retain(|i| {
+            if i.can_keep() { return true; }
+            n += 1;
+            if n <= Self::CODES { return true; }
+            self.code_deadlines.remove(&i.id);
+            false
+        });
+        Some(id)
     }
     pub fn next_code_expiry(&self) -> Option<Instant> { self.code_deadlines.values().map(|c| c.until).min() }
     pub fn expire_codes(&mut self, now: Instant) -> bool {
@@ -550,6 +580,15 @@ impl Stash {
     pub fn discard_native_codes(&mut self) -> bool {
         let before = self.items.len();
         self.code_deadlines.retain(|_, c| !c.native_note);
+        self.items.retain(|i| i.can_keep() || self.code_deadlines.contains_key(&i.id));
+        before != self.items.len()
+    }
+    /// A messenger privacy change does not revoke unrelated tray, native,
+    /// or manual clipboard offers; only the affected presentation rule.
+    pub fn discard_messenger_codes(&mut self, rules: &std::collections::BTreeMap<String, crate::messenger::Preview>) -> bool {
+        let before = self.items.len();
+        self.code_deadlines.retain(|_, c| c.messenger.is_none_or(|app|
+            rules.get(app).copied().unwrap_or_default() == crate::messenger::Preview::Message));
         self.items.retain(|i| i.can_keep() || self.code_deadlines.contains_key(&i.id));
         before != self.items.len()
     }
@@ -588,7 +627,11 @@ impl Stash {
     }
     fn try_push_at(&mut self, kind: StashKind, at: i64, picture: Option<Picture>, now: Instant, file_limit: usize) -> Result<Vec<String>, FileBatchError> {
         if let StashKind::Files(paths) = &kind { self.admit_files(paths, file_limit)?; }
-        if kind.is_code() { self.expire_codes(now); }
+        if kind.is_code() {
+            let _ = self.push_code(kind, at, now, CodeOffer { until: now + Self::CODE_TTL, native_note: false, messenger: None });
+            // A code does not evict ordinary history.
+            return Ok(vec![]);
+        }
         let mut new = match self.items.iter().position(|x| x.kind == kind) {
             Some(i) => self.items.remove(i),
             None => {
@@ -599,22 +642,6 @@ impl Stash {
         new.at = at;
         if let Some(p) = picture {
             new.picture = Some(Picture { shot: p.shot || new.shot(), ..p });
-        }
-        if new.kind.is_code() {
-            new.pinned = false;
-            self.code_deadlines.insert(new.id, CodeOffer { until: now + Self::CODE_TTL, native_note: false });
-            self.items.insert(0, new);
-            let mut n = 0;
-            self.items.retain(|i| {
-                if i.can_keep() { return true; }
-                n += 1;
-                if n <= Self::CODES { return true; }
-                self.code_deadlines.remove(&i.id);
-                false
-            });
-            // Codes have a separate memory bound; they cannot evict a real
-            // non-code clipboard item to make room for themselves.
-            return Ok(vec![]);
         }
         let image = new.is_image();
         self.items.insert(0, new);
@@ -997,6 +1024,25 @@ mod tests {
         assert!(st.fresh(tray, now).is_some());
         assert_eq!(st.items.iter().filter(|i| i.can_keep()).count(), 1);
         assert!(!st.discard_native_codes());
+    }
+    #[test]
+    fn messenger_privacy_removes_only_that_sources_offers_even_when_digits_match() {
+        use crate::messenger::Preview;
+        let now = Instant::now();
+        let mut s = Stash::default();
+        s.push(StashKind::Text("ordinary fixture".into()), 100, None);
+        let (native, _) = s.offer_notification_code_from("fixture-auth".into(), "fixture".into(), 100, 100, now, true, Some("Telegram")).unwrap();
+        let (tray, _) = s.offer_notification_code_from("fixture-auth".into(), "fixture".into(), 100, 100, now, false, Some("Telegram")).unwrap();
+        let (other, _) = s.offer_notification_code_from("fixture-auth".into(), "fixture".into(), 100, 100, now, false, Some("Discord")).unwrap();
+        let (ordinary, _) = s.offer_notification_code("fixture-auth".into(), "fixture".into(), 100, 100, now, false).unwrap();
+        assert_ne!(native, tray); assert_ne!(tray, other); assert_ne!(other, ordinary);
+        let rules = std::collections::BTreeMap::from([("Telegram".into(), Preview::App)]);
+        assert!(s.discard_messenger_codes(&rules));
+        assert!(s.fresh(native, now).is_none() && s.fresh(tray, now).is_none());
+        assert!(s.fresh(other, now).is_some() && s.fresh(ordinary, now).is_some());
+        assert_eq!(s.items.iter().filter(|i| i.can_keep()).count(), 1);
+        assert!(!serde_json::to_string(&s).unwrap().contains("fixture-auth"));
+        assert!(!s.discard_messenger_codes(&rules));
     }
     #[test]
     fn delayed_notification_only_gets_remaining_lifetime_and_invalid_age_is_not_offered() {

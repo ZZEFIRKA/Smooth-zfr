@@ -149,7 +149,7 @@ fn belongs(pid:u32,root:&Process,user:&User,session:u32,tree:&HashMap<u32,(u32,b
 #[derive(Clone,PartialEq,Eq)]
 struct Identity { root:ProcessKey, owner:ProcessKey, endpoint:String, instance:String }
 struct Target {
-    key:Identity, root:Process, owner:Process, device:IMMDevice, control:IAudioSessionControl2, volume:ISimpleAudioVolume, audible:bool
+    key:Identity, root:Process, owner:Process, device:IMMDevice, control:IAudioSessionControl2, volume:ISimpleAudioVolume, hidden:bool
 }
 fn pid(control:&IAudioSessionControl2)->Option<u32> {
     let mut pid=0;
@@ -162,10 +162,14 @@ impl Target {
     fn current(&self)->bool {
         self.root.handle.alive() && self.owner.handle.alive() && unsafe{
             self.device.GetState().is_ok_and(|s|s==DEVICE_STATE_ACTIVE) &&
-            self.control.GetState().is_ok_and(|s|s==AudioSessionStateActive) &&
+            self.control.GetState().is_ok_and(|s|s==AudioSessionStateActive||s==AudioSessionStateInactive) &&
             pid(&self.control)==Some(self.key.owner.pid) &&
             self.control.GetSessionInstanceIdentifier().ok().is_some_and(|s|take(s)==self.key.instance)
         }
+    }
+    fn audible_now(&self)->bool{
+        unsafe{self.control.GetState().is_ok_and(|s|s==AudioSessionStateActive)&&
+            self.control.cast::<IAudioMeterInformation>().ok().and_then(|m|m.GetPeakValue().ok()).is_some_and(|p|p.is_finite()&&p>0.0001&&p<=1.0)}
     }
     fn reading(&self,ticket:u64)->Option<(SpotifySessionReading,bool)> {
         if !self.current(){return None;}
@@ -179,6 +183,7 @@ impl Target {
 pub struct SpotifySessionMixer { lease:Lease<Identity>, trusted:Option<ProcessKey> }
 impl SpotifySessionMixer {
     pub fn clear(&mut self) { self.lease.clear(); }
+    pub fn current_ticket(&self)->Option<u64>{self.lease.ticket()}
     fn target(&mut self)->Option<Target> {
         unsafe {
             let user=User::of(GetCurrentProcess())?;
@@ -195,9 +200,21 @@ impl SpotifySessionMixer {
                 }
                 candidates.push(p);
             }
+            let hidden=candidates.is_empty();
+            if hidden{
+                // Only fresh previous proof can survive the same Spotify root
+                // hiding its window. Never acquire a new hidden session.
+                let old=self.lease.bound_key(Instant::now())?;
+                let p=Process::open(old.root.pid,&user,session)?;
+                if p.key!=old.root{return None;}
+                if !p.key.package&&self.trusted.as_ref()!=Some(&p.key){return None;}
+                candidates.push(p);
+            }
             let [root]=candidates.as_slice() else{return None;};
             let e=enumerator().ok()?; let devices=e.EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE).ok()?;
             let mut found:Option<Target>=None;
+            let mut inactive:Option<Target>=None;
+            let mut inactive_count=0usize;
             let count=devices.GetCount().ok()?; if count>128{return None;}
             for i in 0..count {
                 let device=devices.Item(i).ok()?; let endpoint=take(device.GetId().ok()?);
@@ -206,29 +223,41 @@ impl SpotifySessionMixer {
                 let sessions=manager.GetSessionEnumerator().ok()?; let count=sessions.GetCount().ok()?; if count<0 || count>512{return None;}
                 for j in 0..count {
                     let control=sessions.GetSession(j).ok()?.cast::<IAudioSessionControl2>().ok()?;
-                    if control.GetState().ok()?!=AudioSessionStateActive || control.IsSystemSoundsSession()==HRESULT(0){continue;}
+                    let state=control.GetState().ok()?;
+                    if !matches!(state,AudioSessionStateActive|AudioSessionStateInactive) || control.IsSystemSoundsSession()==HRESULT(0){continue;}
+                    let active=state==AudioSessionStateActive;
                     let mut raw_pid=0;
                     let result=(Interface::vtable(&control).GetProcessId)(Interface::as_raw(&control),&mut raw_pid);
                     if !tree.get(&raw_pid).is_some_and(|(_,spotify)|*spotify){continue;}
-                    if result!=HRESULT(0){return None;}
-                    let owner=belongs(raw_pid,root,&user,session,&tree)?;
-                    if found.is_some(){return None;}
-                    let instance=take(control.GetSessionInstanceIdentifier().ok()?); if instance.is_empty(){return None;}
-                    let volume:ISimpleAudioVolume=control.cast().ok()?;
-                    let audible=control.cast::<IAudioMeterInformation>().ok().and_then(|m|m.GetPeakValue().ok()).is_some_and(|p|p.is_finite() && p>0.0001 && p<=1.0);
-                    let checked=Process::open(root.key.pid,&user,session)?;
-                    if checked.key!=root.key{return None;}
-                    let root=checked;
-                    found=Some(Target{key:Identity{root:root.key.clone(),owner:owner.key.clone(),endpoint:endpoint.clone(),instance},root,owner,device:device.clone(),control,volume,audible});
+                    if active&&found.is_some(){return None;}
+                    if !active{inactive_count+=1;}
+                    // An unrelated inactive session must not hide a sole
+                    // proved active one, but counts as ambiguity for idle continuation.
+                    let candidate=(||{
+                        if result!=HRESULT(0){return None;}
+                        let owner=belongs(raw_pid,root,&user,session,&tree)?;
+                        let instance=take(control.GetSessionInstanceIdentifier().ok()?);if instance.is_empty(){return None;}
+                        let volume:ISimpleAudioVolume=control.cast().ok()?;
+                        let checked=Process::open(root.key.pid,&user,session)?;
+                        if checked.key!=root.key{return None;}
+                        let root=checked;
+                        Some(Target{key:Identity{root:root.key.clone(),owner:owner.key.clone(),endpoint:endpoint.clone(),instance},root,owner,device:device.clone(),control,volume,hidden})
+                    })();
+                    if active{found=Some(candidate?);}
+                    else if let Some(target)=candidate.filter(|t|self.lease.matches_key(&t.key)){inactive=Some(target);}
                 }
             }
-            found.filter(|t|t.current())
+            // Prefer a unique active session. Inactive is only a continuation
+            // of the exact old ticket, not a way to acquire another target.
+            found.or_else(||(inactive_count==1).then_some(inactive).flatten()).filter(|t|
+                t.current()&&(!hidden||self.lease.bound_key(Instant::now())==Some(&t.key)))
         }
     }
     pub fn read(&mut self)->Option<SpotifySessionReading> {
         let Some(t)=self.target() else{self.clear();return None;};
         let Some((mut reading,exact_zero))=t.reading(0) else{self.clear();return None;};
-        reading.ticket=self.lease.observe(&[(t.key.clone(),t.audible,exact_zero)],Instant::now())?;
+        let audible=!t.hidden&&t.audible_now();
+        reading.ticket=self.lease.observe(&[(t.key.clone(),audible,exact_zero)],Instant::now())?;
         Some(reading)
     }
     pub fn set(&mut self,ticket:u64,percent:u8,allowed:impl Fn()->bool)->std::result::Result<SpotifySessionReading,SpotifySessionError>{
@@ -236,13 +265,14 @@ impl SpotifySessionMixer {
         if percent>100 || !allowed(){return Err(Unavailable);}
         let Some(t)=self.target() else{self.clear();return Err(Unavailable);};
         let Some((_,exact_zero))=t.reading(ticket) else{self.clear();return Err(Unavailable);};
-        if !self.lease.authorize(ticket,&[(t.key.clone(),t.audible,exact_zero)],Instant::now()){return Err(Unavailable);}
+        if !self.lease.authorize(ticket,&[(t.key.clone(),false,exact_zero)],Instant::now()){return Err(Unavailable);}
         // Session only, never endpoint/master volume; don't change the mute bit.
-        let (reading,exact_zero)=model::write(percent,||t.current()&&allowed(),|level|unsafe{t.volume.SetMasterVolume(level,std::ptr::null()).is_ok()},||t.reading(ticket))
-            .map_err(|e|match e{model::WriteError::Unavailable=>Unavailable,model::WriteError::Rejected=>Rejected,model::WriteError::Readback=>Readback})?;
-        if allowed(){
-            self.lease.confirmed_write(ticket,percent,exact_zero,Instant::now());
-        }else{self.clear();}
+        let outcome=model::write(percent,||t.current()&&allowed(),|level|unsafe{t.volume.SetMasterVolume(level,std::ptr::null()).is_ok()},||t.reading(ticket));
+        let (reading,_)=match outcome{
+            Ok(v)=>v,
+            Err(e)=>{self.clear();return Err(match e{model::WriteError::Unavailable=>Unavailable,model::WriteError::Rejected=>Rejected,model::WriteError::Readback=>Readback});}
+        };
+        if allowed(){self.lease.confirmed_write(ticket,Instant::now());}else{self.clear();}
         Ok(reading)
     }
 }
