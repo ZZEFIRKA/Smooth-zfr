@@ -573,6 +573,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.switch(tr("Show per-app audio routing"),tr("Existing Windows output assignments are kept."),cfg.general.show_app_audio_routing,
                 Act::ShowAppAudioRouting(!cfg.general.show_app_audio_routing));
             l.section(tr("Windows"));
+            l.toggle(tr("Offer to reopen apps"),tr("Ask after signing in"),cfg.general.resume_apps,|c|c.general.resume_apps^=true);
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
             l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
@@ -698,13 +699,14 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle("Discord","",cfg.bar.discord_enabled,|c|c.bar.discord_enabled^=true);
             if cfg.bar.discord_enabled || !st.draft(Field::SettingsSearch).trim().is_empty(){
                 l.pick(tr("Voice controls"),"",picks!(cfg.bar.discord_mode,bar.discord_mode;tr("Widget")=>0,tr("On hover")=>1,tr("In calls")=>2));
-                l.toggle(tr("Microphone button"),"",cfg.bar.discord_mic,|c|c.bar.discord_mic^=true);
+                l.toggle(tr("Discord microphone"),"",cfg.bar.discord_mic,|c|c.bar.discord_mic^=true);
                 l.toggle(tr("Headphones button"),"",cfg.bar.discord_ears,|c|c.bar.discord_ears^=true);
             }
             l.section(tr("Clock and status"));
             l.note(tr("Drag a control to detach it. Drop it on a panel to group it."));
             for (key,title) in [
-                ("control:discord",tr("Discord microphone")),("control:voice",tr("Discord widget")),
+                ("control:notes",tr("Notes")),
+                ("control:discord",tr("Discord status dot")),("control:voice",tr("Discord widget")),
                 ("control:clock",tr("Date and time")),("control:layout",tr("Keyboard layout")),("control:weather",tr("Weather")),
                 ("control:sound",tr("Sound")),("control:tray",tr("Tray")),
                 ("control:network",tr("Network")),("control:power",tr("Power")),
@@ -771,12 +773,16 @@ fn page_rows(l: &mut List, p: Page) {
         }
         Page::Home => {
             l.section(tr("Extra tools"));
+            if crate::notebook::available(){
+                l.button(tr("Notes"),tr("Markdown folder or Obsidian vault"),tr("Open"),Act::Notebook(false));
+                l.button(tr("Change vault"),"",tr("Choose"),Act::Notebook(true));
+            }
             l.toggle(tr("Music"), "", cfg.home.media, |c| c.home.media ^= true);
             l.toggle(tr("Timer and focus"), "", cfg.home.timer, |c| c.home.timer ^= true);
             l.toggle(tr("Stash"), tr("Remembers what you copied"), cfg.home.stash, |c| c.home.stash ^= true);
             l.toggle(tr("To do"), "", cfg.home.todo, |c| c.home.todo ^= true);
             l.toggle(tr("Notifications"), "", cfg.home.notifications, |c| c.home.notifications ^= true);
-            l.pick(tr("Calendar notifications"),"",picks!(cfg.home.center_rows,home.center_rows;tr("Off")=>0,"1"=>1,"2"=>2,"3"=>3,"4"=>4,"5"=>5));
+            l.pick(tr("Calendar notifications"),"",picks!(cfg.home.center_rows,home.center_rows;tr("Off")=>0,"1"=>1,"2"=>2,"3"=>3,"5"=>5,"7"=>7,"9"=>9));
             l.toggle(tr("Calendar"), "", cfg.home.calendar, |c| c.home.calendar ^= true);
             l.section(tr("Focus"));
             l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));

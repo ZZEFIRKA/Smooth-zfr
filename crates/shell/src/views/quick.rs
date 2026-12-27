@@ -649,10 +649,12 @@ let n=&st.net;
 fn draw_tray(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let icons = tray(st);
+    let mut head=a.cut_top(28.);
+    ui.icon_button(head.cut_right(30.).center(26.,26.),'\u{E72C}',tr("Refresh tray icons"),Act::RefreshTray).tip=Some(tr("Refresh tray icons").into());
+    ui.text(tr("Tray"),head.inset(4.,0.),12.5,600,c.dim);
     if icons.is_empty() {
         ui.center(tr("No background apps"), a, 13., 400, c.dim);
     } else {
-        ui.text(tr("Tray"), a.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         for row in icons.chunks(TRAY_COLS) {
             for (i, r) in row.iter().zip(a.cut_top(42.0).columns(TRAY_COLS, 0.0)) {
                 let t = &st.tray[*i];

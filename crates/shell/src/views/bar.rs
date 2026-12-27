@@ -68,7 +68,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
     let h = if i == Island::Pill { pill_height(st) } else { height(st) };
     let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h };
     island(&mut f, st, ctx, i);
-    let width = if i == Island::Pill && !matches!(st.pill(), Pill::Toast) { st.cfg.bar.player_width.clamp(224, 320) as f32 } else { f.x.ceil() };
+    let width = if i == Island::Pill && !matches!(st.pill(), Pill::Toast|Pill::Resume) { st.cfg.bar.player_width.clamp(224, 320) as f32 } else { f.x.ceil() };
     (width, h)
 }
 pub fn pill_height(st: &State) -> f32 {
@@ -139,6 +139,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                     },
                 )
             }
+            Pill::Resume=>(tr("Pick up where you left off?").into(),Act::None),
             Pill::Agents => match st.busy_agents()[..] {
                 [a] => (format!("{}: {}", a.title, doing(a.phase)), Act::Agent(a.id.clone())),
                 _ => ("T3 Code".into(), st.t3().map_or(Act::Toggle(What::Home), |a| Act::FocusApp(a.id.clone()))),
@@ -566,7 +567,6 @@ fn voice_buttons(f:&mut Flow,st:&State,v:crate::discord::Voice,detached:bool){
             let c=ui.c;
             let col=match value{Some(true)=>c.bad,Some(false)=>c.text,None=>c.faint};
             ui.p.icon(if ears{g::HEADPHONES}else{g::MIC},r,16.,col);
-            if value==Some(true){ui.p.circle(r.cx()+8.,r.cy()+8.,2.5,col);}
             let s=ui.spot(r.center(30.,34.),caption,10.,if value.is_some(){Act::Discord(v,ears)}else{Act::None});
             s.tip=Some(format!("Discord · {caption}"));
             if detached{s.drag=Some("control:voice".into());s.alt=Act::Open(What::Menu(Menu::Bar));}
@@ -601,6 +601,9 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
                 });
             }
+            if crate::notebook::available(){
+                chunk("control:notes",f,tr("Notes"),String::new(),Act::Notebook(false),&mut |f|f.icon(g::EDIT,16.,c.text));
+            }
             if st.cfg.bar.desktop_button {
                 chunk("control:desktop",f,tr("Show desktop"),String::new(),Act::ShowDesktop,&mut |f|f.icon('\u{E7F4}',15.0,c.text));
             }
@@ -609,8 +612,8 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
                     voice_buttons(f,st,v,true);
                 }
                 let label=match v.muted{Some(false)=>tr("Unmuted"),Some(true)=>tr("Muted"),None=>tr("Discord controls unavailable")};
-                chunk("control:discord",f,tr("Discord microphone"),label.into(),Act::None,&mut |f|{
-                    f.add(17.,|ui,r|ui.p.circle(r.cx(),r.cy(),7.5,if v.muted==Some(false){c.good}else{c.faint}));
+                chunk("control:discord",f,tr("Discord status dot"),label.into(),Act::None,&mut |f|{
+                    f.add(17.,|ui,r|ui.p.circle(r.cx(),r.cy(),7.5,match v.muted{Some(false)=>c.good,Some(true)=>c.bad,None=>c.faint}));
                 });
             }
             chunk("control:layout",f,tr("Keyboard layout"),st.layout_code.clone(),Act::SwitchLayout,&mut |f|{
@@ -843,6 +846,34 @@ pub fn shot_place(st: &State) -> Option<Rect> {
 fn pill(f: &mut Flow, st: &State) {
     let c = f.c;
     match st.pill() {
+        Pill::Resume=>{
+            let names=st.resume.ids.iter().map(|id|st.app_name(id)).collect::<Vec<_>>().join(", ");
+            f.gap(12.);
+            f.add(62.,|ui,r|{
+                for (i,id) in st.resume.ids.iter().take(3).enumerate(){
+                    if let Some(b)=st.icon(id){
+                        let icon=rect(r.x+i as f32*14.,r.cy()-12.,24.,24.);
+                        ui.p.fill(icon.inset(-2.,-2.),8.,c.solid);
+                        ui.p.image(&b,icon,6.,1.);
+                    }
+                }
+                ui.spot(r,&names,8.,Act::None).tip=Some(names.clone());
+            });
+            if st.resume.started.is_none(){
+                f.text(tr("Pick up where you left off?"),13.,600,c.text);
+                f.gap(12.);
+                for (title,yes) in [(tr("Yes"),true),(tr("No"),false)]{
+                    f.add(54.,|ui,r|{ui.button(r.center(50.,30.),None,title,if yes{Kind::Primary}else{Kind::Normal},Act::RestoreApps(yes)).tip=Some(names.clone());});
+                }
+            }else{
+                let total=st.resume.ids.len().max(1);
+                f.text(tr("Reopening apps"),13.,600,c.text);
+                f.gap(12.);
+                f.add(32.,|ui,r|ui.p.ring(r.cx(),r.cy(),10.,2.,st.resume.done as f32/total as f32,c.accent,c.track));
+                f.text(&format!("{} / {}",st.resume.done,total),13.,600,c.text);
+            }
+            f.gap(12.);
+        }
         Pill::Idle => {
             f.add(st.cfg.bar.player_width.clamp(224, 320) as f32, |ui, r| {
                 let mut box_ = r.inset(13.0, 3.0);

@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.8.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.8.0) - 2026-12-27
+
+Based on [Smooth 0.6.0](https://github.com/fursonek/smooth/releases/tag/v0.6.0).
+
+- Return each panel vertically after fullscreen. Add a fallback pointer over Smooth when the game hides the Windows cursor. Choose Springy, Calm or Off for motion.
+- Show a green or red Discord microphone indicator. Grey means unavailable. Voice buttons use accessible Discord desktop controls. Enable the microphone button separately and choose a widget, hover or call mode.
+- Scroll over a running app for its Windows volume slider. Refresh missing tray icons from the tray header.
+- Show compact notifications and daily tasks above the calendar. Hide the weather icon independently.
+- Copy clipboard items without sending a paste command. Open saved images in the default viewer. Existing pins can still be removed.
+- Keep colour channels independent. Save a theme and name it in one row.
+- Add a Markdown notebook with vault selection, search, checklists and local calendar reminders. The bundled Notes window uses Windows .NET Framework and WPF.
+- Offer to reopen recognised apps after a normal Windows shutdown. Review update highlights in About.
+
+
 ## [1.7.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.7.0) - 2026-12-27
 
 

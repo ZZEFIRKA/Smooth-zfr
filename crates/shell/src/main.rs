@@ -41,6 +41,8 @@ mod render;
 mod search;
 mod search_identity;
 mod scrollbar;
+mod notebook;
+mod resume;
 mod discord;
 mod spotify;
 mod spotify_volume;

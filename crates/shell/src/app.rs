@@ -104,6 +104,7 @@ pub enum Tick {DragRestore,
     Restyle,
     StripStyle,
     Discord,
+    Resume,
     GamePointer,
     KeyboardLayout,
     Display,
@@ -1590,6 +1591,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 self.after(Tick::Discord,if self.st.discord.is_some(){1400}else{3200});
             }
+            Tick::Resume=>self.refresh_session(),
             Tick::GamePointer => self.update_game_pointer(),
             Tick::KeyboardLayout => {
                 if self.keyboard_layout_visible() {
@@ -1605,7 +1607,23 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Tick::Minute => {
+                let previous=self.st.now;
                 self.st.set_now(util::now());
+                let now=self.st.now;
+                if !self.run.hands_off && !self.run.trial && self.st.cfg.home.notifications {
+                    let mut due=None;
+                    for e in &self.st.own {
+                        if e.start>previous.min(now-now.rem_euclid(60)-1).max(now-3600) && e.start<=now && e.title.starts_with("✎ ") && !e.is_all_day(){
+                            let item=(e.start,e.title.clone());
+                            if !self.st.reminders.contains(&item){self.st.reminders.insert(0,item);due=Some(e.title.clone());}
+                        }
+                    }
+                    if let Some(title)=due{
+                        self.st.reminders.truncate(50);
+                        self.dirty|=topic::NOTES;
+                        if self.st.cfg.alerts.in_pill && !self.quiet(){self.say(tr("Notes"),&title);}
+                    }
+                }
                 self.dirty |= topic::CLOCK | topic::AGENDA;
                 self.power();
                 self.screen_time();
@@ -1994,6 +2012,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Ev::Ending => {
+                self.save_session();
                 self.screen_time();
                 self.save();
             }
@@ -3079,6 +3098,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.reconcile_start_history();
                 self.st.rebuild_native_taskbar();
                 self.windows();
+                self.offer_session();
                 self.close_stale_search_menu();
                 self.dirty |= topic::APPS | topic::SEARCH;
                 if self.pin_comparison_visible() || self.panel() == Some(&What::Settings(Page::Bar)) {
@@ -4774,6 +4794,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 // Scheme reads are granted only by the actual Power surface.
                 let _ = self.to.light.send(power::Cmd::Refresh);
                 match q {
+                    Quick::Tray if self.st.tray.iter().filter(|i|!i.of_windows()).count()<2 && !self.run.hands_off && !self.run.trial => tray::refresh(),
                     Quick::Wifi | Quick::Bluetooth => {
                         self.forget_password();
                         self.after(Tick::Rescan, 0);
@@ -5574,6 +5595,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             ||was.bar.hidden_controls!=self.st.cfg.bar.hidden_controls||was.bar.tray_groups!=self.st.cfg.bar.tray_groups {
             self.retire_battery_edits();
         }
+        if was.general.resume_apps && !self.st.cfg.general.resume_apps{self.clear_session();}
         if was.bar.tray_toggle!=self.st.cfg.bar.tray_toggle{self.clear_tray_toggle();}
         if was.general.show_app_audio_routing!=self.st.cfg.general.show_app_audio_routing{
             self.st.retire_sound_controls();

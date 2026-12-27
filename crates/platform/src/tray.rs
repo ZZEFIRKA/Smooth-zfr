@@ -449,6 +449,21 @@ unsafe fn lend_tasks(our: HWND) {
 }
 
 const RAISE: usize = 1;
+const WARM:usize=2;
+const MANUAL:usize=3;
+const REFRESH:u32=WM_APP+87;
+/// Ask only after our tray host is first in z-order. Never synthesize callback owners.
+pub fn refresh(){
+    let h=WINDOW.load(Acquire);
+    if h!=0{unsafe{let _=PostMessageW(Some(hwnd(h)),REFRESH,WPARAM(0),LPARAM(0));}}
+}
+unsafe fn replay(h:HWND){
+    unsafe{
+        if FindWindowW(w!("Shell_TrayWnd"),None).ok()!=Some(h){return;}
+        let message=RegisterWindowMessageW(w!("TaskbarCreated"));
+        if message!=0{let _=SendNotifyMessageW(HWND_BROADCAST,message,WPARAM(0),LPARAM(0));}
+    }
+}
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
@@ -476,7 +491,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                     let Some(host) = host else { return };
                     let (handled,changed)=apply_received(host,&r);
                     handled_locally=handled;
-                    if changed{events.push((host.post.clone(),Event::Icons(host.icons.clone())));}
+                    if changed{
+                        let count=host.icons.iter().filter(|i|!i.of_windows()).count();
+                        let _=SetPropW(h,w!("Smooth.TrayCountPlusOne"),Some(HANDLE((count+1) as *mut _)));
+                        events.push((host.post.clone(),Event::Icons(host.icons.clone())));
+                    }
                     if handled_locally && r.what <= MODIFY && r.flags & NIF_INFO.0 != 0 && !r.info.is_empty() {
                         events.push((host.post.clone(), Event::Balloon { hwnd: r.hwnd, title: r.title.clone(), body: r.info.clone() }));
                     }
@@ -491,7 +510,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 let through = forward(m, w, l);
                 LRESULT(registry::reply(handled_locally,through.0))
             }
+            REFRESH => {
+                SetTimer(Some(h),MANUAL,150,None);
+                LRESULT(0)
+            }
             WM_TIMER => {
+                if w.0==WARM || w.0==MANUAL {let _=KillTimer(Some(h),w.0);}
                 lend_tasks(h);
                 // Explorer raises its own window now and then; whoever is in front gets the icons.
                 if FindWindowW(w!("Shell_TrayWnd"), None).is_ok_and(|f| f != h) {
@@ -499,6 +523,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 }
                 let first=FindWindowW(w!("Shell_TrayWnd"),None).ok()==Some(h);
                 let shell=crate::taskbar::primary_identity();
+                let (missing,changed)=HOST.with_borrow(|host|host.as_ref().map_or((false,false),|s|
+                    (s.icons.iter().filter(|i|!i.of_windows()).count()<3,shell.is_some() && shell!=s.restart.shell)));
+                if changed{SetTimer(Some(h),WARM,3200,None);}
+                if first && (w.0==MANUAL || w.0==WARM && missing) {replay(h);}
                 let mut ask=vec![];
                 let dead = HOST.with_borrow_mut(|host| {
                     let host = host.as_mut()?;
@@ -579,7 +607,9 @@ pub fn start(post: Post<Event>) {
         let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         WINDOW.store(id(h), Release);
         SetTimer(Some(h), RAISE, 2000, None);
-        let _ = SendNotifyMessageW(HWND_BROADCAST, RegisterWindowMessageW(w!("TaskbarCreated")), WPARAM(0), LPARAM(0));
+        replay(h);
+        // Some apps answer Explorer instead while both taskbars settle at sign-in.
+        SetTimer(Some(h),WARM,3600,None);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             DispatchMessageW(&m);

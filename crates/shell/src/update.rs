@@ -1162,7 +1162,12 @@ mod tests {
         assert!(alive && still_alive, "disposable process was alive throughout rename");
         moved.expect("same exact running image may be renamed");
         assert!(artifact_matches(&backup, &proof) && vacant(&image));
-        assert!(delete_owned(&backup, &proof));
+        // A terminated process can keep its image mapped briefly after exit.
+        let until=Instant::now()+Duration::from_secs(2);
+        while !delete_owned(&backup,&proof){
+            assert!(Instant::now()<until && artifact_matches(&backup,&proof));
+            std::thread::sleep(Duration::from_millis(25));
+        }
         std::fs::remove_dir(dir).unwrap();
     }
 

@@ -45,6 +45,13 @@ The first milestone shipped in 1.3.0. Later milestones describe planned work. Th
 - [ ] Verify consent cancellation, switching desktops, elevated games and mixed-DPI fullscreen transitions on physical hardware.
 - [ ] Evaluate Windows 10 22H2 x64 in a disposable VM. Check startup, native Start and tray behavior, Explorer recovery, device selection, graphics fallback, update and rollback before advertising support.
 
+## 1.8 · Desktop controls
+
+- [x] Add Discord desktop status, per-app volume, a compact calendar inbox, local Markdown notes and opt-in session recovery at sign-in.
+- [ ] Verify game pointer recovery in exclusive fullscreen, Discord call detection across clients, and session restoration after a physical reboot.
+- [ ] Add Gmail and Yandex inboxes, masked codes and phone companion support for iOS and Android.
+- [ ] Check which messenger notifications allow a direct reply or native call action.
+
 ## Next · Per-monitor controls
 
 - Allow independent ordering and anchors by display. Preview a move before applying it and provide a keyboard path back to the primary display.

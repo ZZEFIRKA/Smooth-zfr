@@ -504,6 +504,10 @@ pub enum Act {
     Autostart(bool),
     ClaudeSetup,
     /// Ask for a new version now.
+    Notebook(bool),
+    RemoveReminder(i64,String),
+    RefreshTray,
+    RestoreApps(bool),
     ReleaseTour(bool),
     LookForUpdate,
     Update,
@@ -667,6 +671,7 @@ pub struct Shot {
 /// What the pill is showing while closed; the first that applies.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pill {
+    Resume,
     /// Agents that wait or work, when there is nothing else to tell.
     Agents,
     Volume,
@@ -790,6 +795,7 @@ pub struct State {
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
 
+    pub reminders:Vec<(i64,String)>,
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
     pub notes_lease: Option<u64>,
@@ -817,6 +823,7 @@ pub struct State {
     pub accounts: Vec<Plan>,
     pub found: crate::jobs::Found,
     pub github: Vec<(Date, u8, u32)>,
+    pub resume:crate::resume::Session,
     pub tour:bool,
     pub update: Update,
     pub wallpaper: Option<Rc<Bitmap>>,
@@ -969,6 +976,7 @@ impl State {
             cpu: Default::default(),
             traffic: Default::default(),
             top: vec![],
+            reminders:vec![],
             notes: vec![],
             notes_denied: false,
             notes_lease: None,
@@ -992,6 +1000,7 @@ impl State {
             accounts: vec![],
             found: Default::default(),
             github: vec![],
+            resume:Default::default(),
             tour:false,
             update: Update::default(),
             wallpaper: None,
@@ -1595,6 +1604,8 @@ impl State {
             Pill::Toast
         } else if self.code.as_ref().is_some_and(|c| c.until > now) {
             Pill::Code
+        } else if self.cfg.general.resume_apps && !self.resume.ids.is_empty(){
+            Pill::Resume
         } else if self.timer.is_some() {
             Pill::Timer
         } else if self.track.is_some()||self.pill_connect().is_some() {

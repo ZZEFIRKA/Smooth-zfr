@@ -372,7 +372,7 @@ fn notice(ui:&mut Ui,mut r:Rect,index:usize){
     ui.right(&ago(st, n.at), rect(r.right() - 60.0, r.y + 8.0, 56.0, 16.0), 11.5, 400, c.faint);
     ui.text(&title, rect(r.x, r.y + 6.0, r.w - 64.0, 20.0), 13.0, 600, c.text);
     let body = if n.body.is_empty() { label.to_owned() } else { n.body.replace('\n', " ") };
-    ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
+    ui.p.text(&body, rect(r.x, r.y + 24.0, r.w, (h-27.).min(32.)), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: h>54. });
 }
 fn calendar(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
@@ -465,14 +465,14 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
 }
 fn center_rows(st:&State,height:f32)->(f32,usize,usize,usize){
     let base=PAD*2.+62.+56.+weeks(st) as f32*40.+16.+agenda_height(st)+40.;
-    let notes=if st.cfg.home.notifications{st.notes.len()}else{0};
+    let notes=if st.cfg.home.notifications{st.notes.len()+st.reminders.len()}else{0};
     let todos=if st.cfg.home.todo{st.todos.iter().filter(|t|t.day==st.day).count()}else{0};
-    let cap=(((height-base-32.).max(0.)/62.) as usize).min(st.cfg.home.center_rows.min(5) as usize).min(notes+todos);
+    let cap=(((height-base-32.).max(0.)/48.) as usize).min(st.cfg.home.center_rows.min(9) as usize).min(notes+todos);
     (base,cap,notes,todos)
 }
 pub fn date_size(st:&State,ctx:Ctx)->(f32,f32){
     let (base,cap,_,_)=center_rows(st,ctx.h-24.);
-    (396f32.min(ctx.w-24.),(base+if cap==0{0.}else{32.+62.*cap as f32}).min(ctx.h-24.))
+    (396f32.min(ctx.w-24.),(base+if cap==0{0.}else{32.+48.*cap as f32}).min(ctx.h-24.))
 }
 fn center(ui:&mut Ui,a:&mut Rect){
     let st=ui.st;
@@ -490,8 +490,15 @@ fn center(ui:&mut Ui,a:&mut Rect){
     ui.text(&label,head,13.,600,ui.c.dim);
     let mut tasks=st.todos.iter().enumerate().filter(|(_,t)|t.day==st.day).skip((page*cap).saturating_sub(notes));
     for n in page*cap..(page+1)*cap{
-        let r=a.cut_top(62.);
-        if n<notes {notice(ui,r,n);}
+        let r=a.cut_top(48.);
+        if n<notes && n<st.reminders.len(){
+            let (at,title)=&st.reminders[n];
+            let mut line=r.inset(4.,4.);
+            ui.spot(line,title,10.,Act::Notebook(false));
+            ui.icon_button(line.cut_right(30.).center(26.,26.),g::CLOSE,tr("Dismiss"),Act::RemoveReminder(*at,title.clone()));
+            ui.text(title,line.cut_top(26.),13.,600,ui.c.text);
+            ui.text(&clock(minutes(*at),st.h24()),line,12.,400,ui.c.dim);
+        }else if n<notes {notice(ui,r,n-st.reminders.len());}
         else if let Some((i,_))=tasks.next(){task(ui,r.center(r.w,36.),i);}
     }
 }
@@ -921,7 +928,7 @@ fn calendar_center_only_counts_selected_day_and_stays_bounded(){
     assert_eq!(center_rows(&st,1200.).1,0);
     for _ in 0..6{st.todos.push(smooth_core::store::Todo{text:"test".into(),done:false,day});}
     let (base,cap,_,n)=center_rows(&st,1200.);
-    assert_eq!((cap,n),(3,6));
+    assert_eq!((cap,n),(6,6));
     assert_eq!(center_rows(&st,base+94.).1,1);
     st.day=day.add(1);
     assert_eq!(center_rows(&st,1200.).1,0);

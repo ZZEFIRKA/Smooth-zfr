@@ -218,6 +218,7 @@ pub struct General {
     pub week_starts_monday: bool,
     pub welcomed: bool,
     /// Ask GitHub for new versions.
+    pub resume_apps:bool,
     pub update_tips:bool,
     pub updates: bool,
 }
@@ -490,6 +491,7 @@ impl Default for General {
             show_app_audio_routing: false,
             week_starts_monday: true,
             welcomed: false,
+            resume_apps:true,
             update_tips:true,
             updates: true,
         }
@@ -709,7 +711,7 @@ impl Default for Bar {
             tray_order: vec![],
             tray_groups: vec![],
             positions: vec![IslandPosition{island:Status,anchor:IslandAnchor::Right}],
-            wheel_audio:true,discord_enabled:true, discord_mode:0,discord_placed:false,discord_mic:true,discord_ears:true,
+            wheel_audio:true,discord_enabled:true, discord_mode:0,discord_placed:false,discord_mic:false,discord_ears:true,
             hidden_controls: vec!["control:network".into(),"control:power".into()],
             wireless_icons: true,
             sharp_tray: true,
@@ -864,7 +866,7 @@ impl Bar {
 
 impl Default for Home {
     fn default() -> Self {
-        Self { center_rows:3, media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
+        Self { center_rows:7, media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
     }
 }
 impl Default for WeatherCfg {
