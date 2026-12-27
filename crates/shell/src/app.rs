@@ -88,6 +88,7 @@ pub enum Tick {DragRestore,
     Towns,
     Rescan,
     RadioBattery,
+    BatteryReadAge,
     Pins,
     NativeStartEditor,
     Weather,
@@ -1747,6 +1748,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.after(Tick::Pins, ms);
                 }
             }
+            Tick::BatteryReadAge => {
+                let now=Instant::now();
+                self.st.battery_history.expire(now);
+                // Only presentation changes. Expiring a number must never
+                // remove a pin or change live discovery/control permissions.
+                self.dirty|=topic::NET;
+                if let Some(next)=self.st.battery_history.next(now){self.at(Tick::BatteryReadAge,next);}
+            }
             Tick::RadioBattery => {
                 // Never keep a disconnected or stalled receiver's last charge indefinitely.
                 if self.radio_expires_at.is_some_and(|at| at <= Instant::now()) {
@@ -2788,7 +2797,21 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.say(tr("App output"), &error);
                 }
             }
-            Msg::Net(n) => {
+            Msg::Net(mut n) => {
+                let now=Instant::now();
+                // Non-Bluetooth Net messages carry the last inventory as a
+                // snapshot; they cannot re-date it. Ignore a late inventory
+                // without discarding unrelated Wi-Fi status changes.
+                let old=st.battery_history.bluetooth_at();
+                if n.battery_scan_started.is_some_and(|t|t>now) || old.is_some() && n.battery_scan_started<=old {
+                    n.bluetooth=st.net.bluetooth;
+                    n.devices=st.net.devices.clone();
+                    n.devices_complete=st.net.devices_complete;
+                    n.battery_uncacheable_ids=st.net.battery_uncacheable_ids.clone();
+                    n.battery_os_cached_ids=st.net.battery_os_cached_ids.clone();
+                    n.battery_scan_started=st.net.battery_scan_started;
+                }else{st.battery_history.observe_bt(&n,now);}
+                let next=st.battery_history.next(now);
                 let legacy_ids:Vec<_>=if n.bluetooth==Some(true){
                     st.cfg.bar.battery_pins.iter().filter(|pin|pin.id.is_none()).filter_map(|pin|
                         n.selected_bluetooth(None,&pin.name).map(|d|(pin.clone(),d.id.clone()))).collect()
@@ -2800,6 +2823,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.dirty |= topic::NET;
                     if battery_changed{self.retire_battery_edits();}
                 }
+                if let Some(next)=next {self.at(Tick::BatteryReadAge,next);}
                 if expired_prompt {
                     self.forget_password();
                     if self.st.field==Some(Field::WifiPassword){self.set_field(None);}
@@ -2839,6 +2863,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if !self.headsetcontrol.accepts(snapshot.generation) {
                     return;
                 }
+                let now=Instant::now();
+                if snapshot.started>now || st.battery_history.radio_at().is_some_and(|old|old>=snapshot.started){return;}
                 if let Some(verified) = snapshot.verified {
                     if let Some(status) = self.headsetcontrol.verified_status(snapshot.generation, verified) {
                         if st.headsetcontrol_status != status {
@@ -2852,6 +2878,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 if let Some(v) = snapshot.devices {
                     if let Some(expires) = receiver_battery_deadline(snapshot.started, Instant::now()) {
+                        // Recovery can be the SAME numeric batch (e.g. 44%)
+                        // after the old one aged out. Repaint its freshness.
+                        if !v.is_empty() && self.st.battery_history.radio_at().is_some_and(|t|
+                            now.saturating_duration_since(t)>=crate::battery_history::FRESH) {self.dirty|=topic::NET;}
+                        self.st.battery_history.observe_radio(snapshot.started,now,&v);
+                        if let Some(next)=self.st.battery_history.next(now){self.at(Tick::BatteryReadAge,next);}
                         self.radio_expires_at = Some(expires);
                         if self.st.radio_devices.as_ref() != Some(&v) {
                             self.st.radio_devices = Some(v);
@@ -5359,6 +5391,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     fn clear_headsetcontrol_rows(&mut self) {
+        if self.st.battery_history.revoke_adapter(){self.dirty|=topic::NET;}
         if let Some(devices) = &mut self.st.radio_devices {
             if crate::headsetcontrol::strip_adapter_rows(devices) {
                 self.retire_battery_edits();

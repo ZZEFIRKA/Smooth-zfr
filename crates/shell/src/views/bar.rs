@@ -619,6 +619,7 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
                     let label=format!("{}: {}",tr("Device battery"),badge.name);
                     chunk("control:headset",f,&label,badge.detail(),Act::Toggle(What::Quick(Quick::Bluetooth)),&mut |f|{
                         let col=match badge.charge{
+                            Some(charge) if charge.last_known=>c.dim,
                             Some(charge) if charge.charging=>c.good,
                             Some(charge) if charge.percent<=15=>c.bad,
                             Some(_)=>c.text,

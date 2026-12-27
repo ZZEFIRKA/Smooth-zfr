@@ -707,6 +707,9 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         failed: Some("Harbour Guest".into()),
         devices: vec![bt("Headphones", true, Some(80)), bt("Keyboard", false, None)],
         devices_complete: true,
+        battery_scan_started: None,
+        battery_uncacheable_ids: Vec::new(),
+        battery_os_cached_ids: Vec::new(),
     };
     st.wifi_prompt_serial=1;
     st.wifi_ask = Some(WifiPrompt{ssid:"Library".into(),adapter:1,serial:1});

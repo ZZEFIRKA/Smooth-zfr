@@ -368,6 +368,7 @@ fn extra(lang:Lang,key:&str)->Option<&'static str>{
         "Shortcut already assigned"=>("Сочетание уже назначено","Skrót jest już przypisany"),
         "Choose a different combination."=>("Выберите другое сочетание.","Wybierz inną kombinację."),
         "Pin devices to show their reported batteries on the bar."=>("Закрепите устройства, чтобы видеть их заряд на панели.","Przypnij urządzenia, aby wyświetlić poziom ich baterii na pasku."),
+        "Last known battery level"=>("Последний известный заряд","Ostatni znany poziom baterii"),
         "Reported battery level; accuracy may vary"=>("Заряд по данным устройства; точность может различаться","Poziom baterii podawany przez urządzenie; dokładność może się różnić"),
         "More device batteries"=>("Другие устройства","Więcej baterii urządzeń"),
         _=>return None,

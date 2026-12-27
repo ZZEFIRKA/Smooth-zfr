@@ -19,6 +19,10 @@ use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::IO::*;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
+#[path = "radio_battery_xenta.rs"]
+mod xenta;
+#[path = "radio_battery_xenta_model.rs"]
+mod xenta_model;
 #[path = "radio_feature_gate.rs"]
 mod feature_gate;
 #[path = "radio_battery_headsetcontrol.rs"]
@@ -28,7 +32,7 @@ pub use headsetcontrol::ApprovedHeadsetControl;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Kind { Mouse, Keyboard, Headset, #[default] Other }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub enum Source { #[default] WindowsProperty, HidBattery, Hidpp, Vendor, HeadsetControl }
+pub enum Source { #[default] WindowsProperty, HidBattery, Hidpp, Vendor, HeadsetControl, Conflicting }
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Device {
     pub id: String,
@@ -150,6 +154,7 @@ struct Collection {
     model: String,
     product: String,
     page: u16, usage: u16, input: u16, output: u16,
+    passive_xenta: bool, // metadata-validated before opening even a read-only input handle
     feature: Option<StandardFeature>,
     reported: Option<u8>,
 }
@@ -211,12 +216,16 @@ fn collect(include_headsetcontrol: bool) -> Vec<Collection> {
             .or_else(|| node_text(parent, &DEVPKEY_Device_BusReportedDeviceDesc)).unwrap_or_default();
         let product = product(&h);
         let Some((pp,caps)) = preparsed(&h) else { continue };
-        if !radio_name(&model) && !radio_name(&product) && !(include_headsetcontrol && headsetcontrol::supports(a.VendorID,a.ProductID)) { continue; }
         let feature = standard_feature(&pp, &caps);
+        let known_radio = radio_name(&model) || radio_name(&product);
+        let passive_mouse = xenta::channel(a.VendorID,a.ProductID,&caps) && xenta::path_matches(&path);
+        let peripheral = xenta_model::peripheral(caps.UsagePage,caps.Usage);
+        if !known_radio && !passive_mouse && !peripheral &&
+            !(include_headsetcontrol && headsetcontrol::supports(a.VendorID,a.ProductID)) { continue; }
         let reported = node_battery(dev.DevInst).or_else(|| node_battery(parent));
         out.push(Collection { path, vid:a.VendorID, pid:a.ProductID, usb_node:parent, container, physical_id,
             model, product, page:caps.UsagePage, usage:caps.Usage, input:caps.InputReportByteLength,
-            output:caps.OutputReportByteLength, feature, reported });
+            output:caps.OutputReportByteLength, passive_xenta:passive_mouse, feature, reported });
     }
     out
 }
@@ -265,11 +274,11 @@ fn display_name(c:&Collection) -> String {
     else if clean_name(&c.model) { c.model.clone() }
     else { c.product.clone() }
 }
-fn generic(c:&Collection) -> Option<Device> {
+fn generic(c:&Collection, allow_feature:bool) -> Option<Device> {
     if c.reported.is_none() && c.feature.is_none() { return None; }
     let name = display_name(c);
     if !clean_name(&name) { return None; }
-    let active = feature_get(c);
+    let active = allow_feature.then(||feature_get(c)).flatten();
     let (battery,source) = if active.is_some() { (active,Source::HidBattery) }
         else if c.reported.is_some() { (c.reported,Source::WindowsProperty) }
         else { (None,Source::HidBattery) };
@@ -348,9 +357,12 @@ struct Pending { event:Handle, ov:OVERLAPPED, buf:Vec<u8> }
 fn errcode(e:&windows::core::Error,n:WIN32_ERROR)->bool { e.code().0 as u32==(0x8007_0000|n.0) }
 /// A bounded overlapped HID request. On a broken driver which doesn't complete
 /// cancellation, preserve the memory/event until process exit and disable future
-/// vendor I/O globally. Never release an OVERLAPPED buffer still owned by the kernel.
+/// I/O for that provider only. Never release an OVERLAPPED buffer still owned by the kernel.
 fn io(h:&Handle, data:Vec<u8>, write:bool, timeout:Duration)->Result<Option<Vec<u8>>,()> {
-    if IO_QUARANTINED.load(Relaxed) {return Err(());}
+    io_scoped(&IO_QUARANTINED,h,data,write,timeout)
+}
+fn io_scoped(quarantine:&AtomicBool,h:&Handle, data:Vec<u8>, write:bool, timeout:Duration)->Result<Option<Vec<u8>>,()> {
+    if quarantine.load(Relaxed) {return Err(());}
     let event=Handle::new(unsafe {CreateEventW(None,true,false,PCWSTR::null())}.map_err(|_|())?).ok_or(())?;
     let mut pending=Box::new(Pending {ov:OVERLAPPED{hEvent:event.0,..Default::default()},event,buf:data});
     let mut n=0;
@@ -361,7 +373,7 @@ fn io(h:&Handle, data:Vec<u8>, write:bool, timeout:Duration)->Result<Option<Vec<
     if waiting && unsafe {WaitForSingleObject(pending.event.0,timeout.as_millis()as u32)}!=WAIT_OBJECT_0 {
         unsafe {let _=CancelIoEx(h.0,Some(&pending.ov));}
         if unsafe {WaitForSingleObject(pending.event.0,100)}!=WAIT_OBJECT_0 {
-            IO_QUARANTINED.store(true,Relaxed);
+            quarantine.store(true,Relaxed);
             std::mem::forget(pending);
             return Err(());
         }
@@ -504,7 +516,7 @@ fn vendor_status()->Vec<Device>{
     parse_vendor(&bytes)
 }
 fn confidence(d:&Device)->u8{
-    let base=match d.source{Source::HidBattery=>4,Source::Hidpp=>3,Source::WindowsProperty=>2,Source::Vendor|Source::HeadsetControl=>1};
+    let base=match d.source{Source::HidBattery=>4,Source::Hidpp=>3,Source::WindowsProperty=>2,Source::Vendor|Source::HeadsetControl=>1,Source::Conflicting=>0};
     (if d.battery.is_some(){8}else{0})+(if !d.estimated{4}else{0})+base
 }
 /// Merge verified identities only. Conflicting generic battery reports within one
@@ -550,7 +562,7 @@ impl SnapshotRows {
     fn finish(self)->BTreeMap<String,Device>{
         let Self{mut rows,seen_role,ambiguous,ambiguous_role,..}=self;
         for (id,d) in &mut rows {
-            if ambiguous.contains(id) {d.battery=None;d.charging=None;d.estimated=false;}
+            if ambiguous.contains(id) {d.source=Source::Conflicting;d.battery=None;d.charging=None;d.estimated=false;}
             if ambiguous_role.contains(id){d.kind=Kind::Other;}
             else if let Some(kind)=seen_role.get(id){d.kind = *kind;}
         }
@@ -566,9 +578,26 @@ pub fn scan_with_headsetcontrol(config:Option<&ApprovedHeadsetControl>)->Vec<Dev
     #[cfg(test)]
     if TRACE_HOST_PROBE.load(Relaxed){println!("radio collection candidates={}, exact G703 long collections={}",collections.len(),collections.iter().filter(|c|g703(c)&&long_collection(c)).count());}
     let mut out=SnapshotRows::new();
+    let xenta_rows=xenta::scan(&collections);
+    // The device-specific input identifies the mouse; a generic property on its
+    // composite receiver is not a second accessory, nor proof of a spare mouse.
+    // Keep an unrelated receiver, even another identical VID/PID, independent.
+    let represented=|c:&Collection| xenta_rows.iter().any(|(node,pid,id,_)|
+        xenta_model::same_usb((*node,*pid,id),(c.usb_node,c.pid,&c.physical_id)));
+    let mut feature_paths:Vec<_>=collections.iter().filter(|c|c.feature.is_some() && !represented(c))
+        .map(|c|c.path.as_slice()).collect();
+    feature_paths.sort_unstable();feature_paths.dedup();
+    // Bound driver waits across the whole scan (at most eight 300 ms GETs);
+    // rotate eligible paths on dense setups. A skipped collection can still use
+    // its genuine Windows property without presenting a fabricated percentage.
+    if feature_paths.len()>8{
+        static NEXT:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+        let start=NEXT.fetch_add(8,Relaxed)%feature_paths.len();
+        feature_paths.rotate_left(start);feature_paths.truncate(8);
+    }
     for c in &collections{
-        if !g703(c){
-            if let Some(d)=generic(c){out.merge(d);}
+        if !g703(c) && !represented(c){
+            if let Some(d)=generic(c,xenta_model::take_feature(&mut feature_paths,&c.path)){out.merge(d);}
         }
     }
     // Group by concrete physical USB identity, not VID/PID or friendly name. Probe
@@ -578,8 +607,9 @@ pub fn scan_with_headsetcontrol(config:Option<&ApprovedHeadsetControl>)->Vec<Dev
         if !tried.insert((c.pid,c.physical_id.clone())){continue;}
         let short=collections.iter().find(|s|s.pid==c.pid&&s.physical_id==c.physical_id&&short_collection(s));
         if let Some(d)=g703_read(c,short){out.merge(d);}
-        else if let Some(d)=generic(c){out.merge(d);}
+        else if let Some(d)=generic(c,xenta_model::take_feature(&mut feature_paths,&c.path)){out.merge(d);}
     }
+    for (_,_,_,d) in xenta_rows{out.merge(d);}
     for d in vendor_status(){out.merge(d);}
     if let Some(config)=config{for d in headsetcontrol::scan(config,&collections){out.merge(d);}}
     let mut rows:Vec<_>=out.finish().into_values().collect();
@@ -659,6 +689,7 @@ mod tests{
         let rows=set.finish();
         assert_eq!(rows["receiver:fixture"].battery,None);
         assert_eq!(rows["receiver:fixture"].kind,Kind::Other);
+        assert_eq!(rows["receiver:fixture"].source,Source::Conflicting);
     }
     #[test]
     fn mixed_source_precedence_is_order_independent(){

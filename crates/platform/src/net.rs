@@ -3,7 +3,6 @@ use crate::Post;
 use std::sync::mpsc::{channel, Sender};
 use std::time::Duration;
 use windows::core::*;
-use windows::Devices::Bluetooth::*;
 use windows::Devices::Enumeration::*;
 use windows::Devices::Radios::*;
 use windows::Networking::Connectivity::*;
@@ -57,6 +56,12 @@ pub struct Net {
     /// The network that could not be joined last time.
     pub failed: Option<String>,
     pub devices: Vec<Bluetooth>,
+    /// Real inventory scan start (or adapter withdrawal). Wi-Fi updates reuse, not renew, this stamp.
+    pub battery_scan_started: Option<std::time::Instant>,
+    /// Legacy name compatibility is valid only for this one complete inventory.
+    pub battery_uncacheable_ids: Vec<String>,
+    /// BAS cache was read without polling the peripheral. Its age is unknown.
+    pub battery_os_cached_ids: Vec<String>,
     /// True only after both Classic and LE paired-device enumerations succeed.
     pub devices_complete: bool,
 }
@@ -75,6 +80,8 @@ pub enum Cmd {
     Scan,
     /// Refresh paired Bluetooth devices and battery without scanning Wi-Fi.
     BluetoothDevices,
+    /// A radio state event updates inventory but is not demand for a GATT read.
+    BluetoothStateChanged,
     WifiPower(bool),
     BluetoothPower(bool),
     /// The in-process ticket of the adapter which produced the rendered row.
@@ -100,6 +107,7 @@ impl std::fmt::Debug for Cmd {
             Self::Refresh => f.write_str("Refresh"),
             Self::Scan => f.write_str("Scan"),
             Self::BluetoothDevices => f.write_str("BluetoothDevices"),
+            Self::BluetoothStateChanged => f.write_str("BluetoothStateChanged"),
             Self::WifiPower(on) => f.debug_tuple("WifiPower").field(on).finish(),
             Self::BluetoothPower(on) => f.debug_tuple("BluetoothPower").field(on).finish(),
             Self::Connect(_, _, pw) => f.debug_struct("Connect").field("has_password", &pw.is_some()).finish_non_exhaustive(),
@@ -259,7 +267,9 @@ const PNP_CONTAINER: &HSTRING = h!("System.Devices.ContainerId");
 const AEP_ID: &HSTRING = h!("System.Devices.Aep.AepId");
 
 fn container(d: &DeviceInformation, key: &HSTRING) -> Option<String> {
-    let id = d.Properties().ok()?.Lookup(key).ok()?.cast::<windows::Foundation::IReference<GUID>>().ok()?.Value().ok()?;
+    let boxed=d.Properties().ok()?.Lookup(key).ok()?;
+    let id=boxed.cast::<windows::Foundation::IPropertyValue>().and_then(|v|v.GetGuid())
+        .or_else(|_|boxed.cast::<windows::Foundation::IReference<GUID>>().and_then(|v|v.Value())).ok()?;
     // The null GUID and the reserved computer container do not identify an accessory.
     if id == GUID::default() || id == GUID::from_u128(0x00000000_0000_0000_ffff_ffffffffffff) {
         return None;
@@ -267,67 +277,13 @@ fn container(d: &DeviceInformation, key: &HSTRING) -> Option<String> {
     Some(format!("container:{id:?}"))
 }
 
-fn paired() -> (Vec<Bluetooth>, bool) {
-    const CONNECTED: &HSTRING = h!("System.Devices.Aep.IsConnected");
-    const BATTERY: &HSTRING = h!("{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2");
-    let ask = |selector: Result<HSTRING>| -> Result<Vec<Bluetooth>> {
-        let props: windows_collections::IIterable<HSTRING> = vec![CONNECTED.clone(), AEP_CONTAINER.clone()].into();
-        let all = DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&selector?, &props)?.join()?;
-        Ok(all
-            .into_iter()
-            .filter_map(|d| {
-                let on = d.Properties().ok()?.Lookup(CONNECTED).ok().and_then(|v| v.cast::<windows::Foundation::IReference<bool>>().ok()?.Value().ok()).unwrap_or(false);
-                let id = container(&d, AEP_CONTAINER).or_else(|| d.Id().ok().filter(|id| !id.is_empty()).map(|id| format!("aep:{}", id.to_string_lossy().to_lowercase())))?;
-                Some(Bluetooth { id, name: d.Name().ok()?.to_string(), connected: on, battery: None })
-            })
-            .collect())
-    };
-    let classic = ask(BluetoothDevice::GetDeviceSelectorFromPairingState(true));
-    let le = ask(BluetoothLEDevice::GetDeviceSelectorFromPairingState(true));
-    let complete = classic.is_ok() && le.is_ok();
-    let mut out: Vec<Bluetooth> = vec![];
-    for d in classic.unwrap_or_default().into_iter().chain(le.unwrap_or_default()) {
-        match out.iter_mut().find(|o| o.id == d.id) {
-            Some(o) => o.connected |= d.connected,
-            None => out.push(d),
-        }
-    }
-    // Battery levels hang on a driver-level device with a similar name.
-    if out.iter().any(|d| d.connected) {
-        let levels = || -> Result<Vec<(Option<String>, String, u32)>> {
-            let props: windows_collections::IIterable<HSTRING> = vec![BATTERY.clone(), PNP_CONTAINER.clone(), AEP_ID.clone()].into();
-            let all = DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(h!("System.Devices.DeviceInstanceId:~<\"BTH\""), &props, DeviceInformationKind::Device)?.join()?;
-            Ok(all
-                .into_iter()
-                .filter_map(|d| {
-                    let value = d.Properties().ok()?.Lookup(BATTERY).ok()?;
-                    let percent = value
-                        .cast::<windows::Foundation::IReference<u8>>()
-                        .and_then(|v| v.Value())
-                        .ok()
-                        .map(u32::from)
-                        .or_else(|| value.cast::<windows::Foundation::IReference<u32>>().ok()?.Value().ok())?;
-                    let id = container(&d, PNP_CONTAINER).or_else(|| {
-                        let id = d.Properties().ok()?.Lookup(AEP_ID).ok()?.cast::<windows::Foundation::IReference<HSTRING>>().ok()?.Value().ok()?;
-                        (!id.is_empty()).then(|| format!("aep:{}", id.to_string_lossy().to_lowercase()))
-                    });
-                    // An exact identity is sufficient even if the reporter has no display name.
-                    Some((id, d.Name().map(|name| name.to_string()).unwrap_or_default(), percent))
-                })
-                .collect())
-        };
-        let mut evidence = vec![BatteryEvidence::default(); out.len()];
-        for (id, name, v) in levels().unwrap_or_default() {
-            if battery_report_allowed(complete, &out, id.as_deref()) {
-                attach_battery(&out, &mut evidence, id.as_deref(), &name, v);
-            }
-        }
-        apply_batteries(&mut out, &evidence);
-    }
-    out.retain(|d| !d.name.is_empty());
-    out.sort_by_key(|d| (!d.connected, d.name.to_lowercase(), d.id.clone()));
-    (out, complete)
-}
+#[path = "net_bt_identity.rs"]
+mod bt_identity;
+#[path = "net_bt_bas.rs"]
+mod bt_bas;
+#[path = "net_bt_scan.rs"]
+mod bt_scan;
+use bt_scan::paired;
 
 pub fn start(post: Post<Net>) -> Sender<Cmd> {
     let (tx, rx) = channel();
@@ -342,7 +298,7 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
             if let Some(r) = radio(kind) {
                 let send = own.clone();
                 let _ = r.StateChanged(&windows::Foundation::TypedEventHandler::new(move |_, _| {
-                    let cmd = if kind == RadioKind::Bluetooth { Cmd::BluetoothDevices } else { Cmd::Refresh };
+                    let cmd = if kind == RadioKind::Bluetooth { Cmd::BluetoothStateChanged } else { Cmd::Refresh };
                     let _ = send.send(cmd);
                     Ok(())
                 }));
@@ -359,7 +315,8 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
         loop {
             let mut scan = matches!(cmd, Cmd::Scan);
             let mut scan_result=None;
-            let bt_scan = scan || matches!(cmd, Cmd::BluetoothDevices | Cmd::BluetoothPower(_));
+            let active_battery = matches!(cmd, Cmd::BluetoothDevices);
+            let bt_scan = scan || active_battery || matches!(cmd, Cmd::BluetoothStateChanged | Cmd::BluetoothPower(_));
             match cmd {
                 Cmd::WifiPower(on) => {
                     attempts.cancel();scans.cancel();
@@ -413,7 +370,13 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
             }
             status(&mut net);
             let on = |k| radio(k).map(|r| r.State().is_ok_and(|s| s == RadioState::On));
-            (net.wifi, net.bluetooth) = (on(RadioKind::WiFi), on(RadioKind::Bluetooth));
+            net.wifi = on(RadioKind::WiFi);
+            // A failed state lookup is not evidence that the user powered
+            // Bluetooth off. Clear live rows in both cases, distinguish the
+            // positive off/disabled result for presentation-history revocation.
+            net.bluetooth = radio(RadioKind::Bluetooth).and_then(|r|match r.State().ok()? {
+                RadioState::On=>Some(true), RadioState::Off|RadioState::Disabled=>Some(false), _=>None,
+            });
             if net.wifi != Some(true) {
                 attempts.cancel();scans.cancel();
                 update_wifi_list(&mut net,&mut adapter,WifiScanResult(None));net.failed=None;
@@ -449,10 +412,24 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                 net.wifi_scan=if net.networks.is_empty(){WifiScan::Idle}else{WifiScan::Cached};
             }
             if net.bluetooth != Some(true) {
+                if last.as_ref().is_none_or(|old: &Net| old.bluetooth != net.bluetooth) {
+                    net.battery_scan_started = Some(std::time::Instant::now());
+                }
                 net.devices.clear();
+                net.battery_uncacheable_ids.clear();
+                net.battery_os_cached_ids.clear();
                 net.devices_complete = false;
             } else if bt_scan {
-                (net.devices, net.devices_complete) = paired();
+                net.battery_scan_started = Some(std::time::Instant::now());
+                (net.devices, net.devices_complete, net.battery_uncacheable_ids, net.battery_os_cached_ids) = paired(active_battery);
+            } else if last.as_ref().is_none_or(|old| old.bluetooth != net.bluetooth) {
+                // A newly available adapter with no inventory yet is a new
+                // state, not permission to re-use an old device snapshot.
+                net.battery_scan_started = Some(std::time::Instant::now());
+                net.devices.clear();
+                net.battery_uncacheable_ids.clear();
+                net.battery_os_cached_ids.clear();
+                net.devices_complete = false;
             }
             if last.as_ref() != Some(&net) {
                 last = Some(net.clone());
@@ -607,7 +584,7 @@ mod tests {
     #[ignore = "read-only lookup of the host's current Bluetooth battery reports"]
     fn live_headset_battery_scan() {
         unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).ok().unwrap() };
-        let (paired, complete) = super::paired();
+        let (paired, complete, _, _) = super::paired(true);
         println!("Complete paired-device scan: {complete}");
         println!(
             "connected Bluetooth devices: {}; reporting a valid battery: {}; stable IDs: {}",

@@ -436,7 +436,7 @@ fn radio_row(ui: &mut Ui, mut r: Rect, d: BatteryRow<'_>, peers: &[BatteryRow<'_
     if let Some((selected,act))=toggle{
         let label=if selected{tr("Unpin")}else{tr("Pin")};
         let width=ui.p.shared().measure(label,13.0,500,None).0.ceil().max(53.0)+18.0;
-        ui.button(r.cut_right(width+2.0).center(width,29.0),None,label,Kind::Normal,act).detail=format!("{label} {}: {}",tr("battery"),d.detail());
+        ui.button(r.cut_right(width+2.0).center(width,29.0),None,label,Kind::Normal,act).detail=format!("{label} {}: {}",tr("battery"),device_battery::observed_detail(ui.st,d));
         r.cut_right(8.0);
     }
     if let Some(charge) = charge {
