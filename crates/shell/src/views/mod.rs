@@ -64,7 +64,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Update => tr("New version").into(),
         What::Quick(_) => tr("Quick settings").into(),
         What::Weather => tr("Weather").into(),
-        What::Windows(id) => st.app_name(id),
+        What::AppVolume(id,_) | What::Windows(id) => st.app_name(id),
         What::Carried(w) => st.wins.iter().find(|x| x.hwnd == *w).map_or(String::new(), |x| x.title.clone()),
         What::Settings(_) => tr("Settings").into(),
         What::Welcome(_) => smooth_core::APP.into(),
@@ -81,7 +81,7 @@ pub fn topics(w: &What) -> u32 {
     use topic::*;
     match w {
         What::Music => MEDIA | ICONS | VIEW | EDIT | SOUND,
-        What::Calendar => AGENDA | CLOCK | CLOCK_SECONDS | EDIT | VIEW,
+        What::Calendar => AGENDA | CLOCK | CLOCK_SECONDS | EDIT | VIEW | NOTES | LISTS | ICONS,
         What::Island(I::Clipboard) => LISTS | VIEW,
         What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
         What::Island(I::Status) => CLOCK | CLOCK_SECONDS | NET | SOUND | POWER | WEATHER | PRIVACY | TRAY,
@@ -103,6 +103,7 @@ pub fn topics(w: &What) -> u32 {
         What::Switcher => VIEW | ICONS | EDIT,
         What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
         What::Weather => WEATHER,
+        What::AppVolume(..)=> SOUND | APPS,
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
         What::Carried(_) => APPS | ICONS,
         What::Menu(_) => VIEW,
@@ -190,6 +191,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
         What::Carried(_) => widgets::PREVIEW,
         What::Menu(m) => menu::size(st, sh, ctx, m),
+        What::AppVolume(..)=>(260.,80.),
         What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
         What::Welcome(_) => welcome::SIZE,
@@ -218,6 +220,7 @@ pub fn radius(st: &State, w: &What, h: f32) -> f32 {
 }
 
 pub fn draw(ui: &mut Ui, w: &What) {
+    use smooth_core::i18n::tr;
     match w {
         What::Island(i) => bar::draw(ui, *i),
         What::Music => home::music(ui),
@@ -232,6 +235,16 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Quick(q) => quick::draw(ui, *q),
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
         What::Menu(m) => menu::draw(ui, m),
+        What::AppVolume(id,exe)=>{
+            let mut r=ui.p.area().inset(18.,12.);
+            let mut head=r.cut_top(24.);
+            if let Some(session)=ui.st.sound.sessions.iter().find(|s|s.exe.eq_ignore_ascii_case(exe)){
+                let v=if session.muted{0.}else{session.volume};
+                ui.right(&bar::percent(v),head.cut_right(54.),13.,600,ui.c.dim);
+                ui.slider(r,v,None,tr("Volume"),Slide::App(session.exe.clone()));
+            }else{ui.text(tr("No audio session"),r,12.,400,ui.c.faint);}
+            ui.text(&ui.st.app_name(id),head,13.,600,ui.c.text);
+        }
         What::Tip(t) => {
             let mut a = ui.p.area();
             if let Some(c) = swatch(t) {

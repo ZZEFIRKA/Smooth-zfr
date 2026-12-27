@@ -188,9 +188,8 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
         Menu::Stash(id) => {
             let Some(x) = st.stash.fresh(*id,std::time::Instant::now()) else { return vec![] };
             let mut v = vec![];
-            if x.can_keep() { v.push(i(g::PASTE, tr("Paste"), Act::Paste(*id))); }
             v.push(i(g::COPY, tr("Copy"), Act::StashCopy(*id)));
-            if x.can_keep() { v.push(i(if x.pinned { g::UNPIN } else { g::PIN }, if x.pinned { tr("Unpin") } else { tr("Keep") }, Act::StashSetPinned(*id,!x.pinned))); }
+            if x.pinned { v.push(i(g::UNPIN,tr("Unpin"),Act::StashSetPinned(*id,false))); }
             v.push(None);
             match &x.kind {
                 StashKind::Files(f) => {

@@ -66,7 +66,7 @@ fn navigation_item(ui: &mut Ui, r: Rect, x: Page, selected: Page, compact: bool)
     let spot = ui.spot(r, name, 12.0, Act::Open(What::Settings(x)));
     spot.role = Role::Radio(on);
     spot.tip = Some(name.into());
-    let updating = x == Page::About && ui.st.update.newer().is_some();
+    let updating = x == Page::About && ui.st.update.newer().is_some() || ui.st.tour && matches!(x,Page::Panels|Page::Home|Page::Look|Page::Feeds);
     if compact {
         ui.p.icon(gl, r, 16.0, if on { c.accent } else { c.dim });
         if updating {
@@ -639,7 +639,7 @@ fn page_rows(l: &mut List, p: Page) {
             }
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
             l.section(tr("Motion"));
-            l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
+            l.pick(tr("Panel animation"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm, tr("Off") => MotionStyle::Instant));
             l.pick(tr("Speed"), "", picks!(cfg.look.speed, look.speed; tr("Relaxed") => MotionSpeed::Relaxed, tr("Normal") => MotionSpeed::Normal, tr("Snappy") => MotionSpeed::Snappy));
 
             l.toggle(tr("Colour from the album cover"), "", cfg.look.album_colour, |c| c.look.album_colour ^= true);
@@ -693,9 +693,18 @@ fn page_rows(l: &mut List, p: Page) {
         }
         Page::Panels => {
             workspaces(l);
+            l.toggle(tr("Scroll for app volume"),"",cfg.bar.wheel_audio,|c|c.bar.wheel_audio^=true);
+            l.section("Discord");
+            l.toggle("Discord","",cfg.bar.discord_enabled,|c|c.bar.discord_enabled^=true);
+            if cfg.bar.discord_enabled || !st.draft(Field::SettingsSearch).trim().is_empty(){
+                l.pick(tr("Voice controls"),"",picks!(cfg.bar.discord_mode,bar.discord_mode;tr("Widget")=>0,tr("On hover")=>1,tr("In calls")=>2));
+                l.toggle(tr("Microphone button"),"",cfg.bar.discord_mic,|c|c.bar.discord_mic^=true);
+                l.toggle(tr("Headphones button"),"",cfg.bar.discord_ears,|c|c.bar.discord_ears^=true);
+            }
             l.section(tr("Clock and status"));
             l.note(tr("Drag a control to detach it. Drop it on a panel to group it."));
             for (key,title) in [
+                ("control:discord",tr("Discord microphone")),("control:voice",tr("Discord widget")),
                 ("control:clock",tr("Date and time")),("control:layout",tr("Keyboard layout")),("control:weather",tr("Weather")),
                 ("control:sound",tr("Sound")),("control:tray",tr("Tray")),
                 ("control:network",tr("Network")),("control:power",tr("Power")),
@@ -767,6 +776,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Stash"), tr("Remembers what you copied"), cfg.home.stash, |c| c.home.stash ^= true);
             l.toggle(tr("To do"), "", cfg.home.todo, |c| c.home.todo ^= true);
             l.toggle(tr("Notifications"), "", cfg.home.notifications, |c| c.home.notifications ^= true);
+            l.pick(tr("Calendar notifications"),"",picks!(cfg.home.center_rows,home.center_rows;tr("Off")=>0,"1"=>1,"2"=>2,"3"=>3,"4"=>4,"5"=>5));
             l.toggle(tr("Calendar"), "", cfg.home.calendar, |c| c.home.calendar ^= true);
             l.section(tr("Focus"));
             l.pick(tr("Length"), "", picks!(cfg.home.focus_minutes, home.focus_minutes; "15" => 15, "25" => 25, "45" => 45, "60" => 60, "90" => 90));
@@ -1042,6 +1052,7 @@ fn page_rows(l: &mut List, p: Page) {
                     }
                 }
             }
+            l.toggle(tr("Temperature only"),"",cfg.weather.temperature_only,|c|c.weather.temperature_only^=true);
             l.pick(tr("Units"), "", picks!(cfg.weather.units, weather.units; "°C" => Units::Celsius, "°F" => Units::Fahrenheit));
             l.section(tr("Calendars"));
             l.button("Google Calendar", tr("Sync events every five minutes"), tr("Connect"), Act::Url("https://calendar.google.com/calendar/u/0/r/settings".into()));
@@ -1094,6 +1105,13 @@ fn page_rows(l: &mut List, p: Page) {
                 (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("No newer version at last check"), last()), tr("Look again"), Act::LookForUpdate),
                 (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
             }
+            l.toggle(tr("Show update tips"),"",cfg.general.update_tips,|c|c.general.update_tips^=true);
+            l.section(tr("See what is new"));
+            l.toggle("Discord",tr("Mute and deafen from the bar"),cfg.bar.discord_enabled,|c|c.bar.discord_enabled^=true);
+            l.toggle(tr("Scroll for app volume"),"",cfg.bar.wheel_audio,|c|c.bar.wheel_audio^=true);
+            l.toggle(tr("Temperature only"),"",cfg.weather.temperature_only,|c|c.weather.temperature_only^=true);
+            l.button(tr("Calendar notifications"),tr("Choose how many rows to show"),tr("Open"),Act::Open(What::Settings(Page::Home)));
+            l.button(tr("Panel animation"),"",tr("Open"),Act::Open(What::Settings(Page::Look)));
             diagnostics(l);
             l.note(tr("Updates come from ZZEFIRKA/Smooth-zfr on GitHub."));
             l.toggle(tr("Automatic updates"), tr("Install new Smooth-zfr releases from GitHub"), cfg.general.updates, |c| c.general.updates ^= true);
@@ -1279,8 +1297,14 @@ fn themes(l:&mut List) {
                 spot.tip=Some(format!("{name} · {desc}"));
             }
         }
-        l.field(tr("Theme name"),"",Field::ThemeName,tr("My theme"));
-        l.button(tr("Save current theme"),tr("Use the same name to update it"),tr("Save"),Act::SaveTheme);
+        let w=l.control_width(290.);
+        if let Some(q)=l.row(tr("Save current theme"),"",w){
+            let mut r=rect(q.right()-w,q.cy()-17.,w,34.);
+            let save=r.cut_right((l.ui.p.measure(tr("Save"),13.,600)+24.).min(w*0.52));
+            r.cut_right(6.);
+            l.ui.field(r,Field::ThemeName,tr("Theme name"),None,13.);
+            l.ui.button(save,None,tr("Save"),Kind::Normal,Act::SaveTheme);
+        }
     }
     l.button(tr("Reset appearance"),tr("Keep your saved themes and layout"),tr("Reset"),Act::Set(Rc::new(|c|Appearance::default().apply(c))));
 }
@@ -1354,7 +1378,7 @@ fn colour(l: &mut List, title: &str, sub: &str, k: ColourSetting) {
     let wheel=editor.cut_left(diameter).center(diameter,diameter);
     editor.cut_left(14.0);
     let radius=diameter*0.42;
-    let (h, sat, light) = col.hsl();
+    let (h, sat, light) = k.channels(st);
     if !l.dry {
         for (hex, r) in choices.into_iter().zip(swatches.columns(choices.len(), 3.0)) {
             let c = Color::parse(hex).unwrap_or_else(|| k.automatic(st));

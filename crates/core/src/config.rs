@@ -52,7 +52,7 @@ choice!(
 );
 choice!(Glass { Live, Wallpaper, Solid });
 choice!(Theme { Dark, Light, Auto });
-choice!(MotionStyle { Springy, Calm });
+choice!(MotionStyle { Springy, Calm, Instant });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
 choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
@@ -218,6 +218,7 @@ pub struct General {
     pub week_starts_monday: bool,
     pub welcomed: bool,
     /// Ask GitHub for new versions.
+    pub update_tips:bool,
     pub updates: bool,
 }
 
@@ -366,6 +367,12 @@ pub struct Bar {
     pub tray_groups: Vec<TrayGroup>,
     /// Missing entries keep the old centred layout.
     pub positions: Vec<IslandPosition>,
+    pub wheel_audio:bool,
+    pub discord_enabled:bool,
+    pub discord_mode:u8,
+    pub discord_placed:bool,
+    pub discord_mic:bool,
+    pub discord_ears:bool,
     pub hidden_controls: Vec<String>,
     pub wireless_icons: bool,
     pub sharp_tray: bool,
@@ -382,6 +389,7 @@ pub struct Bar {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Home {
+    pub center_rows:u8,
     pub media: bool,
     pub timer: bool,
     pub stash: bool,
@@ -394,6 +402,7 @@ pub struct Home {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WeatherCfg {
+    pub temperature_only: bool,
     pub town: Option<Town>,
     pub units: Units,
 }
@@ -481,6 +490,7 @@ impl Default for General {
             show_app_audio_routing: false,
             week_starts_monday: true,
             welcomed: false,
+            update_tips:true,
             updates: true,
         }
     }
@@ -699,6 +709,7 @@ impl Default for Bar {
             tray_order: vec![],
             tray_groups: vec![],
             positions: vec![IslandPosition{island:Status,anchor:IslandAnchor::Right}],
+            wheel_audio:true,discord_enabled:true, discord_mode:0,discord_placed:false,discord_mic:true,discord_ears:true,
             hidden_controls: vec!["control:network".into(),"control:power".into()],
             wireless_icons: true,
             sharp_tray: true,
@@ -853,12 +864,12 @@ impl Bar {
 
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
+        Self { center_rows:3, media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
     }
 }
 impl Default for WeatherCfg {
     fn default() -> Self {
-        Self { town: None, units: Units::Celsius }
+        Self { town: None, units: Units::Celsius, temperature_only:false }
     }
 }
 impl Default for SearchCfg {
@@ -1078,6 +1089,7 @@ impl Config {
     }
     fn fresh_profile() -> Config {
         let mut c=Config::default();
+        c.general.notifications_key=true;
         if let Some(id)=c.bar.place_tray_icon("control:headset".into(),None,None) {
             let group=Island::TrayGroup(id);
             c.bar.set_anchor(group,IslandAnchor::Right);

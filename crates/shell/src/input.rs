@@ -93,6 +93,7 @@ impl App {
         match e {
             Ev::Move(h, x, y) => self.moved(h, x, y),
             Ev::Leave(h) => {
+                if self.waiting(Tick::GamePointer){self.update_game_pointer();}
                 // Automatic checks only pretend to have a pointer, so Windows says it is not here.
                 if matches!(self.grab, Grab::None) && !self.run.hands_off {
                     if let Some(n) = self.index(h) {
@@ -130,6 +131,7 @@ impl App {
     fn moved(&mut self, h: isize, x: i32, y: i32) {
         let Some(n) = self.index(h) else { return };
         self.last = (self.screens[n].m.x + x, self.screens[n].m.y + y);
+        if !self.run.hands_off && (self.waiting(Tick::GamePointer) || win::hidden_pointer().is_some()){self.update_game_pointer();}
         if matches!(self.grab, Grab::Window) {
             return self.haul();
         }
@@ -318,6 +320,12 @@ impl App {
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
+        let hover=if self.st.cfg.bar.discord_enabled && self.st.cfg.bar.discord_mode==1 && over_apps &&
+            hit.is_some_and(|(_,slot,p)|p.and_then(|place|self.screens[n].spot(slot,place)).is_some_and(|(s,_)|match &s.act{
+                Act::App(id)=>self.st.discord.is_some_and(|v|self.st.tasks.iter().any(|t|t.id==*id && t.windows.contains(&v.hwnd))),
+                Act::Discord(..)=>true,_=>false
+            })){Some(self.screens[n].m.id)}else{None};
+        if hover!=self.st.discord_hover {self.st.discord_hover=hover;self.dirty|=topic::APPS;}
         if hit == self.hover {
             if let (true, Some((x, _))) = (over_apps, at) {
                 self.screens[n].lens_to(x);
@@ -366,6 +374,7 @@ impl App {
         if self.soft {
             let over_it = matches!(hit, Some((_, s, _)) if s == Slot::Pop || s == Slot::Menu || matches!(s, Slot::Bar(i) if self.shown.panel.as_ref().is_some_and(|p| crate::overlay::grows_from(&self.st,&p.what) == Some(i))));
             match (&windows, self.panel()) {
+                (Some(a),Some(What::AppVolume(b,_))) if a==b=>self.cancel(Tick::Unhover),
                 (Some(a), Some(What::Windows(b))) if a == b => self.cancel(Tick::Unhover),
                 // From one app to the next without waiting.
                 (Some(_), Some(What::Windows(_))) => {
@@ -928,8 +937,8 @@ impl App {
                 }
             }
             Slide::Colour(k, axis) => {
-                let color = k.adjusted(&self.st, *axis, v);
-                self.settings_colour(*k, color.hex());
+                let color = k.adjust(&mut self.st, *axis, v);
+                self.settings_colour(*k, color);
             }
         }
     }
@@ -1134,7 +1143,40 @@ impl App {
         if matches!(self.grab,Grab::Scrollbar{..}) {return;}
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].point(x, y);
-        let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
+        let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
+        if self.st.cfg.bar.wheel_audio && (self.soft || self.shown.panel.is_none()) && self.shown.menu.is_none() && delta!=0 {
+            let current=match self.panel(){Some(What::AppVolume(id,exe))=>Some((id.clone(),exe.clone())),_=>None};
+            let mut adjust=slot==Slot::Pop && current.is_some();
+            if slot==Slot::Bar(Island::Apps){
+                if let Some((spot,r))=place.and_then(|p|self.screens[n].spot(slot,p)){
+                    if let Act::App(id)=&spot.act{
+                        let monitor=self.screens[n].m.id;
+                        let windows=self.st.windows_on(id,monitor);
+                        let Some(w)=windows.first().filter(|w|!w.exe.is_empty() && windows.iter().all(|other|other.exe.eq_ignore_ascii_case(&w.exe))) else{return;};
+                        if !current.as_ref().is_some_and(|(key,path)|key==id && path==&w.exe){
+                            let popup=What::AppVolume(id.clone(),w.exe.clone());
+                            self.hide_tip();
+                            self.cancel(Tick::Unhover);
+                            self.open_soft(popup,monitor,r);
+                            return;
+                        }
+                        adjust=true;
+                    }
+                }
+            }
+            if let Some((_,exe))=current.filter(|_|adjust){
+                if let Some(session)=self.st.sound.sessions.iter_mut().find(|s|s.exe.eq_ignore_ascii_case(&exe)){
+                    let base=if session.muted{0.}else{session.volume};
+                    let value=(base+0.02*(delta as f32/120.).clamp(-5.,5.)).clamp(0.,1.);
+                    if value!=base{
+                        session.volume=value;session.muted=false;
+                        let _=self.to.audio.send(audio::Cmd::Session(session.exe.clone(),value));
+                        self.dirty|=topic::SOUND;
+                    }
+                }
+                return;
+            }
+        }
         if let Some(s) = self.screens[n].surface(slot).filter(|s| s.what == What::Music) {
             if self.st.external_media(){return;}
             let r=s.rect;
@@ -1813,12 +1855,13 @@ impl App {
             Key::Notifications => {
                 if !self.st.cfg.home.notifications { return; }
                 let here=self.here();
-                let current=self.shown.panel.as_ref().filter(|p| !self.soft && p.what==What::Home);
-                let action=notification_shortcut(current.map(|p|p.monitor),self.st.tab==Tab::Notes,here);
+                let target=if self.st.cfg.home.center_rows>0{What::Calendar}else{What::Home};
+                let current=self.shown.panel.as_ref().filter(|p| !self.soft && p.what==target);
+                let action=notification_shortcut(current.map(|p|p.monitor),target==What::Calendar || self.st.tab==Tab::Notes,here);
                 match action {
                     ShortcutAnswer::Close => self.close(true),
-                    ShortcutAnswer::Open => { self.set_field(None); self.st.tab=Tab::Notes; self.open(What::Home,Some(here),None); },
-                    ShortcutAnswer::Move => { self.set_field(None); self.st.tab=Tab::Notes; self.move_shortcut_panel(What::Home,here); },
+                    ShortcutAnswer::Open => { self.set_field(None); self.st.tab=Tab::Notes; self.open(target,Some(here),None); },
+                    ShortcutAnswer::Move => { self.set_field(None); self.st.tab=Tab::Notes; self.move_shortcut_panel(target,here); },
                 }
             }
             Key::Tray => {

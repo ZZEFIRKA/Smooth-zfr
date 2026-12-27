@@ -134,6 +134,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                         To::Sender => Act::NoteOpen(t.note.key(), t.native_lease),
                         To::Activity => Act::NoteDismiss(t.note.key(), None),
                         To::Thread(id) => Act::Agent(id.clone()),
+                        To::Tour=>Act::ReleaseTour(true),
                         To::Update => Act::Open(What::Update),
                     },
                 )
@@ -552,6 +553,26 @@ pub(crate) fn tray_source(st: &State, island: Island, idx: usize, marker: Option
         !icon.hidden || st.cfg.bar.show_hidden_tray, icon.of_windows())
 }
 
+fn voice_buttons(f:&mut Flow,st:&State,v:crate::discord::Voice,detached:bool){
+    for ears in [false,true]{
+        if !(if ears{st.cfg.bar.discord_ears}else{st.cfg.bar.discord_mic}) {continue}
+        let value=v.value(ears);
+        let caption=match (ears,value){
+            (_,None)=>tr("Discord controls unavailable"),
+            (true,Some(true))=>tr("Undeafen"),(true,_)=>tr("Deafen"),
+            (false,Some(true))=>tr("Unmute microphone"),(false,_)=>tr("Mute microphone"),
+        };
+        f.add(30.,|ui,r|{
+            let c=ui.c;
+            let col=match value{Some(true)=>c.bad,Some(false)=>c.text,None=>c.faint};
+            ui.p.icon(if ears{g::HEADPHONES}else{g::MIC},r,16.,col);
+            if value==Some(true){ui.p.circle(r.cx()+8.,r.cy()+8.,2.5,col);}
+            let s=ui.spot(r.center(30.,34.),caption,10.,if value.is_some(){Act::Discord(v,ears)}else{Act::None});
+            s.tip=Some(format!("Discord · {caption}"));
+            if detached{s.drag=Some("control:voice".into());s.alt=Act::Open(What::Menu(Menu::Bar));}
+        });
+    }
+}
 fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
     let c=f.c;
     let day=Date::of(st.now);
@@ -559,7 +580,7 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
                 if !control_visible(&st.cfg.bar,key,only) { return; }
                 let from = f.x;
                 // The clickable area goes under what is drawn, so reserve it first.
-                let pad=if key=="control:headset" { 3.0 } else { 9.0 };
+                let pad=if key=="control:headset" { 3.0 } else { 6.0 };
                 f.gap(pad);
                 draw(f);
                 f.gap(pad);
@@ -573,13 +594,24 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,monitor_width:f32) {
             };
             if let Some(w) = &st.weather {
                 chunk("control:weather", f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
-                    f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
-                    f.gap(5.0);
+                    if !st.cfg.weather.temperature_only {
+                        f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
+                        f.gap(5.0);
+                    }
                     f.text(&degrees(st, w.temp), 13.0, 600, c.text);
                 });
             }
             if st.cfg.bar.desktop_button {
                 chunk("control:desktop",f,tr("Show desktop"),String::new(),Act::ShowDesktop,&mut |f|f.icon('\u{E7F4}',15.0,c.text));
+            }
+            if let Some(v)=st.discord.filter(|_|st.cfg.bar.discord_enabled){
+                if st.cfg.bar.discord_mode==0 && control_visible(&st.cfg.bar,"control:voice",only){
+                    voice_buttons(f,st,v,true);
+                }
+                let label=match v.muted{Some(false)=>tr("Unmuted"),Some(true)=>tr("Muted"),None=>tr("Discord controls unavailable")};
+                chunk("control:discord",f,tr("Discord microphone"),label.into(),Act::None,&mut |f|{
+                    f.add(17.,|ui,r|ui.p.circle(r.cx(),r.cy(),7.5,if v.muted==Some(false){c.good}else{c.faint}));
+                });
             }
             chunk("control:layout",f,tr("Keyboard layout"),st.layout_code.clone(),Act::SwitchLayout,&mut |f|{
                 f.add(28.,|ui,r|ui.center(&st.layout_code,r,12.5,600,c.text));
@@ -757,6 +789,9 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 4.7, w, 3.0), draw: Drawn::Dot(col), magnify: false });
             }
         });
+        if let Some(v)=st.discord.filter(|v|st.cfg.bar.discord_enabled && t.windows.contains(&v.hwnd) && match st.cfg.bar.discord_mode{
+            1=>st.discord_hover==Some(ctx.monitor),2=>v.call,_=>false
+        }) { voice_buttons(f,st,v,false); }
     }
     if n < tasks.len() {
         f.add(SLOT, |ui, r| {
@@ -926,6 +961,10 @@ fn pill(f: &mut Flow, st: &State) {
                 ui.text(if n.title.is_empty() { st.note_label(n) } else { &n.title }, rect(r.x, 11.0, r.w, 20.0), 13.5, 600, c.text);
                 ui.text(if body.is_empty() { st.note_label(n) } else { &body }, rect(r.x, 31.0, r.w, 18.0), 12.5, 400, c.dim);
             });
+            if st.toast.as_ref().is_some_and(|t|t.to==To::Tour){
+                f.add(34.,|ui,r|{ui.icon_button(r.center(30.,30.),g::RIGHT,tr("See what is new"),Act::ReleaseTour(true));});
+                f.add(34.,|ui,r|{ui.icon_button(r.center(30.,30.),g::BELL,tr("Stop update tips"),Act::ReleaseTour(false)).tip=Some(tr("Stop update tips").into());});
+            }
             f.gap(8.0);
             f.add(30.0, |ui, r| {
                 ui.icon_button(r.center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.key(), *native_lease));

@@ -210,6 +210,7 @@ pub struct Overlay {
     pub ctx: Ctx,
     pub show: isize,
     pub input: isize,
+    pointer: SpriteVisual,
     gfx: Rc<Gfx>,
     _target: DesktopWindowTarget,
     /// The islands, and what opens above them.
@@ -328,6 +329,9 @@ impl Overlay {
         root.Children()?.InsertAtTop(&base)?;
         root.Children()?.InsertAtTop(&bars)?;
         root.Children()?.InsertAtTop(&panels)?;
+        let pointer=c.CreateSpriteVisual()?;
+        pointer.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&pointer)?;
         let o = Overlay {
             ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
             m: m.clone(),
@@ -336,6 +340,7 @@ impl Overlay {
             input,
             gfx: gfx.clone(),
             _target: target,
+            pointer,
             base,
             base_blur,frost,grain:Default::default(),
             bars,
@@ -416,6 +421,28 @@ impl Overlay {
         Ok(())
     }
 
+    pub fn game_pointer(&self,at:Option<(i32,i32)>)->Result<()> {
+        let Some((x,y))=at else{return self.pointer.SetIsVisible(false)};
+        if self.pointer.Brush().is_err(){
+            let layer=self.gfx.layer()?;
+            let k=self.m.scale.max(1.);
+            layer.paint(22.,28.,k,|p|{
+                // Draw a high-contrast arrow with a one-pixel outline. Top-left is the hotspot.
+                for (y,(left,right)) in [(1,1),(1,2),(1,3),(1,4),(1,5),(1,6),(1,7),(1,8),(1,9),(1,10),(1,11),(1,12),(1,13),(1,14),(1,15),(1,16),(1,10),(1,11),(1,11),(1,12),(1,12),(1,13),(8,13),(9,14),(9,13),(10,11)].into_iter().enumerate(){
+                    let y=y as i32;
+                    let stripe=|a:i32,b:i32|{
+                        p.fill(rect((a-1)as f32,y as f32,(b-a+3)as f32,2.),0.,Color::BLACK);
+                        if b>a {p.fill(rect(a as f32,y as f32,(b-a)as f32,1.),0.,Color::WHITE);}
+                    };
+                    if (16..22).contains(&y){stripe(1,22-y);stripe(y/2-2,right);}else{stripe(left,right);}
+                }
+            })?;
+            self.pointer.SetSize(Vector2{X:22.*k,Y:28.*k})?;
+            self.pointer.SetBrush(layer.brush())?;
+        }
+        self.pointer.SetOffset(Vector3{X:(x-self.m.x)as f32,Y:(y-self.m.y)as f32,Z:0.})?;
+        self.pointer.SetIsVisible(true)
+    }
     pub fn style_base(&self, st: &State) -> Result<()> {
         use smooth_compose::glass::{live_blur, ui_color};
         let c = &self.gfx.compositor;
@@ -1103,8 +1130,7 @@ impl Overlay {
         let mut longest = Duration::ZERO;
         for (i, s, c, on) in list {
             let f = far(s.rect);
-            // Gathered under the pointer, from where they spread out.
-            let pull = if self.alone { 0.0 } else { ((x - s.rect.cx()) * 0.24).clamp(-150.0, 150.0) * self.scale };
+            // Reverse on the same vertical line even if fullscreen ends mid-flight.
             let _ = if on {
                 let after = motion.wave(f - first);
                 if i == Island::Apps {
@@ -1112,12 +1138,12 @@ impl Overlay {
                 }
                 // What grows from less swings further, so the place of the pointer stands out.
                 let near = (1.0 - f / 600.0).max(0.0);
-                c.enter(Away { x: pull, y: dy, scale: 0.66 - 0.36 * near }, motion.emerge(near), after, motion.content_out())
+                c.enter(Away { x: 0.0, y: dy, scale: 0.66 - 0.36 * near }, motion.emerge(near), after, motion.content_out())
             } else {
                 // The furthest go first, the last one is where the pointer was.
                 let after = motion.wave((last - f) * 0.4);
                 longest = longest.max(after);
-                c.leave(Away { x: pull * 0.6, y: dy, scale: 0.72 }, motion.sink(), after, motion.popover())
+                c.leave(Away { x: 0.0, y: dy, scale: 0.72 }, motion.sink(), after, motion.popover())
             };
         }
         longest + motion.popover()

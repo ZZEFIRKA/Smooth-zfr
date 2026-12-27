@@ -298,11 +298,9 @@ impl App {
             _ => {
                 let Some(id) = on else { return false };
                 let text = self.st.drafts.get(&Field::Clips);
-                let Some(item)=self.st.stash.fresh(id,Instant::now())else{return false;};
+                if self.st.stash.fresh(id,Instant::now()).is_none(){return false;}
                 let act = match k {
-                    VK_RETURN if ctrl || !item.can_keep() => Act::StashCopy(id),
-                    VK_RETURN => Act::Paste(id),
-                    VK_P if ctrl && item.can_keep() => Act::StashSetPinned(id,!item.pinned),
+                    VK_RETURN => Act::StashCopy(id),
                     VK_P if ctrl=>return true,
                     // These belong to the text of the search as long as they can do something there.
                     VK_C if ctrl && text.is_none_or(|t| t.selected().is_empty()) => Act::StashCopy(id),

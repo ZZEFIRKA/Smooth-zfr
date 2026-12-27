@@ -164,13 +164,13 @@ impl App {
             Act::ChooseHeadsetControl => self.choose_headsetcontrol(at.monitor),
             Act::ApproveHeadsetControl => self.approve_headsetcontrol(),
             Act::RemoveHeadsetControl => self.remove_headsetcontrol(),
-            Act::SettingsColour(k, hex) => self.settings_colour(k, hex),
+            Act::SettingsColour(k, hex) => { self.st.colour_edit=None; self.settings_colour(k, hex); }
             Act::SettingsHue(k) => {
                 let (dx, dy) = (at.x - at.from.cx(), at.y - at.from.cy());
                 let r = dx.hypot(dy);
                 if (at.from.w * 0.34..=at.from.w * 0.52).contains(&r) {
                     let turn = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
-                    let hex = k.adjusted(&self.st, 0, turn).hex();
+                    let hex = k.adjust(&mut self.st, 0, turn);
                     self.settings_colour(k, hex);
                 }
             }
@@ -431,7 +431,7 @@ impl App {
                 self.st.tab = t;
                 self.dirty |= topic::VIEW;
             }
-            Act::Paste(id) => self.paste(id),
+            Act::Paste(id) => self.copy_item(id),
             Act::StashCopy(id) => self.copy_item(id),
             Act::Sort(s) => self.sort_clips(s),
             Act::Edit(p) => self.draw_on(p),
@@ -541,6 +541,7 @@ impl App {
             }
 
             Act::Day(d) => {
+                self.st.center_page=0;
                 self.st.day = d;
                 self.st.agenda_page = 0;
                 self.dirty |= topic::VIEW;
@@ -549,6 +550,7 @@ impl App {
                 self.st.month ^= true;
                 self.dirty |= topic::VIEW;
             }
+            Act::CenterPage(p) => {self.st.center_page=p;self.dirty|=topic::VIEW;}
             Act::AgendaPage(p) => {
                 self.st.agenda_page = p;
                 self.dirty |= topic::VIEW;
@@ -726,6 +728,13 @@ impl App {
             }
             Act::TrayMenu(i) => { self.clear_tray_toggle();self.tray_icon(i, at, tray::Click::Right, None,false); }
             Act::ShowDesktop=>self.show_desktop(wins::foreground()),
+            Act::Discord(v,ears)=>{
+                let b=&self.st.cfg.bar;
+                if !self.run.trial && !self.run.hands_off && b.discord_enabled && self.st.discord==Some(v) && v.value(ears).is_some(){
+                    if crate::discord::probe(&self.link,Some((v,ears))){self.after(Tick::Discord,260);}
+                    else {self.say(tr("Try again"),"Discord");}
+                }
+            }
             Act::SwitchLayout=>{util::cycle_layout();self.after(Tick::KeyboardLayout,60);}
             Act::ClearSettingsSearch => {
                 self.st.drafts.insert(Field::SettingsSearch, TextBox::default());
@@ -867,6 +876,14 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 }
                 self.st.claude_ready = crate::install::claude_ready();
                 self.dirty |= topic::VIEW | topic::LIMITS;
+            }
+            Act::ReleaseTour(show)=>{
+                if !self.st.toast.as_ref().is_some_and(|t|t.to==To::Tour && t.until>std::time::Instant::now()){return;}
+                self.st.toast=None;
+                self.dirty|=topic::NOTES;
+                self.st.tour=show;
+                if show {self.open(What::Settings(Page::About),Some(at.monitor),None);}
+                else {self.set(|c|c.general.update_tips=false);}
             }
             Act::LookForUpdate => self.look_for_update(),
             Act::Update => self.install_update(self.run.trial),

@@ -23,7 +23,7 @@ const CELL: f32 = 138.0;
 pub const PAGE: usize = 6;
 
 pub fn size(ctx: Ctx) -> (f32, f32) {
-    (800.0f32.min(ctx.w - 24.0), (PAD + TOP + 12.0 + LIST + 12.0 + 20.0 + PAD).min(ctx.h - 24.0))
+    (800.0f32.min(ctx.w - 24.0), (PAD + TOP + 12.0 + LIST + PAD).min(ctx.h - 24.0))
 }
 fn grid(st: &State) -> bool {
     st.sort == Sort::Pictures
@@ -50,20 +50,6 @@ pub fn draw(ui: &mut Ui) {
     }
     ui.field(top, Field::Clips, tr("Search what you copied"), Some(g::SEARCH), 15.0);
     a.cut_top(12.0);
-
-    let mut foot = a.cut_bottom(20.0);
-    a.cut_bottom(12.0);
-    let n = plural(st.clips.len() as u64, "item", "items", ["rzecz", "rzeczy", "rzeczy"], ["элемент", "элемента", "элементов"]);
-    let w = ui.p.measure(&n, 11.5, 400) + 4.0;
-    ui.right(&n, foot.cut_right(w), 11.5, 400, c.faint);
-    for (key, what) in [("Enter", tr("Paste")), ("Ctrl + Enter", tr("Only copy")), ("Ctrl + P", tr("Keep")), ("Del", tr("Delete")), ("Esc", tr("Close"))] {
-        let k = foot.cut_left(ui.p.measure(key, 11.0, 600) + 12.0);
-        ui.p.fill(k, 6.0, c.track);
-        ui.center(key, k, 11.0, 600, c.dim);
-        foot.cut_left(7.0);
-        let w = ui.p.measure(what, 11.5, 400) + 18.0;
-        ui.text(what, foot.cut_left(w), 11.5, 400, c.faint);
-    }
 
     if st.clips.is_empty() {
         if !st.draft(Field::Clips).trim().is_empty() {
@@ -163,34 +149,33 @@ pub fn body(ui: &mut Ui) {
     }
 }
 
-/// Makes a place in the list behave: choose, paste, menu, drag.
+/// Makes a place in the list behave: choose, copy, menu, drag.
 fn choice(ui: &mut Ui, i: &StashItem, q: Rect, radius: f32, n: usize) {
     let on = n == ui.st.selected;
     if on {
         ui.out.ring = Some((q, radius));
     }
     let label = format!("{}, {}", title(i), ago(ui.st, i.at));
-    let s = ui.spot(q, &label, radius, if i.can_keep() { Act::Paste(i.id) } else { Act::StashCopy(i.id) });
+    let s = ui.spot(q, &label, radius, Act::StashCopy(i.id));
     s.role = Role::Radio(on);
     s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
     s.take = i.can_keep().then_some(i.id);
 }
 // Fixed per-row geometry, independent of hover/selection and kept state.
 // The small list keeps its existing detail/context and keyboard controls.
-const ROW_ACTIONS:f32=3.0*32.0;
-fn row_action_strip(q:Rect)->Option<[Rect;3]> {
+const ROW_ACTIONS:f32=2.0*32.0;
+fn row_action_strip(q:Rect)->Option<[Rect;2]> {
     (q.w>=310.0 && q.h>=32.0).then(||{
         let x=q.right()-5.0-ROW_ACTIONS;
         std::array::from_fn(|i|rect(x+i as f32*32.0,q.y,32.0,q.h).center(30.0,30.0))
     })
 }
-fn row_commands(i:&StashItem)->[Option<Act>;3] {
-    [Some(Act::StashCopy(i.id)),i.can_keep().then_some(Act::StashSetPinned(i.id,!i.pinned)),
-        Some(Act::StashDelete(i.id))]
+fn row_commands(i:&StashItem)->[Option<Act>;2] {
+    let open=match &i.kind {StashKind::Image(p)=>Some(Act::Url(p.clone())),_=>None};
+    [open,Some(Act::StashDelete(i.id))]
 }
-fn row_actions(ui:&mut Ui,i:&StashItem,areas:[Rect;3],n:usize){
-    let pin=if i.pinned{(g::UNPIN,tr("Unpin"))}else{(g::PIN,tr("Keep"))};
-    let names=[(g::COPY,tr("Only copy")),pin,(g::DELETE,tr("Delete"))];
+fn row_actions(ui:&mut Ui,i:&StashItem,areas:[Rect;2],n:usize){
+    let names=[(g::WINDOW,tr("Open")),(g::DELETE,tr("Delete"))];
     for ((area,name),act) in areas.into_iter().zip(names).zip(row_commands(i)){
         if let Some(act)=act{
             let button=ui.icon_button(area,name.0,name.1,act);
@@ -320,21 +305,11 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     ui.card(a);
     let mut a = a.inset(12.0, 12.0);
     let mut row = a.cut_bottom(36.0);
-    let mut more = if i.can_keep() { vec![(g::COPY, tr("Only copy"), Act::StashCopy(i.id))] } else { vec![] };
-    match &i.kind {
-        StashKind::Image(p) => more.extend([(g::EDIT, tr("Edit a copy"), Act::Edit(p.clone())), (g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))]),
-        StashKind::Files(f) => more.extend(f.first().map(|f| (g::FOLDER, tr("Show in folder"), Act::Reveal(f.clone())))),
-        StashKind::Text(_) => more.extend(i.link().map(|l| (g::GLOBE, tr("Open link"), Act::Url(l.into())))),
-        StashKind::Code { .. } => {}
+    for (act,(glyph,label)) in row_commands(i).into_iter().zip([(g::WINDOW,tr("Open")),(g::DELETE,tr("Delete"))]).rev() {
+        if let Some(act)=act {
+            ui.icon_button(row.cut_right(36.0).center(34.0,34.0),glyph,label,act).tip=Some(label.into());
+        }
     }
-    if i.can_keep() { more.push(if i.pinned { (g::UNPIN, tr("Unpin"), Act::StashSetPinned(i.id,false)) } else { (g::PIN, tr("Keep"), Act::StashSetPinned(i.id,true)) }); }
-    more.push((g::DELETE, tr("Delete"), Act::StashDelete(i.id)));
-    for (glyph, label, act) in more.into_iter().rev() {
-        ui.icon_button(row.cut_right(36.0).center(34.0, 34.0), glyph, label, act).tip = Some(label.into());
-    }
-    row.cut_right(6.0);
-    if i.can_keep() { ui.button(row, None, tr("Paste"), Kind::Primary, Act::Paste(i.id)); }
-    else { ui.button(row, None, tr("Copy"), Kind::Primary, Act::StashCopy(i.id)); }
     a.cut_bottom(10.0);
 
     let mut facts = vec![ago(st, i.at), about(i)];
@@ -446,10 +421,9 @@ pub fn shot(ui: &mut Ui) {
     s.take = Some(i.id);
     // Light over it would only dull the picture.
     s.glow = None;
-    let keep = if i.pinned { (g::UNPIN, tr("Unpin")) } else { (g::PIN, tr("Keep")) };
     for (glyph, label, act) in [
         (g::DELETE, tr("Delete"), Act::StashDelete(i.id)),
-        (keep.0, keep.1, Act::StashSetPinned(i.id,!i.pinned)),
+        (g::WINDOW,tr("Open"),Act::Url(p.into())),
         (g::FOLDER, tr("Show in folder"), Act::Reveal(p.into())),
         (g::EDIT, tr("Edit a copy"), Act::Edit(p.into())),
     ] {
@@ -482,19 +456,15 @@ mod row_review_tests {
         for r in buttons{
             assert!(r.w==30.0 && r.h==30.0 && r.x>=q.x && r.right()<=q.right() && r.y>=q.y && r.bottom()<=q.bottom());
         }
-        assert!(buttons[0].right()<=buttons[1].x && buttons[1].right()<=buttons[2].x);
+        assert!(buttons[0].right()<=buttons[1].x );
         for p in [false,true]{
             let ordinary=item(StashKind::Text("fixture".into()),p);
-            let [copy,pin,delete]=row_commands(&ordinary);
-            assert!(matches!(copy,Some(Act::StashCopy(19))));
-            assert!(matches!(pin,Some(Act::StashSetPinned(19,on)) if on!=p));
-            assert!(matches!(delete,Some(Act::StashDelete(19))));
+            assert!(matches!(row_commands(&ordinary),[None,Some(Act::StashDelete(19))]));
         }
         let otp=item(StashKind::Code{code:"fixture".into(),from:"fixture".into()},true);
-        let [copy,pin,delete]=row_commands(&otp);
-        assert!(matches!(copy,Some(Act::StashCopy(19))));
-        assert!(pin.is_none());
-        assert!(matches!(delete,Some(Act::StashDelete(19))));
+        assert!(matches!(row_commands(&otp),[None,Some(Act::StashDelete(19))]));
+        let image=item(StashKind::Image("image.png".into()),false);
+        assert!(matches!(row_commands(&image),[Some(Act::Url(_)),Some(Act::StashDelete(19))]));
     }
 
     #[test]
@@ -578,11 +548,11 @@ mod row_review_tests {
             gfx.offscreen(width,220,1.0,|p|{
                 let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:0,w:width as f32,h:220.0});
                 body(&mut ui);
-                let normal=ui.out.spots.iter().find(|s|matches!(s.act,Act::Paste(x) if x==id)).unwrap();
+                let normal=ui.out.spots.iter().find(|s|matches!(s.act,Act::StashCopy(x) if x==id)).unwrap();
                 let otp=ui.out.spots.iter().find(|s|matches!(s.act,Act::StashCopy(x) if x==code)&&matches!(s.role,Role::Radio(_))).unwrap();
                 assert_eq!(normal.take,Some(id));assert!(otp.take.is_none());
                 let controls:Vec<_>=ui.out.spots.iter().filter(|s|matches!(s.act,Act::StashCopy(_)|Act::StashSetPinned(..)|Act::StashDelete(_)) && s.role==Role::Button).collect();
-                assert_eq!(controls.len(),if wide{5}else{0});
+                assert_eq!(controls.len(),if wide{2}else{0});
                 for button in controls{
                     assert!(button.take.is_none() && button.drag.is_none());
                     assert!(button.detail.starts_with('#'));

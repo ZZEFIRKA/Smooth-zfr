@@ -45,6 +45,7 @@ pub enum What {
     /// One of them, taken from there by the pointer.
     Carried(isize),
     Menu(Menu),
+    AppVolume(String,String),
     Tip(String),
     Settings(Page),
     Welcome(u8),
@@ -199,13 +200,20 @@ impl ColourSetting {
     pub fn color(self, s: &State) -> Color {
         Color::parse(self.stored(&s.cfg)).unwrap_or_else(|| self.automatic(s))
     }
-    pub fn adjusted(self, s: &State, axis: usize, v: f32) -> Color {
-        let (h, sat, light) = self.color(s).hsl();
-        match axis {
-            0 => Color::from_hsl(v * 360.0, if sat < 0.04 { 0.75 } else { sat }, light.clamp(0.12, 0.88)),
-            1 => Color::from_hsl(h, v, light.clamp(0.06, 0.94)),
-            _ => Color::from_hsl(h, sat, v),
+    pub fn channels(self,s:&State)->(f32,f32,f32) {
+        if let Some((key,hex,hsl))=&s.colour_edit {
+            if *key==self && self.stored(&s.cfg)==hex { return *hsl; }
         }
+        self.color(s).hsl()
+    }
+    pub fn adjust(self,s:&mut State,axis:usize,v:f32)->String {
+        let mut hsl=self.channels(s);
+        let value=v.clamp(0.,1.);
+        match axis {0=>hsl.0=value*360.,1=>hsl.1=value,_=>hsl.2=value}
+        let hex=Color::from_hsl(hsl.0,hsl.1,hsl.2).hex();
+        // Retain hue at zero saturation and avoid RGB rounding drift during a drag.
+        s.colour_edit=Some((self,hex.clone(),hsl));
+        hex
     }
 }
 
@@ -360,6 +368,7 @@ impl std::fmt::Debug for SoundEdit {
 #[derive(Clone)]
 pub enum Act {
     ShowDesktop,
+    Discord(crate::discord::Voice,bool),
     SwitchLayout,
     None,
     CancelMenu,
@@ -434,6 +443,7 @@ pub enum Act {
     EventRestore(EventKey),
     CalendarRefresh,
     CalendarRemove(smooth_core::calendar_sync::CalendarTarget),
+    CenterPage(usize),
     AgendaPage(usize),
     Field(Field),
     WifiPasswordField(WifiPrompt),
@@ -494,6 +504,7 @@ pub enum Act {
     Autostart(bool),
     ClaudeSetup,
     /// Ask for a new version now.
+    ReleaseTour(bool),
     LookForUpdate,
     Update,
     ColorPicker,
@@ -552,6 +563,7 @@ pub enum To {
     Activity,
     /// A thread of T3 Code.
     Thread(String),
+    Tour,
     Update,
 }
 
@@ -683,6 +695,8 @@ pub struct State {
     pub config_save_pending: bool,
     pub elevated_input_status: ElevatedInputStatus,
     pub(crate) ctrl_esc_gate: crate::input_policy::CtrlEscGate,
+    pub discord:Option<crate::discord::Voice>,
+    pub discord_hover:Option<isize>,
     pub layout_code:String,
     pub look: os::util::SystemLook,
     pub pal: Palette,
@@ -692,6 +706,7 @@ pub struct State {
     pub diagnostics: crate::diagnostics::Diagnostics,
     pub choosing_project: bool,
     pub advanced_look:bool,
+    pub colour_edit: Option<(ColourSetting,String,(f32,f32,f32))>,
     pub settings_choice: Option<SettingsChoice>,
     pub settings_scale: Option<u16>,
     /// Centre of the moved settings panel as a fraction of its monitor.
@@ -802,6 +817,7 @@ pub struct State {
     pub accounts: Vec<Plan>,
     pub found: crate::jobs::Found,
     pub github: Vec<(Date, u8, u32)>,
+    pub tour:bool,
     pub update: Update,
     pub wallpaper: Option<Rc<Bitmap>>,
     pub wallpapers: Vec<String>,
@@ -812,6 +828,7 @@ pub struct State {
     pub tab: Tab,
     pub day: Date,
     pub month: bool,
+    pub center_page: usize,
     pub agenda_page: usize,
     pub drafts: BTreeMap<Field, TextBox>,
     pub field: Option<Field>,
@@ -877,6 +894,7 @@ impl State {
         let now=os::util::to_local(now_utc);
         let native_start_view = cached_native_start(&cfg.bar);
         State {
+            discord:None,discord_hover:None,
             layout_code:os::util::layout_code(),
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
@@ -889,6 +907,7 @@ impl State {
             diagnostics: Default::default(),
             choosing_project: false,
             advanced_look:false,
+            colour_edit: None,
             settings_choice: None,
             settings_scale: None,
             settings_at: None,
@@ -973,6 +992,7 @@ impl State {
             accounts: vec![],
             found: Default::default(),
             github: vec![],
+            tour:false,
             update: Update::default(),
             wallpaper: None,
             wallpapers: vec![],
@@ -981,6 +1001,7 @@ impl State {
             tab: Tab::Stash,
             day: Date::of(now),
             month: false,
+            center_page: 0,
             agenda_page: 0,
             drafts: Default::default(),
             field: None,
@@ -1677,6 +1698,17 @@ pub struct AgendaEvent<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hsl_edits_keep_other_axes_even_at_black_and_grey(){
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let k=ColourSetting::Panel;
+        k.put(&mut st.cfg,"#000000".into());
+        for (axis,value,expected) in [(0,0.75,(270.,0.,0.)),(1,0.25,(270.,0.25,0.)),(2,0.5,(270.,0.25,0.5)),(1,0.,(270.,0.,0.5))]{
+            let hex=k.adjust(&mut st,axis,value);
+            k.put(&mut st.cfg,hex);
+            assert_eq!(k.channels(&st),expected);
+        }
+    }
     #[test]
     fn mixer_actions_bind_exact_flow_id_generation_and_explicit_routing_opt_in(){
         use os::audio::{Device,EndpointKind,Session};

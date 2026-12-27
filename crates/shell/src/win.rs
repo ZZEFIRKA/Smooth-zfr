@@ -545,6 +545,16 @@ pub fn next() -> Option<Ev> {
     }
     e
 }
+/// A game can hide the hardware cursor even while Smooth receives mouse moves.
+/// Never change another input queue's show count, capture or clipping rectangle.
+pub fn hidden_pointer() -> Option<POINT> {
+    let mut info=CURSORINFO{cbSize:size_of::<CURSORINFO>() as u32,..Default::default()};
+    unsafe{GetCursorInfo(&mut info).ok()?;}
+    (info.flags.0==0).then_some(info.ptScreenPos)
+}
+pub fn pointer_over(input:isize,p:POINT)->bool {
+    unsafe{id(WindowFromPoint(p))==input}
+}
 /// The pointer over text: a text cursor.
 pub fn text_cursor(on: bool) {
     if TEXT_CURSOR.replace(on) != on {

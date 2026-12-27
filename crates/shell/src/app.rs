@@ -103,6 +103,8 @@ pub enum Tick {DragRestore,
     Save,
     Restyle,
     StripStyle,
+    Discord,
+    GamePointer,
     KeyboardLayout,
     Display,
     Trim,
@@ -1056,6 +1058,7 @@ impl App {
         a.after(Tick::Pins, 0);
         a.configure_headsetcontrol();
         a.after(Tick::RadioBattery, 0);
+        if !run.hands_off && !run.trial { a.after(Tick::Discord,400); }
         if a.unsaved.config || a.unsaved.stash { a.after(Tick::Save, 400); }
         a.wallpaper();
         a.power();
@@ -1581,6 +1584,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     crate::spotify::request_local(&self.link);self.after(Tick::SpotifyLocalVolume,1000);
                 }
             }
+            Tick::Discord => {
+                if self.st.cfg.bar.discord_enabled && self.visible {
+                    crate::discord::probe(&self.link,None);
+                }
+                self.after(Tick::Discord,if self.st.discord.is_some(){1400}else{3200});
+            }
+            Tick::GamePointer => self.update_game_pointer(),
             Tick::KeyboardLayout => {
                 if self.keyboard_layout_visible() {
                     let lang = util::keyboard_language();
@@ -2862,6 +2872,26 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.dirty |= topic::VIEW;
                 }
             }
+            Msg::Discord(voice,failed) => {
+                if !st.cfg.bar.discord_enabled {return;}
+                if st.discord!=voice {
+                    st.discord=voice;
+                    if voice.is_none(){st.discord_hover=None;}
+                    self.dirty|=topic::ALL;
+                }
+                if voice.is_some() && !st.cfg.bar.discord_placed {
+                    self.set(|c|{
+                        let b=&mut c.bar;
+                        b.discord_placed=true;
+                        if !b.tray_groups.iter().any(|g|g.icons.iter().any(|k|k=="control:voice")) {
+                            if let Some(id)=b.place_tray_icon("control:voice".into(),None,None){
+                                b.set_anchor(smooth_core::config::Island::TrayGroup(id),smooth_core::config::IslandAnchor::Right);
+                            }
+                        }
+                    });
+                }
+                if failed {self.say(tr("That did not work"),"Discord");}
+            }
             Msg::RadioDevices(snapshot) => {
                 // Disable/reselection invalidates every old queued and in-flight batch.
                 if !self.headsetcontrol.accepts(snapshot.generation) {
@@ -3276,7 +3306,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 MotionSpeed::Normal => Speed::Normal,
                 MotionSpeed::Snappy => Speed::Snappy,
             },
-            reduced: !sys.animations,
+            reduced: !sys.animations || cfg.look.style==MotionStyle::Instant,
         };
         self.st.pal = Palette::new(dark, accent, cfg.look.tint);
         if let Some(base) = Color::parse(&cfg.look.background) {
@@ -4461,7 +4491,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             What::Calendar | What::Weather | What::Quick(_) => Island::Status,
             What::Clips => Island::Clipboard,
             What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
-            What::Windows(_) => Island::Apps,
+            What::AppVolume(..) | What::Windows(_) => Island::Apps,
             _ => Island::Pill,
         };
         let from = from.or_else(|| {
@@ -4514,7 +4544,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         self.dirty |= topic::VIEW;
         self.remember_foreground();
-        if takes_keyboard(&what, keyboard) {
+        let captured=!self.run.hands_off && !self.run.trial && !self.covered.is_empty()
+            && matches!(what,What::Calendar|What::Music|What::Quick(_)|What::Clips|What::Home)
+            && win::hidden_pointer().is_some();
+        if takes_keyboard(&what, keyboard) || captured {
             if let Some(h) = self.screen(monitor).map(|s| s.input) {
                 self.take_keyboard(h);
             }
@@ -4541,6 +4574,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if matches!(what,What::Home|What::Music) || matches!(self.panel(),Some(What::Home|What::Music)){
             self.clear_media_refresh();
         }
+        let volume=matches!(what,What::AppVolume(..));
+        if volume || matches!(self.panel(),Some(What::AppVolume(..))){
+            let _=self.to.audio.send(audio::Cmd::Watch(volume));
+        }
         self.shown.panel = Some(Panel { what, monitor, from });
         self.sync_power_scope(false);
         self.sync_stats_scope(false);
@@ -4551,6 +4588,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.watch_outside();
     }
 
+    pub(crate) fn update_game_pointer(&mut self){
+        let at=win::hidden_pointer();
+        let mut visible=false;
+        for s in &self.screens{
+            let point=at.filter(|p|win::pointer_over(s.input,*p)).map(|p|(p.x,p.y));
+            visible|=point.is_some();
+            let _=s.game_pointer(point);
+        }
+        if visible && !self.waiting(Tick::GamePointer){self.after(Tick::GamePointer,48);}
+    }
     fn has_keyboard(&self) -> bool {
         let front = wins::foreground();
         self.screens.iter().any(|s| s.input == front)
@@ -4720,7 +4767,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.later(Tick::Calendars, 0);
                 self.st.month=true;
                 self.st.set_now(util::now());
-                self.st.day=self.st.today(); self.st.agenda_page=0;
+                self.st.day=self.st.today(); self.st.agenda_page=0; self.st.center_page=0;
             }
             What::Quick(q) => {
                 self.st.retire_sound_controls();
@@ -4909,7 +4956,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// on a noncovered monitor. The Home unread tab/list counts only when the
     /// exact current Home surface is rendered, never a retiring panel.
     pub(crate) fn notification_demand(&self) -> bool {
-        let home = self.shown.panel.as_ref().filter(|p| p.what == What::Home)
+        let home = self.shown.panel.as_ref().filter(|p| p.what == What::Home || (p.what==What::Calendar && self.st.cfg.home.center_rows>0))
             .is_some_and(|p| self.screen(p.monitor).is_some_and(|s|
                 clock_panel_visible(p, s.m.id, |slot| {
                     if !s.profile_inputs_ready() || matches!(slot,Slot::Bar(i) if !self.st.bar_shows(s.m.id,i)){return None;}
@@ -5267,7 +5314,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.after(Tick::Clean, 40_000);
         let own = own.to_string();
         match news {
-            Some(News::Updated) => self.say_update(&tr("Smooth is now {}").replace("{}", &own), tr("Click to see what is new")),
+            Some(News::Updated) if self.st.cfg.general.update_tips => {
+                self.say_update(&format!("Smooth-zfr {own}"),tr("See what is new"));
+                if let Some(t)=&mut self.st.toast{t.to=To::Tour;}
+            }
+            Some(News::Updated)=>{},
             Some(News::Failed(v)) => self.say_update(&tr("Smooth {} did not start").replace("{}", &v), &tr("So this is {} again").replace("{}", &own)),
             None => {}
         }
