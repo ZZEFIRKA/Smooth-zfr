@@ -19,6 +19,7 @@ fn isolated_graphics_test(key: &str) -> bool {
 }
 
 mod app;
+mod battery_history;
 mod clips;
 mod drop;
 mod drop_policy;

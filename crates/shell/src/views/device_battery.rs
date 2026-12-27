@@ -1,5 +1,7 @@
 //! Present receiver and Bluetooth batteries without guessing a device's identity or charge.
 use crate::state::{Act, State};
+use crate::battery_history::{History, Report};
+use std::time::Instant;
 use crate::ui::{Ui, g};
 use smooth_core::color::Color;
 use smooth_core::config::BatteryPin;
@@ -17,6 +19,7 @@ pub struct Charge {
     pub percent: u8,
     pub charging: bool,
     pub estimated: bool,
+    pub last_known: bool,
 }
 
 impl Charge {
@@ -26,7 +29,7 @@ impl Charge {
 }
 
 fn reading(level: Option<u8>, charging: bool, estimated: bool) -> Option<Charge> {
-    level.filter(|level| *level <= 100).map(|percent| Charge { percent, charging, estimated })
+    level.filter(|level| *level <= 100).map(|percent| Charge { percent, charging, estimated, last_known:false })
 }
 
 fn receiver_charge(d: &Device) -> Option<Charge> {
@@ -35,6 +38,45 @@ fn receiver_charge(d: &Device) -> Option<Charge> {
 
 fn bluetooth_charge(d: &Bluetooth) -> Option<Charge> {
     reading(d.battery.filter(|_| d.connected), false, false)
+}
+
+type Value = (Charge, Option<Source>);
+
+/// Separate transport namespaces. Only observations enter the cache. Neither
+/// past sightings nor cached names/containers can create live device rows.
+#[derive(Default)]
+pub(crate) struct Memory {
+    bluetooth: History<Value, ()>,
+    radio: History<Value, (Kind, Option<String>)>,
+}
+impl Memory {
+    pub(crate) fn bluetooth_at(&self)->Option<Instant>{self.bluetooth.last()}
+    pub(crate) fn radio_at(&self)->Option<Instant>{self.radio.last()}
+    pub(crate) fn observe_bt(&mut self,net:&smooth_platform::net::Net,now:Instant){
+        let Some(stamp)=net.battery_scan_started else{return;};
+        let on=net.bluetooth==Some(true);
+        self.bluetooth.accept(stamp,now,net.bluetooth==Some(false)||on&&net.devices_complete,net.devices.iter().filter(|_|on).map(|d|{
+            // Legacy name-linked reports may still be displayed by Windows'
+            // current inventory. They are not an observation of this exact
+            // physical ID and must never survive into a subsequent poll.
+            let v=if !d.connected||net.battery_uncacheable_ids.iter().any(|id|id==&d.id) {Report::Invalidate}
+                else if net.battery_os_cached_ids.iter().any(|id|id==&d.id) {Report::NoLevel}
+                else {bluetooth_charge(d).map_or(Report::NoLevel,|c|Report::Read((c,None)))};
+            (d.id.as_str(),(),v)
+        }));
+    }
+    pub(crate) fn observe_radio(&mut self,stamp:Instant,now:Instant,rows:&[Device]){
+        // An empty USB result cannot distinguish a sleeping receiver, scan failure
+        // and a real unplug. Absent IDs are presentation-only for a short grace.
+        self.radio.accept(stamp,now,false,rows.iter().map(|d|{
+            let v=if d.source==Source::Conflicting {Report::Invalidate}
+                else { receiver_charge(d).map_or(Report::NoLevel,|c|Report::Read((c,Some(d.source)))) };
+            (d.id.as_str(),(d.kind,d.container.clone()),v)
+        }));
+    }
+    pub(crate) fn revoke_adapter(&mut self)->bool{self.radio.retain(|v|v.1!=Some(Source::HeadsetControl))}
+    pub(crate) fn expire(&mut self,now:Instant){self.radio.expire(now);self.bluetooth.expire(now);}
+    pub(crate) fn next(&self,now:Instant)->Option<Instant>{self.radio.next(now).into_iter().chain(self.bluetooth.next(now)).min()}
 }
 
 #[derive(Clone, Copy)]
@@ -124,7 +166,7 @@ fn other_radio<'a>(st: &'a State, container_id: &str) -> Option<&'a Device> {
         return None;
     }
     only(radios(st).iter().filter(|r| r.container.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(container_id))))
-        .filter(|r|radios(st).iter().filter(|other|other.id==r.id).count()==1)
+        .filter(|r|r.source!=Source::Conflicting&&radios(st).iter().filter(|other|other.id==r.id).count()==1)
 }
 
 fn other_bluetooth<'a>(st: &'a State, radio: &Device) -> Option<&'a Bluetooth> {
@@ -137,8 +179,19 @@ fn other_bluetooth<'a>(st: &'a State, radio: &Device) -> Option<&'a Bluetooth> {
 
 /// Prefer the active Bluetooth report if the receiver has no valid reading. Otherwise use the
 /// receiver report (either connection can be present without usable telemetry).
-fn preferred<'a>(bluetooth_on: bool, radio: &'a Device, bluetooth: &'a Bluetooth) -> Row<'a> {
-    if bluetooth_on && bluetooth_charge(bluetooth).is_some() && receiver_charge(radio).is_none_or(|r| r.estimated) { Row::Bluetooth(bluetooth) } else { Row::Receiver(radio) }
+fn preferred<'a>(st: &State, radio: &'a Device, bluetooth: &'a Bluetooth) -> Row<'a> {
+    let (r,b)=(Row::Receiver(radio),Row::Bluetooth(bluetooth));
+    // The association itself always needs current, mutually unique evidence.
+    // Once established, compare what is actually displayable. A missing USB
+    // level must not hide a retained earbud level, nor may an old report
+    // outrank a fresh reading from the other verified transport.
+    let now=Instant::now();
+    match (observed_at(st,r,now),observed_at(st,b,now)) {
+        (None,Some(_))=>b,
+        (Some((rc,_)),Some((bc,_))) if rc.last_known!=bc.last_known=>if bc.last_known{r}else{b},
+        (Some((rc,_)),Some(_)) if rc.estimated=>b,
+        _=>r,
+    }
 }
 
 pub fn rows(st: &State) -> (Vec<Row<'_>>, Vec<Row<'_>>) {
@@ -146,14 +199,14 @@ pub fn rows(st: &State) -> (Vec<Row<'_>>, Vec<Row<'_>>) {
     let mut receiver = Vec::new();
     let mut bluetooth = Vec::new();
     for d in radios(st) {
-        if !other_bluetooth(st, d).is_some_and(|b| !preferred(bluetooth_on, d, b).radio()) {
+        if !other_bluetooth(st, d).is_some_and(|b| !preferred(st, d, b).radio()) {
             receiver.push(Row::Receiver(d));
         }
     }
     if bluetooth_on {
         for d in &st.net.devices {
             let counterpart = other_radio(st, &d.id).filter(|r| other_bluetooth(st, r).is_some_and(|b| std::ptr::eq(b, d)));
-            if !counterpart.is_some_and(|r| preferred(true, r, d).radio()) {
+            if !counterpart.is_some_and(|r| preferred(st, r, d).radio()) {
                 bluetooth.push(Row::Bluetooth(d));
             }
         }
@@ -183,6 +236,7 @@ impl Badge<'_> {
         match self.charge {
             Some(charge) => {
                 let mut detail = format!("{}: {}", self.name, charge.text());
+                if charge.last_known {detail += &format!(" · {}", tr("Last known battery level"));}
                 if charge.charging {
                     detail += &format!(" · {}", tr("Charging"));
                 }
@@ -210,24 +264,55 @@ fn unique_radio<'a>(st:&'a State,id:&str)->Option<&'a Device>{
     only(radios(st).iter().filter(|d|d.id==id))
 }
 
+fn observed_at(st:&State,row:Row<'_>,now:Instant)->Option<Value>{
+    let id=row.id();
+    let raw=row.charge().map(|c|(c,row.source()));
+    let (value,previous)=match row{
+        Row::Receiver(d) if unique_row(st,row)&&d.source!=Source::Conflicting=>
+            st.battery_history.radio.get(id,true,raw,now),
+        Row::Bluetooth(d) if d.connected&&unique_row(st,row)=>{
+            if st.net.battery_os_cached_ids.iter().any(|cached|cached==id) {
+                // A report explicitly read from Windows' cache has unknown
+                // physical age. Prefer our own exact prior observation; if
+                // unavailable show the OS's current cached response labelled
+                // last known. It does NOT re-date or populate our history.
+                st.battery_history.bluetooth.get(id,true,None,now).or_else(||
+                    st.net.battery_scan_started.filter(|t|now.saturating_duration_since(*t)<crate::battery_history::FRESH)
+                        .and(raw).map(|v|(v,true)))
+            } else {st.battery_history.bluetooth.get(id,true,raw,now)}
+        },
+        Row::Missing(pin) if pin.id.is_some() && receiver_id(id) && !radios(st).iter().any(|d|d.id==id)=>
+            st.battery_history.radio.get(id,false,None,now),
+        Row::Missing(pin) if pin.id.is_some() && !receiver_id(id) && st.net.bluetooth!=Some(false)
+            && !st.net.devices_complete && !st.net.devices.iter().any(|d|d.id==id)=>
+            st.battery_history.bluetooth.get(id,false,None,now),
+        _=>None,
+    }?;
+    let (mut c,source)=value;
+    if previous {c.last_known=true;c.charging=false;}
+    Some((c,source))
+}
+
 /// Resolve the same old single-device semantics independently for each pin.
 fn badge<'a>(st:&'a State,pin:&'a BatteryPin)->Badge<'a>{
     let name=pin.name.as_str();let id=pin.id.as_deref();
-    let bluetooth_on=st.net.bluetooth==Some(true);
+    let render=|name,kind,radio,row|{
+        let v=observed_at(st,row,Instant::now());
+        Badge{name,kind,radio,charge:v.map(|v|v.0),source:v.and_then(|v|v.1)}
+    };
     if let Some(id)=id.filter(|id|receiver_id(id)){
-        return unique_radio(st,id).map_or(Badge{name,kind:Kind::Other,radio:true,charge:None,source:None},|d|{
-            let choice=other_bluetooth(st,d).map_or(Row::Receiver(d),|b|preferred(bluetooth_on,d,b));
-            Badge{name:&d.name,kind:d.kind,radio:true,charge:choice.charge(),source:choice.source()}
+        return unique_radio(st,id).map_or_else(||render(name,Kind::Other,true,Row::Missing(pin)),|d|{
+            let choice=other_bluetooth(st,d).map_or(Row::Receiver(d),|b|preferred(st,d,b));
+            render(&d.name,d.kind,true,choice)
         });
     }
     let bluetooth=st.net.selected_bluetooth(id,name);
     let container=id.or_else(||bluetooth.map(|d|d.id.as_str()));
     if let Some(radio)=container.and_then(|id|linked_radio(st,id)){
-        let choice=bluetooth.map_or(Row::Receiver(radio),|d|preferred(bluetooth_on,radio,d));
-        return Badge{name:&radio.name,kind:radio.kind,radio:true,charge:choice.charge(),source:choice.source()};
+        let choice=bluetooth.map_or(Row::Receiver(radio),|d|preferred(st,radio,d));
+        return render(&radio.name,radio.kind,true,choice);
     }
-    Badge{name:bluetooth.map_or(name,|d|d.name.as_str()),kind:Kind::Headset,radio:false,
-        charge:bluetooth.filter(|_|bluetooth_on).and_then(bluetooth_charge),source:None}
+    render(bluetooth.map_or(name,|d|d.name.as_str()),Kind::Headset,false,bluetooth.map_or(Row::Missing(pin),Row::Bluetooth))
 }
 
 /// Same physical device may be pinned via either transport. Merge its badge
@@ -265,9 +350,22 @@ fn matches_pin(st:&State,pin:&BatteryPin,row:Row<'_>)->bool{
 }
 #[cfg(test)]
 fn row_pinned(st:&State,row:Row<'_>)->bool{st.cfg.bar.battery_pins.iter().any(|p|matches_pin(st,p,row))}
-pub fn observed_charge(st:&State,row:Row<'_>)->Option<Charge>{unique_row(st,row).then(||row.charge()).flatten()}
+pub fn observed_charge(st:&State,row:Row<'_>)->Option<Charge>{observed_at(st,row,Instant::now()).map(|v|v.0)}
 pub fn observed_status(st:&State,row:Row<'_>)->&'static str{
+    let displayed=observed_charge(st,row);
+    if displayed.is_some_and(|c|c.last_known){return tr("Last known battery level");}
+    if displayed.is_none() && row.charge().is_some() {
+        return if matches!(row,Row::Bluetooth(d) if d.connected) {tr("Connected · battery unavailable")}else{tr("Battery level unavailable")};
+    }
     if matches!(row,Row::Missing(_))||unique_row(st,row){row.status()}else{tr("Battery level unavailable")}
+}
+
+pub fn observed_detail(st:&State,row:Row<'_>)->String{
+    match observed_at(st,row,Instant::now()){
+        Some((charge,source)) if charge.last_known=>Badge{name:row.name(),kind:row.kind(),radio:row.radio(),charge:Some(charge),source}.detail(),
+        Some(_)=>row.detail(),
+        None=>format!("{}: {}",row.name(),observed_status(st,row)),
+    }
 }
 
 /// The exact visible row, desired change and transient scene generation. A
@@ -375,6 +473,7 @@ pub fn bar_icon(ui: &Ui, r: Rect, kind: Kind, charge: Option<Charge>) {
 mod tests {
     use super::*;
     use smooth_core::config::Config;
+    use std::time::Duration;
 
     fn state() -> State {
         State::new(Config::default(),smooth_platform::util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En})
@@ -467,6 +566,114 @@ mod tests {
         assert!(pinned(&st).into_iter().next().unwrap().charge.is_none());
         assert_eq!(st.radio_devices.as_ref().unwrap().len(), 1);
         assert!(rows(&st).0.iter().any(|r| matches!(r, Row::Missing(_))));
+    }
+
+    #[test]
+    fn retained_charge_reaches_bar_quick_and_accessibility_without_rebinding(){
+        let mut st=state();let now=Instant::now();
+        let start=now-Duration::from_secs(2);
+        st.net.bluetooth=Some(true);st.net.devices_complete=true;st.net.battery_scan_started=Some(start);
+        st.net.devices=vec![bt("container:buds",Some(42)),bt("container:other",Some(19))];
+        st.radio_devices=Some(vec![device("one",Some("container:buds"),None)]);
+        st.cfg.bar.battery_pins=vec![BatteryPin{name:"Buds".into(),id:Some("container:buds".into())}];
+        st.battery_history.observe_bt(&st.net,start);
+        // Same connected device and same exact container; both live polls have
+        // no measurement. The receiver row used to hide the retained BT value.
+        st.net.battery_scan_started=Some(now);st.net.devices[0].battery=None;
+        st.battery_history.observe_bt(&st.net,now);
+        let value=pinned(&st)[0].charge.unwrap();
+        assert_eq!((value.percent,value.last_known,value.charging),(42,true,false));
+        let (_,b)=rows(&st);let row=*b.iter().find(|r|r.id()=="container:buds").unwrap();
+        assert_eq!(observed_charge(&st,row),Some(value));
+        assert!(pinned(&st)[0].detail().contains(tr("Last known battery level")));
+        assert!(observed_detail(&st,row).contains("42%"));
+        // A genuine new USB measurement takes precedence over stale Bluetooth.
+        st.radio_devices.as_mut().unwrap()[0].battery=Some(33);
+        assert_eq!(pinned(&st)[0].charge.unwrap().percent,33);
+        assert!(!pinned(&st)[0].charge.unwrap().last_known);
+        st.radio_devices=None;st.net.devices[0].connected=false;
+        st.net.battery_scan_started=Some(now+Duration::from_secs(1));
+        st.battery_history.observe_bt(&st.net,st.net.battery_scan_started.unwrap());
+        assert_eq!(pinned(&st)[0].charge,None);
+    }
+
+    #[test]
+    fn radio_refresh_retains_percent_not_charging_and_conflict_retires_entire_id(){
+        let mut st=state();let now=Instant::now();let start=now-Duration::from_secs(2);
+        st.cfg.bar.battery_pins=vec![BatteryPin{name:"Mouse".into(),id:Some("receiver:one".into())}];
+        let mut d=device("one",None,Some(0));d.charging=Some(true);
+        st.battery_history.observe_radio(start,start,&[d.clone()]);
+        d.battery=None;
+        st.battery_history.observe_radio(now,now,&[d.clone()]);st.radio_devices=Some(vec![d.clone()]);
+        let value=pinned(&st)[0].charge.unwrap();
+        assert_eq!((value.percent,value.charging,value.last_known),(0,false,true));
+        st.radio_devices=Some(vec![]);
+        assert!(pinned(&st)[0].charge.unwrap().last_known);
+        d.source=Source::Conflicting;let next=now+Duration::from_secs(1);
+        st.battery_history.observe_radio(next,next,&[d.clone()]);st.radio_devices=Some(vec![d]);
+        assert!(pinned(&st)[0].charge.is_none());
+        st.radio_devices=None;
+        assert!(pinned(&st)[0].charge.is_none());
+    }
+
+    #[test]
+    fn temporary_adapter_lookup_error_keeps_only_last_known_but_explicit_off_removes_it(){
+        let mut st=state();let t=Instant::now()-Duration::from_secs(3);
+        st.cfg.bar.battery_pins=vec![BatteryPin{name:"Buds".into(),id:Some("container:buds".into())}];
+        st.net.bluetooth=Some(true);st.net.devices_complete=true;st.net.devices=vec![bt("container:buds",Some(65))];
+        st.net.battery_scan_started=Some(t);st.battery_history.observe_bt(&st.net,t);
+        st.net.bluetooth=None;st.net.devices.clear();st.net.devices_complete=false;
+        let miss=t+Duration::from_secs(1);st.net.battery_scan_started=Some(miss);st.battery_history.observe_bt(&st.net,miss);
+        let c=pinned(&st)[0].charge.unwrap();assert_eq!((c.percent,c.last_known),(65,true));
+        assert!(matches!(rows(&st).1.as_slice(),[Row::Missing(_)]),"no counterfeit live device during adapter lookup error");
+        st.net.bluetooth=Some(false);let off=miss+Duration::from_secs(1);st.net.battery_scan_started=Some(off);
+        st.battery_history.observe_bt(&st.net,off);assert!(pinned(&st)[0].charge.is_none());
+        st.net.bluetooth=None;assert!(pinned(&st)[0].charge.is_none(),"an unknown lookup cannot revive a confirmed-off reading");
+    }
+
+    #[test]
+    fn legacy_bluetooth_levels_are_visible_now_but_never_cached_as_exact_readings(){
+        let mut st=state();let t=Instant::now()-Duration::from_secs(3);
+        st.cfg.bar.battery_pins=vec![BatteryPin{name:"Buds".into(),id:Some("container:buds".into())}];
+        st.net.bluetooth=Some(true);st.net.devices_complete=true;st.net.devices=vec![bt("container:buds",Some(65))];
+        st.net.battery_scan_started=Some(t);st.battery_history.observe_bt(&st.net,t);
+        // Current weak report can be shown; never renew the old exact entry,
+        // and never promote the new weak report to an exact historical level.
+        let weak=t+Duration::from_secs(1);st.net.battery_scan_started=Some(weak);
+        st.net.devices[0].battery=Some(8);st.net.battery_uncacheable_ids=vec!["container:buds".into()];
+        st.battery_history.observe_bt(&st.net,weak);
+        let c=pinned(&st)[0].charge.unwrap();assert_eq!((c.percent,c.last_known),(8,false));
+        let miss=weak+Duration::from_secs(1);st.net.battery_scan_started=Some(miss);
+        st.net.devices[0].battery=None;st.net.battery_uncacheable_ids.clear();
+        st.battery_history.observe_bt(&st.net,miss);assert!(pinned(&st)[0].charge.is_none());
+        // Later positive exact evidence starts a new independent measurement.
+        st.net.devices[0].battery=Some(43);let measured=miss+Duration::from_millis(100);
+        st.net.battery_scan_started=Some(measured);st.battery_history.observe_bt(&st.net,measured);
+        let c=pinned(&st)[0].charge.unwrap();assert_eq!((c.percent,c.last_known),(43,false));
+        let unknown=measured+Duration::from_millis(100);st.net.battery_scan_started=Some(unknown);
+        st.net.devices[0].battery=None;st.net.battery_uncacheable_ids=vec!["container:buds".into()];
+        st.battery_history.observe_bt(&st.net,unknown);assert!(pinned(&st)[0].charge.is_none());
+    }
+
+    #[test]
+    fn os_cached_battery_is_last_known_not_newly_measured_or_retimed(){
+        let mut st=state();let t=Instant::now()-Duration::from_secs(3);
+        st.cfg.bar.battery_pins=vec![BatteryPin{name:"Buds".into(),id:Some("container:buds".into())}];
+        st.net.bluetooth=Some(true);st.net.devices_complete=true;st.net.devices=vec![bt("container:buds",Some(65))];
+        st.net.battery_scan_started=Some(t);st.net.battery_os_cached_ids=vec!["container:buds".into()];
+        st.battery_history.observe_bt(&st.net,t);
+        let c=pinned(&st)[0].charge.unwrap();assert_eq!((c.percent,c.last_known),(65,true));
+        let miss=t+Duration::from_secs(1);st.net.battery_scan_started=Some(miss);
+        st.net.devices[0].battery=None;st.net.battery_os_cached_ids.clear();
+        st.battery_history.observe_bt(&st.net,miss);assert!(pinned(&st)[0].charge.is_none());
+        let next=miss+Duration::from_millis(100);st.net.battery_scan_started=Some(next);st.net.devices[0].battery=Some(42);
+        st.battery_history.observe_bt(&st.net,next);
+        let cache=next+Duration::from_millis(100);st.net.battery_scan_started=Some(cache);
+        st.net.devices[0].battery=Some(65);st.net.battery_os_cached_ids=vec!["container:buds".into()];
+        st.battery_history.observe_bt(&st.net,cache);
+        let c=pinned(&st)[0].charge.unwrap();assert_eq!((c.percent,c.last_known),(42,true));
+        // A 5-minute-old live sample hasn't been renewed by a cached OS read.
+        assert_eq!(observed_at(&st,rows(&st).1[0],next+Duration::from_secs(300)),None);
     }
 
     #[test]

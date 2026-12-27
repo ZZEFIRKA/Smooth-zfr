@@ -752,6 +752,7 @@ pub struct State {
     pub net: os::net::Net,
     /// None until the first receiver scan (or after its readings expire).
     pub radio_devices: Option<Vec<os::radio_battery::Device>>,
+    pub(crate) battery_history: crate::views::device_battery::Memory,
     /// Ephemeral generation for rendered device-pin edits, never persisted.
     pub(crate) battery_edit_generation:u64,
     pub headsetcontrol_status: crate::headsetcontrol::Status,
@@ -928,6 +929,7 @@ impl State {
             sound_control_generation: 1,
             net: Default::default(),
             radio_devices: None,
+            battery_history: Default::default(),
             battery_edit_generation:1,
             headsetcontrol_status: Default::default(),
             battery: None,

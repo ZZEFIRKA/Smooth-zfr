@@ -800,6 +800,7 @@ mod tests {
             usage: 2,
             input: 0,
             output: 0,
+            passive_xenta: false,
             feature: None,
             reported: None,
         };
