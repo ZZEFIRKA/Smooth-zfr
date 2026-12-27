@@ -27,6 +27,8 @@ jobs:
         run: |
           test ! -f crates/shell/src/files.rs
           test ! -f crates/shell/src/notebook.rs
+          test ! -f crates/shell/src/views/notebook.rs
+          test ! -f crates/shell/src/channel.rs
           test ! -d crates/shell/notes
           ! grep -Fq 'mod notebook' crates/shell/src/main.rs
           ! grep -Fq -- "--gallery" crates/shell/src/main.rs

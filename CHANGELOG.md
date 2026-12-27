@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.8.2](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.8.2) - 2026-12-27
+
+Based on [Smooth 0.6.0](https://github.com/fursonek/smooth/releases/tag/v0.6.0).
+
+- Spotify keeps your library in memory between visits and refreshes it in the background.
+- The Discord dot turns green on microphone activity, grey when quiet and red with a slash when muted.
+- Keep panel shortcuts available in fullscreen games. Change this under General.
+- Hide login codes in Smooth while keeping one-click copy. Supported incoming call notifications stay visible for 20 seconds.
+
 ## [1.8.1](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.8.1) - 2026-12-27
 
 Based on [Smooth 0.6.0](https://github.com/fursonek/smooth/releases/tag/v0.6.0).
