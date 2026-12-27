@@ -313,6 +313,17 @@ pub fn monitor_at(x: i32, y: i32) -> isize {
 pub fn open(target: &str) -> bool {
     run(target, "", false)
 }
+/// An externally provided appointment URL is intentionally not accepted by
+/// the generic path/command/shell dispatcher. No arguments, working directory,
+/// elevation request or network probe: only the verified HTTPS handler.
+pub fn open_calendar_https(target:&str)->bool{
+    // Match the existing browser-profile policy: ShellExecute can inherit an
+    // elevated Smooth token. Elevated foreground apps are not that token.
+    if crate::wins::confirmed_elevated(std::process::id())!=Some(false)
+        || !smooth_core::calendar_links::safe_url(target){return false;}
+    unsafe{ShellExecuteW(None,w!("open"),&HSTRING::from(target),None,None,SW_SHOWNORMAL).0 as isize>32}
+}
+
 pub fn run(target: &str, args: &str, admin: bool) -> bool {
     let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     unsafe {

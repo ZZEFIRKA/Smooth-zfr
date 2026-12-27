@@ -23,7 +23,7 @@ mod tests {
         let day=Date::new(2026,12,24);let now=day.at(23*60+50);let midnight=day.add(1).at(0);
         let own=[OwnEvent::on_day("Release day".into(),day.add(1),None),OwnEvent::on_day("Reset".into(),day.add(1),Some(0))];
         let key=EventKey{source:1,uid:"synthetic".into(),occurrence:None};
-        let events=[Event{title:"Synced reset".into(),place:String::new(),start:midnight,end:midnight+60,start_utc:None,all_day:false,key:Some(key.clone())}];
+        let events=[Event{title:"Synced reset".into(),place:String::new(),link:None,start:midnight,end:midnight+60,start_utc:None,all_day:false,key:Some(key.clone())}];
         assert_eq!(next(&[],&own,&[],now,now),Some(Upcoming::Own(1)));
         assert_eq!(next(&events,&own,&[],now,now),Some(Upcoming::Synced(0)));
         assert_eq!(next(&events,&own,&[HiddenEvent{key,label:"hidden".into()}],now,now),Some(Upcoming::Own(1)));

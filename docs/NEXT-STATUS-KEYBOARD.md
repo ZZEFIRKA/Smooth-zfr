@@ -1,0 +1,5 @@
+# Keyboard ordering for Status controls
+
+On top of the 1.8.2 reconciliation (`be3e705`), Settings → Panels → Clock and status → Status order exposes a numbered selector. Tab to a control and choose it with Enter, then Tab to **Move earlier** or **Move later**. These buttons move one enabled slot within the shared Status order, without changing hidden/detached controls, battery pins, anchors or display profiles. A temporarily unavailable pinned battery keeps its configured position. Controls intentionally displayed as one combined widget remain combined.
+
+The command binds the selected identity and the exact expected neighbor; stale pointer or accessibility actions cannot move a replacement row. Following a keyboard-initiated move, the same control and direction keep focus only while that same Settings window still owns the keyboard. Physical Narrator navigation, focus at both ends, mixed-DPI displays and pointer/keyboard agreement remain acceptance checks. No global shortcuts or independent per-display order are introduced here.

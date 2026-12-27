@@ -563,6 +563,7 @@ pub struct App {
     pub turned: i32,
     pub grab: crate::input::Grab,
     pub focus_tray: bool,
+    pub(crate) status_focus_next: Option<crate::input::StatusFocus>,
     pub focus: Option<(isize, Slot, Place)>,
     pub focus_search: Option<crate::search_identity::PressKey>,
     pub search_menu_guard: Option<crate::search_identity::MenuGuard>,
@@ -969,6 +970,7 @@ impl App {
             turned: 0,
             grab: crate::input::Grab::None,
             focus_tray: false,
+            status_focus_next: None,
             focus: None,
             focus_search: None,
             search_menu_guard: None,
@@ -3427,6 +3429,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
+        self.status_focus_next=None;
         self.cancel_status_drag();
         self.retire_battery_edits();
         self.clear_tray_toggle();
@@ -4906,6 +4909,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn close(&mut self, back: bool) { self.close_inner(back, true); }
     pub(crate) fn close_after_switch(&mut self) { self.close_inner(false, false); }
     fn close_inner(&mut self, back: bool, cancel_switch: bool) {
+        self.status_focus_next=None;
         self.cancel_status_drag();
         if self.composing(){self.cancel_ime();}
         self.retire_battery_edits();
@@ -5117,6 +5121,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
         }
         self.dirty |= topic::NOTES;
+    }
+    pub(crate) fn calendar_event_url(&self,target:&smooth_core::calendar_links::Target)->Option<String>{
+        // Retire outgoing links as soon as the shell hides or shuts down.
+        // The visibility proof stays inside the App that owns it.
+        if !self.visible || self.quit || self.run.hands_off || self.run.trial {return None;}
+        let configured=&self.st.cfg.feeds.calendars;
+        let guard=smooth_core::calendar_links::FeedGuard::new(configured.iter().map(String::as_str));
+        let current=self.calendar_snapshot.by_source().filter(|(u,_)|configured.iter().any(|c|c.as_str()==*u));
+        smooth_core::calendar_links::resolve(target,current,&self.st.hidden_events,&guard,util::sha256).map(str::to_owned)
     }
     pub(crate) fn calendar_inventory_changed(&mut self) {
         self.calendar_reminders.invalidate();
@@ -5645,6 +5658,40 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// An actual rendered profile command carries its exact display name,
     /// topology generation and previous value. A queued UIA action must not
     /// edit another screen after Windows changes display identities.
+    pub(crate) fn edit_status_order(&mut self,act:Act,at:crate::acts::At){
+        if self.run.hands_off||!self.visible||self.quit||!win::display_inputs_current()||self.st.display_profiles.pending()
+            ||self.shown.menu.is_some()||at.slot!=Slot::Sheet||!crate::views::settings::status_order_action_current(&self.st,&act){return;}
+        let Some(panel)=self.shown.panel.as_ref().filter(|p|p.monitor==at.monitor&&matches!(p.what,What::Settings(_)))else{return;};
+        let visible=|h|unsafe{IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&visible(s.input)&&visible(s.show))else{return;};
+        if self.front()!=self.screens.iter().position(|s|s.m.id==at.monitor).map(|n|(n,Slot::Sheet)){return;}
+        let Some(sheet)=screen.surface(Slot::Sheet).filter(|s|s.what==panel.what)else{return;};
+        let same=|other:&Act|match (&act,other){
+            (Act::StatusSelect(a),Act::StatusSelect(b))=>a==b,
+            (Act::StatusMove(a),Act::StatusMove(b))=>a==b,
+            _=>false,
+        };
+        let Some(place)=sheet.page.order().into_iter().find(|&place|{
+            let Some(spot)=sheet.page.spot(place)else{return false;};
+            let Some(r)=sheet.page.place(place)else{return false;};
+            same(&spot.act)&&(!matches!(place,Place::Body(_))||sheet.page.in_view(r))&&r.offset(sheet.rect.x,sheet.rect.y)==at.from
+        })else{return;};
+        let input=screen.input;
+        let focused=at.keyboard&&self.focus==Some((input,Slot::Sheet,place))&&wins::foreground()==input;
+        match act {
+            Act::StatusSelect(item)=>{self.st.status_selected=Some(item);self.dirty|=topic::VIEW;}
+            Act::StatusMove(step)=>{
+                let rows=crate::views::settings::status_order_items(&self.st);
+                let mut order=self.st.cfg.bar.status_order.clone();
+                if order.apply_step(&self.st.cfg.bar.default_status_order(),&rows,&step){
+                    self.set(|c|c.bar.status_order=order);
+                    if focused {self.status_focus_next=Some(crate::input::StatusFocus::new(input,at.monitor,&step,self.st.cfg.bar.status_order.clone()));}
+                    self.persist_pin_settings();
+                }
+            }
+            _=>{}
+        }
+    }
     pub(crate) fn edit_display_profile(&mut self,edit:smooth_core::display_profiles::Edit,at:crate::acts::At) {
         if self.run.hands_off || !self.visible || !self.st.display_profiles.valid(&self.st.cfg.bar,&edit) {return;}
         let Some(screen)=self.screen(at.monitor) else {return;};

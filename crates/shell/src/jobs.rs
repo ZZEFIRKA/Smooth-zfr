@@ -485,6 +485,7 @@ pub fn calendars(link: &Link, ticket: Ticket, urls: Vec<String>) {
             let dir = data_dir().join("calendars");
             let _ = std::fs::create_dir_all(&dir);
             let mut results = vec![];
+            let link_guard=smooth_core::calendar_links::FeedGuard::new(urls.iter().map(String::as_str));
             for u in calendar_sync::unique_urls(&urls) {
                 if !ticket.current() { return None; }
                 // Keep existing hidden-event identities, but never use that
@@ -504,13 +505,14 @@ pub fn calendars(link: &Link, ticket: Ticket, urls: Vec<String>) {
                     })
                 }, |text| ics::subscription_checked(text, source, today.add(-60), today.add(370), &to_local));
                 if !ticket.current() { return None; }
-                let Some((events,kind)) = selected else {
+                let Some((mut events,kind)) = selected else {
                     results.push((u.to_owned(), None,None));
                     continue;
                 };
                 if kind == CopyKind::Fresh {
                     if let (Some(file),Some(text)) = (&copy,&fresh) { let _ = smooth_core::store::write_atomic(file, text.as_bytes()); }
                 }
+                smooth_core::calendar_links::bind_source(&mut events,u,&link_guard,os::util::sha256);
                 results.push((u.to_owned(), Some(events),Some(kind)));
             }
             ticket.current().then_some(results)

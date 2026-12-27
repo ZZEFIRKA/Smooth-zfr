@@ -87,6 +87,18 @@ pub struct StatusDrag {
     order:StatusOrder,
 }
 
+/// Retain keyboard focus after an explicitly requested move, but never
+/// reinterpret the old neighbor's accessibility invocation as another move.
+pub(crate) struct StatusFocus {
+    win:isize, monitor:isize, item:StatusItem, direction:smooth_core::status_order::Direction,
+    order:StatusOrder,
+}
+impl StatusFocus {
+    pub(crate) fn new(win:isize,monitor:isize,step:&smooth_core::status_order::Step,order:StatusOrder)->Self{
+        Self{win,monitor,item:step.item().clone(),direction:step.direction(),order}
+    }
+}
+
 /// Pointer travel that turns a click into a drag.
 const APP_DRAG: f32 = 5.0;
 const ISLAND_DRAG: f32 = 7.0;
@@ -113,6 +125,7 @@ impl App {
             _=>false,
         };
         if fresh_input{
+            if !matches!(&e,Ev::Key(k) if VIRTUAL_KEY(*k)==VK_RETURN||VIRTUAL_KEY(*k)==VK_SPACE){self.status_focus_next=None;}
             self.cancel_pending_tray_toggle();
             self.abandon_settings_resume_on_input();
             // A new physical click on the same live tray can be its second
@@ -1895,6 +1908,21 @@ impl App {
     }
     /// After repainting: places have new numbers or are gone, and pages may be new.
     pub fn check_focus(&mut self) {
+        if let Some(next)=self.status_focus_next.take(){
+            let selected=self.st.status_selected.as_ref()==Some(&next.item);
+            let current=self.st.settings_choice==Some(SettingsChoice::StatusOrder)&&self.st.cfg.bar.status_order==next.order;
+            if selected&&current&&wins::foreground()==next.win&&self.shown.menu.is_none(){
+                if let Some((n,slot))=self.front().filter(|(n,slot)|*slot==Slot::Sheet&&self.screens[*n].input==next.win&&self.screens[*n].m.id==next.monitor){
+                    let find=|preferred:bool|self.screens[n].surface(slot).and_then(|surface| surface.page.order().into_iter().find(|&p|{
+                        let Some(spot)=surface.page.spot(p)else{return false;};
+                        crate::ui::action_available(&self.st,&spot.act)&&if preferred {
+                            matches!(&spot.act,Act::StatusMove(step) if step.item()==&next.item&&step.direction()==next.direction)
+                        }else{matches!(&spot.act,Act::StatusSelect(item) if item==&next.item)}
+                    }));
+                    if let Some(place)=find(true).or_else(||find(false)){self.show_focus(Some((next.win,slot,place)));}
+                }
+            }
+        }
         if std::mem::take(&mut self.focus_tray) && self.panel() == Some(&What::Quick(Quick::Tray)) && self.shown.menu.is_none() {
             if let Some((n, slot)) = self.front() {
                 let p = self.screens[n].surface(slot).and_then(|s| first_tray(s.page.order().into_iter().filter_map(|p| Some((p, &s.page.spot(p)?.act)))));
@@ -2307,6 +2335,7 @@ impl App {
         let bound_tray = matches!(slot,Slot::Bar(Island::TrayGroup(_)))
             || crate::search_identity::status_headset_spot(slot,&s);
         if !what.matches(&actual,role)||bound_tray&&actual.is_none(){return;}
+        if !matches!(&what,Ask::Press(..)){self.status_focus_next=None;}
         self.cancel_pending_tray_toggle();
         self.abandon_settings_resume_on_input();
         self.cancel_spotify_volume_drag();

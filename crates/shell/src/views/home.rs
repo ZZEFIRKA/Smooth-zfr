@@ -11,7 +11,7 @@ use smooth_core::{rect, Rect};
 const W: f32 = 456.0;
 const PAD: f32 = 18.0;
 const LIST: f32 = 186.0;
-const AGENDA_PAGE: usize = 4;
+pub(crate) const AGENDA_PAGE: usize = 4;
 const AGENDA_NAV: f32 = 30.0;
 const CENTER_HEAD: f32 = 32.0;
 const CENTER_ROW: f32 = 48.0;
@@ -446,6 +446,17 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
             ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::EventDelete(k));
         } else if let Some(key) = e.key {
             ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::HIDE, tr("Hide event from Smooth"), Act::EventHide(key.clone()));
+        }
+        if r.w>=56.0 {
+            if let Some(event)=e.source_event {
+                if let (Some(link),Some(target))=(event.link.as_ref(),smooth_core::calendar_links::Target::bind(event)) {
+                    // Host only in the tooltip/accessibility label, never a
+                    // private query token or a complete external address.
+                    let label=format!("{} · {}",tr("Open event website"),link.domain());
+                    let s=ui.icon_button(r.cut_right(30.).center(26.,26.),g::LINK,&label,Act::OpenCalendarEventLink(target));
+                    s.tip=Some(label);
+                }
+            }
         }
         let w = ui.p.measure(e.title, 13.0, 400).min(r.w);
         ui.text(e.title, r, 13.0, 400, if past { c.dim } else { c.text });

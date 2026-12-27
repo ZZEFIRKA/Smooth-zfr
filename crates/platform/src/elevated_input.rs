@@ -14,6 +14,7 @@ use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Pipes::*;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOASYNC};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -24,6 +25,12 @@ const CONNECT: Duration = Duration::from_secs(20);
 const HEARTBEAT: Duration = Duration::from_millis(500);
 const DEAD: Duration = Duration::from_secs(5);
 const FOCUS_AGE: Duration = Duration::from_millis(900);
+fn input_tick() -> u64 { unsafe { GetTickCount64() } }
+/// Use the same Windows uptime clock in both processes. Reading a queued
+/// frame, including after sleep, must never start a fresh focus deadline.
+fn fresh_press(pressed: u64, now: u64) -> bool {
+    now.checked_sub(pressed).is_some_and(|age| age <= FOCUS_AGE.as_millis() as u64)
+}
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy { pub win: bool, pub alone: bool, pub clips: bool, pub notifications: bool, pub sound: bool, pub sound_g: bool }
@@ -88,14 +95,14 @@ fn menu_place() -> Option<(Foreground, isize)> {
 pub struct KeyReceipt {
     key: keys::Key,
     origin: (Foreground, isize),
-    at: Instant,
+    pressed: u64,
 }
 impl KeyReceipt {
-    fn arrived(key: keys::Key, front: Foreground, monitor: isize) -> Self {
-        Self { key, origin: (front, monitor), at: Instant::now() }
+    fn arrived(key: keys::Key, front: Foreground, monitor: isize, pressed: u64) -> Self {
+        Self { key, origin: (front, monitor), pressed }
     }
-    fn matches(self, now: Instant, place: Option<(Foreground, isize)>, handoff: Option<(Foreground, Foreground)>) -> bool {
-        now.checked_duration_since(self.at).is_some_and(|age| age <= FOCUS_AGE)
+    fn matches(self, now: u64, place: Option<(Foreground, isize)>, handoff: Option<(Foreground, Foreground)>) -> bool {
+        fresh_press(self.pressed, now)
             && place.is_some_and(|(front, monitor)| (!opens_menu(self.key) || monitor == self.origin.1)
                 && (front == self.origin.0 || handoff == Some((front, self.origin.0))))
     }
@@ -111,8 +118,9 @@ impl KeyReceipt {
             }
             Some((current, Foreground::describe(crate::util::hwnd(from))?))
         });
-        (self.matches(Instant::now(), place, handoff) && self.matches(Instant::now(), menu_place(), handoff))
-            .then_some((self.key, self.origin.1))
+        if !self.matches(input_tick(), place, handoff) { return None; }
+        let latest = menu_place();
+        self.matches(input_tick(), latest, handoff).then_some((self.key, self.origin.1))
     }
 }
 
@@ -120,11 +128,11 @@ impl KeyReceipt {
 pub enum Event { Ready, Denied, Closing, Closed, Key(KeyReceipt) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Frame { Authorize, Ready, Policy(Policy), Heartbeat, Stop, Focus(isize), Key(keys::Key, Foreground, isize) }
+enum Frame { Authorize, Ready, Policy(Policy), Heartbeat, Stop, Focus(isize), Key(keys::Key, Foreground, isize, u64) }
 // The parent and helper run the same verified executable. Only the existing
 // key operation carries origin metadata; all other frame tails must be zero.
-const LEN: usize = 36;
-const HEADER: [u8; 3] = [b'S', b'I', 2];
+const LEN: usize = 44;
+const HEADER: [u8; 3] = [b'S', b'I', 3];
 impl Frame {
     fn encode(self) -> Option<[u8; LEN]> {
         let mut out = [0u8; LEN];
@@ -135,11 +143,12 @@ impl Frame {
             Self::Heartbeat => (4, 0),
             Self::Stop => (5, 0),
             Self::Focus(h) if h > 0 => (6, h as u64),
-            Self::Key(k, front, monitor) if front.hwnd != 0 && front.pid != 0 && front.thread != 0 && monitor != 0 => {
+            Self::Key(k, front, monitor, pressed) if front.hwnd != 0 && front.pid != 0 && front.thread != 0 && monitor != 0 => {
                 out[12..20].copy_from_slice(&(front.hwnd as i64).to_le_bytes());
                 out[20..24].copy_from_slice(&front.pid.to_le_bytes());
                 out[24..28].copy_from_slice(&front.thread.to_le_bytes());
                 out[28..36].copy_from_slice(&(monitor as i64).to_le_bytes());
+                out[36..44].copy_from_slice(&pressed.to_le_bytes());
                 (7, key_code(k)?)
             }
             _ => return None,
@@ -158,7 +167,8 @@ impl Frame {
             let thread = u32::from_le_bytes(bytes[24..28].try_into().ok()?);
             let monitor = isize::try_from(i64::from_le_bytes(bytes[28..36].try_into().ok()?)).ok()?;
             if hwnd == 0 || pid == 0 || thread == 0 || monitor == 0 { return None; }
-            return Some(Self::Key(code_key(n)?, Foreground { hwnd, pid, thread }, monitor));
+            let pressed = u64::from_le_bytes(bytes[36..44].try_into().ok()?);
+            return Some(Self::Key(code_key(n)?, Foreground { hwnd, pid, thread }, monitor, pressed));
         }
         if bytes[12..].iter().any(|b| *b != 0) { return None; }
         Some(match (bytes[3], n) {
@@ -521,12 +531,14 @@ fn parent_session(pipe: &Handle, child: &Handle, image_lock: Handle, s: &Shared,
         // Read a bounded burst, never starve outgoing policy changes/stop.
         for _ in 0..32 {
             match read(&pipe) {
-                Ok(Some(Frame::Key(k, front, monitor))) => {
+                Ok(Some(Frame::Key(k, front, monitor, pressed))) => {
                     heard = Instant::now();
                     // A policy may be revoked while an authenticated frame is
-                    // in flight. The UI independently checks again at dispatch.
-                    if Policy::from_bits(s.policy.load(SeqCst) as u64).is_some_and(|p| p.allows(k)) {
-                        post(Event::Key(KeyReceipt::arrived(k, front, monitor)));
+                    // in flight. Its physical deadline and current policy must
+                    // still hold; the UI rechecks again before dispatch.
+                    if fresh_press(pressed, input_tick())
+                        && Policy::from_bits(s.policy.load(SeqCst) as u64).is_some_and(|p| p.allows(k)) {
+                        post(Event::Key(KeyReceipt::arrived(k, front, monitor, pressed)));
                     }
                 }
                 Ok(Some(Frame::Heartbeat)) => heard = Instant::now(),
@@ -556,7 +568,7 @@ fn parent_session(pipe: &Handle, child: &Handle, image_lock: Handle, s: &Shared,
 }
 
 #[derive(Clone, Copy)]
-struct Physical { key: keys::Key, at: Instant, foreground: Foreground, monitor: isize }
+struct Physical { key: keys::Key, pressed: u64, foreground: Foreground, monitor: isize }
 fn opens_menu(k: keys::Key) -> bool { matches!(k, keys::Key::Win | keys::Key::Search | keys::Key::Clips | keys::Key::Quick | keys::Key::Tray | keys::Key::Notifications | keys::Key::Sound) }
 #[derive(Default)]
 struct FocusGrant(Option<Physical>);
@@ -569,9 +581,9 @@ impl FocusGrant {
     fn revoke_disallowed(&mut self, policy: Policy) {
         if self.0.is_some_and(|p| !policy.allows(p.key)) { self.0 = None; }
     }
-    fn claim(&mut self, now: Instant, current: Option<Foreground>, own_foreground: bool, target_valid: bool) -> bool {
+    fn claim(&mut self, now: u64, current: Option<Foreground>, own_foreground: bool, target_valid: bool) -> bool {
         self.0.take().is_some_and(|request|
-            now.checked_duration_since(request.at).is_some_and(|age| age <= FOCUS_AGE) && target_valid
+            fresh_press(request.pressed, now) && target_valid
                 && current.is_some_and(|front| front == request.foreground || own_foreground))
     }
 }
@@ -594,14 +606,14 @@ fn focus_parent(parent: &Handle, parent_pid: u32, grant: &mut FocusGrant, h: isi
     let front = Foreground::now();
     let own = front.is_some_and(|f| f.pid == parent_pid && input_window(parent_pid, crate::util::hwnd(f.hwnd)));
     use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
-    let pressed_monitor = grant.0.map(|p| p.monitor);
-    let on_pressed_monitor = || pressed_monitor.is_some_and(|monitor|
-        (unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) }).0 as isize == monitor);
-    let valid = || parent.alive() && input_window(parent_pid, hwnd) && on_pressed_monitor();
-    if grant.claim(Instant::now(), front, own, valid()) {
+    let physical = grant.0;
+    let valid = || parent.alive() && input_window(parent_pid, hwnd) && physical.is_some_and(|p|
+        (unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) }).0 as isize == p.monitor
+            && fresh_press(p.pressed, input_tick()));
+    if grant.claim(input_tick(), front, own, valid()) {
         // Recheck the *holder* as well as the target after any Win32 queries.
         // Another app becoming foreground retires this one-shot handoff.
-        let current = || valid() && Foreground::now() == front;
+        let current = || valid() && Foreground::now() == front && physical.is_some_and(|p| fresh_press(p.pressed, input_tick()));
         if current() {
             unsafe { let _ = AllowSetForegroundWindow(parent_pid); }
             if current() { unsafe { let _ = SetForegroundWindow(hwnd); } }
@@ -625,7 +637,7 @@ pub fn helper(args: &[String]) {
     let post = Arc::new(move |key| {
         if key_code(key).is_some() {
             if let Some((foreground, monitor)) = menu_place() {
-                let _ = tx.try_send(Physical { key, at: Instant::now(), foreground, monitor });
+                let _ = tx.try_send(Physical { key, pressed: input_tick(), foreground, monitor });
             }
         }
     });
@@ -662,14 +674,14 @@ pub fn helper(args: &[String]) {
         for _ in 0..32 {
             let Ok(physical) = rx.try_recv() else { break };
             if !parent.alive() { return; }
-            if physical.at.elapsed() > FOCUS_AGE || !policy.allows(physical.key)
+            if !fresh_press(physical.pressed, input_tick()) || !policy.allows(physical.key)
                 || Foreground::now() != Some(physical.foreground) { continue; }
             // The elevated keyboard hook is physical-only. Give the authenticated medium
             // parent its normal foreground opportunity before relaying the discrete action.
             unsafe { let _ = AllowSetForegroundWindow(pid); }
-            if Foreground::now() != Some(physical.foreground) { continue; }
+            if Foreground::now() != Some(physical.foreground) || !fresh_press(physical.pressed, input_tick()) { continue; }
             grant.observe(physical, policy);
-            if !write(&pipe, Frame::Key(physical.key, physical.foreground, physical.monitor)) { return; }
+            if !write(&pipe, Frame::Key(physical.key, physical.foreground, physical.monitor, physical.pressed)) { return; }
         }
         if sent.elapsed() >= HEARTBEAT {
             if !write(&pipe, Frame::Heartbeat) { return; }
@@ -686,15 +698,15 @@ mod tests {
     fn fixed_protocol_is_canonical_and_rejects_unknown_operations() {
         for f in [Frame::Authorize, Frame::Ready, Frame::Stop, Frame::Heartbeat,
             Frame::Policy(Policy { win: true, clips: true, alone: false, notifications: true, sound: true, sound_g:false }),
-            Frame::Focus(0x1234), Frame::Key(keys::Key::Win, foreground(42, 10), 2), Frame::Key(keys::Key::App(8,true), foreground(42, 10), 2),
-            Frame::Key(keys::Key::Notifications, foreground(42, 10), 2),Frame::Key(keys::Key::Sound, foreground(42, 10), 2)] {
+            Frame::Focus(0x1234), Frame::Key(keys::Key::Win, foreground(42, 10), 2, 1000), Frame::Key(keys::Key::App(8,true), foreground(42, 10), 2, 1000),
+            Frame::Key(keys::Key::Notifications, foreground(42, 10), 2, 1000),Frame::Key(keys::Key::Sound, foreground(42, 10), 2, 1000)] {
             assert_eq!(Frame::decode(f.encode().unwrap()), Some(f));
         }
         assert!(Frame::Focus(0).encode().is_none());
-        assert!(Frame::Key(keys::Key::App(9,false), foreground(42, 10), 2).encode().is_none());
-        assert!(Frame::Key(keys::Key::VolumeUp, foreground(42, 10), 2).encode().is_none());
-        assert!(Frame::Key(keys::Key::WinBlocked(9), foreground(42, 10), 2).encode().is_none());
-        assert!(Frame::Key(keys::Key::CtrlEsc(1,2), foreground(42, 10), 2).encode().is_none());
+        assert!(Frame::Key(keys::Key::App(9,false), foreground(42, 10), 2, 1000).encode().is_none());
+        assert!(Frame::Key(keys::Key::VolumeUp, foreground(42, 10), 2, 1000).encode().is_none());
+        assert!(Frame::Key(keys::Key::WinBlocked(9), foreground(42, 10), 2, 1000).encode().is_none());
+        assert!(Frame::Key(keys::Key::CtrlEsc(1,2), foreground(42, 10), 2, 1000).encode().is_none());
         assert!(!(Policy {win:true,..Default::default()}).allows(keys::Key::CtrlEsc(1,2)));
         let mut bad = Frame::Heartbeat.encode().unwrap();
         bad[0] = 0;
@@ -705,15 +717,15 @@ mod tests {
         let mut bad = Frame::Policy(Policy::default()).encode().unwrap();
         bad[4] = 64;
         assert!(Frame::decode(bad).is_none());
-        let mut reserved = Frame::Key(keys::Key::Win, foreground(42, 10), 2).encode().unwrap();reserved[4]=8;
+        let mut reserved = Frame::Key(keys::Key::Win, foreground(42, 10), 2, 1000).encode().unwrap();reserved[4]=8;
         assert!(Frame::decode(reserved).is_none());
-        let mut originless = Frame::Key(keys::Key::Win, foreground(42, 10), 2).encode().unwrap();
+        let mut originless = Frame::Key(keys::Key::Win, foreground(42, 10), 2, 1000).encode().unwrap();
         originless[20..24].fill(0);
         assert!(Frame::decode(originless).is_none());
         let mut forged_tail = Frame::Stop.encode().unwrap();
         forged_tail[24] = 1;
         assert!(Frame::decode(forged_tail).is_none());
-        let mut bad = Frame::Key(keys::Key::Win, foreground(42, 10), 2).encode().unwrap(); bad[4] = 0xff;
+        let mut bad = Frame::Key(keys::Key::Win, foreground(42, 10), 2, 1000).encode().unwrap(); bad[4] = 0xff;
         assert!(Frame::decode(bad).is_none());
     }
     fn foreground(hwnd: isize, pid: u32) -> Foreground {
@@ -721,29 +733,48 @@ mod tests {
     }
 
     #[test]
-    fn queued_menu_cannot_follow_a_different_foreground_or_monitor() {
-        let at = Instant::now();
+    fn arrival_never_extends_the_physical_deadline() {
         let front = foreground(42, 10);
-        let receipt = KeyReceipt { key: keys::Key::Sound, origin: (front, 2), at };
-        assert!(receipt.matches(at + STEP, Some((front, 2)), None));
+        let receipt = KeyReceipt::arrived(keys::Key::Win, front, 2, 1000);
+        assert!(receipt.matches(1900, Some((front, 2)), None));
+        // Worker and UI can both receive a stale frame while the same
+        // foreground and monitor remain, including after system resume.
+        for now in [999, 1901, 2500, 100_000, u64::MAX] {
+            assert!(!receipt.matches(now, Some((front, 2)), None));
+        }
+        let mut grant = FocusGrant::default();
+        let physical = Physical { key: keys::Key::Win, pressed: 1000, foreground: front, monitor: 2 };
+        let policy = Policy { win: true, ..Default::default() };
+        grant.observe(physical, policy);
+        assert!(!grant.claim(1901, Some(front), false, true), "privileged focus cannot extend the original press");
+        grant.observe(physical, policy);
+        assert!(grant.claim(1900, Some(front), false, true));
+    }
+
+    #[test]
+    fn queued_menu_cannot_follow_a_different_foreground_or_monitor() {
+        let at = 1000u64;
+        let front = foreground(42, 10);
+        let receipt = KeyReceipt { key: keys::Key::Sound, origin: (front, 2), pressed: at };
+        assert!(receipt.matches(at + STEP.as_millis() as u64, Some((front, 2)), None));
         assert!(!receipt.matches(at, Some((front, 1)), None));
         assert!(!receipt.matches(at, Some((foreground(42, 12), 2)), None));
         assert!(!receipt.matches(at, Some((Foreground { thread: 8, ..front }, 2)), None));
         assert!(!receipt.matches(at, None, None));
-        assert!(!receipt.matches(at + FOCUS_AGE + STEP, Some((front, 2)), None));
-        assert!(!receipt.matches(at - STEP, Some((front, 2)), None));
+        assert!(!receipt.matches(at + FOCUS_AGE.as_millis() as u64 + STEP.as_millis() as u64, Some((front, 2)), None));
+        assert!(!receipt.matches(at - STEP.as_millis() as u64, Some((front, 2)), None));
         let holder = foreground(99, 11);
-        assert!(receipt.matches(at + STEP, Some((holder, 2)), Some((holder, front))));
-        assert!(!receipt.matches(at + STEP, Some((holder, 2)), Some((holder, foreground(42, 12)))));
-        assert!(!receipt.matches(at + STEP, Some((holder, 1)), Some((holder, front))));
+        assert!(receipt.matches(at + STEP.as_millis() as u64, Some((holder, 2)), Some((holder, front))));
+        assert!(!receipt.matches(at + STEP.as_millis() as u64, Some((holder, 2)), Some((holder, foreground(42, 12)))));
+        assert!(!receipt.matches(at + STEP.as_millis() as u64, Some((holder, 1)), Some((holder, front))));
         let app = KeyReceipt { key: keys::Key::App(0,false), ..receipt };
-        assert!(app.matches(at + STEP, Some((front, 1)), None), "app ordinals always use the main dock");
+        assert!(app.matches(at + STEP.as_millis() as u64, Some((front, 1)), None), "app ordinals always use the main dock");
     }
 
     #[test]
     fn focus_is_one_shot_recent_and_cannot_follow_unrelated_activation() {
-        let at = Instant::now();
-        let physical = Physical { key: keys::Key::Win, at, foreground: foreground(42, 10), monitor: 2 };
+        let at = 1000u64;
+        let physical = Physical { key: keys::Key::Win, pressed: at, foreground: foreground(42, 10), monitor: 2 };
         let policy = Policy { win: true, clips: true, alone: false, notifications: true, sound: true, sound_g:false };
         let mut grant = FocusGrant::default();
         assert!(!grant.claim(at, Some(foreground(42, 10)), false, true));
@@ -751,7 +782,7 @@ mod tests {
         assert!(grant.claim(at, Some(foreground(42, 10)), false, true));
         assert!(!grant.claim(at, Some(foreground(42, 10)), false, true));
         grant.observe(physical, policy);
-        assert!(!grant.claim(at + FOCUS_AGE + STEP, Some(foreground(42, 10)), false, true));
+        assert!(!grant.claim(at + FOCUS_AGE.as_millis() as u64 + STEP.as_millis() as u64, Some(foreground(42, 10)), false, true));
         grant.observe(physical, policy);
         assert!(!grant.claim(at, Some(foreground(43, 11)), false, true));
         grant.observe(physical, policy);
@@ -765,12 +796,12 @@ mod tests {
     }
     #[test]
     fn revoked_menu_grant_cannot_be_reused_after_reenable() {
-        let at = Instant::now();
+        let at = 1000u64;
         let all = Policy { win: true, clips: true, alone: false, notifications: true, sound: true, sound_g:false };
         let win_only = Policy { clips: false, ..all };
         let clips_only = Policy { win: false, ..all };
         let game = Policy { alone: true, clips: false, ..all };
-        let physical = |key| Physical { key, at, foreground: foreground(42, 10), monitor: 2 };
+        let physical = |key| Physical { key, pressed: at, foreground: foreground(42, 10), monitor: 2 };
         let mut grant = FocusGrant::default();
         for (key, revoked) in [(keys::Key::Clips, win_only), (keys::Key::Win, clips_only),
             (keys::Key::Quick, game), (keys::Key::Search, game), (keys::Key::Tray,game),
@@ -846,6 +877,9 @@ mod tests {
         assert_eq!(read(&server_pipe), Ok(None), "empty nonblocking pipe");
         assert!(write(&client, Frame::Heartbeat));
         assert_eq!(read(&server_pipe), Ok(Some(Frame::Heartbeat)));
+        let key = Frame::Key(keys::Key::Win, foreground(42, 10), 2, 1000);
+        assert!(write(&client, key));
+        assert_eq!(read(&server_pipe), Ok(Some(key)), "fixed physical metadata stays in one message");
         assert!(write(&server_pipe, Frame::Policy(Policy::default())));
         assert_eq!(read(&client), Ok(Some(Frame::Policy(Policy::default()))));
         // Malformed messages aren't accepted or buffered into the next message.

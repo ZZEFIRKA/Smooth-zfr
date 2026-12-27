@@ -4,6 +4,7 @@ pub mod agents;
 pub mod calc;
 pub mod calendar_sync;
 pub mod calendar_entries;
+pub mod calendar_links;
 pub mod calendar_reminders;
 pub mod codes;
 pub mod codex_usage;

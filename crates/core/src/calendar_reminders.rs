@@ -309,7 +309,7 @@ mod tests {
     fn dense_inventory_keeps_due_event_from_later_source() {
         let day=Date::new(2026,12,27);let now=day.at(0);
         let own:Vec<_>=(0..MAX_CANDIDATES+2).map(|i| OwnEvent{title:format!("Later {i}"),start:now+600+(i as i64),all_day:Some(false)}).collect();
-        let event=Event{title:"Due".into(),place:String::new(),start:now,end:now+60,start_utc:Some(now),all_day:false,
+        let event=Event{title:"Due".into(),place:String::new(),link:None,start:now,end:now+60,start_utc:Some(now),all_day:false,
             key:Some(crate::ics::EventKey{source:1,uid:"due".into(),occurrence:None})};
         let got=collect(&own,[("synthetic",std::slice::from_ref(&event))],&[],&on(vec![]),now,now,Some,fixture_digest);
         assert_eq!(got.len(),MAX_CANDIDATES);

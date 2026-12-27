@@ -111,6 +111,35 @@ impl App {
         }
         self.dirty|=topic::SOUND;
     }
+    fn open_calendar_event_link(&mut self,target:smooth_core::calendar_links::Target,at:At){
+        if self.run.hands_off||self.run.trial||self.shown.menu.is_some()
+            || !self.display_focus_current() || self.st.display_profiles.pending() {return;}
+        let Some(panel)=self.shown.panel.as_ref().filter(|p|p.monitor==at.monitor&&matches!(p.what,What::Calendar|What::Home))else{return;};
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone)else{return;};
+        let window_visible=|h|unsafe{
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic,IsWindowVisible};
+            IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()
+        };
+        if !window_visible(screen.show)||!window_visible(screen.input){return;}
+        let Some(surface)=screen.surface(at.slot).filter(|s|s.what==panel.what)else{return;};
+        let rendered=surface.page.order().into_iter().any(|place|{
+            let (Some(spot),Some(r))=(surface.page.spot(place),surface.page.place(place))else{return false;};
+            matches!(&spot.act,Act::OpenCalendarEventLink(t) if t==&target)
+                &&(!matches!(place,crate::surface::Place::Body(_))||surface.page.in_view(r))
+                && r.offset(surface.rect.x,surface.rect.y)==at.from
+        });
+        if !rendered{return;}
+        // A date, agenda page or source snapshot may have changed before a
+        // new frame replaced the old action. Recheck the latest visible row.
+        use crate::views::home::AGENDA_PAGE;
+        let current=self.st.agenda(self.st.day);
+        let page=self.st.agenda_page.min(current.len().div_ceil(AGENDA_PAGE).saturating_sub(1));
+        if !current.iter().skip(page*AGENDA_PAGE).take(AGENDA_PAGE).any(|e|e.source_event.and_then(smooth_core::calendar_links::Target::bind).as_ref()==Some(&target)){return;}
+        if wins::confirmed_elevated(std::process::id())!=Some(false){return;}
+        let Some(url)=self.calendar_event_url(&target)else{return;};
+        self.expect();self.close(false);
+        util::thread("event website",move||{util::open_calendar_https(&url);});
+    }
     pub fn act(&mut self, a: Act, at: At) {
         // A retiring island or the hidden Start control is not a target,
         // even before the next composition rebuilds pointer/UIA maps.
@@ -611,6 +640,7 @@ impl App {
                 let hidden = self.st.hidden_events.iter().filter(|h| h.key != key).cloned().collect();
                 self.save_calendar_visibility(hidden);
             }
+            Act::OpenCalendarEventLink(target)=>self.open_calendar_event_link(target,at),
             Act::CalendarRefresh=>{
                 if !self.run.hands_off && !self.st.calendar_busy && !self.st.cfg.feeds.calendars.is_empty(){
                     self.later(Tick::Calendars,0);
@@ -902,6 +932,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             }
             Act::Set(f) => self.set(|c| f(c)),
             Act::DisplayProfile(edit) => self.edit_display_profile(edit,at),
+            act @ (Act::StatusSelect(_)|Act::StatusMove(_))=>self.edit_status_order(act,at),
             Act::BatteryPin(edit) => self.edit_battery_pin(edit,at),
             Act::Autostart(on) => {
                 if let Err(e) = crate::install::set_autostart(on) {

@@ -705,6 +705,7 @@ fn page_rows(l: &mut List, p: Page) {
             }
             l.section(tr("Clock and status"));
             l.note(tr("Drag status controls to reorder them. Drag an ordinary control to another panel to group it."));
+            status_order(l);
             for (key,title) in [
                 ("control:discord",tr("Discord status dot")),("control:voice",tr("Discord widget")),
                 ("control:clock",tr("Date and time")),("control:layout",tr("Keyboard layout")),("control:weather",tr("Weather")),
@@ -1128,6 +1129,93 @@ fn page_rows(l: &mut List, p: Page) {
     }
 }
 
+/// The order editor works on configured controls in the resting, shared
+/// Status panel. A disconnected pinned device keeps its own slot; a hidden
+/// or detached group is not inadvertently pulled back into the panel.
+pub(crate) fn status_order_items(st:&State)->Vec<smooth_core::status_order::Item>{
+    use smooth_core::status_order::Item::*;
+    let b=&st.cfg.bar;
+    let together=|key:&str|!b.hidden_controls.iter().any(|k|k==key)&&!b.tray_groups.iter().any(|g|g.icons.iter().any(|k|k==key));
+    let default=b.default_status_order();
+    b.status_order.complete(&default).into_iter().filter(|item|{
+        if !default.contains(item){return false;}
+        let control=item.detach_key().unwrap_or("control:headset");
+        if !together(control){return false;}
+        match item {
+            Desktop=>b.desktop_button,
+            Discord=>b.discord_enabled,
+            DiscordMic=>b.discord_enabled&&b.discord_mode==0&&b.discord_mic,
+            DiscordEars=>b.discord_enabled&&b.discord_mode==0&&b.discord_ears,
+            Battery(_)|LegacyBattery(_)=>!b.battery_pins.is_empty(),
+            MoreBatteries=>b.battery_pins.len()>1,
+            HeadsetFallback=>b.battery_pins.is_empty()&&super::quick::wireless_headset(st).is_some(),
+            Sound=>b.split_controls||!together("control:network"),
+            _=>true,
+        }
+    }).collect()
+}
+fn status_order_name(st:&State,key:&smooth_core::status_order::Item)->String {
+    use smooth_core::status_order::Item;
+    use Item::*;
+    match key {
+        Battery(_)|LegacyBattery(_)=>{
+            let pins=&st.cfg.bar.battery_pins;
+            if let Some((index,pin))=pins.iter().enumerate().find(|(_,p)|Item::battery(p.id.as_deref(),&p.name)==*key){
+                let same=pins.iter().filter(|p|p.name.eq_ignore_ascii_case(&pin.name)).count();
+                if same>1 {format!("{} · {} {}",pin.name,tr("Device"),pins[..index].iter().filter(|p|p.name.eq_ignore_ascii_case(&pin.name)).count()+1)}
+                else {pin.name.clone()}
+            }else {tr("Device battery").into()}
+        },
+        _=>match key {
+            Weather=>tr("Weather"),Desktop=>tr("Show desktop"),DiscordMic=>tr("Discord microphone"),
+            DiscordEars=>tr("Headphones button"),Discord=>tr("Discord status dot"),Layout=>tr("Keyboard layout"),
+            Tray=>tr("Tray"),Power=>tr("Power"),MoreBatteries=>tr("More device batteries"),HeadsetFallback=>tr("Headset battery"),
+            Network=>if st.cfg.bar.split_controls {tr("Network")}else{tr("Quick settings")},Sound=>tr("Sound"),Clock=>tr("Date and time"),
+            _=>unreachable!(),
+        }.into(),
+    }
+}
+pub(crate) fn status_order_action_current(st:&State,act:&Act)->bool {
+    if st.settings_choice!=Some(SettingsChoice::StatusOrder){return false;}
+    let rows=status_order_items(st);
+    match act {
+        Act::StatusSelect(item)=>rows.contains(item),
+        Act::StatusMove(step)=>st.status_selected.as_ref()==Some(step.item())&&step.current(&rows),
+        _=>false,
+    }
+}
+fn status_order(l:&mut List){
+    use smooth_core::status_order::{Direction,Step};
+    let st=l.ui.st;
+    let title=tr("Status order");
+    let help=tr("Choose a widget, then move it left or right");
+    let open=st.settings_choice==Some(SettingsChoice::StatusOrder);
+    let matches=l.matches(title,help);
+    l.button(title,help,if open{tr("Hide")}else{tr("Choose")},Act::SettingsChoice(SettingsChoice::StatusOrder));
+    if !open{return;}
+    // Expanding a matching search result should also show its nested editor.
+    let query=matches.then(||std::mem::take(&mut l.query));
+    let rows=status_order_items(st);
+    let chosen=st.status_selected.as_ref().filter(|item|rows.contains(item));
+    let selected=chosen.map(|key|status_order_name(st,key)).unwrap_or_else(||tr("Select a widget").into());
+    let action=|direction|chosen.and_then(|key|Step::new(&rows,key,direction)).map_or(Act::None,Act::StatusMove);
+    let (earlier,later)=(action(Direction::Earlier),action(Direction::Later));
+    let from=l.ui.out.spots.len();
+    l.pick_actions(tr("Move selected widget"),&selected,&[(tr("Move earlier"),!matches!(&earlier,Act::None),earlier),(tr("Move later"),!matches!(&later,Act::None),later)]);
+    for spot in &mut l.ui.out.spots[from..]{
+        spot.role=if matches!(spot.act,Act::StatusMove(_)){Role::Button}else{Role::Label};
+        spot.detail=selected.clone();
+    }
+    for (index,item) in rows.iter().enumerate(){
+        let name=status_order_name(st,item);
+        let on=chosen==Some(item);
+        let before=l.ui.out.spots.len();
+        l.button(&name,&(index+1).to_string(),if on{tr("Selected")}else{tr("Choose")},Act::StatusSelect(item.clone()));
+        for spot in &mut l.ui.out.spots[before..]{spot.role=Role::Radio(on);}
+    }
+    if let Some(query)=query{l.query=query;}
+}
+
 fn calendar_reminders(l:&mut List, cfg:&smooth_core::calendar_reminders::Settings) {
     use smooth_core::calendar_reminders::{MAX_LEADS,PRESETS};
     l.section(tr("Calendar reminders"));
@@ -1466,6 +1554,58 @@ mod tests {
     use smooth_platform::util::SystemLook;
     use windows::Win32::System::WinRT::*;
 
+    #[test]
+    fn keyboard_status_editor_never_selects_another_pin_or_detached_control(){
+        use smooth_core::status_order::{Item,Step,Direction};
+        let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.cfg.bar.battery_pins=["receiver:one","receiver:two"].into_iter().map(|id|BatteryPin{id:Some(id.into()),name:"Same name".into()}).collect();
+        let (one,two)=(Item::Battery("receiver:one".into()),Item::Battery("receiver:two".into()));
+        st.cfg.bar.place_tray_icon("control:weather".into(),None,None);
+        let rows=status_order_items(&st);
+        assert!(!rows.contains(&Item::Weather)&&!rows.contains(&Item::Network));
+        assert_ne!(status_order_name(&st,&one),status_order_name(&st,&two));
+        assert!(!status_order_action_current(&st,&Act::StatusSelect(one.clone())));
+        st.settings_choice=Some(SettingsChoice::StatusOrder);st.status_selected=Some(one.clone());
+        let step=Step::new(&rows,&one,Direction::Later).unwrap();
+        assert!(status_order_action_current(&st,&Act::StatusMove(step.clone())));
+        st.status_selected=Some(two.clone());assert!(!status_order_action_current(&st,&Act::StatusMove(step.clone())));
+        st.status_selected=Some(one.clone());
+        let d=st.cfg.bar.default_status_order();
+        assert!(st.cfg.bar.status_order.apply_step(&d,&rows,&step));
+        assert!(!status_order_action_current(&st,&Act::StatusMove(step)));
+        assert!(!status_order_items(&st).contains(&Item::Weather));
+    }
+    #[test]
+    #[ignore="Windows synthetic offscreen Status ordering controls"]
+    fn keyboard_status_editor_renders_exact_localized_controls()->windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(),"::keyboard_status_editor_renders_exact_localized_controls")){return Ok(());}
+        use smooth_core::status_order::Item;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);
+            let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:lang});
+            st.cfg.bar.battery_pins=["receiver:one","receiver:two"].into_iter().map(|id|BatteryPin{id:Some(id.into()),name:"Same name".into()}).collect();
+            let one=Item::Battery("receiver:one".into());
+            st.settings_choice=Some(SettingsChoice::StatusOrder);st.status_selected=Some(one.clone());
+            for width in [260u32,440,612] {
+                gfx.offscreen(width,1600,1.0,|p|{
+                    let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:960.,h:720.});
+                    let a=ui.p.area();let query=tr("Status order").to_lowercase();
+                    status_order(&mut List{ui:&mut ui,a,dry:false,query,heading:None});
+                    let rows:Vec<_>=ui.out.spots.iter().filter(|s|matches!(s.act,Act::StatusSelect(_))).collect();
+                    assert_eq!(rows.len(),status_order_items(&st).len());
+                    assert_eq!(rows.iter().filter(|s|s.role==Role::Radio(true)).count(),1);
+                    assert!(rows.iter().any(|s|matches!(&s.act,Act::StatusSelect(key) if key==&one)&&s.role==Role::Radio(true)));
+                    assert_eq!(ui.out.spots.iter().filter(|s|matches!(s.act,Act::StatusMove(_))&&s.role==Role::Button).count(),2);
+                    assert!(ui.out.spots.iter().all(|s|s.r.x>=0.0&&s.r.w>0.0&&s.r.right()<=width as f32+0.1));
+                })?;
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
+    }
     #[test]
     fn compact_navigation_adapts_to_logical_width_and_height() {
         let normal = navigation(880.0, 620.0);

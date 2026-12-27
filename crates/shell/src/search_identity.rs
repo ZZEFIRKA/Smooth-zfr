@@ -435,6 +435,11 @@ struct Swatch(String);
 impl std::fmt::Debug for Swatch {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Swatch(<redacted>)")}
 }
+#[derive(Clone,PartialEq,Eq)]
+struct StatusSelection(smooth_core::status_order::Item);
+impl std::fmt::Debug for StatusSelection {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("StatusSelection(<redacted>)")}
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 enum TypedControl {
     Field(Field),
@@ -449,6 +454,8 @@ enum TypedControl {
     Page(crate::state::Page),
     Autostart(bool),
     ShowAppAudioRouting(bool),
+    StatusSelect(StatusSelection),
+    StatusMove(smooth_core::status_order::Step),
     CalendarReminderEnabled(bool),
     CalendarReminderLead(u16,bool),
 }
@@ -470,6 +477,8 @@ impl TypedControl{
             Act::Open(What::Settings(p))=>Self::Page(*p),
             Act::Autostart(on)=>Self::Autostart(*on),
             Act::ShowAppAudioRouting(on)=>Self::ShowAppAudioRouting(*on),
+            Act::StatusSelect(item)=>Self::StatusSelect(StatusSelection(item.clone())),
+            Act::StatusMove(step)=>Self::StatusMove(step.clone()),
             Act::CalendarReminderEnabled(on)=>Self::CalendarReminderEnabled(*on),
             Act::CalendarReminderLead(minutes,on)=>Self::CalendarReminderLead(*minutes,*on),
             _=>return None,
@@ -493,6 +502,7 @@ enum Activation {
     Taskbar(TaskbarCommand),
     Discord(crate::discord::Voice,bool),
     Calendar(smooth_core::calendar_sync::CalendarTarget),
+    CalendarEventLink(smooth_core::calendar_links::Target),
     CalendarNotice(smooth_core::calendar_reminders::NoticeKey,bool),
     TrayGroup(TrayAccess),
     Status(StatusAccess),
@@ -561,6 +571,8 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::CalendarNotice(key.clone(),false)))
     } else if let Act::CalendarNoticeDismiss(key)=act {
         Some(ActivationKey(Activation::CalendarNotice(key.clone(),true)))
+    } else if let Act::OpenCalendarEventLink(target)=act {
+        Some(ActivationKey(Activation::CalendarEventLink(target.clone())))
     } else if let Act::CalendarRemove(target)=act {
         Some(ActivationKey(Activation::Calendar(target.clone())))
     } else if let Act::Slide(Slide::Brightness(target))=act {

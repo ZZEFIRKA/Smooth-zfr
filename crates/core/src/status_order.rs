@@ -51,6 +51,31 @@ impl Item {
     }
 }
 
+/// A button in the Status ordering editor binds the exact neighbor it
+/// proposes to cross, rather than a mutable list index.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Direction { Earlier, Later }
+#[derive(Clone,PartialEq,Eq)]
+pub struct Step { item:Item, neighbor:Item, direction:Direction }
+impl std::fmt::Debug for Step {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.debug_struct("StatusStep").field("direction",&self.direction).finish_non_exhaustive()
+    }
+}
+impl Step {
+    pub fn new(visible:&[Item],item:&Item,direction:Direction)->Option<Self>{
+        if visible.iter().collect::<HashSet<_>>().len()!=visible.len(){return None;}
+        let at=visible.iter().position(|key|key==item)?;
+        let n=match direction {Direction::Earlier=>at.checked_sub(1)?,Direction::Later=>at+1};
+        Some(Self{item:item.clone(),neighbor:visible.get(n)?.clone(),direction})
+    }
+    pub fn item(&self)->&Item{&self.item}
+    pub fn direction(&self)->Direction{self.direction}
+    pub fn current(&self,visible:&[Item])->bool{
+        Self::new(visible,&self.item,self.direction).as_ref()==Some(self)
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct Order(Vec<Item>);
 impl Order {
@@ -86,6 +111,14 @@ impl Order {
         if order.iter().filter(|key|visible.contains(key)).eq(old.iter().filter(|key|visible.contains(key))) {return false;}
         self.0=order;
         true
+    }
+    pub fn apply_step(&mut self,default:&[Item],visible:&[Item],step:&Step)->bool {
+        if !step.current(visible){return false;}
+        let next=match step.direction {
+            Direction::Earlier=>Some(&step.neighbor),
+            Direction::Later=>visible.iter().position(|key|key==&step.neighbor).and_then(|i|visible.get(i+1)),
+        };
+        self.move_before(default,visible,&step.item,next)
     }
     pub fn promote(&mut self, legacy:&Item, exact:&Item) {
         if let Some(at)=self.0.iter().position(|key|key==legacy) {
@@ -172,6 +205,26 @@ mod tests {
         reloaded.bar.status_order=Order::default();reloaded.undo_workspace();
         assert_eq!(reloaded.bar.status_order.complete(&d).first(),Some(&exact));
         assert!(!reloaded.promote_battery_pin(&legacy,"container:wrong".into()));
+    }
+    #[test]
+    fn keyboard_steps_bind_the_exact_neighbor_and_no_unrelated_pin_or_anchor(){
+        let a=mouse("receiver:A");let b=mouse("receiver:B");
+        let mut c=crate::config::Config::default();
+        c.bar.battery_pins=[("receiver:A","Same"),("receiver:B","Same")].into_iter().map(|(id,name)|crate::config::BatteryPin{id:Some(id.into()),name:name.into()}).collect();
+        let default=c.bar.default_status_order();
+        let visible=[Weather,Tray,a.clone(),b.clone(),Clock];
+        let edit=Step::new(&visible,&a,Direction::Later).unwrap();
+        let before=c.clone();
+        assert!(c.bar.status_order.apply_step(&default,&visible,&edit));
+        let next=[Weather,Tray,b.clone(),a.clone(),Clock];
+        assert!(c.bar.status_order.complete(&default).iter().filter(|k|next.contains(k)).eq(next.iter()));
+        assert!(!c.bar.status_order.apply_step(&default,&next,&edit));
+        assert!(Step::new(&next,&Weather,Direction::Earlier).is_none());
+        let mut unchanged=c.clone();unchanged.bar.status_order=before.bar.status_order.clone();
+        assert_eq!(unchanged,before);
+        let previous=Step::new(&next,&a,Direction::Earlier).unwrap();
+        assert!(c.bar.status_order.apply_step(&default,&next,&previous));
+        assert!(c.bar.status_order.complete(&default).iter().filter(|k|visible.contains(k)).eq(visible.iter()));
     }
     #[test]
     fn bad_or_future_stored_keys_are_ignored_individually() {

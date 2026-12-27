@@ -26,6 +26,8 @@ pub struct HiddenEvent {
 pub struct Event {
     pub title: String,
     pub place: String,
+    /// Optional explicit event website; never a source subscription address.
+    pub link: Option<crate::calendar_links::Link>,
     /// Local seconds.
     pub start: i64,
     pub end: i64,
@@ -193,6 +195,8 @@ struct Rdate<'z> { start: Stamp<'z>, end: Option<RdateEnd<'z>> }
 struct Raw<'z> {
     title: String,
     place: String,
+    link: Option<crate::calendar_links::Link>,
+    link_seen: bool,
     start: Option<Stamp<'z>>,
     end: Option<Stamp<'z>>,
     end_present: bool,
@@ -348,6 +352,13 @@ pub fn subscription_checked(text: &str, source: u64, from: Date, to: Date, to_lo
         match name.as_str() {
             "SUMMARY" => r.title = unescape(val),
             "LOCATION" => r.place = unescape(val),
+            "URL" => {
+                // URI, unlike SUMMARY/LOCATION TEXT: no text-unescape, and
+                // duplicate properties never select whichever comes last.
+                let supported=head.split_once(';').is_none_or(|(_,param)|param.eq_ignore_ascii_case("VALUE=URI")||param.eq_ignore_ascii_case("VALUE=\"URI\""));
+                r.link=if !r.link_seen&&supported {crate::calendar_links::Link::parse(val)} else {None};
+                r.link_seen=true;
+            }
             "DTSTART" => r.start = stamp(head, val, Some(&zones)),
             "DTEND" => { r.end_present = true; r.end = stamp(head, val, Some(&zones)); }
             "DURATION" => if r.duration.replace(val.to_owned()).is_some() {r.duration_duplicate=true;},
@@ -486,13 +497,14 @@ pub fn subscription_checked(text: &str, source: u64, from: Date, to: Date, to_lo
             if out.len() >= MAX_OUTPUT { return false; }
             // Repeated long summaries, locations and UIDs otherwise multiply a
             // small input into gigabytes of cloned event strings.
-            let bytes = r.title.len().saturating_add(r.place.len()).saturating_add(r.uid.len());
+            let bytes = r.title.len().saturating_add(r.place.len()).saturating_add(r.uid.len())
+                .saturating_add(r.link.as_ref().map_or(0,crate::calendar_links::Link::len));
             output_text = output_text.saturating_add(bytes);
             if output_text > MAX_OUTPUT_TEXT { return false; }
             let occurrence = r.recurrence_id.and_then(|t| reference(&masters,r,t).in_clock(masters.get(r.uid.as_str()).copied().unwrap_or(t.clock)))
                 .or_else(|| if !r.rule.is_empty() || s != start { s.in_clock(start.clock) } else { None });
             let key = (!r.uid.is_empty()).then(|| EventKey { source, uid: r.uid.clone(), occurrence });
-            out.push(Event { title: r.title.clone(), place: r.place.clone(), start: display, end: display_end, start_utc: s.clock.absolute().then_some(actual), all_day, key });
+            out.push(Event { title: r.title.clone(), place: r.place.clone(), link:r.link.clone(), start: display, end: display_end, start_utc: s.clock.absolute().then_some(actual), all_day, key });
             true
         };
         if r.recurrence_present || r.rule.is_empty() {

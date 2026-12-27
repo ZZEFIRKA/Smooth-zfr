@@ -153,6 +153,7 @@ pub enum SettingsChoice {
     Projects,
     Integrations,
     Workspaces,
+    StatusOrder,
     Themes,
     Language,
     Colour(ColourSetting),
@@ -444,6 +445,7 @@ pub enum Act {
     EventHide(EventKey),
     EventRestore(EventKey),
     CalendarRefresh,
+    OpenCalendarEventLink(smooth_core::calendar_links::Target),
     CalendarReminderEnabled(bool),
     CalendarReminderLead(u16,bool),
     CalendarNotice(smooth_core::calendar_reminders::NoticeKey),
@@ -498,6 +500,8 @@ pub enum Act {
     Town(Town),
     Set(Change),
     DisplayProfile(smooth_core::display_profiles::Edit),
+    StatusSelect(smooth_core::status_order::Item),
+    StatusMove(smooth_core::status_order::Step),
     SettingsChoice(SettingsChoice),
     SettingsLanguage(Lang),
     SettingsColour(ColourSetting, String),
@@ -720,6 +724,7 @@ pub struct State {
     pub advanced_look:bool,
     pub colour_edit: Option<(ColourSetting,String,(f32,f32,f32))>,
     pub settings_choice: Option<SettingsChoice>,
+    pub status_selected: Option<smooth_core::status_order::Item>,
     pub settings_scale: Option<u16>,
     /// Centre of the moved settings panel as a fraction of its monitor.
     pub settings_at: Option<(isize, f32, f32)>,
@@ -923,6 +928,7 @@ impl State {
             advanced_look:false,
             colour_edit: None,
             settings_choice: None,
+            status_selected: None,
             settings_scale: None,
             settings_at: None,
             now,
@@ -1680,6 +1686,7 @@ impl State {
                 place: &e.place,
                 own: None,
                 key: e.key.as_ref(),
+                source_event: Some(e),
             })
             .collect();
         v.extend(self.own.iter().enumerate().filter(|(_, e)| e.start >= a && e.start < b).map(|(i, e)| AgendaEvent {
@@ -1690,6 +1697,7 @@ impl State {
             place: "",
             own: Some(i),
             key: None,
+            source_event: None,
         }));
         v.sort_by(|a, b| (a.start, a.title).cmp(&(b.start, b.title)));
         v
@@ -1727,6 +1735,7 @@ pub struct AgendaEvent<'a> {
     pub place: &'a str,
     pub own: Option<usize>,
     pub key: Option<&'a EventKey>,
+    pub source_event: Option<&'a Event>,
 }
 
 #[cfg(test)]
@@ -1863,7 +1872,7 @@ mod tests {
         let d = Date::new(2026, 12, 24);
         st.now = d.at(11 * 60);
         let key = EventKey { source: 1, uid: "a".into(), occurrence: None };
-        st.events = vec![Event { title: "Preview".into(), place: String::new(), start: d.at(690), end: d.at(720), start_utc: None, all_day: false, key: Some(key.clone()) }];
+        st.events = vec![Event { title: "Preview".into(), place: String::new(), link:None, start: d.at(690), end: d.at(720), start_utc: None, all_day: false, key: Some(key.clone()) }];
         st.own = vec![OwnEvent::on_day("Preview".into(),d,Some(690))];
         assert_eq!(st.agenda(d).len(), 2);
         assert_eq!(st.next_event(), Some(smooth_core::calendar_entries::Upcoming::Synced(0)));
@@ -1943,7 +1952,7 @@ mod tests {
     fn a_holiday_lasts_all_day() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
         let d = Date::new(2026, 12, 24);
-        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), start_utc: None, all_day: true, key: None }];
+        st.events = vec![Event { title: "Holiday".into(), place: String::new(), link:None, start: d.at(0), end: d.add(2).at(0), start_utc: None, all_day: true, key: None }];
         for day in [d, d.add(1)] {
             let v = st.agenda(day);
             assert_eq!((v.len(), v[0].start, v[0].end), (1, day.at(0), day.add(1).at(0)));
