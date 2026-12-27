@@ -158,7 +158,30 @@ pub fn install() -> Done {
     Ok(())
 }
 
-/// After an update: *Installed apps* in Windows should show the version that is there now.
+/// Install only per-user verbs owned by this copy. No file associations.
+pub fn files_menu(on:bool,enabled:bool){
+    let installed=home().join("smooth.exe");
+    for (key,args,label,active) in [
+        (r"Software\Classes\DesktopBackground\Shell\SmoothZfr.FilesSettings","--files-settings",tr("File Explorer settings"),on),
+        (r"Software\Classes\Directory\shell\SmoothZfr.Gallery",r#"--gallery "%1""#,tr("Gallery"),on&&enabled),
+    ]{
+        let cmd=format!("\"{}\" {args}",installed.display());
+        let sub=format!(r"{key}\command");
+        let current=util::reg_text(HKEY_CURRENT_USER,&sub,"");
+        if !active{
+            if current.as_deref()==Some(&cmd){util::reg_delete_tree(HKEY_CURRENT_USER,key);}
+            continue;
+        }
+        if exe()!=installed||current.as_ref().is_some_and(|s|s!=&cmd){continue;}
+        if util::reg_set_text(HKEY_CURRENT_USER,&sub,"",&cmd).is_ok(){
+            let _=util::reg_set_text(HKEY_CURRENT_USER,key,"MUIVerb",&format!("Smooth · {label}"));
+            let _=util::reg_set_text(HKEY_CURRENT_USER,key,"Position","Bottom");
+            let _=util::reg_set_text(HKEY_CURRENT_USER,key,"Icon",&format!("\"{}\",0",installed.display()));
+        }
+    }
+}
+
+/// Keep the version in Installed apps current.
 pub fn refresh() {
     let to = home().join("smooth.exe");
     if exe() != to || util::reg_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion").is_none() {
@@ -180,6 +203,7 @@ pub fn uninstall() -> Done {
     std::thread::sleep(Duration::from_millis(1500));
     taskbar::restore();
     let _ = claude_undo();
+    files_menu(false,false);
     set_autostart(false)?;
     let _ = std::fs::remove_file(shortcut());
     if exe() == to {

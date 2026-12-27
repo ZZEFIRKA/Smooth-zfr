@@ -223,6 +223,14 @@ impl App {
                 self.st.drafts.insert(Field::CustomShortcut(action),TextBox::default());
                 self.dirty|=topic::VIEW|topic::EDIT;
             },
+            Act::Files(pick)=>{
+                if !self.st.cfg.general.files_enabled||self.run.trial||self.run.hands_off{return;}
+                self.save();
+                let arg=if pick{"--gallery"}else{"--files"};
+                if !std::env::current_exe().ok().is_some_and(|p|std::process::Command::new(p).arg(arg).spawn().is_ok()){
+                    self.say(tr("That did not work"),tr("Smooth Files"));
+                }
+            }
             Act::EnableElevatedInput => self.request_elevated_input(true),
             Act::Pin(id) => self.dock_pin_action(&id, true),
             Act::Unpin(id) => self.dock_pin_action(&id, false),

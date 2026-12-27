@@ -1988,6 +1988,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.save();
             }
             Ev::Call(Call::Quit) => self.quit(),
+            Ev::Call(Call::FilesSettings) => self.open(What::Settings(Page::Files),None,None),
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
             Ev::Drop(origin,payload) => self.dropped(origin,payload),
             Ev::Drag(origin,at,policy,intent) => self.dragged(origin,at,policy,intent),
@@ -5698,6 +5699,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 g.shortcuts.clone(),c.feeds.clipboard,c.home.notifications)
         };
         let strip = |c: &Config| (c.bar.edge_offset, c.look.compact, c.bar.reserve_space, c.bar.hide);
+        if !self.run.trial&&!self.run.hands_off&&(was.general.files_desktop_menu!=now.general.files_desktop_menu||was.general.files_enabled!=now.general.files_enabled||was.general.language!=now.general.language){
+            crate::install::files_menu(now.general.files_desktop_menu,now.general.files_enabled);
+        }
         if was.general.elevated_input != now.general.elevated_input {
             self.elevated_checked_pid = 0;
             // An explicit off/on cycle is a new request. Never re-prompt on
@@ -5913,6 +5917,11 @@ pub fn start(run: Run) -> Result<()> {
         unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
     // For dragging things onto the bar.
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
-    App::new(run)?.main_loop();
+    let mut app=App::new(run)?;
+    if !app.run.trial&&!app.run.hands_off{
+        crate::install::files_menu(app.st.cfg.general.files_desktop_menu,app.st.cfg.general.files_enabled);
+        if std::env::args_os().nth(1).is_some_and(|v|v=="--files-settings"){app.open(What::Settings(Page::Files),None,None);}
+    }
+    app.main_loop();
     Ok(())
 }

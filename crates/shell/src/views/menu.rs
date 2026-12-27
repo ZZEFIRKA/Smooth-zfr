@@ -51,6 +51,10 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                     _ if id.starts_with("Microsoft.WindowsTerminal_")=>Some(Target::Terminal),
                     _=>None,
                 };
+                if project==Some(Target::Explorer)&&st.cfg.general.files_enabled{
+                    v.push(i(g::FOLDER,tr("Smooth Files"),Act::Files(false)));
+                    v.push(i(g::PICTURE,tr("Gallery"),Act::Files(true)));
+                }
                 if let Some(target)=project{
                     for path in st.cfg.search.project_folders.iter().take(4){
                         v.push(i(g::FOLDER,projects::title(path),Act::OpenProject(path.clone(),target)));
@@ -159,6 +163,12 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 None,
                 i(g::CLOSE, tr("Quit"), Act::Quit),
             ]);
+            v.push(None);
+            if st.cfg.general.files_enabled{
+                v.push(i(g::FOLDER,tr("Smooth Files"),Act::Files(false)));
+                v.push(i(g::PICTURE,tr("Gallery"),Act::Files(true)));
+            }
+            v.push(i(g::SETTINGS,tr("File Explorer settings"),Act::Open(What::Settings(Page::Files))));
             v
         }
         Menu::Power => vec![

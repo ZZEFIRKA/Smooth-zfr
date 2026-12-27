@@ -31,6 +31,7 @@ pub(crate) fn page(p: Page) -> (char, &'static str) {
         Page::Ai => (g::BOLT, tr("AI limits")),
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
+        Page::Files => (g::FOLDER,tr("File Explorer")),
         Page::About => (g::INFO, tr("About")),
     }
 }
@@ -578,15 +579,42 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
         }
         Page::Look => {
+            l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
             themes(l);
             palette_share(l);
             l.section(tr("Colours"));
-            colour(l,tr("Panel colour"),tr("Clock, player and app buttons"),ColourSetting::Panel);
-            colour(l,tr("Taskbar background colour"),tr("Full width behind the panels"),ColourSetting::Bar);
             l.toggle(tr("As in Windows"), tr("Accent"), cfg.look.accent=="windows", |c| c.look.accent=if c.look.accent=="windows"{String::new()}else{"windows".into()});
             colour(l, tr("Accent"), tr("Automatic follows the wallpaper"), ColourSetting::Accent);
+            l.section(tr("Taskbar background"));
+            let solid=cfg.bar.background_opacity==100 && !cfg.bar.background_fade;
+            l.pick(tr("Taskbar background"),tr("Full width behind the panels"),&[
+                (tr("Off"),!cfg.bar.flat_bar,Rc::new(|c|c.bar.flat_bar=false)),
+                (tr("Solid"),cfg.bar.flat_bar && solid,Rc::new(|c|{
+                    c.bar.flat_bar=true;
+                    c.bar.background_opacity=100;
+                    c.bar.background_fade=false;
+                })),
+                (tr("Transparent"),cfg.bar.flat_bar && !solid,Rc::new(|c|{
+                    c.bar.flat_bar=true;
+                    c.bar.background_opacity=0;
+                    if c.bar.background_blur==0 {c.bar.background_blur=16;}
+                })),
+            ]);
+            if cfg.bar.flat_bar || !st.draft(Field::SettingsSearch).trim().is_empty() {
+                colour(l, tr("Taskbar background colour"), tr("Full width behind the panels"), ColourSetting::Bar);
+                l.slider(tr("Taskbar transparency"),tr("100% removes the tint and keeps the blur"),SettingSlider::BarTransparency);
+                l.slider(tr("Taskbar background blur"),if !st.look.transparency {tr("Windows transparency effects are off")} else if solid {tr("Increase transparency to see the blur")} else {tr("Uses Windows transparency effects")},SettingSlider::BarBlur);
+                l.toggle(tr("Fade inside taskbar"),"",cfg.bar.background_fade,|c|c.bar.background_fade^=true);
+            }
+            l.section(tr("Floating buttons"));
+            colour(l,tr("Panel colour"),tr("Clock, player and app buttons"),ColourSetting::Panel);
+            l.slider(tr("Panel background opacity"), tr("Content and outlines stay visible"), SettingSlider::GlassOpacity);
+            l.slider(tr("Corner radius"), "", SettingSlider::PanelRadius);
+            l.slider(tr("Island outline width"), tr("Zero hides the outline"), SettingSlider::BarOutlineWidth);
+            l.slider(tr("Island outline opacity"), "", SettingSlider::BarOutlineOpacity);
+            colour(l, tr("Outline colour"), tr("Used by panels and taskbar islands"), ColourSetting::Outline);
+            l.section(tr("Menus and popups"));
             colour(l, tr("Glass colour"), tr("Menus and popups"), ColourSetting::Glass);
-            l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
             l.button(tr("Glass, shadows and motion"),"",if st.advanced_look{tr("Hide")}else{tr("Show")},Act::AdvancedLook);
             if !st.advanced_look && st.draft(Field::SettingsSearch).trim().is_empty(){return;}
             l.pick(
@@ -595,7 +623,6 @@ fn page_rows(l: &mut List, p: Page) {
                 picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
             );
             l.display_slider(tr("Tint"), tr("How strongly the glass is coloured"), (cfg.look.tint - 0.3) / 0.65, &format!("{:.0}%", cfg.look.tint * 100.0), Slide::Tint);
-            l.slider(tr("Panel background opacity"), tr("Content and outlines stay visible"), SettingSlider::GlassOpacity);
             l.slider(tr("Extra blur"), tr("Live glass"), SettingSlider::Blur);
             l.toggle(tr("Liquid highlights"), tr("Light edges on open panels"), cfg.look.liquid, |c| c.look.liquid ^= true);
             l.section(tr("Shadows and outlines"));
@@ -609,7 +636,6 @@ fn page_rows(l: &mut List, p: Page) {
                 l.slider(tr("Panel outline width"), "", SettingSlider::OutlineWidth);
                 l.slider(tr("Panel outline opacity"), "", SettingSlider::OutlineOpacity);
             }
-            colour(l, tr("Outline colour"), tr("Used by panels and taskbar islands"), ColourSetting::Outline);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
             l.section(tr("Motion"));
             l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
@@ -644,32 +670,9 @@ fn page_rows(l: &mut List, p: Page) {
                 Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
-            l.section(tr("Taskbar appearance"));
+            l.section(tr("Size and spacing"));
             l.slider(tr("Panel spacing"), "", SettingSlider::PanelGap);
-            l.slider(tr("Corner radius"), "", SettingSlider::PanelRadius);
             l.toggle(tr("Slim bar"), tr("Keep app icons at full size"), cfg.look.compact, |c| c.look.compact ^= true);
-            let solid=cfg.bar.background_opacity==100 && !cfg.bar.background_fade;
-            l.pick(tr("Taskbar background"),tr("Full width behind the panels"),&[
-                (tr("Off"),!cfg.bar.flat_bar,Rc::new(|c|c.bar.flat_bar=false)),
-                (tr("Solid"),cfg.bar.flat_bar && solid,Rc::new(|c|{
-                    c.bar.flat_bar=true;
-                    c.bar.background_opacity=100;
-                    c.bar.background_fade=false;
-                })),
-                (tr("Transparent"),cfg.bar.flat_bar && !solid,Rc::new(|c|{
-                    c.bar.flat_bar=true;
-                    c.bar.background_opacity=0;
-                    if c.bar.background_blur==0 {c.bar.background_blur=16;}
-                })),
-            ]);
-            if cfg.bar.flat_bar || !st.draft(Field::SettingsSearch).trim().is_empty() {
-                if st.draft(Field::SettingsSearch).trim().is_empty(){colour(l, tr("Taskbar background colour"), tr("Full width behind the panels"), ColourSetting::Bar);}
-                l.slider(tr("Taskbar transparency"),tr("100% removes the tint and keeps the blur"),SettingSlider::BarTransparency);
-                l.slider(tr("Taskbar background blur"),if !st.look.transparency {tr("Windows transparency effects are off")} else if solid {tr("Increase transparency to see the blur")} else {tr("Uses Windows transparency effects")},SettingSlider::BarBlur);
-                l.toggle(tr("Fade inside taskbar"),"",cfg.bar.background_fade,|c|c.bar.background_fade^=true);
-            }
-            l.slider(tr("Island outline width"), tr("Zero hides the outline"), SettingSlider::BarOutlineWidth);
-            l.slider(tr("Island outline opacity"), "", SettingSlider::BarOutlineOpacity);
             l.section(tr("Apps"));
             l.toggle(tr("All apps in Start"), tr("Show the full list below pins"), cfg.bar.all_apps, |c| c.bar.all_apps ^= true);
             l.toggle(tr("Start folders"), tr("Group pinned apps by dragging"), cfg.bar.folders_enabled, |c| c.bar.folders_enabled ^= true);
@@ -1081,6 +1084,21 @@ fn page_rows(l: &mut List, p: Page) {
             l.note(tr("GitHub is asked for new versions, unless you switch that off. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser."));
             l.button(tr("Your data"), "", tr("Open folder"), Act::Url(smooth_platform::util::data_dir().to_string_lossy().into_owned()));
         }
+        Page::Files => {
+            let g=&cfg.general;
+            l.section(tr("File Explorer"));
+            l.toggle(tr("Smooth Files"),tr("Windows Explorer stays available"),g.files_enabled,|c|c.general.files_enabled^=true);
+            l.toggle(tr("Desktop context menu"),tr("Show settings under Show more options"),g.files_desktop_menu,|c|c.general.files_desktop_menu^=true);
+            if g.files_enabled || !st.draft(Field::SettingsSearch).trim().is_empty(){
+                l.pick(tr("Default view"),"",picks!(g.files_gallery,general.files_gallery;tr("Windows view")=>false,tr("Gallery")=>true));
+                l.pick(tr("Theme"),tr("Applies to the toolbar and gallery"),picks!(g.files_dark,general.files_dark;tr("Automatic")=>None,tr("Dark")=>Some(true),tr("Light")=>Some(false)));
+                l.section(tr("Gallery"));
+                l.pick(tr("Thumbnail size"),"",picks!(g.files_tile,general.files_tile;"112"=>112,"164"=>164,"224"=>224));
+                l.toggle(tr("File names"),"",g.files_labels,|c|c.general.files_labels^=true);
+                l.button(tr("Smooth Files"),tr("Changes apply to new windows"),tr("Open"),Act::Files(false));
+                l.button(tr("Gallery"),tr("Load only visible thumbnails"),tr("Choose"),Act::Files(true));
+            }
+        }
         Page::About => {
             l.section(smooth_core::APP);
             let u = &st.update;
@@ -1302,7 +1320,11 @@ fn colour(l: &mut List, title: &str, sub: &str, k: ColourSetting) {
     }
     let choices = ["", "#000000", "#ffffff", "#141925", "#e8eaf3", "#7aa2f7", "#a78bfa", "#f472b6", "#fb923c", "#4ade80", "#2dd4bf"];
     let swatches = l.a.cut_top(38.0).inset(4.0, 2.0);
-    let wheel = l.a.cut_top(134.0).center(126.0, 126.0);
+    let mut editor=l.a.cut_top(150.0).inset(8.0,3.0);
+    let diameter=(editor.w*0.39).clamp(54.0,126.0);
+    let wheel=editor.cut_left(diameter).center(diameter,diameter);
+    editor.cut_left(14.0);
+    let radius=diameter*0.42;
     let (h, sat, light) = col.hsl();
     if !l.dry {
         for (hex, r) in choices.into_iter().zip(swatches.columns(choices.len(), 3.0)) {
@@ -1319,17 +1341,28 @@ fn colour(l: &mut List, title: &str, sub: &str, k: ColourSetting) {
             }
             l.ui.spot(r, label, 10.0, Act::SettingsColour(k, hex.into())).role = Role::Radio(hex == current);
         }
-        hue_ring(l.ui, wheel.center_point(), 53.0, 12.0);
+        hue_ring(l.ui, wheel.center_point(), radius, diameter*0.096);
         let (sin, cos) = (h.to_radians()).sin_cos();
-        let (x, y) = (wheel.cx() + sin * 53.0, wheel.cy() - cos * 53.0);
+        let (x, y) = (wheel.cx() + sin * radius, wheel.cy() - cos * radius);
         l.ui.p.ring(x, y, 7.0, 2.0, 1.0, Color::WHITE, Color::BLACK);
-        l.ui.p.circle(wheel.cx(), wheel.cy(), 28.0, col);
+        l.ui.p.circle(wheel.cx(), wheel.cy(), diameter*0.245, col);
         let spot = l.ui.spot(wheel, tr("Choose hue on the colour wheel"), 0.0, Act::SettingsHue(k));
         spot.glow = None;
     }
-    l.display_slider(tr("Hue"), "", h / 360.0, &format!("{h:.0}\u{00b0}"), Slide::Colour(k, 0));
-    l.display_slider(tr("Saturation"), "", sat, &format!("{:.0}%", sat * 100.0), Slide::Colour(k, 1));
-    l.display_slider(tr("Lightness"), "", light, &format!("{:.0}%", light * 100.0), Slide::Colour(k, 2));
+    if !l.dry{
+        for (index,(label,value,shown)) in [
+            (tr("Hue"),h/360.0,format!("{h:.0}°")),
+            (tr("Saturation"),sat,format!("{:.0}%",sat*100.0)),
+            (tr("Lightness"),light,format!("{:.0}%",light*100.0)),
+        ].into_iter().enumerate(){
+            let mut row=editor.cut_top(48.0);
+            let mut label_area=row.cut_top(21.0);
+            l.ui.right(&shown,label_area.cut_right(42.0),11.5,600,l.ui.c.dim);
+            l.ui.text(label,label_area,12.0,500,l.ui.c.text);
+            l.ui.slider(row.cut_top(19.0),value,None,label,Slide::Colour(k,index));
+            if let Some(spot)=l.ui.out.spots.last_mut(){spot.detail=shown;}
+        }
+    }
     if k == ColourSetting::Glass {
         l.field(tr("Exact colour"), tr("Hex colour or leave blank for automatic"), Field::Background, "#152033");
     }
@@ -1503,6 +1536,7 @@ mod tests {
             st.cfg.search.project_folders.push(r"D:\Work\Studio".to_owned());
             st.cfg.save_workspace("Desk".into());
             st.drafts.insert(Field::PaletteCode, smooth_core::edit::TextBox::new("SZ1-D-abcdef-_-_-_-_-_"));
+            st.cfg.bar.flat_bar=true;
             for (page, choice, label) in [
                 (Page::Look, SettingsChoice::PaletteShare, "Apply"),
                 (Page::About, SettingsChoice::Diagnostics, "Refresh"),
@@ -1512,7 +1546,7 @@ mod tests {
                 (Page::Look, SettingsChoice::Themes, "Apply"),
                 (Page::General, SettingsChoice::Language, "Polski"),
                 (Page::Look, SettingsChoice::Colour(ColourSetting::Glass), "Saturation"),
-                (Page::Bar, SettingsChoice::Colour(ColourSetting::Bar), "Saturation"),
+                (Page::Look, SettingsChoice::Colour(ColourSetting::Bar), "Saturation"),
             ] {
                 st.settings_choice = Some(choice);
                 let pixels = gfx.offscreen(410, 1600, 1.0, |p| {

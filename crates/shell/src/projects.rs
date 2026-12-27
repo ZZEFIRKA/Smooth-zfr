@@ -126,7 +126,7 @@ pub fn choose(link: &Link, owner: isize) {
     }
 }
 
-fn pick(owner: isize, title: &str) -> windows::core::Result<Option<String>> {
+pub(crate) fn pick(owner: isize, title: &str) -> windows::core::Result<Option<String>> {
     use windows::core::{Error, HRESULT, HSTRING};
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Shell::*;

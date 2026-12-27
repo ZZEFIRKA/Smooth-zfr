@@ -44,6 +44,14 @@ The first milestone shipped in 1.3.0. Later milestones describe planned work. Th
 - [ ] Verify consent cancellation, switching desktops, elevated games and mixed-DPI fullscreen transitions on physical hardware.
 - [ ] Evaluate Windows 10 22H2 x64 in a disposable VM. Check startup, native Start and tray behavior, Explorer recovery, device selection, graphics fallback, update and rollback before advertising support.
 
+## Smooth Files preview
+
+- [x] Make the file browser optional and keep the system Explorer available.
+- [x] Host the Windows folder view and add a separate gallery with bounded thumbnail work.
+- [x] Offer an opt-in desktop settings verb and a gallery command for folders.
+- [ ] Add address editing, tabs, better keyboard navigation, scroll position recovery and accessible toolbar controls.
+- [ ] Measure cold-start performance and test file operations, extension handling, cloud placeholders and release handover with file windows open.
+
 ## Next · Per-monitor controls
 
 - Allow independent ordering and anchors by display. Preview a move before applying it and provide a keyboard path back to the primary display.

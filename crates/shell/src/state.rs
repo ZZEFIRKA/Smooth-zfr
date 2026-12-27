@@ -90,10 +90,11 @@ pub enum Page {
     Ai,
     Feeds,
     Privacy,
+    Files,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 12] = [Page::General, Page::Look, Page::Bar, Page::Panels, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 13] = [Page::General, Page::Look, Page::Bar, Page::Panels, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::Files, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -373,6 +374,7 @@ pub enum Act {
     Pin(String),
     RefreshPinSnapshot,
     EditWindowsStart,
+    Files(bool),
     EnableElevatedInput,
     ResetShortcut(smooth_core::custom_shortcuts::Action),
     Unpin(String),

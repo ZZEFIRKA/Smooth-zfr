@@ -24,6 +24,7 @@ mod clips;
 mod drop;
 mod drop_policy;
 mod guard;
+mod files;
 mod icons;
 mod input;
 mod input_policy;
@@ -64,7 +65,7 @@ use windows::Win32::UI::HiDpi::*;
 const HELP: &str = "smooth [option]
   (nothing)     start, or open the settings of the running copy
   --try         start beside the Windows taskbar: nothing is hidden, no keys are taken
-  --quit        end the running copy
+  --files [folder]    open Smooth Files\n  --gallery [folder]  browse pictures\n  --files-settings    open File Explorer settings\n  --quit        end the running copy
   --restore     bring the Windows taskbar back
   --install     copy to your programs, with a shortcut
   --uninstall   remove that copy
@@ -102,6 +103,10 @@ fn main() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     smooth_core::i18n::set_language(util::system_look().language);
     match first {
+        "--files" | "--gallery" => {
+            if files::run(first=="--gallery",arg(1)).is_err(){util::open("explorer.exe");}
+        }
+        "--files-settings" => run(false,None),
         "" | "--try" => run(first == "--try", None),
         "--guard-restart" => run(false, Some((arg(1).parse().unwrap_or(0), arg(2).parse().unwrap_or(0)))),
         "--render" => {
@@ -142,7 +147,7 @@ fn run(trial: bool, restart: Option<(u32, u64)>) {
     let since = Instant::now();
     while restart.is_none() && !guard::alone() {
         // The other copy may be about to end. Then this one takes its place.
-        match win::call(win::Call::Show) {
+        match win::call(if std::env::args_os().nth(1).is_some_and(|v|v=="--files-settings"){win::Call::FilesSettings}else{win::Call::Show}) {
             Some(pid) if !guard::ended(pid, Duration::from_millis(1500)) => return,
             _ if since.elapsed() > guard::START_WAIT => return,
             _ => std::thread::sleep(Duration::from_millis(50)),

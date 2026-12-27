@@ -4,6 +4,8 @@
 
 Based on [Smooth 0.6.0](https://github.com/fursonek/smooth/releases/tag/v0.6.0).
 
+- Open Smooth Files from the taskbar menu or the File Explorer icon menu. Switch between the Windows folder view and a gallery that requests only visible thumbnails. The Explorer button opens the folder in the full Windows app. Turn the module off in **File Explorer settings**. The optional desktop and folder commands appear under **Show more options** on Windows 11.
+- Find the taskbar background, panel colours, outlines and glass under Appearance. Bar contains layout and behaviour. Colour sliders sit beside the wheel.
 - Open **Settings → Shortcuts** to swap Win+A, Win+B and Win+S. Win+Q follows Win+S. Choose Off, Win+Ctrl+V or Win+G for the mixer. Win+G replaces Xbox Game Bar while enabled. Click an extra shortcut and press Ctrl+Shift with a letter, digit or F1–F12 to change it. Reset clears that extra binding.
 - Keep an open mixer or player visible when game mode starts. The optional Win+G mixer works in game mode and uses the existing consented input helper for administrator windows.
 - Right-click a supported taskbar icon to reach Spotify playback, the sound mixer, a calendar or up to four pinned projects. Start accepts `cursor folder`. Cursor and VS Code also support local App Paths registrations with an editor installation layout.

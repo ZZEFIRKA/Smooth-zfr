@@ -206,6 +206,12 @@ pub struct General {
     pub sound_key: bool,
     pub sound_win_g: bool,
     pub panel_keys: [u8;3],
+    pub files_enabled:bool,
+    pub files_gallery:bool,
+    pub files_dark:Option<bool>,
+    pub files_tile:u16,
+    pub files_labels:bool,
+    pub files_desktop_menu:bool,
     /// Local Ctrl+Esc replacement only; native Start remains the default.
     pub ctrl_esc_key: bool,
     /// Explicit local-only extra shortcuts; Windows defaults are separate.
@@ -473,6 +479,8 @@ impl Default for General {
             sound_key: false,
             sound_win_g: false,
             panel_keys: [0,1,2],
+            files_enabled:true,files_gallery:false,files_dark:None,
+            files_tile:164,files_labels:true,files_desktop_menu:false,
             ctrl_esc_key: false,
             shortcuts:Default::default(),
             clock: Clock::Auto,

@@ -8,6 +8,14 @@ A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.6.1**, 
 
 [Changes and controls](CHANGELOG.md) include editable panel keys, optional Win+G audio, taskbar app actions, Spotify search and [accessory battery support](docs/BATTERY-COMPATIBILITY.md). The download above follows stable releases.
 
+### Smooth Files preview
+
+Right-click the taskbar and choose **Smooth Files**. **Choose** opens a folder picker. **Gallery** lists pictures and folders at the current level. Double-click to open an item. Use Page Up, Page Down, Home, End or the wheel to browse. Alt+Left, Alt+Right and Alt+Up navigate folders.
+
+Use **Windows view** for native file operations and **Explorer** for the full Windows application. The gallery skips hidden, system, offline and reparse entries. Its theme and thumbnail options apply to new windows. The embedded Windows list uses system styling. This preview leaves Win+E, file associations and the system shell unchanged.
+
+Turn on **File Explorer → Desktop context menu** to add per-user commands under **Show more options**. Right-click a folder to open it directly in Gallery. Right-click the desktop for settings. You can also run `smooth.exe --gallery "D:\Pictures"` or `smooth.exe --files`.
+
 ## Features
 
 - Multiple wireless battery pins, compact device selectors, custom Ctrl+Shift shortcuts and a detachable Show desktop button.
