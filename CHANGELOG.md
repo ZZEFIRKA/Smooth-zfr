@@ -1,9 +1,12 @@
 # Changelog
 
-## [1.7.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.7.0) - In development
+## [1.7.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.7.0) - 2026-12-27
+
 
 Based on [Smooth 0.6.0](https://github.com/fursonek/smooth/releases/tag/v0.6.0).
 
+- Choose from sixteen theme cards in Appearance. Adjust blur, frosting and edge fade on the taskbar. Small blur values now produce a subtler effect. Colour sliders sit beside the wheel.
+- Simplify Start and remove pin source labels. Find taskbar layout and behaviour under Bar.
 - Open **Settings → Shortcuts** to swap Win+A, Win+B and Win+S. Win+Q follows Win+S. Choose Off, Win+Ctrl+V or Win+G for the mixer. Win+G replaces Xbox Game Bar while enabled. Click an extra shortcut and press Ctrl+Shift with a letter, digit or F1–F12 to change it. Reset clears that extra binding.
 - Keep an open mixer or player visible when game mode starts. The optional Win+G mixer works in game mode and uses the existing consented input helper for administrator windows.
 - Right-click a supported taskbar icon to reach Spotify playback, the sound mixer, a calendar or up to four pinned projects. Start accepts `cursor folder`. Cursor and VS Code also support local App Paths registrations with an editor installation layout.

@@ -67,6 +67,22 @@ impl GlassStyle {
     }
 }
 
+/// Static premultiplied grain. Reused across slider changes, never animated.
+pub fn frost_texture(gfx:&Rc<Gfx>,w:u32,h:u32)->Result<CompositionSurfaceBrush>{
+    let mut px=Vec::with_capacity((w*h*4)as usize);
+    let mut seed=0x9322ae71u32;
+    for _ in 0..w*h{
+        seed^=seed<<13;seed^=seed>>17;seed^=seed<<5;
+        let alpha=10+((seed>>25)as u8%42);
+        let y=if seed&7<5{alpha}else{0};
+        px.extend_from_slice(&[y,y,y,alpha]);
+    }
+    let layer=gfx.layer()?;
+    layer.paint(w as f32,h as f32,1.,|p|p.raw(w,h,&px))?;
+    layer.stretch()?;
+    Ok(layer.brush().clone())
+}
+
 pub fn live_blur(c: &Compositor, blur: f32, saturation: f32) -> Result<CompositionEffectBrush> {
     let behind = c.CreateHostBackdropBrush()?;
     live_blur_with(c, &behind, blur, saturation)

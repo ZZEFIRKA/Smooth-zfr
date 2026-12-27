@@ -578,15 +578,44 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Step aside for games"), tr("Hides everything and lets go of the keyboard while a game is full screen"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
         }
         Page::Look => {
+            l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
             themes(l);
             palette_share(l);
             l.section(tr("Colours"));
-            colour(l,tr("Panel colour"),tr("Clock, player and app buttons"),ColourSetting::Panel);
-            colour(l,tr("Taskbar background colour"),tr("Full width behind the panels"),ColourSetting::Bar);
             l.toggle(tr("As in Windows"), tr("Accent"), cfg.look.accent=="windows", |c| c.look.accent=if c.look.accent=="windows"{String::new()}else{"windows".into()});
             colour(l, tr("Accent"), tr("Automatic follows the wallpaper"), ColourSetting::Accent);
+            l.section(tr("Taskbar background"));
+            let solid=cfg.bar.background_opacity==100 && !cfg.bar.background_fade;
+            l.pick(tr("Background"),"",&[
+                (tr("Off"),!cfg.bar.flat_bar,Rc::new(|c|c.bar.flat_bar=false)),
+                (tr("Solid"),cfg.bar.flat_bar && solid,Rc::new(|c|{
+                    c.bar.flat_bar=true;
+                    c.bar.background_opacity=100;
+                    c.bar.background_fade=false;
+                    c.bar.background_frost=0;
+                })),
+                (tr("Transparent"),cfg.bar.flat_bar && !solid,Rc::new(|c|{
+                    c.bar.flat_bar=true;
+                    c.bar.background_opacity=0;
+                    if c.bar.background_blur==0 {c.bar.background_blur=16;}
+                })),
+            ]);
+            if cfg.bar.flat_bar || !st.draft(Field::SettingsSearch).trim().is_empty() {
+                colour(l,tr("Taskbar background colour"),"",ColourSetting::Bar);
+                l.slider(tr("Taskbar transparency"),"",SettingSlider::BarTransparency);
+                l.slider(tr("Blur"),if !st.look.transparency {tr("Windows transparency effects are off")} else if solid {tr("Increase transparency to see the blur")} else {""},SettingSlider::BarBlur);
+                l.slider(tr("Frosting"),"",SettingSlider::BarFrost);
+                l.toggle(tr("Edge fade"),"",cfg.bar.background_fade,|c|c.bar.background_fade^=true);
+            }
+            l.section(tr("Floating buttons"));
+            colour(l,tr("Panel colour"),"",ColourSetting::Panel);
+            l.slider(tr("Panel background opacity"), "", SettingSlider::GlassOpacity);
+            l.slider(tr("Corner radius"), "", SettingSlider::PanelRadius);
+            l.slider(tr("Island outline width"), tr("Zero hides the outline"), SettingSlider::BarOutlineWidth);
+            l.slider(tr("Island outline opacity"), "", SettingSlider::BarOutlineOpacity);
+            colour(l, tr("Outline colour"), tr("Used by panels and taskbar islands"), ColourSetting::Outline);
+            l.section(tr("Menus and popups"));
             colour(l, tr("Glass colour"), tr("Menus and popups"), ColourSetting::Glass);
-            l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
             l.button(tr("Glass, shadows and motion"),"",if st.advanced_look{tr("Hide")}else{tr("Show")},Act::AdvancedLook);
             if !st.advanced_look && st.draft(Field::SettingsSearch).trim().is_empty(){return;}
             l.pick(
@@ -595,7 +624,6 @@ fn page_rows(l: &mut List, p: Page) {
                 picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
             );
             l.display_slider(tr("Tint"), tr("How strongly the glass is coloured"), (cfg.look.tint - 0.3) / 0.65, &format!("{:.0}%", cfg.look.tint * 100.0), Slide::Tint);
-            l.slider(tr("Panel background opacity"), tr("Content and outlines stay visible"), SettingSlider::GlassOpacity);
             l.slider(tr("Extra blur"), tr("Live glass"), SettingSlider::Blur);
             l.toggle(tr("Liquid highlights"), tr("Light edges on open panels"), cfg.look.liquid, |c| c.look.liquid ^= true);
             l.section(tr("Shadows and outlines"));
@@ -609,7 +637,6 @@ fn page_rows(l: &mut List, p: Page) {
                 l.slider(tr("Panel outline width"), "", SettingSlider::OutlineWidth);
                 l.slider(tr("Panel outline opacity"), "", SettingSlider::OutlineOpacity);
             }
-            colour(l, tr("Outline colour"), tr("Used by panels and taskbar islands"), ColourSetting::Outline);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
             l.section(tr("Motion"));
             l.pick(tr("Character"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm));
@@ -644,32 +671,9 @@ fn page_rows(l: &mut List, p: Page) {
                 Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
-            l.section(tr("Taskbar appearance"));
+            l.section(tr("Size and spacing"));
             l.slider(tr("Panel spacing"), "", SettingSlider::PanelGap);
-            l.slider(tr("Corner radius"), "", SettingSlider::PanelRadius);
             l.toggle(tr("Slim bar"), tr("Keep app icons at full size"), cfg.look.compact, |c| c.look.compact ^= true);
-            let solid=cfg.bar.background_opacity==100 && !cfg.bar.background_fade;
-            l.pick(tr("Taskbar background"),tr("Full width behind the panels"),&[
-                (tr("Off"),!cfg.bar.flat_bar,Rc::new(|c|c.bar.flat_bar=false)),
-                (tr("Solid"),cfg.bar.flat_bar && solid,Rc::new(|c|{
-                    c.bar.flat_bar=true;
-                    c.bar.background_opacity=100;
-                    c.bar.background_fade=false;
-                })),
-                (tr("Transparent"),cfg.bar.flat_bar && !solid,Rc::new(|c|{
-                    c.bar.flat_bar=true;
-                    c.bar.background_opacity=0;
-                    if c.bar.background_blur==0 {c.bar.background_blur=16;}
-                })),
-            ]);
-            if cfg.bar.flat_bar || !st.draft(Field::SettingsSearch).trim().is_empty() {
-                if st.draft(Field::SettingsSearch).trim().is_empty(){colour(l, tr("Taskbar background colour"), tr("Full width behind the panels"), ColourSetting::Bar);}
-                l.slider(tr("Taskbar transparency"),tr("100% removes the tint and keeps the blur"),SettingSlider::BarTransparency);
-                l.slider(tr("Taskbar background blur"),if !st.look.transparency {tr("Windows transparency effects are off")} else if solid {tr("Increase transparency to see the blur")} else {tr("Uses Windows transparency effects")},SettingSlider::BarBlur);
-                l.toggle(tr("Fade inside taskbar"),"",cfg.bar.background_fade,|c|c.bar.background_fade^=true);
-            }
-            l.slider(tr("Island outline width"), tr("Zero hides the outline"), SettingSlider::BarOutlineWidth);
-            l.slider(tr("Island outline opacity"), "", SettingSlider::BarOutlineOpacity);
             l.section(tr("Apps"));
             l.toggle(tr("All apps in Start"), tr("Show the full list below pins"), cfg.bar.all_apps, |c| c.bar.all_apps ^= true);
             l.toggle(tr("Start folders"), tr("Group pinned apps by dragging"), cfg.bar.folders_enabled, |c| c.bar.folders_enabled ^= true);
@@ -728,7 +732,6 @@ fn page_rows(l: &mut List, p: Page) {
             l.button(tr("Device battery"),tr("Pin a Bluetooth or wireless USB device's battery"),tr("Choose"),Act::Open(What::Quick(Quick::Bluetooth)));
             headsetcontrol(l);
             l.section(tr("Islands"));
-            l.note(tr("Drag islands along the bar to arrange them."));
             l.button(tr("Tray icons"), "", tr("Choose"), Act::Open(What::Quick(Quick::Tray)));
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed()) {
                 let on = cfg.bar.order.contains(&i);
@@ -759,7 +762,6 @@ fn page_rows(l: &mut List, p: Page) {
         }
         Page::Home => {
             l.section(tr("Extra tools"));
-            l.note(tr("The clock opens the calendar. Music opens the player. Right-click the bar for extra tools."));
             l.toggle(tr("Music"), "", cfg.home.media, |c| c.home.media ^= true);
             l.toggle(tr("Timer and focus"), "", cfg.home.timer, |c| c.home.timer ^= true);
             l.toggle(tr("Stash"), tr("Remembers what you copied"), cfg.home.stash, |c| c.home.stash ^= true);
@@ -794,7 +796,6 @@ fn page_rows(l: &mut List, p: Page) {
             })));
             l.button(tr("Windows Start pins"), tr("Refresh native pins without changing your folders"), tr("Refresh"), Act::RefreshPinSnapshot);
             l.button(tr("Edit Windows Start"), tr("Edit native pins in Windows; Smooth follows their order when enabled."), tr("Open"), Act::EditWindowsStart);
-            l.note(tr("Windows folder names and membership are not exported; Smooth folders are local."));
             if cfg.bar.start_restore_v2_once.is_some() {
                 l.note(tr("Previously hidden Windows pins will be imported once after a complete refresh."));
             } else {
@@ -816,7 +817,6 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Find files"), tr("Uses the index Windows already keeps"), cfg.search.files, |c| c.search.files ^= true);
             l.section(tr("Start"));
             l.toggle(tr("Show recent files"), "", cfg.search.recent, |c| c.search.recent ^= true);
-            l.note(tr("Click search to sort apps. Most opened counts new app windows on this PC. Newest uses the installation date or local file creation date."));
             let expanded = st.settings_choice == Some(SettingsChoice::Integrations);
             l.button(tr("Search shortcuts"), tr("Open a service only when you choose its result"),
                 if expanded { tr("Hide") } else { tr("Choose") }, Act::SettingsChoice(SettingsChoice::Integrations));
@@ -945,7 +945,6 @@ fn page_rows(l: &mut List, p: Page) {
                     l.ui.button(rect(q.right()-reset,q.cy()-16.0,reset,32.0),None,tr("Reset"),Kind::Normal,Act::ResetShortcut(action)).detail=title.into();
                 }
             }
-            l.note(tr("An extra shortcut takes precedence over the same combination in ordinary apps. Clipboard and notification permissions still apply."));
             l.section(tr("All shortcuts"));
             for (k, t) in [
                 ("Win", tr("Start and search")),
@@ -1207,29 +1206,77 @@ fn themes(l:&mut List) {
     let current=Appearance::capture(&st.cfg);
     let open=st.settings_choice==Some(SettingsChoice::Themes);
     let searching=!st.draft(Field::SettingsSearch).trim().is_empty();
-    let names=[tr("Default"),tr("Midnight"),tr("Paper"),tr("Graphite"),tr("Porcelain"),tr("Espresso"),tr("Linen"),tr("Fjord"),tr("Plum"),tr("Glacier")];
+    let names=[tr("Default"),tr("Midnight"),tr("Paper"),tr("Graphite"),tr("Porcelain"),tr("Espresso"),tr("Linen"),tr("Fjord"),tr("Plum"),tr("Glacier"),tr("Blue hour"),tr("Snow"),tr("Smoke"),tr("Iris"),tr("Apricot"),tr("Lagoon")];
+    let descriptions=[tr("System palette"),tr("Ink and blue"),tr("Warm white"),tr("Carbon grey"),tr("Cool white"),tr("Cocoa and sand"),tr("Ivory and sage"),tr("Deep teal"),tr("Dark lavender"),tr("Pale blue"),tr("Frosted navy"),tr("Milky glass"),tr("Soft charcoal fade"),tr("Violet mist"),tr("Warm satin"),tr("Sea-glass fade")];
     let selected=names.iter().enumerate().find(|(i,_)|Appearance::preset(*i)==current).map(|(_,s)|*s)
         .or_else(||st.cfg.saved_themes.iter().find(|(_,a)|**a==current).map(|(name,_)|name.as_str())).unwrap_or(tr("Custom"));
     l.button(tr("Themes"),selected,if open{tr("Hide")}else{tr("Choose")},Act::SettingsChoice(SettingsChoice::Themes));
     if open || searching {
-        for (i,name) in names.into_iter().enumerate().skip(1) {
-            let a=Appearance::preset(i);
-            if let Some(mut q)=l.row(name,"",180.) {
-                let action=Act::Set(Rc::new(move|c|Appearance::preset(i).apply(c)));
-                let r=q.cut_right(86.0_f32.min(q.w * 0.55)).inset(0.,5.);
-                l.ui.button(r,None,tr("Apply"),Kind::Normal,action);
-                let chip = 26.0_f32.min(q.w / 3.0);
-                for hex in [&a.look.accent,&a.panel_color,&a.background] {
-                    let pos=q.cut_right(chip);
-                    if let Some(col)=Color::parse(hex){l.ui.p.circle(pos.cx(),pos.cy(),9.,col);}
-                }
+        let cols=if l.a.w>=510.{3}else if l.a.w>=310.{2}else{1};
+        let mut cards=Vec::new();
+        for (i,(name,desc)) in names.into_iter().zip(descriptions).enumerate(){
+            if l.matches(name,desc)||l.matches(tr("Themes"),""){
+                cards.push((name,desc,Appearance::preset(i),false));
             }
         }
-        for (name,a) in &st.cfg.saved_themes {
-            if let Some(mut q)=l.row(name,tr("Saved theme"),148.) {
-                let (key,theme)=(name.clone(),a.clone());
-                l.ui.icon_button(q.cut_right(36.0_f32.min(q.w * 0.3)),g::CLOSE,tr("Delete"),Act::Set(Rc::new(move|c|{c.saved_themes.remove(&key);})));
-                l.ui.button(q.cut_right(92.0_f32.min(q.w)).inset(4.,5.),None,tr("Apply"),Kind::Normal,Act::Set(Rc::new(move|c|theme.apply(c))));
+        for (name,a) in &st.cfg.saved_themes{
+            if l.matches(name,tr("Saved theme"))||l.matches(tr("Themes"),""){
+                cards.push((name.as_str(),tr("Saved theme"),a.clone(),true));
+            }
+        }
+        if !cards.is_empty(){l.group_heading();}
+        for row in cards.chunks(cols){
+            let strip=l.a.cut_top(114.).inset(0.,4.);
+            if l.dry{continue;}
+            for ((name,desc,a,saved),r) in row.iter().zip(strip.columns(cols,8.)){
+                let c=l.ui.c;
+                let active=*a==current;
+                let accent=Color::parse(&a.look.accent).unwrap_or(c.accent);
+                let panel=Color::parse(&a.panel_color).unwrap_or(c.solid);
+                let bg=Color::parse(&a.background).unwrap_or(c.solid);
+                l.ui.p.fill(r,14.,if active{c.accent.mix(c.card,0.87)}else{c.card});
+                if active{l.ui.p.stroke(r.inset(0.8,0.8),13.,1.5,c.accent);}
+                let mut inside=r.inset(8.,8.);
+                if *saved{inside.cut_right(25.);}
+                let preview=inside.cut_top(44.);
+                let sky=accent.mix(panel,0.35);
+                let strip_color=sky.mix(bg,a.opacity as f32/100.);
+                l.ui.p.fill_gradient(preview,9.,&[(0.,sky),(0.52,sky.mix(bg,0.38)),(1.,bg)],true);
+                let bar=rect(preview.x,preview.bottom()-32.,preview.w,32.);
+                l.ui.p.fill_gradient(bar,8.,&[(0.,strip_color.alpha(if a.fade{0.}else{0.92})),(1.,strip_color)],false);
+                if a.frost>0{
+                    for j in 0..58{
+                        let x=bar.x+4.+(j*47%101)as f32/101.*(bar.w-8.);
+                        let y=bar.y+4.+(j*71%97)as f32/97.*24.;
+                        l.ui.p.circle(x,y,0.75,Color::WHITE.alpha(a.frost as f32/260.));
+                    }
+                }
+                let dock=bar.center((bar.w*0.79).min(134.),18.);
+                let mut icons=dock;
+                let time=icons.cut_left(dock.w*0.34);
+                icons.cut_left(4.);
+                l.ui.p.fill(time,9.,panel);
+                l.ui.p.fill(icons,9.,panel);
+                l.ui.p.fill(time.center(time.w*0.54,3.),1.5,accent);
+                for icon in icons.inset(5.,2.).columns(4,2.){
+                    l.ui.p.circle(icon.cx(),icon.cy(),(icon.w*0.42).min(4.),accent);
+                }
+                inside.cut_top(4.);
+                let mut heading=inside.cut_top(21.);
+                if active{l.ui.p.icon(g::CHECK,heading.cut_right(17.),12.,c.accent);}
+                l.ui.text(name,heading,13.,600,c.text);
+                let mut action=r;
+                if *saved{
+                    let key=name.to_string();
+                    let del=action.cut_right(30.).center(28.,28.);
+                    l.ui.icon_button(del,g::CLOSE,tr("Delete"),Act::Set(Rc::new(move|c|{c.saved_themes.remove(&key);}))).detail=name.to_string();
+                }
+                l.ui.text(desc,inside,11.5,400,c.dim);
+                let theme=a.clone();
+                let spot=l.ui.spot(action,tr("Apply"),14.,Act::Set(Rc::new(move|c|theme.apply(c))));
+                spot.role=Role::Radio(active);
+                spot.detail=format!("{name} · {desc}");
+                spot.tip=Some(format!("{name} · {desc}"));
             }
         }
         l.field(tr("Theme name"),"",Field::ThemeName,tr("My theme"));
@@ -1302,7 +1349,11 @@ fn colour(l: &mut List, title: &str, sub: &str, k: ColourSetting) {
     }
     let choices = ["", "#000000", "#ffffff", "#141925", "#e8eaf3", "#7aa2f7", "#a78bfa", "#f472b6", "#fb923c", "#4ade80", "#2dd4bf"];
     let swatches = l.a.cut_top(38.0).inset(4.0, 2.0);
-    let wheel = l.a.cut_top(134.0).center(126.0, 126.0);
+    let mut editor=l.a.cut_top(150.0).inset(8.0,3.0);
+    let diameter=(editor.w*0.39).clamp(54.0,126.0);
+    let wheel=editor.cut_left(diameter).center(diameter,diameter);
+    editor.cut_left(14.0);
+    let radius=diameter*0.42;
     let (h, sat, light) = col.hsl();
     if !l.dry {
         for (hex, r) in choices.into_iter().zip(swatches.columns(choices.len(), 3.0)) {
@@ -1319,17 +1370,28 @@ fn colour(l: &mut List, title: &str, sub: &str, k: ColourSetting) {
             }
             l.ui.spot(r, label, 10.0, Act::SettingsColour(k, hex.into())).role = Role::Radio(hex == current);
         }
-        hue_ring(l.ui, wheel.center_point(), 53.0, 12.0);
+        hue_ring(l.ui, wheel.center_point(), radius, diameter*0.096);
         let (sin, cos) = (h.to_radians()).sin_cos();
-        let (x, y) = (wheel.cx() + sin * 53.0, wheel.cy() - cos * 53.0);
+        let (x, y) = (wheel.cx() + sin * radius, wheel.cy() - cos * radius);
         l.ui.p.ring(x, y, 7.0, 2.0, 1.0, Color::WHITE, Color::BLACK);
-        l.ui.p.circle(wheel.cx(), wheel.cy(), 28.0, col);
+        l.ui.p.circle(wheel.cx(), wheel.cy(), diameter*0.245, col);
         let spot = l.ui.spot(wheel, tr("Choose hue on the colour wheel"), 0.0, Act::SettingsHue(k));
         spot.glow = None;
     }
-    l.display_slider(tr("Hue"), "", h / 360.0, &format!("{h:.0}\u{00b0}"), Slide::Colour(k, 0));
-    l.display_slider(tr("Saturation"), "", sat, &format!("{:.0}%", sat * 100.0), Slide::Colour(k, 1));
-    l.display_slider(tr("Lightness"), "", light, &format!("{:.0}%", light * 100.0), Slide::Colour(k, 2));
+    if !l.dry{
+        for (index,(label,value,shown)) in [
+            (tr("Hue"),h/360.0,format!("{h:.0}°")),
+            (tr("Saturation"),sat,format!("{:.0}%",sat*100.0)),
+            (tr("Lightness"),light,format!("{:.0}%",light*100.0)),
+        ].into_iter().enumerate(){
+            let mut row=editor.cut_top(48.0);
+            let mut label_area=row.cut_top(21.0);
+            l.ui.right(&shown,label_area.cut_right(42.0),11.5,600,l.ui.c.dim);
+            l.ui.text(label,label_area,12.0,500,l.ui.c.text);
+            l.ui.slider(row.cut_top(19.0),value,None,label,Slide::Colour(k,index));
+            if let Some(spot)=l.ui.out.spots.last_mut(){spot.detail=shown;}
+        }
+    }
     if k == ColourSetting::Glass {
         l.field(tr("Exact colour"), tr("Hex colour or leave blank for automatic"), Field::Background, "#152033");
     }
@@ -1503,6 +1565,7 @@ mod tests {
             st.cfg.search.project_folders.push(r"D:\Work\Studio".to_owned());
             st.cfg.save_workspace("Desk".into());
             st.drafts.insert(Field::PaletteCode, smooth_core::edit::TextBox::new("SZ1-D-abcdef-_-_-_-_-_"));
+            st.cfg.bar.flat_bar=true;
             for (page, choice, label) in [
                 (Page::Look, SettingsChoice::PaletteShare, "Apply"),
                 (Page::About, SettingsChoice::Diagnostics, "Refresh"),
@@ -1512,7 +1575,7 @@ mod tests {
                 (Page::Look, SettingsChoice::Themes, "Apply"),
                 (Page::General, SettingsChoice::Language, "Polski"),
                 (Page::Look, SettingsChoice::Colour(ColourSetting::Glass), "Saturation"),
-                (Page::Bar, SettingsChoice::Colour(ColourSetting::Bar), "Saturation"),
+                (Page::Look, SettingsChoice::Colour(ColourSetting::Bar), "Saturation"),
             ] {
                 st.settings_choice = Some(choice);
                 let pixels = gfx.offscreen(410, 1600, 1.0, |p| {

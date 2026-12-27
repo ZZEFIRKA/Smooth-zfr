@@ -48,6 +48,7 @@ pub fn run(args: &[String]) -> Result<()> {
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
         st.cfg.general.language = language;
         if has("language-menu") { st.settings_choice = Some(SettingsChoice::Language); }
+        if has("themes") { st.settings_choice=Some(SettingsChoice::Themes); }
         if has("palette") {
             st.settings_choice = Some(SettingsChoice::PaletteShare);
             st.drafts.insert(Field::PaletteCode, TextBox::new("SZ1-D-8cd7ca-142127-081013-142127-_-_"));

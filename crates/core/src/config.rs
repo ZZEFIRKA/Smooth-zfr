@@ -356,6 +356,7 @@ pub struct Bar {
     pub background_opacity: u8,
     pub background_blur: u8,
     pub background_fade: bool,
+    pub background_frost:u8,
     pub panel_color:String,
     /// How far the islands sit from their configured screen edge, in DIPs.
     pub edge_offset: u8,
@@ -503,6 +504,7 @@ pub struct Appearance {
     pub opacity:u8,
     pub blur:u8,
     pub fade:bool,
+    pub frost:u8,
     pub rim_width:u16,
     pub rim_strength:u16,
 }
@@ -513,7 +515,7 @@ impl Appearance {
     pub fn capture(cfg:&Config)->Self {
         let b=&cfg.bar;
         Self {look:cfg.look.clone(),panel_color:b.panel_color.clone(),flat_bar:b.flat_bar,background:b.background.clone(),
-            opacity:b.background_opacity,blur:b.background_blur,fade:b.background_fade,rim_width:b.rim_width,rim_strength:b.rim_strength}
+            opacity:b.background_opacity,blur:b.background_blur,fade:b.background_fade,frost:b.background_frost,rim_width:b.rim_width,rim_strength:b.rim_strength}
     }
     pub fn apply(&self,c:&mut Config){
         let b=&mut c.bar;
@@ -524,6 +526,7 @@ impl Appearance {
         b.background_opacity=self.opacity;
         b.background_blur=self.blur;
         b.background_fade=self.fade;
+        b.background_frost=self.frost.min(100);
         b.rim_width=self.rim_width;
         b.rim_strength=self.rim_strength;
     }
@@ -539,6 +542,12 @@ impl Appearance {
             7=>("#142127","#081013","#8cd7ca",false),
             8=>("#221d28","#100e13","#d1b4ee",false),
             9=>("#eef3fa","#dce4ef","#255684",true),
+            10=>("#192332","#08182e","#99caff",false),
+            11=>("#f2f6fa","#edf6ff","#285884",true),
+            12=>("#1d1e22","#101116","#cccfe3",false),
+            13=>("#292135","#2b1639","#e7adfa",false),
+            14=>("#f5ece6","#ffe2cc","#964731",true),
+            15=>("#132c2c","#052a28","#88e8ce",false),
             _=>return a,
         };
         a.look.theme=if light {Theme::Light} else {Theme::Dark};
@@ -550,8 +559,15 @@ impl Appearance {
         a.background=bg.into();
         a.flat_bar=true;
         a.fade=false;
-        a.opacity=100;
-        a.blur=0;
+        (a.opacity,a.blur,a.frost,a.fade)=match index{
+            10=>(34,14,32,true),
+            11=>(44,19,58,false),
+            12=>(18,5,8,true),
+            13=>(40,24,44,true),
+            14=>(48,12,34,false),
+            15=>(30,9,24,true),
+            _=>(100,0,0,false),
+        };
         a
     }
 }
@@ -565,6 +581,22 @@ mod theme_tests {
             let a=Appearance::preset(index);
             assert!(a.flat_bar && !a.fade);
             assert_eq!((a.opacity,a.blur),(100,0));
+        }
+    }
+    #[test]
+    fn frosted_presets_roundtrip_and_legacy_defaults_are_clear(){
+        assert_eq!(Config::parse("[bar]\nbackground_blur=1").bar.background_frost,0);
+        for i in 10..=15{
+            let mut cfg=Config::default();
+            let a=Appearance::preset(i);
+            assert!(a.blur>0&&a.frost>0&&a.opacity<100);
+            a.apply(&mut cfg);
+            cfg.saved_themes.insert("Test".into(),a.clone());
+            let saved=Config::parse(&toml::to_string(&cfg).unwrap());
+            assert_eq!(Appearance::capture(&saved),a);
+            assert_eq!(saved.saved_themes["Test"],a);
+            Appearance::preset(1).apply(&mut cfg);
+            assert_eq!(cfg.bar.background_frost,0);
         }
     }
     #[test]
@@ -659,6 +691,7 @@ impl Default for Bar {
             background_opacity: 100,
             background_blur: 0,
             background_fade: false,
+            background_frost:0,
             panel_color:String::new(),
             edge_offset: 5,
             panel_gap: 8,
@@ -1027,6 +1060,7 @@ impl Config {
         self.bar.player_width = self.bar.player_width.clamp(224, 320);
         self.bar.background_opacity = self.bar.background_opacity.min(100);
         self.bar.background_blur = self.bar.background_blur.min(30);
+        self.bar.background_frost=self.bar.background_frost.min(100);
         self.bar.edge_offset = self.bar.edge_offset.min(36);
         self.bar.panel_gap = self.bar.panel_gap.clamp(2, 24);
         self.bar.panel_radius = self.bar.panel_radius.min(24);

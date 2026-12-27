@@ -35,6 +35,7 @@ The first milestone shipped in 1.3.0. Later milestones describe planned work. Th
 
 ## 1.7 · Shortcuts, app actions and devices
 
+- [x] Separate appearance and layout settings and add a theme grid with frosting and edge fade.
 - [x] Swap panel shortcuts, record extra key chords and restore default mappings.
 - [x] Add an optional game-mode Win+G mixer with a single input owner.
 - [x] Add taskbar actions for projects, playback, calendars and sound.

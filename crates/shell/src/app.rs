@@ -5659,7 +5659,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if was.bar.background_opacity!=now.bar.background_opacity {
             for screen in &self.screens {screen.tint_opacity(now.bar.background_opacity);}
         }
-        if (was.bar.background_blur,was.bar.background_fade)!=(now.bar.background_blur,now.bar.background_fade) {
+        if (was.bar.background_blur,was.bar.background_fade,was.bar.background_frost)!=(now.bar.background_blur,now.bar.background_fade,now.bar.background_frost) {
             self.after(Tick::StripStyle,40);
         }
         if (was.bar.rim_width, was.bar.rim_strength, was.bar.flat_bar, &was.bar.background, was.bar.edge)

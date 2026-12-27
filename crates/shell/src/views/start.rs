@@ -205,18 +205,6 @@ pub fn body(ui: &mut Ui) {
         }
         ui.text(name, header, 14.0, 600, c.text);
     } else {
-        let source = if st.cfg.bar.native_start_pins {
-            Some(if st.uses_native_start() {
-                if st.using_cached_start() || st.native_start_status != smooth_core::pins::ReadStatus::Read {
-                    if st.local_start_folders() { tr("Earlier Windows pins · Local folders") } else { tr("Earlier Windows pins") }
-                }
-                else if st.local_start_folders() { tr("Windows order · Local folders") } else { tr("Windows Start") }
-            } else { tr("Local fallback · Windows pins pending") })
-        } else { None };
-        if let Some(source) = source {
-            let width = (ui.p.measure(source, 11.5, 400) + 12.0).min(header.w * 0.70);
-            ui.right(source, header.cut_right(width), 11.5, 400, c.faint);
-        }
         ui.text(tr("Pinned"), header.inset(6.0, 0.0), 13.0, 600, c.dim);
     }
     let layout = st.start_layout();
@@ -331,8 +319,7 @@ fn results(ui: &mut Ui, mut a: Rect) {
     let mut side = if compact {
         None
     } else {
-        let mut side = a.cut_right(a.w * 0.4);
-        side.h = (side.h - 32.0).max(0.0);
+        let side = a.cut_right(a.w * 0.4);
         a.cut_right(14.0);
         Some(side)
     };
@@ -347,26 +334,6 @@ fn results(ui: &mut Ui, mut a: Rect) {
         rank_selector(ui, sort, compact);
     }
     a.cut_top(12.0);
-    // On a very short work area, results take precedence over decorative
-    // keyboard hints. All keyboard shortcuts keep their original behavior.
-    if !compact || a.h >= 120.0 {
-        let mut foot = a.cut_bottom(20.0);
-        if let Some(side) = side { foot.w = side.right() - foot.x; }
-        let can_admin = st.results.get(st.selected).is_some_and(|h| crate::search::actions(st, h).iter().any(|(_, _, act)| matches!(act, Act::Admin(_))));
-        for (key, what) in [("Enter", tr("Open")), ("Ctrl + Enter", tr("As administrator")), ("↑ ↓", tr("Choose")), ("Esc", tr("Close"))] {
-            if key == "Ctrl + Enter" && !can_admin { continue; }
-            let w = ui.p.measure(key, 11.0, 600) + 12.0;
-            let label_w = ui.p.measure(what, 11.5, 400) + 18.0;
-            if foot.w < w + 7.0 + label_w { continue; }
-            let k = foot.cut_left(w);
-            ui.p.fill(k, 6.0, c.track);
-            ui.center(key, k, 11.0, 600, c.dim);
-            foot.cut_left(7.0);
-            ui.text(what, foot.cut_left(label_w), 11.5, 400, c.faint);
-        }
-        a.cut_bottom(12.0);
-    }
-
     if st.results.is_empty() {
         ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));
         return;

@@ -24,6 +24,29 @@ use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::*;
 use windows_numerics::{Vector2, Vector3};
 
+// HostBackdrop may already be diffused by DWM. Fade in that layer instead
+// of enabling its entire optical strength on the first step of the slider.
+fn strip_blur(px:u8)->(f32,f32){
+    let x=f32::from(px.min(30));
+    (x*(0.30+0.70*x/30.),(x/18.).min(1.))
+}
+fn strip_fade(t:f32)->f32{
+    let u=((t-0.08)/0.92).clamp(0.,1.);
+    1.-u*u*(3.-2.*u)
+}
+#[test]
+fn taskbar_blur_and_fade_are_continuous(){
+    assert_eq!(strip_blur(0),(0.,0.));
+    assert!(strip_blur(1).1<0.06);
+    assert_eq!(strip_blur(30),(30.,1.));
+    for n in 1..=30{
+        let (a,b)=strip_blur(n-1);let (x,y)=strip_blur(n);
+        assert!(x>a && y>=b && y-b<=0.06);
+    }
+    assert_eq!((strip_fade(0.),strip_fade(1.)),(1.,0.));
+    for i in 1..=100{assert!(strip_fade(i as f32/100.)<=strip_fade((i-1)as f32/100.));}
+}
+
 /// Something open on a screen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Panel {
@@ -192,6 +215,8 @@ pub struct Overlay {
     /// The islands, and what opens above them.
     base: SpriteVisual,
     base_blur: SpriteVisual,
+    frost: SpriteVisual,
+    grain: std::cell::RefCell<Option<CompositionSurfaceBrush>>,
     bars: ContainerVisual,
     panels: ContainerVisual,
     touch: Touch,
@@ -297,6 +322,9 @@ impl Overlay {
         let base_blur = c.CreateSpriteVisual()?;
         base_blur.SetIsVisible(false)?;
         root.Children()?.InsertAtTop(&base_blur)?;
+        let frost=c.CreateSpriteVisual()?;
+        frost.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&frost)?;
         root.Children()?.InsertAtTop(&base)?;
         root.Children()?.InsertAtTop(&bars)?;
         root.Children()?.InsertAtTop(&panels)?;
@@ -309,7 +337,7 @@ impl Overlay {
             gfx: gfx.clone(),
             _target: target,
             base,
-            base_blur,
+            base_blur,frost,grain:Default::default(),
             bars,
             panels,
             touch,
@@ -399,8 +427,11 @@ impl Overlay {
             let (edge, away) = match cfg.edge { Edge::Bottom => (1.0, 0.0), Edge::Top => (0.0, 1.0) };
             g.SetStartPoint(Vector2 { X: 0.0, Y: edge })?;
             g.SetEndPoint(Vector2 { X: 0.0, Y: away })?;
-            g.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(color))?)?;
-            g.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(color.alpha(0.0)))?)?;
+            let stops=g.ColorStops()?;
+            for i in 0..=12 {
+                let t=i as f32/12.0;
+                stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(t,ui_color(color.alpha(strip_fade(t))))?)?;
+            }
             Ok(g)
         };
         if cfg.background_fade {
@@ -408,9 +439,33 @@ impl Overlay {
         } else {
             self.base.SetBrush(&c.CreateColorBrushWithColor(ui_color(col))?)?;
         }
+        let frost=f32::from(cfg.background_frost.min(100))/100.;
+        if cfg.flat_bar && frost>0. && st.look.transparency {
+            let paint=||->Result<()>{
+                let mut grain=self.grain.borrow_mut();
+                if grain.is_none(){
+                    *grain=Some(smooth_compose::glass::frost_texture(&self.gfx,(self.m.w as u32).clamp(1,4096),80)?);
+                }
+                if let Some(texture)=grain.as_ref(){
+                    if cfg.background_fade{
+                        let mask=c.CreateMaskBrush()?;
+                        mask.SetSource(texture)?;
+                        mask.SetMask(&fade(Color::WHITE)?)?;
+                        self.frost.SetBrush(&mask)?;
+                    }else{self.frost.SetBrush(texture)?;}
+                }
+                self.frost.SetOpacity(frost*0.68)
+            };
+            if paint().is_err(){self.frost.SetBrush(None::<&CompositionBrush>)?;}
+        }else{
+            self.frost.SetBrush(None::<&CompositionBrush>)?;
+            self.grain.borrow_mut().take();
+        }
+        let (amount,opacity)=strip_blur(cfg.background_blur);
+        self.base_blur.SetOpacity(opacity)?;
         if cfg.flat_bar && cfg.background_blur > 0 && st.look.transparency && smooth_platform::util::live_glass_supported() {
             let set_blur = || -> Result<()> {
-                let brush = live_blur(c, f32::from(cfg.background_blur) * self.scale, 1.0)?;
+                let brush = live_blur(c, amount * self.scale, 1.0-0.42*frost)?;
                 if cfg.background_fade {
                     let mask = c.CreateMaskBrush()?;
                     mask.SetMask(&fade(Color::WHITE)?)?;
@@ -823,7 +878,7 @@ impl Overlay {
         let height = (layout::strip(st) * self.scale).round();
         let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h as f32 - height } else { 0.0 };
         let shown = self.side == Side::Here && st.cfg.bar.flat_bar;
-        for (v, visible) in [(&self.base, shown), (&self.base_blur, shown && st.cfg.bar.background_blur > 0 && st.look.transparency)] {
+        for (v, visible) in [(&self.base, shown), (&self.frost,shown&&st.cfg.bar.background_frost>0&&st.look.transparency), (&self.base_blur, shown && st.cfg.bar.background_blur > 0 && st.look.transparency)] {
             let _ = v.SetSize(Vector2 { X: self.m.w as f32, Y: height });
             let _ = v.SetOffset(Vector3 { X: 0.0, Y: y, Z: 0.0 });
             let _ = v.SetIsVisible(visible);
