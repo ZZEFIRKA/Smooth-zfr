@@ -27,6 +27,7 @@ pub enum What {
     Island(Island),
     Home,
     Music,
+    Notebook,
     Calendar,
     Start,
     Code,
@@ -123,6 +124,7 @@ pub enum Field {
     SpotifyClient,
     Search,
     MusicFilter,
+    NoteSearch, NoteTitle, NoteBody, NotePrompt,
     FolderName,
     Background,
     Todo,
@@ -440,6 +442,7 @@ pub enum Act {
     /// Show a thread of T3 Code.
     Agent(String),
     NoteDismiss(os::notify::NoteKey, Option<u64>),
+    ClearCenter(Option<u64>, Vec<os::notify::NoteKey>, Vec<smooth_core::calendar_reminders::NoticeKey>,Vec<(i64,String)>),
     NotesClear(u64, Vec<os::notify::NoteKey>),
     CopyCode(u64),
     Day(Date),
@@ -524,6 +527,8 @@ pub enum Act {
     Autostart(bool),
     ClaudeSetup,
     /// Ask for a new version now.
+    Book(crate::notebook::Action),
+    RemoveReminder(i64,String),
     RefreshTray,
     RestoreApps(bool),
     ReleaseTour(bool),
@@ -720,6 +725,7 @@ pub struct State {
     pub config_save_pending: bool,
     pub elevated_input_status: ElevatedInputStatus,
     pub(crate) ctrl_esc_gate: crate::input_policy::CtrlEscGate,
+    pub book:crate::notebook::Book,
     pub discord_speaking:bool,
     pub discord:Option<crate::discord::Voice>,
     pub discord_hover:Option<isize>,
@@ -825,6 +831,7 @@ pub struct State {
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
 
+    pub reminders:Vec<(i64,String)>,
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
     pub notes_lease: Option<u64>,
@@ -842,6 +849,7 @@ pub struct State {
     pub weather: Option<Weather>,
     pub towns: Vec<Town>,
     pub calendar_busy:bool,
+    pub cleared_calendar:Vec<smooth_core::calendar_reminders::NoticeKey>,
     pub calendar_notices: Vec<smooth_core::calendar_reminders::Notice>,
     pub calendar_sources:Vec<Option<smooth_core::calendar_sync::CopyKind>>,
     pub events: Vec<Event>,
@@ -931,7 +939,7 @@ impl State {
         let now=os::util::to_local(now_utc);
         let native_start_view = cached_native_start(&cfg.bar);
         State {
-            discord_speaking:false,discord:None,discord_hover:None,
+            book:Default::default(),discord_speaking:false,discord:None,discord_hover:None,
             layout_code:os::util::layout_code(),
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
@@ -1015,6 +1023,7 @@ impl State {
             cpu: Default::default(),
             traffic: Default::default(),
             top: vec![],
+            reminders:vec![],
             notes: vec![],
             notes_denied: false,
             notes_lease: None,
@@ -1029,7 +1038,7 @@ impl State {
             weather: None,
             towns: vec![],
             events: vec![],
-            calendar_busy:false,calendar_sources:vec![],calendar_notices:vec![],
+            calendar_busy:false,calendar_sources:vec![],cleared_calendar:vec![],calendar_notices:vec![],
             hidden_events: vec![],
             own: vec![],
             todos: vec![],

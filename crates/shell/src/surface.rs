@@ -1073,7 +1073,7 @@ impl Surface {
             self.page.paint_with_body(cx, &self.glass, what, r, !only_selection,false)?;
         }
         self.rect = r;
-        self.glass.move_to(self.shape(cx, r), spring)
+        self.glass.move_to(self.shape(cx, r), if !other && *what==What::Notebook{None}else{spring})
     }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {

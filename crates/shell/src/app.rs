@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Things that happen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tick {DragRestore,
+pub enum Tick {BookSave, DragRestore,
     Outside,
     Minute,
     /// Live wall-clock seconds, separate from timer/music and minute workers.
@@ -275,7 +275,7 @@ fn native_start_foreground() -> bool {native_start_foreground_proof()==Some(true
 /// A pointer opening a panel does not need a foreground window, except when the panel
 /// immediately accepts text (Start or the clipboard search). The switcher uses its own key hook.
 fn takes_keyboard(what: &What, keyboard: bool) -> bool {
-    !matches!(what, What::Switcher) && (keyboard || matches!(what, What::Start | What::Clips | What::Welcome(_)))
+    !matches!(what, What::Switcher) && (keyboard || matches!(what, What::Start | What::Notebook | What::Clips | What::Welcome(_)))
 }
 
 /// In a game, the input HWND is deliberately hidden on every screen with no requested panel.
@@ -1614,11 +1614,28 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.after(Tick::KeyboardLayout, 250);
                 }
             }
+            Tick::BookSave => {self.book_save();}
             Tick::Minute => {
+                let previous=self.st.now;
                 if !self.run.trial && !self.run.hands_off && self.visible {
                     crate::spotify_web::maintain_library();
                 }
                 self.st.set_now(util::now());
+                let now=self.st.now;
+                if !self.run.hands_off && !self.run.trial && self.st.cfg.home.notifications && !self.st.cfg.alerts.calendar_reminders.enabled {
+                    let mut due=None;
+                    for e in &self.st.own {
+                        if e.start>previous.min(now-now.rem_euclid(60)-1).max(now-3600) && e.start<=now && e.title.starts_with("✎ ") && !e.is_all_day(){
+                            let item=(e.start,e.title.clone());
+                            if !self.st.reminders.contains(&item){self.st.reminders.insert(0,item);due=Some(e.title.clone());}
+                        }
+                    }
+                    if let Some(title)=due{
+                        self.st.reminders.truncate(50);
+                        self.dirty|=topic::NOTES;
+                        if self.st.cfg.alerts.in_pill && !self.quiet(){self.say(tr("Notes"),&title);}
+                    }
+                }
                 self.dirty |= topic::CLOCK | topic::AGENDA;
                 self.power();
                 self.screen_time();
@@ -2673,6 +2690,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     }
                 }
             }
+            Msg::BookScan(id,result)=>self.book_index(id,result),
             Msg::SpotifyLogin(ticket,result) => {
                 if !crate::spotify_web::login_current(ticket){return;}
                 if result.is_ok(){crate::spotify_web::maintain_library();}
@@ -4540,6 +4558,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// keyboard later; this avoids wallpaper engines seeing our monitor-sized input HWND as
     /// a foreground fullscreen application just because a volume slider or a menu opened.
     pub fn open_with_keyboard(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, keyboard: bool) {
+        if self.panel()==Some(&What::Notebook){self.book_save();}
         self.retire_battery_edits();
         self.cancel_pending_tray_toggle();
         self.cancel_tray_loan();
@@ -4563,7 +4582,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         });
         let island = match &what {
             What::Widget(i) => *i,
-            What::Calendar | What::Weather | What::Quick(_) => Island::Status,
+            What::Notebook | What::Calendar | What::Weather | What::Quick(_) => Island::Status,
             What::Clips => Island::Clipboard,
             What::Start if self.st.cfg.bar.floating_panels => Island::Apps,
             What::AppVolume(..) | What::Windows(_) => Island::Apps,
@@ -4819,6 +4838,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let watch = matches!(w, What::Quick(Quick::Sound));
         let _ = self.to.audio.send(audio::Cmd::Watch(watch));
         match w {
+            What::Notebook => self.book_open(),
             What::Start => {
                 crate::search_identity::advance(&mut self.st);
                 self.st.browsing = false;
@@ -4936,6 +4956,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.status_focus_next=None;
         self.panel_merge_focus_next=None;
         self.cancel_status_drag();
+        if self.panel()==Some(&What::Notebook){self.book_save();}
         if self.composing(){self.cancel_ime();}
         self.retire_battery_edits();
         self.cancel_pending_tray_toggle();
@@ -5190,7 +5211,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 &self.st.hidden_events,settings,now,local,util::to_local_checked,util::sha256);
             self.calendar_reminders.inventory(now,local,v);
         }
-        let (rows,popup,wake)=self.calendar_reminders.tick(&file("calendar-reminders.json"),now,settings);
+        let (mut rows,popup,wake)=self.calendar_reminders.tick(&file("calendar-reminders.json"),now,settings);
+        self.st.cleared_calendar.retain(|k|rows.iter().any(|n|&n.key==k));
+        rows.retain(|n|!self.st.cleared_calendar.contains(&n.key));
         if rows!=self.st.calendar_notices {
             self.st.calendar_notices=rows;
             if self.st.toast.as_ref().is_some_and(|t|match &t.to {
@@ -6281,6 +6304,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.clear_power_scope();
     }
     fn leave(&mut self) {
+        self.book_save();
         self.clear_media_refresh();self.revoke_spotify_demand();
         self.clear_power_scope();
         self.claude_access.set_enabled(false);

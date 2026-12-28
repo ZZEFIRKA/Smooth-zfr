@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub enum Msg {
     DiscordLevel(u32,u64,bool),
     Discord(Option<crate::discord::Voice>,bool),
+    BookScan(u64,Result<crate::notebook::Index,()>),
     ProjectPicked(Result<Option<String>, ()>),
     ProjectUnavailable(crate::projects::Target),
     SpotifyLogin(crate::spotify_web::Ticket,std::result::Result<(),String>),

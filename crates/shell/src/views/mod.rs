@@ -3,6 +3,7 @@ pub mod bar;
 pub mod clips;
 pub(crate) mod device_battery;
 pub mod home;
+mod notebook;
 pub mod menu;
 pub mod quick;
 pub mod settings;
@@ -55,6 +56,7 @@ pub fn title(st: &State, w: &What) -> String {
     use smooth_core::i18n::tr;
     match w {
         What::Music => tr("Music").into(),
+        What::Notebook => tr("Notes").into(),
         What::Calendar => tr("Calendar").into(),
         What::Home => tr("Home").into(),
         What::Start => tr("Start").into(),
@@ -81,6 +83,7 @@ pub fn topics(w: &What) -> u32 {
     use topic::*;
     match w {
         What::Music => MEDIA | ICONS | VIEW | EDIT | SOUND,
+        What::Notebook => VIEW | EDIT | CLOCK,
         What::Calendar => AGENDA | CLOCK | CLOCK_SECONDS | EDIT | VIEW | NOTES | LISTS | ICONS,
         What::Island(I::Clipboard) => LISTS | VIEW,
         What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
@@ -179,6 +182,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Island(i) => bar::size(st, sh, ctx, *i),
         What::Music if st.external_media() => (460.0f32.min(ctx.w - 24.), 144.),
         What::Music => smooth_core::player_layout::size(ctx.w,ctx.h),
+        What::Notebook => st.book.size(ctx.w,ctx.h),
         What::Calendar => home::date_size(st, ctx),
         What::Home => home::size(st, ctx),
         What::Start => start::size(st, ctx),
@@ -224,6 +228,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
     match w {
         What::Island(i) => bar::draw(ui, *i),
         What::Music => home::music(ui),
+        What::Notebook => notebook::draw(ui),
         What::Calendar => home::date(ui),
         What::Home => home::draw(ui),
         What::Start => start::draw(ui),
@@ -240,8 +245,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             let mut head=r.cut_top(24.);
             if let Some(session)=ui.st.sound.sessions.iter().find(|s|s.exe.eq_ignore_ascii_case(exe)){
                 let v=session.volume;
-                ui.icon_button(head.cut_right(30.),if session.muted{crate::ui::g::MUTE}else{crate::ui::g::SPEAKER},
-                    if session.muted{tr("Unmute")}else{tr("Mute")},Act::MuteApp(session.exe.clone(),!session.muted));
+                ui.source_mute(head.cut_right(38.),if session.muted{tr("Unmute")}else{tr("Mute")},&session.exe,session.muted);
                 ui.right(&bar::percent(v),head.cut_right(54.),13.,600,ui.c.dim);
                 ui.slider(r,v,None,tr("Volume"),Slide::App(session.exe.clone()));
             }else{ui.text(tr("No audio session"),r,12.,400,ui.c.faint);}

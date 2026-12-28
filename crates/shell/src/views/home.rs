@@ -488,7 +488,7 @@ fn calendar_notice_count(st:&State)->usize{
 fn center_rows(st:&State,height:f32)->(f32,usize,usize,usize){
     let base=PAD*2.+62.+calendar_height(st);
     let calendar=calendar_notice_count(st);
-    let notes=if st.cfg.home.notifications{st.notes.len()}else{0};
+    let notes=if st.cfg.home.notifications{st.notes.len()+st.reminders.len()}else{0};
     let todos=if st.cfg.home.todo{st.todos.iter().filter(|t|t.day==st.day).count()}else{0};
     let fit=(((height-base-CENTER_HEAD).max(0.)/CENTER_ROW) as usize).max(usize::from(calendar>0));
     let cap=fit.min(st.cfg.home.center_rows.min(9) as usize).min(calendar+notes+todos);
@@ -533,6 +533,13 @@ fn center(ui:&mut Ui,a:&mut Rect,cap:usize,notes:usize,todos:usize){
     let pages=(notes+todos).div_ceil(cap);
     let page=st.center_page.min(pages-1);
     let mut head=a.cut_top(CENTER_HEAD);
+    if notes>0{
+        let clear=Act::ClearCenter(st.notes_lease,
+            if st.cfg.home.notifications{st.notes.iter().map(|n|n.key()).collect()}else{vec![]},
+            st.calendar_notices.iter().take(calendar).map(|n|n.key.clone()).collect(),
+            if st.cfg.home.notifications{st.reminders.clone()}else{vec![]});
+        ui.icon_button(head.cut_right(32.),g::CLOSE,tr("Clear notifications"),clear).tip=Some(tr("Clear notifications").into());
+    }
     if pages>1{
         ui.icon_button(head.cut_right(30.),g::RIGHT,tr("Later"),Act::CenterPage((page+1)%pages));
         ui.icon_button(head.cut_right(30.),g::LEFT,tr("Earlier"),Act::CenterPage((page+pages-1)%pages));
@@ -545,7 +552,14 @@ fn center(ui:&mut Ui,a:&mut Rect,cap:usize,notes:usize,todos:usize){
     for n in page*cap..((page+1)*cap).min(notes+todos){
         let r=a.cut_top(CENTER_ROW);
         if n<calendar {calendar_notice(ui,r,n);}
-        else if n<notes {notice(ui,r,n-calendar);}
+        else if n<notes && n-calendar<st.reminders.len(){
+            let (at,title)=&st.reminders[n-calendar];
+            let mut line=r.inset(4.,4.);
+            ui.spot(line,title,10.,Act::Open(What::Notebook));
+            ui.icon_button(line.cut_right(30.).center(26.,26.),g::CLOSE,tr("Dismiss"),Act::RemoveReminder(*at,title.clone()));
+            ui.text(title,line.cut_top(26.),13.,600,ui.c.text);
+            ui.text(&clock(minutes(*at),st.h24()),line,12.,400,ui.c.dim);
+        }else if n<notes {notice(ui,r,n-calendar-st.reminders.len());}
         else if let Some((i,_))=tasks.next(){task(ui,r.center(r.w,36.),i);}
     }
 }

@@ -163,11 +163,11 @@ fn choice(ui: &mut Ui, i: &StashItem, q: Rect, radius: f32, n: usize) {
 }
 // Fixed per-row geometry, independent of hover/selection and kept state.
 // The small list keeps its existing detail/context and keyboard controls.
-const ROW_ACTIONS:f32=2.0*32.0;
+const ROW_ACTIONS:f32=2.0*46.0;
 fn row_action_strip(q:Rect)->Option<[Rect;2]> {
     (q.w>=310.0 && q.h>=32.0).then(||{
         let x=q.right()-5.0-ROW_ACTIONS;
-        std::array::from_fn(|i|rect(x+i as f32*32.0,q.y,32.0,q.h).center(30.0,30.0))
+        std::array::from_fn(|i|rect(x+i as f32*46.0,q.y,46.0,q.h).center(46.,q.h.min(48.)))
     })
 }
 fn row_commands(i:&StashItem)->[Option<Act>;2] {
@@ -304,10 +304,10 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     let (st, c) = (ui.st, ui.c);
     ui.card(a);
     let mut a = a.inset(12.0, 12.0);
-    let mut row = a.cut_bottom(36.0);
+    let mut row = a.cut_bottom(48.0);
     for (act,(glyph,label)) in row_commands(i).into_iter().zip([(g::WINDOW,tr("Open")),(g::DELETE,tr("Delete"))]).rev() {
         if let Some(act)=act {
-            ui.icon_button(row.cut_right(36.0).center(34.0,34.0),glyph,label,act).tip=Some(label.into());
+            ui.icon_button(row.cut_right(50.0).center(48.0,48.0),glyph,label,act).tip=Some(label.into());
         }
     }
     a.cut_bottom(10.0);
@@ -392,7 +392,7 @@ fn framed(ui: &Ui, b: &smooth_compose::Bitmap, a: Rect) {
 
 const SHOT_W: f32 = 380.0;
 const SHOT_PAD: f32 = 10.0;
-const SHOT_FOOT: f32 = 40.0;
+const SHOT_FOOT: f32 = 52.0;
 
 fn shot_item(st: &State) -> Option<&StashItem> {
     st.stash.get(st.shot?.id)
@@ -427,7 +427,7 @@ pub fn shot(ui: &mut Ui) {
         (g::FOLDER, tr("Show in folder"), Act::Reveal(p.into())),
         (g::EDIT, tr("Edit a copy"), Act::Edit(p.into())),
     ] {
-        ui.icon_button(foot.cut_right(36.0).center(34.0, 34.0), glyph, label, act);
+        ui.icon_button(foot.cut_right(48.0).center(46.0, 48.0), glyph, label, act);
     }
     foot.cut_left(8.0);
     foot.cut_right(4.0);
@@ -454,7 +454,7 @@ mod row_review_tests {
         let q=rect(14.0,20.0,410.0,50.0);
         let buttons=row_action_strip(q).unwrap();
         for r in buttons{
-            assert!(r.w==30.0 && r.h==30.0 && r.x>=q.x && r.right()<=q.right() && r.y>=q.y && r.bottom()<=q.bottom());
+            assert!(r.w==46.0 && r.h==48.0 && r.x>=q.x && r.right()<=q.right() && r.y>=q.y && r.bottom()<=q.bottom());
         }
         assert!(buttons[0].right()<=buttons[1].x );
         for p in [false,true]{

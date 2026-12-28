@@ -29,6 +29,7 @@ mod icons;
 mod input;
 mod input_policy;
 mod install;
+mod notebook;
 mod jobs;
 mod kept_timer;
 mod headsetcontrol;

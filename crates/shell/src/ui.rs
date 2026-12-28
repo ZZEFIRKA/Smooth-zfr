@@ -216,6 +216,8 @@ pub struct Out {
     pub body: Option<(Rect, f32)>,
     /// Explicit visible Stash list, even when empty; other controls do not accept drops.
     pub stash_drop: Option<Rect>,
+    pub note_top:usize,
+    pub note_lines: Vec<(Rect,usize,usize)>,
     pub caret: Option<Rect>,
     /// The selection frame; it glides between places.
     pub ring: Option<(Rect, f32)>,
@@ -298,6 +300,12 @@ impl<'a, 'p> Ui<'a, 'p> {
             pic: None,
         });
         self.out.spots.last_mut().unwrap()
+    }
+    pub fn source_mute(&mut self,r:Rect,label:&str,exe:&str,muted:bool){
+        let ink=if muted{self.c.bad}else{self.c.text};
+        self.p.fill(r,12.,ink.alpha(if muted{0.16}else{0.07}));
+        self.p.icon(if muted{g::MUTE}else{g::VOLUME[3]},r,19.,ink);
+        let s=self.spot(r,label,12.,Act::MuteApp(exe.to_owned(),!muted));s.role=Role::Toggle(muted);s.tip=Some(label.into());
     }
     pub fn icon_button(&mut self, r: Rect, glyph: char, label: &str, act: Act) -> &mut Spot {
         self.p.icon(glyph, r, 15.0, self.c.dim);

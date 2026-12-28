@@ -179,6 +179,19 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     Some(vec![match name {
         "bar" => return Some(vec![]),
         "music" => What::Music,
+        "reminder"|"checklist"|"format"=>{
+            use crate::state::Field;
+            crate::notebook::fixture(st);
+            st.drafts.entry(Field::NoteBody).or_default().set("Первая строка\n- [x] Сохранить\n- [ ] Проверить");
+            if name=="format"{st.book.menu=Some((670.,220.));st.book.marks=vec![7;50];}
+            if name=="reminder"{
+                st.book.mode=crate::notebook::Mode::Reminder;
+                st.book.date=Some(st.today());st.book.month=st.book.date;
+                st.drafts.entry(Field::NotePrompt).or_default().set("16:30");
+            }
+            What::Notebook
+        }
+        "notebook" => {crate::notebook::fixture(st);What::Notebook}
         "calendar" => What::Calendar,
         "home" => What::Home,
         "month" => {

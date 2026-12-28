@@ -767,6 +767,7 @@ fn page_rows(l: &mut List, p: Page) {
                 ("control:clock",tr("Date and time")),("control:layout",tr("Keyboard layout")),("control:weather",tr("Weather")),
                 ("control:sound",tr("Sound")),("control:tray",tr("Tray")),
                 ("control:network",tr("Network")),("control:power",tr("Power")),
+                ("control:notes",tr("Notes")),
                 ("control:headset",tr("Device battery")),
             ] {
                 let off=cfg.bar.hidden_controls.iter().any(|s|s==key);
@@ -831,6 +832,7 @@ fn page_rows(l: &mut List, p: Page) {
         }
         Page::Home => {
             l.section(tr("Extra tools"));
+            l.button(tr("Notes"),"",tr("Open"),Act::Open(What::Notebook));
             l.toggle(tr("Music"), "", cfg.home.media, |c| c.home.media ^= true);
             l.toggle(tr("Timer and focus"), "", cfg.home.timer, |c| c.home.timer ^= true);
             l.toggle(tr("Stash"), tr("Remembers what you copied"), cfg.home.stash, |c| c.home.stash ^= true);

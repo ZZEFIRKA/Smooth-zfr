@@ -110,6 +110,10 @@ impl TextBox {
         self.anchor = self.caret;
         self.preedit = None;
     }
+    pub fn insert_markdown(&mut self, s: &str) {
+        let (a,b)=self.selection();
+        self.replace(a,b,&s.replace("\r\n","\n").replace('\r',"\n"));
+    }
     pub fn insert(&mut self, s: &str) {
         // One line only: pasted line breaks become spaces.
         let clean = Self::clean_line(s);

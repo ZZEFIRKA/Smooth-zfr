@@ -47,11 +47,13 @@ The first milestone shipped in 1.3.0. Later milestones describe planned work. Th
 
 ## 1.8 · Desktop controls
 
+- [x] Add compact local Notes, checklist progress, calendar reminders, inline formatting and persistent column widths.
+- [x] Clear the current notification snapshot, improve Discord controls and skip running and startup programs during session restore.
+
 - [x] Add Discord desktop status, per-app volume, a compact calendar inbox and optional session recovery at sign-in.
 - [ ] Verify game pointer recovery in exclusive fullscreen, Discord call detection across clients, and session restoration after a physical reboot.
 - [x] Cache Spotify collections, mask login codes and recognise incoming call notices.
-- [ ] Add Gmail and Yandex inboxes and phone companion support for iOS and Android.
-- [ ] Check which messenger notifications allow a direct reply or native call action.
+- Deferred by owner. Mail, phone and messenger reply integrations remain outside the public builds.
 
 ## Next · Per-monitor controls
 

@@ -21,6 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 /// What the held mouse button is doing. Screens are given by their input window.
 pub enum Grab {
+    BookGrip(u8,f32,f32,[f32;4]),
     None,
     /// Pressed on a place; it counts when released on the same one.
     Press {
@@ -295,6 +296,14 @@ impl App {
                     _ => {}
                 }
             }
+            Grab::BookGrip(k,px,py,start)=>{
+                if self.panel()==Some(&What::Notebook){
+                    let dx=if *k==2{*px-x}else{x-*px};
+                    let dy=if self.st.cfg.bar.edge==smooth_core::config::Edge::Bottom{*py-y}else{y-*py};
+                    self.st.book.resize(*k,dx,dy,*start);
+                    self.dirty|=topic::VIEW;
+                }
+            }
             Grab::Scrollbar { win,slot,what,key,grip } => {
                 let (win,slot,what,key,grip)=(*win,*slot,what.clone(),key.clone(),*grip);
                 if win!=h || !self.drag_scrollbar(n,slot,&what,&key,y,grip) {win::capture(None);self.let_go();}
@@ -315,7 +324,7 @@ impl App {
                 if (f==Field::WifiPassword && !prompt.as_ref().is_some_and(|p|self.st.wifi_prompt_current(p)))
                     || !self.custom_field_interaction_current(n,slot,f) {
                     win::capture(None);self.let_go();
-                }else{self.place_caret(n,slot,f,x,true);}
+                }else{self.place_caret(n,slot,f,x,y,true);}
             }
             Grab::Pin(id) => {
                 if let Some(s) = self.screens[n].surface(Slot::Pop) {
@@ -606,6 +615,27 @@ impl App {
         if self.soft && button == Button::Left && matches!(spot.act, Act::Field(_)) {
             self.take_keyboard(h);
         }
+        if matches!(spot.act,Act::Field(Field::NoteBody))&&self.panel()==Some(&What::Notebook)&&self.st.book.mode==crate::notebook::Mode::Browse{
+            let now=std::time::Instant::now();
+            let clicks=if button==Button::Left{
+                let interval=unsafe{windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime()};
+                let k=self.st.book.click.filter(|(when,a,b,_)|when.elapsed().as_millis()<=interval as u128&&(x-*a).abs()<5.&&(y-*b).abs()<5.).map_or(1,|(_,_,_,k)|k+1);
+                self.st.book.click=(k<3).then_some((now,x,y,k));k
+            }else{0};
+            if clicks>=2||button==Button::Right{
+                self.set_field(Some(Field::NoteBody));
+                let old=self.st.drafts.get(&Field::NoteBody).map(|t|t.selection()).unwrap_or_default();
+                self.place_caret(n,slot,Field::NoteBody,x,y,false);
+                let t=self.st.drafts.entry(Field::NoteBody).or_default();
+                if clicks>=3{t.select_all();}
+                else if button==Button::Right && old.0<old.1 && (old.0..=old.1).contains(&t.caret){t.place(old.0,false);t.place(old.1,true);}
+                else{crate::notebook::word(t);}
+                if button==Button::Right{
+                    if let Some(s)=self.screens[n].surface(slot){self.st.book.menu=Some((x-s.rect.x,y-s.rect.y));}
+                }else{let selected=t.selected();if !selected.is_empty(){self.copy(&selected);}}
+                self.grab=Grab::None;self.dirty|=topic::VIEW;return
+            }
+        }
         win::capture(Some(h));
         if let (Act::Slide(Slide::SpotifyVolume(source)), Button::Left) = (&spot.act, button) {
             if self.spotify_volume_rect(h, slot, source) == Some(r) {
@@ -632,6 +662,11 @@ impl App {
             return;
         }
         self.grab = match (&spot.act, button) {
+            (Act::Book(crate::notebook::Action::Grip(k)),Button::Left)=>{
+                let Some(s)=self.screens[n].surface(slot)else{return};
+                let (a,b)=self.st.book.columns(s.rect.w);
+                Grab::BookGrip(*k,x,y,[s.rect.w,s.rect.h,a,b])
+            }
             (Act::SettingsGrip, Button::Left) => {
                 let s = self.screens[n].surface(Slot::Sheet).unwrap();
                 Grab::Settings(x - s.rect.cx(), y - s.rect.cy())
@@ -646,7 +681,7 @@ impl App {
                 let prompt=match act{Act::WifiPasswordField(p)=>Some(p.clone()),_=>None};
                 if f==Field::Search && !self.st.browsing {self.st.browsing=true;self.edited(Field::Search);}
                 if self.custom_field_source_current(n,slot,f){self.set_field(Some(f));}
-                if self.st.field_for_action(act)==Some(f)&&self.custom_field_interaction_current(n,slot,f){self.place_caret(n,slot,f,x,win::held(VK_SHIFT));Grab::Text(f,slot,prompt)}
+                if self.st.field_for_action(act)==Some(f)&&self.custom_field_interaction_current(n,slot,f){self.place_caret(n,slot,f,x,y,win::held(VK_SHIFT));Grab::Text(f,slot,prompt)}
                 else{Grab::None}
             }
             _ => {
@@ -772,6 +807,7 @@ impl App {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
             }
+            Grab::BookGrip(..)=>{self.book_save();}
             Grab::Scrollbar{win,slot,what,key,grip} => {
                 if win==h && button==Button::Left {self.drag_scrollbar(n,slot,&what,&key,y,grip);}
                 self.end_scrollbar(win,slot,&what,&key);
@@ -874,6 +910,7 @@ impl App {
                 self.shown.cargo = None;
                 self.dirty |= topic::VIEW;
             }
+            Grab::BookGrip(..)=>{self.book_save();}
             Grab::Text(..) | Grab::Settings(..) | Grab::DesktopPress { .. } | Grab::IslandPress { .. } => {}
             Grab::TrayIcon { .. } | Grab::Status(_) => self.end_tray_drag(),
             Grab::Pin(_) => {
@@ -1297,7 +1334,7 @@ impl App {
             use crate::ui::g;
             if !self.st.icons.borrow().contains_key(&key) {
                 let glyph=match key.as_str(){
-                    "control:voice"=>g::HEADPHONES,"control:discord"=>g::MIC,"control:layout"=>g::KEYBOARD,"control:clock"=>g::CLOCK,"control:sound"=>g::VOLUME[3],"control:network"=>g::WIFI[4],
+                    "control:notes"=>g::EDIT,"control:voice"=>g::HEADPHONES,"control:discord"=>g::MIC,"control:layout"=>g::KEYBOARD,"control:clock"=>g::CLOCK,"control:sound"=>g::VOLUME[3],"control:network"=>g::WIFI[4],
                     "control:desktop"=>'\u{E7F4}',"control:power"=>g::POWER,"control:headset"=>g::HEADPHONES,"control:weather"=>'\u{E706}',_=>'\u{E70E}',
                 };
                 let pal=self.st.island_palette();
@@ -1388,6 +1425,26 @@ impl App {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].point(x, y);
         let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
+        if self.panel()==Some(&What::Notebook) && self.screens[n].surface(slot).is_some_and(|s|s.what==What::Notebook){
+            if win::held(VK_CONTROL) && delta!=0{
+                self.st.book.zoom(if delta>0{1.}else{-1.});
+                self.later(Tick::BookSave,350);self.dirty|=topic::VIEW;return;
+            }
+            if let Some(s)=self.screens[n].surface(slot){
+                let (a,b)=self.st.book.columns(s.rect.w);
+                let col=if x-s.rect.x<a+8.{0}else if x-s.rect.x<a+b+16.{1}else{2};
+                let book=&self.st.book;
+                let (top,max)=match col{
+                    0=>(book.offsets[0],book.index.folders.len().saturating_sub(((s.rect.h-111.)/37.).floor().max(1.) as usize)),
+                    1=>(book.offsets[1],book.rows(self.st.draft(Field::NoteSearch)).count().saturating_sub(((s.rect.h-66.)/51.).floor().max(1.) as usize)),
+                    _=>(s.page.out.note_top,usize::MAX)
+                };
+                self.st.book.offsets[col]=top.saturating_add_signed(if delta>0{-3}else{3}).min(max);
+                if col==2{self.st.book.follow=false;}
+                self.dirty|=topic::VIEW;
+            }
+            return;
+        }
         if self.st.cfg.bar.wheel_audio && (self.soft || self.shown.panel.is_none()) && self.shown.menu.is_none() && delta!=0 {
             let current=match self.panel(){Some(What::AppVolume(id,exe))=>Some((id.clone(),exe.clone())),_=>None};
             let mut adjust=slot==Slot::Pop && current.is_some();
@@ -1558,9 +1615,20 @@ impl App {
         }
         self.dirty |= topic::EDIT;
     }
-    fn place_caret(&mut self, n: usize, slot: Slot, f: Field, x: f32, select: bool) {
+    fn place_caret(&mut self, n: usize, slot: Slot, f: Field, x: f32, y:f32, select: bool) {
         if self.composing() {
             self.cancel_ime();
+        }
+        if f==Field::NoteBody {
+            let Some(s)=self.screens[n].surface(slot)else{return};
+            let Some(&(row,at,len))=s.page.out.note_lines.iter().min_by(|a,b|
+                (a.0.cy()+s.rect.y-y).abs().total_cmp(&(b.0.cy()+s.rect.y-y).abs()))else{return};
+            let font=self.st.book.font();
+            let t=self.st.drafts.entry(f).or_default();
+            let text:String=t.text.chars().skip(at).take(len).collect();
+            t.place(at+self.gfx.shared.char_at(&text,font,400,x-s.rect.x-row.x).min(len),select);
+            self.st.book.offsets[2]=s.page.out.note_top;self.st.book.follow=false;
+            self.dirty|=topic::EDIT;return;
         }
         let Some((left, size)) = self.screens[n].surface(slot).and_then(|s| s.page.edit(f).map(|(r, q)| (r.x + s.rect.x, q))) else { return };
         let sh = self.gfx.shared.clone();
@@ -1575,6 +1643,7 @@ impl App {
         let t = self.st.drafts.entry(f).or_default();
         let before = t.text.clone();
         match k {
+            VK_BACK|VK_DELETE if f==Field::NoteBody && crate::notebook::erase_marker(t,k==VK_BACK)=>{},
             VK_LEFT => t.go(if ctrl { Move::WordLeft } else { Move::Left }, shift),
             VK_RIGHT => t.go(if ctrl { Move::WordRight } else { Move::Right }, shift),
             VK_HOME => t.go(Move::Start, shift),
@@ -1594,12 +1663,15 @@ impl App {
             }
             VK_V if ctrl => {
                 if let Some(clipboard::Clip::Text(s)) = clipboard::read(host) {
-                    t.insert(&s);
+                    if f==Field::NoteBody{t.insert_markdown(&s);}else{t.insert(&s);}
                 }
             }
             _ => return false,
         }
         self.dirty |= topic::EDIT;
+        if f==Field::NoteBody && matches!(k,VK_LEFT|VK_RIGHT|VK_HOME|VK_END|VK_BACK|VK_DELETE){
+            crate::notebook::skip_marker(t,k==VK_LEFT,shift);
+        }
         self.st.drafts[&f].text != before
     }
     pub fn ime(&mut self, ime: win::Ime) {
@@ -1619,7 +1691,8 @@ impl App {
             }
             win::Ime::Commit(s) => {
                 let changed = !s.is_empty();
-                self.st.drafts.entry(f).or_default().commit_preedit(&s);
+                let t=self.st.drafts.entry(f).or_default();
+                if f==Field::NoteBody{t.end_preedit();t.insert_markdown(&s);}else{t.commit_preedit(&s);}
                 self.dirty |= topic::EDIT;
                 if changed {
                     self.edited(f);
@@ -1648,13 +1721,22 @@ impl App {
         }
         let Some(f) = self.st.field else { return };
         self.show_focus(None);
-        self.st.drafts.entry(f).or_default().insert(c.encode_utf8(&mut [0; 4]));
+        let t=self.st.drafts.entry(f).or_default();
+        if f==Field::NoteBody{t.insert_markdown(c.encode_utf8(&mut [0;4]));}else{t.insert(c.encode_utf8(&mut [0;4]));}
         self.dirty |= topic::EDIT;
         self.edited(f);
     }
     /// The text of a field is different now.
     pub fn edited(&mut self, f: Field) {
         match f {
+            Field::NoteBody|Field::NoteTitle=>{
+                if f==Field::NoteBody{if let Some(t)=self.st.drafts.get(&f){self.st.book.adjust(&t.text);}}
+                self.st.book.modified=true;self.st.book.follow=true;
+                self.st.book.status=smooth_core::i18n::tr("Saving…").into();
+                self.later(Tick::BookSave,650);self.dirty|=topic::EDIT;
+            }
+            Field::NoteSearch=>{self.st.book.offsets[1]=0;self.dirty|=topic::EDIT;}
+
             Field::Search => {
                 crate::search_identity::advance(&mut self.st);
                 self.st.browsing = true;
@@ -1697,6 +1779,35 @@ impl App {
             return;
         }
         let menu = self.shown.menu.is_some();
+        if !menu&&self.panel()==Some(&What::Notebook)&&self.st.book.menu.is_some()&&k==VK_ESCAPE{
+            return self.book_action(crate::notebook::Action::CloseFormat)
+        }
+        if !menu && self.panel()==Some(&What::Notebook) && self.st.book.mode==crate::notebook::Mode::Browse {
+            if ctrl {match k{
+                VK_B|VK_I if self.st.field==Some(Field::NoteBody)=>return self.book_action(crate::notebook::Action::Format(if k==VK_B{1}else{2})),
+                VK_N=>return self.book_action(crate::notebook::Action::New),
+                VK_S=>{self.book_save();return;}
+                VK_F=>return self.set_field(Some(Field::NoteSearch)),
+                _=>{}
+            }}
+            if self.st.field==Some(Field::NoteBody){
+                self.st.book.follow=true;
+                if matches!(k,VK_UP|VK_DOWN|VK_HOME|VK_END)&&!ctrl{
+                    let t=self.st.drafts.entry(Field::NoteBody).or_default();
+                    let left=t.before(t.caret);
+                    let col=left.rsplit('\n').next().unwrap_or("").chars().count();
+                    let start=t.caret-col;
+                    let end=t.caret+t.text.chars().skip(t.caret).take_while(|c|*c!='\n').count();
+                    let pos=match k{
+                        VK_HOME=>start,VK_END=>end,
+                        VK_UP if start>0=>{let len=left.rsplit('\n').nth(1).unwrap_or("").chars().count();start-1-len+col.min(len)}
+                        VK_DOWN if end<t.len()=>end+1+col.min(t.text.chars().skip(end+1).take_while(|c|*c!='\n').count()),
+                        _=>t.caret
+                    };
+                    t.place(pos,shift);crate::notebook::skip_marker(t,false,shift);self.dirty|=topic::EDIT;return;
+                }
+            }
+        }
         if !menu && self.panel()==Some(&What::Music) && !self.st.external_media() && !shift
             && !win::held(VK_MENU) && !win::held(VK_LWIN) && !win::held(VK_RWIN) {
             use smooth_platform::media::Cmd;

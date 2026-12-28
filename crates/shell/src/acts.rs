@@ -566,6 +566,17 @@ impl App {
                 }
             }
             Act::NoteDismiss(key, lease) => self.dismiss(key, lease),
+            Act::ClearCenter(lease,keys,calendar,reminders)=>{
+                if self.run.hands_off||self.run.trial||!matches!(self.panel(),Some(What::Calendar|What::Home)){return}
+                let st=&mut self.st;
+                for n in &st.calendar_notices{if calendar.contains(&n.key){st.cleared_calendar.push(n.key.clone());}}
+                st.calendar_notices.retain(|n|!calendar.contains(&n.key));
+                st.reminders.retain(|r|!reminders.contains(r));
+                if st.toast.as_ref().is_some_and(|t|matches!(&t.to,To::Calendar(k) if calendar.contains(k))){st.toast=None;}
+                st.center_page=0;
+                self.dirty|=topic::AGENDA|topic::NOTES|topic::VIEW;
+                if let Some(lease)=lease{self.act(Act::NotesClear(lease,keys),at);}
+            }
             Act::NotesClear(lease, keys) => {
                 if self.run.hands_off || self.run.trial || self.st.notes_lease != Some(lease) || !self.notification_demand() { return; }
                 let Some(worker) = &self.to.notes else { return };
@@ -981,6 +992,11 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 self.st.claude_ready = crate::install::claude_ready();
                 self.dirty |= topic::VIEW | topic::LIMITS;
             }
+            Act::Book(action)=>self.book_action(action),
+            Act::RemoveReminder(at,title)=>{
+                self.st.reminders.retain(|(t,s)|*t!=at||s!=&title);
+                self.dirty|=topic::NOTES;
+            }
             Act::RefreshTray=>{if !self.run.trial && !self.run.hands_off && self.st.cfg.general.replace_taskbar{smooth_platform::tray::refresh();}},
             Act::RestoreApps(yes)=>self.answer_session(yes),
             Act::ReleaseTour(show)=>{
@@ -1162,7 +1178,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             self.say(tr("That did not work"), tr("Smooth could not save calendar visibility."));
         }
     }
-    fn events_changed(&mut self) {
+    pub(crate) fn events_changed(&mut self) {
         self.calendar_inventory_changed();
         self.unsaved.own = true;
         self.after(Tick::Save, 500);
@@ -1319,6 +1335,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                     self.move_pin(key, Some(text));
                 }
             }
+            Field::NoteTitle|Field::NoteBody|Field::NotePrompt|Field::NoteSearch=>self.book_enter(f),
             Field::MusicFilter => {
                 if !text.is_empty() {
                     self.act(Act::Url(format!("spotify:search:{}", smooth_core::search::encode(&text))), self.keyboard());

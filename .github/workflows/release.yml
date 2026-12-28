@@ -26,11 +26,14 @@ jobs:
       - name: The tag, the program and the changelog agree
         run: |
           test ! -f crates/shell/src/files.rs
-          test ! -f crates/shell/src/notebook.rs
-          test ! -f crates/shell/src/views/notebook.rs
+          test -f crates/shell/src/notebook.rs
+          test -f crates/shell/src/views/notebook.rs
+          test ! -f crates/shell/src/inbox.rs
+          test ! -f crates/shell/src/telegram.rs
+          test ! -f crates/shell/src/views/phone.rs
           test ! -f crates/shell/src/channel.rs
           test ! -d crates/shell/notes
-          ! grep -Fq 'mod notebook' crates/shell/src/main.rs
+          ! grep -Eq 'mod (inbox|telegram|phone|files);' crates/shell/src/{main,views/mod}.rs
           ! grep -Fq -- "--gallery" crates/shell/src/main.rs
           v="${TAG#v}"
           grep -qx "version = \"$v\"" Cargo.toml

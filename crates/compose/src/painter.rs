@@ -351,6 +351,11 @@ impl<'a> Painter<'a> {
     }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
+        self.styled_text(s,a,t,&[],&[]);
+    }
+    /// Per-character emphasis, bit 0 bold, bit 1 italic, remaining bits one-based palette index.
+    pub fn styled_text(&self,s:&str,a:Rect,t:TextStyle,styles:&[u8],palette:&[Color]){
+
         if s.is_empty() || a.w <= 0.0 || !self.sees(a) {
             return;
         }
@@ -361,6 +366,23 @@ impl<'a> Painter<'a> {
             let utf: Vec<u16> = s.encode_utf16().collect();
             let Ok(l) = sh.dwrite.CreateTextLayout(&utf, &f, a.w, a.h) else { return };
             let _ = l.SetTypography(&sh.tabular, DWRITE_TEXT_RANGE { startPosition: 0, length: utf.len() as u32 });
+            if !styles.is_empty(){
+                let mut start=0u32;
+                let mut chars=s.chars();
+                let mut i=0;
+                while i<styles.len(){
+                    let bits=styles[i];
+                    let count=styles[i..].iter().take_while(|v|**v==bits).count();
+                    let length=chars.by_ref().take(count).map(|c|c.len_utf16() as u32).sum();
+                    let range=DWRITE_TEXT_RANGE{startPosition:start,length};
+                    if bits&1!=0{let _=l.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD,range);}
+                    if bits&2!=0{let _=l.SetFontStyle(DWRITE_FONT_STYLE_ITALIC,range);}
+                    if let Some(ink)=usize::from(bits>>2).checked_sub(1).and_then(|k|palette.get(k)).and_then(|c|self.brush(*c)){
+                        let _=l.SetDrawingEffect(&ink,range);
+                    }
+                    start+=length;i+=count;
+                }
+            }
             self.dc.DrawTextLayout(v2(a.x, a.y), &l, &b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
     }

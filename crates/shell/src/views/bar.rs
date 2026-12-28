@@ -609,6 +609,11 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
         let by_key:std::collections::HashMap<_,_>=badges.iter().map(|b|(badge_key(b),b)).collect();
         ordered.iter().filter_map(|key|by_key.get(key).map(|&b|(key.clone(),b))).take(shown).collect()
     };
+    if control_visible(bar,"control:notes",only){
+        let from=f.x;f.gap(6.);f.icon(g::EDIT,16.,c.text);f.gap(6.);
+        let r=rect(from,4.,f.x-from,f.h-8.);
+        if let Some(ui)=&mut f.ui{let s=ui.spot(r,tr("Notes"),12.,Act::Toggle(What::Notebook));s.drag=Some("control:notes".into());s.tip=Some(tr("Notes").into());}
+    }
     let voice=st.discord.filter(|_|bar.discord_enabled);
     let network_visible=control_visible(bar,"control:network",None);
     for item in &ordered {

@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.8.3](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.8.3) - 2026-12-28
+
+- Open Notes from the status bar. Search notebooks, tick off tasks and set reminders. Right-click a word or selection to format it.
+- Discord controls track microphone and headphone changes more quickly. Mute an app without losing its volume.
+- Clear current notifications with ×. Clipboard buttons are larger. Session restore skips running apps and startup entries.
+- Arrange panels per display, share themes and try calendar alerts. Spotify and Bluetooth controls have also been updated.
+
+- Заметки открываются с панели. Есть поиск, чеклисты и напоминания. Для оформления нажмите правой кнопкой на слово или выделение.
+- Кнопки Discord быстрее реагируют на изменения. В микшере можно отключить звук приложения, сохранив громкость.
+- Крестик очищает текущие уведомления. В буфере обмена увеличены кнопки. Восстановление пропускает запущенные приложения и автозагрузку.
+- Можно настраивать панели по мониторам, делиться темами и включать напоминания календаря. Обновлено управление Spotify и Bluetooth.
+
 ## [1.8.2](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.8.2) - 2026-12-27
 
 Based on [Smooth 0.6.0](https://github.com/fursonek/smooth/releases/tag/v0.6.0).
