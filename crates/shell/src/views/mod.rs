@@ -239,7 +239,9 @@ pub fn draw(ui: &mut Ui, w: &What) {
             let mut r=ui.p.area().inset(18.,12.);
             let mut head=r.cut_top(24.);
             if let Some(session)=ui.st.sound.sessions.iter().find(|s|s.exe.eq_ignore_ascii_case(exe)){
-                let v=if session.muted{0.}else{session.volume};
+                let v=session.volume;
+                ui.icon_button(head.cut_right(30.),if session.muted{crate::ui::g::MUTE}else{crate::ui::g::SPEAKER},
+                    if session.muted{tr("Unmute")}else{tr("Mute")},Act::MuteApp(session.exe.clone(),!session.muted));
                 ui.right(&bar::percent(v),head.cut_right(54.),13.,600,ui.c.dim);
                 ui.slider(r,v,None,tr("Volume"),Slide::App(session.exe.clone()));
             }else{ui.text(tr("No audio session"),r,12.,400,ui.c.faint);}

@@ -1,20 +1,18 @@
 //! Session restore stores only catalog IDs. Never replay a command line or open a saved path.
 use crate::{
-    app::{App, Tick, file},
+    app::{file, App},
     state::{Pill, State},
     views::topic,
 };
-use smooth_core::{i18n::tr, store};
+use smooth_core::store;
 use smooth_platform::{apps, util};
-use std::time::{Duration, Instant};
+
 const FILE: &str = "previous-session.json";
 const MAX: usize = 48;
 #[derive(Default)]
 pub struct Session {
     checked: bool,
     pub ids: Vec<String>,
-    pub started: Option<Instant>,
-    pub done: usize,
 }
 fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 512 && !id.contains([':', '/', '\\', '"']) && !id.chars().any(char::is_control) && !id.starts_with('.')
@@ -52,44 +50,25 @@ impl App {
     }
     pub fn clear_session(&mut self) {
         self.st.resume = Session { checked: true, ..Default::default() };
-        self.cancel(Tick::Resume);
         if !self.run.hands_off && !self.run.trial && file(FILE).exists() {
             let _ = store::save(&file(FILE), &Vec::<String>::new());
         }
         self.dirty |= topic::PILL;
     }
     pub fn answer_session(&mut self, yes: bool) {
-        if self.run.hands_off || self.run.trial || self.st.pill() != Pill::Resume || self.st.resume.started.is_some() {
+        if self.run.hands_off || self.run.trial || self.st.pill() != Pill::Resume {
             return;
         }
-        if !yes {
-            return self.clear_session();
-        }
-        let ids = self.st.resume.ids.clone();
+        // Consume once before off-thread discovery. A second click cannot enqueue the batch again.
+        let ids = std::mem::take(&mut self.st.resume.ids);
         self.clear_session();
-        self.st.resume.ids = ids;
-        self.st.resume.started = Some(Instant::now());
-        let queue: Vec<_> = self.st.resume.ids.iter().filter(|id| valid(&self.st, id) && !live(&self.st, id)).cloned().collect();
-        util::thread("restore apps", move || {
-            for id in queue {
-                let _ = apps::launch(&id, false);
-                std::thread::sleep(Duration::from_millis(150));
-            }
-        });
-        self.after(Tick::Resume, 300);
-    }
-    pub fn refresh_session(&mut self) {
-        let Some(start) = self.st.resume.started else { return };
-        self.windows();
-        let done = self.st.resume.ids.iter().filter(|id| live(&self.st, id)).count();
-        let total = self.st.resume.ids.len();
-        self.st.resume.done = done;
-        self.dirty |= topic::PILL;
-        if done == total || start.elapsed() > Duration::from_secs(30) {
-            self.clear_session();
-            self.say(if done == total { tr("Everything is back") } else { tr("Some apps did not open") }, &format!("{done} / {total}"));
-        } else {
-            self.after(Tick::Resume, 800);
+        self.dirty |= topic::VIEW;
+        if !yes {
+            return;
+        }
+        let queue: Vec<_> = ids.iter().filter(|id| valid(&self.st, id) && !live(&self.st, id)).filter_map(|id| self.st.app(id).cloned()).collect();
+        if !queue.is_empty() {
+            util::thread("restore missing apps", move || apps::restore_missing(queue));
         }
     }
 }

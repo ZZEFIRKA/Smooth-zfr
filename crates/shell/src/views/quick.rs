@@ -115,7 +115,11 @@ pub fn draw(ui: &mut Ui, q: Quick) {
                 [(tr("Microphone"), g::MIC, st.sound.mic_muted, st.sound.mic, Act::MuteMic, Slide::Mic), (tr("Volume"), volume_glyph(st), st.sound.muted, st.sound.volume, Act::Mute, Slide::Volume)]
             {
                 let mut row = foot.cut_top(44.);
-                ui.icon_button(row.cut_left(36.), glyph, label, act);
+                let icon=row.cut_left(36.);
+                ui.icon_button(icon, glyph, label, act);
+                if muted && glyph==g::MIC {
+                    ui.p.segment((icon.cx()-7.,icon.cy()+7.),(icon.cx()+7.,icon.cy()-7.),2.,ui.c.bad);
+                }
                 ui.right(&if muted { tr("Muted").into() } else { percent(value) }, row.cut_right(54.), 11.5, 500, ui.c.dim);
                 let b = row.center(row.w - 12., 5.);
                 ui.p.fill(b, 2.5, ui.c.track);
@@ -601,16 +605,21 @@ let n=&st.net;
                     ui.picture(&IconRef::App(s.exe.clone()), i);
                 }
                 ui.spot(i, &format!("{} {name}", if s.muted { tr("Unmute") } else { tr("Mute") }), 9.0, Act::MuteApp(s.exe.clone(), !s.muted)).role = Role::Toggle(s.muted);
-                r.cut_left(12.0);
+                r.cut_left(10.0);
+                let mute=r.cut_right(36.).center(34.,36.);
+                let label=format!("{} {name}",if s.muted{tr("Unmute")}else{tr("Mute")});
+                ui.icon_button(mute,if s.muted{g::MUTE}else{g::SPEAKER},&label,Act::MuteApp(s.exe.clone(),!s.muted)).role=Role::Toggle(s.muted);
+                r.cut_right(8.);
                 let mut top = r.cut_top(24.0);
                 ui.right(&if s.muted { tr("Muted").to_string() } else { percent(s.volume) }, top.cut_right(64.0), 11.5, 400, c.dim);
                 ui.text(&name, top, 12.5, 600, c.text);
                 let line = r.cut_top(18.0);
-                let v = if s.muted { 0.0 } else { s.volume };
+                let v=s.volume;
+                let fill=if s.muted{c.dim}else{c.accent};
                 let b = rect(line.x, line.cy() - 3.0, line.w, 6.0);
                 ui.p.fill(b, 3.0, c.track);
-                ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, c.accent);
-                ui.p.circle(b.x + 6.0 + (b.w - 12.0) * v, b.cy(), 7.0, c.accent.mix(c.text, 0.35));
+                ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, fill);
+                ui.p.circle(b.x + 6.0 + (b.w - 12.0) * v, b.cy(), 7.0, fill.mix(c.text, 0.35));
                 let slider = ui.spot(line, &name, 0.0, Act::Slide(Slide::App(s.exe.clone())));
                 slider.role = Role::Slider;
                 slider.glow = None;

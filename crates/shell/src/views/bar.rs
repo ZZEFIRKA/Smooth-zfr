@@ -572,6 +572,9 @@ fn voice_button(f:&mut Flow,st:&State,v:crate::discord::Voice,ears:bool,draggabl
         let c=ui.c;
         let col=match value{Some(true)=>c.bad,Some(false)=>c.text,None=>c.faint};
         ui.p.icon(if ears{g::HEADPHONES}else{g::MIC},r,16.,col);
+        if !ears && value==Some(true){
+            ui.p.segment((r.cx()-7.,r.cy()+7.),(r.cx()+7.,r.cy()-7.),2.,c.bad);
+        }
         let s=ui.spot(r.center(30.,34.),caption,10.,if value.is_some(){Act::Discord(v,ears)}else{Act::None});
         s.tip=Some(format!("Discord · {caption}"));
         if draggable {s.drag=Some("control:voice".into());s.alt=Act::Open(What::Menu(Menu::Bar));}
@@ -649,7 +652,7 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
                         ui.p.circle(x,y,7.5,match v.muted{
                             Some(true)=>c.bad,Some(false) if st.discord_speaking=>c.good,_=>c.faint,
                         });
-                        if v.muted==Some(true){ui.p.segment((x-5.,y+5.),(x+5.,y-5.),2.,c.text);}
+
                     });
                 });
             },
@@ -864,19 +867,11 @@ fn pill(f: &mut Flow, st: &State) {
                 }
                 ui.spot(r,&names,8.,Act::None).tip=Some(names.clone());
             });
-            if st.resume.started.is_none(){
                 f.text(tr("Pick up where you left off?"),13.,600,c.text);
                 f.gap(12.);
                 for (title,yes) in [(tr("Yes"),true),(tr("No"),false)]{
                     f.add(54.,|ui,r|{ui.button(r.center(50.,30.),None,title,if yes{Kind::Primary}else{Kind::Normal},Act::RestoreApps(yes)).tip=Some(names.clone());});
                 }
-            }else{
-                let total=st.resume.ids.len().max(1);
-                f.text(tr("Reopening apps"),13.,600,c.text);
-                f.gap(12.);
-                f.add(32.,|ui,r|ui.p.ring(r.cx(),r.cy(),10.,2.,st.resume.done as f32/total as f32,c.accent,c.track));
-                f.text(&format!("{} / {}",st.resume.done,total),13.,600,c.text);
-            }
             f.gap(12.);
         }
         Pill::Idle => {

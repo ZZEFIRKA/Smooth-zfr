@@ -917,6 +917,10 @@ fn link_target(lnk: &str) -> Option<String> {
 }
 
 /// Put a shortcut to a program in a folder.
+#[path = "restore_apps.rs"]
+mod restore_apps;
+pub use restore_apps::restore_missing;
+
 pub fn write_link(at: &Path, exe: &str, args: &str, about: &str) -> Result<()> {
     unsafe {
         let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;

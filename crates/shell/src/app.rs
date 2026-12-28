@@ -105,7 +105,6 @@ pub enum Tick {DragRestore,
     Restyle,
     StripStyle,
     Discord,
-    Resume,
     GamePointer,
     KeyboardLayout,
     Display,
@@ -1601,7 +1600,6 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 self.after(Tick::Discord,if self.st.discord.is_some(){1400}else{3200});
             }
-            Tick::Resume=>self.refresh_session(),
             Tick::GamePointer => self.update_game_pointer(),
             Tick::KeyboardLayout => {
                 if self.keyboard_layout_visible() {
