@@ -109,6 +109,138 @@ fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option
         .max()
 }
 
+/// Lower-priority display-only fallback for Start. Keep core score and fold
+/// unchanged: they also select local commands, accounts and windows.
+pub struct AppFallback {
+    plain: String,
+    layout: Option<String>,
+}
+
+impl AppFallback {
+    pub fn new(query: &str) -> Option<Self> {
+        if query.len() > 128 || query.chars().count() > 64
+            || !query.chars().all(|c| c.is_alphanumeric() || c.is_whitespace()
+                || matches!(c, '-' | '_' | '\u{0300}'..='\u{036f}'))
+            || as_url(query).is_some() || shortcut(query).is_some()
+        {
+            return None;
+        }
+        let plain = app_plain(query);
+        if plain.chars().filter(|c| c.is_alphabetic()).count() < 3 { return None; }
+        Some(Self { plain, layout: other_layout(query).map(|s| app_plain(&s)) })
+    }
+
+    pub fn score(&self, name: &str) -> Option<i32> {
+        if name.len() > 512 { return None; }
+        let name = app_plain(name);
+        let prefix_match = |q: &str| {
+            q.split_whitespace().next().is_some() && q.split_whitespace().all(|word| {
+                name.split(|c: char| !c.is_alphanumeric()).any(|part| part.starts_with(word))
+            })
+        };
+        if name == self.plain || prefix_match(&self.plain) { return Some(260); }
+        if self.layout.as_ref().is_some_and(|s| name == *s || prefix_match(s)) { return Some(220); }
+        // A wrong, missing, surplus or transposed letter. Keep numeric tokens
+        // exact, and require the first letter to avoid noisy candidates.
+        let typo = self.plain.split_whitespace().all(|word| {
+            let q: Vec<char> = word.chars().collect();
+            name.split(|c: char| !c.is_alphanumeric()).any(|part| {
+                if part.starts_with(word) { return true; }
+                if !(4..=40).contains(&q.len()) || !q.iter().all(|c| c.is_alphabetic()) { return false; }
+                let candidate: Vec<char> = part.chars().take(q.len() + 1).collect();
+                candidate.first() == q.first() && [q.len() - 1, q.len(), q.len() + 1]
+                    .into_iter().filter_map(|len| candidate.get(..len))
+                    .any(|p| close_word(&q, p))
+            })
+        });
+        typo.then_some(120)
+    }
+}
+
+/// Display-only normalization, not an app/process identity.
+fn app_plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\u{0300}'..='\u{036f}' => {}
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'æ' | 'Æ' => out.push_str("ae"),
+            'œ' | 'Œ' => out.push_str("oe"),
+            _ => out.push(display_fold(c)),
+        }
+    }
+    out
+}
+
+fn other_layout(query: &str) -> Option<String> {
+    const EN: &str = "qwertyuiop[]asdfghjkl;',.zxcvbnm";
+    const RU: &str = "йцукенгшщзхъфывапролджэбюячсмить";
+    let lower = query.to_lowercase();
+    let latin = lower.chars().find(|c| c.is_alphabetic())?.is_ascii();
+    let (from, to) = if latin { (EN, RU) } else { (RU, EN) };
+    lower.chars().map(|c| {
+        if c.is_whitespace() || c.is_ascii_digit() || matches!(c, '-' | '_') { return Some(c); }
+        from.chars().zip(to.chars()).find_map(|(a, b)| (a == c).then_some(b))
+    }).collect()
+}
+
+fn close_word(q: &[char], p: &[char]) -> bool {
+    let same = q.iter().zip(p).take_while(|(a, b)| a == b).count();
+    let (q, p) = (&q[same..], &p[same..]);
+    match q.len().cmp(&p.len()) {
+        std::cmp::Ordering::Less => p.get(1..) == Some(q),
+        std::cmp::Ordering::Greater => q.get(1..) == Some(p),
+        std::cmp::Ordering::Equal => q.is_empty() || q[1..] == p[1..] ||
+            (q.len() > 1 && q[0] == p[1] && q[1] == p[0] && q[2..] == p[2..]),
+    }
+}
+
+/// Exact basename of a previously catalogued application, never a new
+/// command or a fuzzy path. The caller must reject duplicate launcher rows.
+pub fn program_name(query: &str, target: &str) -> bool {
+    if query.len() < 2 || query.len() > 128 || as_url(query).is_some()
+        || !query.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        return false;
+    }
+    let Some(file) = target.rsplit(['\\', '/']).next() else { return false };
+    let Some((name, ext)) = file.rsplit_once('.') else { return false };
+    const STARTERS: &[&str] = &["update", "launcher", "rundll32", "msiexec", "java", "javaw",
+        "wscript", "cscript", "conhost", "chrome_proxy", "msedge_proxy"];
+    let one_of = |choices: &[&str], item: &str| choices.iter().any(|c| item.eq_ignore_ascii_case(c));
+    one_of(&["exe", "msc", "cpl"], ext) && !one_of(STARTERS, name)
+        && one_of(&[name, file], query)
+}
+
+#[test]
+fn start_fallback_does_not_change_old_action_or_identity_scores() {
+    for (query, name, want) in [
+        ("strasse", "Straße", 260), ("Cafe\u{0301}", "Café", 260),
+        ("вшысщкв", "Discord", 220), ("lrj", "дко", 220),
+        ("discrod", "Discord", 120), ("disord", "Discord", 120),
+        ("disscord", "Discord", 120), ("disxord", "Discord", 120),
+        ("visual studoi", "Visual Studio Code", 120),
+    ] {
+        assert_eq!(AppFallback::new(query).unwrap().score(name), Some(want), "{query}");
+    }
+    for (query, name) in [("xiscord", "Discord"), ("disxxrd", "Discord"),
+        ("dict", "Discord"), ("game 2025", "Game 2026"), ("notepad", "вg")] {
+        assert_eq!(AppFallback::new(query).unwrap().score(name), None, "{query}");
+    }
+    for q in ["", "yt lofi", "discord.com", r"C:\Discord.exe", "disc@rd", "abc/def", "do", "１２３"] {
+        assert!(AppFallback::new(q).is_none(), "{q}");
+    }
+    // No implicit broadening of the old search used by commands/workspaces.
+    assert_eq!(score("discrod", "Discord"), None);
+    assert_eq!(fold('ß'), 's');
+    assert_eq!(score("вшысщкв", "Discord"), None);
+    assert!(program_name("regedit", r"C:\Windows\regedit.EXE"));
+    assert!(program_name("regedit.exe", r"C:\Windows\regedit.EXE"));
+    assert!(!program_name("reged", r"C:\Windows\regedit.EXE"));
+    assert!(!program_name("update.exe", r"C:\Apps\Update.exe"));
+    assert!(!program_name("anything.com", r"C:\Apps\anything.com"));
+    assert!(!program_name("powershell.exe -arg", r"C:\Windows\PowerShell.exe"));
+}
+
 /// `yt lofi` and friends. Returns the label and the address.
 pub const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("sp", "Spotify", "spotify:search:"),

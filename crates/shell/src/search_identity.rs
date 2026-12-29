@@ -7,7 +7,7 @@ use smooth_core::{pins::NativePin, removal::Remove, result_binding::{self, Bindi
 enum ActionKey {
     Project(String, crate::projects::Target),
     Profile(String), Launch(String), Admin(String), Url(String), Copy(String), Reveal(String),
-    Timer(i64), Focus, ColorPicker, Open(What), Session(Session), Window(isize),
+    Timer(i64), Stopwatch, Focus, ColorPicker, Open(What), Session(Session), Window(isize),
     Pin(String), Unpin(String), StartPin(String, bool), Uninstall(String),
     NameFolder(String, bool), MoveTo(String, Option<String>), Noop, CancelMenu, Unsupported,
 }
@@ -22,6 +22,7 @@ impl ActionKey {
             Act::Copy(v) => Self::Copy(v.clone()),
             Act::Reveal(v) => Self::Reveal(v.clone()),
             Act::Timer(v) => Self::Timer(*v),
+            Act::Stopwatch => Self::Stopwatch,
             Act::Focus => Self::Focus,
             Act::ColorPicker => Self::ColorPicker,
             Act::Open(v) => Self::Open(v.clone()),
@@ -78,7 +79,7 @@ impl Target {
         // Apps and windows always have a catalogue identity. Never create
         // an unguarded launcher from an action alone.
         if !matches!(primary, ActionKey::Project(..) | ActionKey::Profile(_) | ActionKey::Url(_) | ActionKey::Copy(_) | ActionKey::Timer(_) |
-            ActionKey::Focus | ActionKey::ColorPicker | ActionKey::Open(_) | ActionKey::Session(_)) {
+            ActionKey::Stopwatch | ActionKey::Focus | ActionKey::ColorPicker | ActionKey::Open(_) | ActionKey::Session(_)) {
             return None;
         }
         Some(Self::new(primary, Guard::Plain))

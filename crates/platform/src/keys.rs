@@ -115,6 +115,9 @@ struct Machine {
     // denied) zero from GetAsyncKeyState. Only physical events update them.
     physical_alt: [bool;3],
     physical_shift: [bool;3],
+    /// Latest newly observed Shift side awaiting asynchronous acknowledgement.
+    /// Used only while Alt was proven and its async sample is readable.
+    shift_pending_at: Option<u32>,
     /// Positive physical context also covers Alt held before hook install.
     physical_alt_context: bool,
     alt_route: AltRoute,
@@ -144,7 +147,7 @@ impl Default for Machine {
     fn default() -> Self {
         Self { win: false, sampled_win:false, win_by_hand: false, win_async: false, win_at: 0,
             win_armed: false, win_modified: false, used: false, kept: false, alt: false, shift: false, ctrl: false, physical_alt:[false;3], physical_shift:[false;3],
-            physical_alt_context:false, alt_route:AltRoute::Idle, alt_kept: false, down: [false; 256], eaten: [false; 256], discrete: [false; 256], native_discrete:[false;256],
+            shift_pending_at:None, physical_alt_context:false, alt_route:AltRoute::Idle, alt_kept: false, down: [false; 256], eaten: [false; 256], discrete: [false; 256], native_discrete:[false;256],
             native_discrete_seen:[false;256], discrete_at:[0;256],custom:CustomCapture::default() }
     }
 }
@@ -279,13 +282,19 @@ impl Machine {
         let observed=self.physical_alt.iter().any(|&v|v);
         h.l_alt|=self.physical_alt[0];h.r_alt|=self.physical_alt[1];
         h.alt=sampled||context||observed;
-        if !sampled && h.alt {
-            h.shift|=self.physical_shift.iter().any(|&v|v);
-        } else if sampled && !h.shift && shift_side(v).is_none() {
-            // Async Alt was actually visible in this sample, so a missing
-            // Shift release need not contaminate later denied samples.
-            // An all-zero async state alone is never this evidence.
-            self.physical_shift=[false;3];
+        if shift_side(v).is_none() {
+            if h.shift {
+                self.shift_pending_at=None;
+            } else if h.alt && self.physical_shift.iter().any(|&v|v)
+                && (!sampled || self.shift_pending_at.is_some_and(|at|now.wrapping_sub(at)<2000)) {
+                // In an elevated foreground there may be no async sample at
+                // all. With a readable sample, reserve a short grace only
+                // for a new physical press the OS has not acknowledged yet.
+                h.shift=true;
+            } else if sampled {
+                self.physical_shift=[false;3];
+                self.shift_pending_at=None;
+            }
         }
         let alt=h.alt;
         self.agree_at(vk,h,now);
@@ -348,7 +357,11 @@ impl Machine {
             if let Some(side)=alt_side(VIRTUAL_KEY(vk)){
                 self.physical_alt[side]=down;if down{self.physical_alt_context=true;}
             }
-            if let Some(side)=shift_side(VIRTUAL_KEY(vk)){self.physical_shift[side]=down;}
+            if let Some(side)=shift_side(VIRTUAL_KEY(vk)){
+                if down && !self.physical_shift[side]{self.shift_pending_at=Some(now);}
+                self.physical_shift[side]=down;
+                if !self.physical_shift.iter().any(|&v|v){self.shift_pending_at=None;}
+            }
         }
         let is_win = matches!(VIRTUAL_KEY(vk), VK_LWIN | VK_RWIN);
         if is_win && injected && self.win_by_hand {
@@ -488,7 +501,7 @@ impl Machine {
                 return out;
             }
             VK_LSHIFT | VK_RSHIFT | VK_SHIFT => {
-                self.shift = down;
+                self.shift = (injected && down) || self.physical_shift.iter().any(|&v|v);
                 self.win_modified |= self.win && down;
                 return out;
             }
@@ -1476,6 +1489,44 @@ mod tests {
         assert_eq!(zero_async(&mut m,TAB,true,true,&on).key,Some(Key::Switch(12,false)));
         assert!(zero_async(&mut m,TAB,false,true,&on).swallow);
         assert_eq!(zero_async(&mut m,VK_RMENU.0,false,false,&on).key,Some(Key::SwitchDone(12)));
+    }
+    fn sampled_alt_tab(m:&mut Machine,now:u32,on:&On,shift:bool)->Option<Key>{
+        let held=||Held{alt:true,l_alt:true,shift,..no_modifiers()};
+        let _=m.agree_event(TAB,held(),now,true,true,true);
+        let key=m.step_at(TAB,true,on,now,false).key;
+        let _=m.agree_event(TAB,held(),now,false,true,true);
+        m.step_at(TAB,false,on,now,false);
+        key
+    }
+    #[test]
+    fn alt_shift_tab_accepts_a_late_sample_then_retires_an_unproved_press(){
+        let mut m=Machine::default();
+        m.step_at(ALT,true,&ALL,0,false);
+        let active=On{switching:7,..ALL};
+        assert_eq!(sampled_alt_tab(&mut m,1,&ALL,true),Some(Key::Switch(0,true)), "Shift already held at install");
+        assert_eq!(sampled_alt_tab(&mut m,2,&active,false),Some(Key::Switch(7,false)));
+        // Acknowledge neither the physical press nor its release; the
+        // physical down survives only a bounded readable negative.
+        m.step_at(VK_LSHIFT.0,true,&active,u32::MAX-10,false);
+        assert_eq!(sampled_alt_tab(&mut m,10,&active,false),Some(Key::Switch(7,true)));
+        assert_eq!(sampled_alt_tab(&mut m,1989,&active,false),Some(Key::Switch(7,false)));
+        assert_eq!(zero_async(&mut m,TAB,true,true,&active).key,Some(Key::Switch(7,false)), "does not leak into a denied sample");
+    }
+    #[test]
+    fn shift_acknowledgement_and_each_physical_side_reconcile_independently(){
+        let mut m=Machine::default();
+        m.step_at(ALT,true,&ALL,0,false);
+        m.step_at(VK_LSHIFT.0,true,&ALL,1,false);
+        assert_eq!(sampled_alt_tab(&mut m,2,&ALL,true),Some(Key::Switch(0,true)));
+        let active=On{switching:7,..ALL};
+        assert_eq!(sampled_alt_tab(&mut m,3,&active,false),Some(Key::Switch(7,false)), "an acknowledged press has no grace after missed release");
+        m.step_at(VK_LSHIFT.0,true,&active,4,false);
+        m.step_at(VK_RSHIFT.0,true,&active,5,false);
+        m.step_at(VK_RSHIFT.0,false,&active,6,false);
+        assert!(m.shift, "the other physical side still holds");
+        assert_eq!(sampled_alt_tab(&mut m,7,&active,false),Some(Key::Switch(7,true)));
+        m.step_at(VK_LSHIFT.0,false,&active,8,false);
+        assert_eq!(sampled_alt_tab(&mut m,9,&active,false),Some(Key::Switch(7,false)));
     }
     #[test]
     fn alt_tab_initial_native_or_captured_route_does_not_change_mid_gesture() {

@@ -1748,6 +1748,7 @@ impl App {
                 self.dirty |= topic::SEARCH;
             }
             Field::SettingsSearch => {
+                self.retire_rollback_preview();
                 self.settings_y=Some(0.);
                 self.st.settings_choice=None;
                 self.dirty |= topic::VIEW;
@@ -2325,6 +2326,7 @@ impl App {
                 let monitor = self.shown.panel.as_ref().filter(|p| p.what == What::Switcher)
                     .map(|p| p.monitor).unwrap_or_else(|| self.here());
                 let front=self.switch_current_front(id);
+                if to.is_none(){self.return_cancelled_switch_focus(id);}
                 self.finish_switch(id);
                 if let (Some(target),Some((front,origin))) = (to,front) {
                     self.select_completed_switch_window(target.hwnd, monitor, target.pid,id,front,origin);
@@ -2346,7 +2348,7 @@ impl App {
                     // gesture on its monitor rather than moving its input.
                     let own=self.screens.iter().find(|s|s.input==front.hwnd).map(|s|s.m.id);
                     let monitor=crate::switch_session::open_monitor(front,origin,own,self.here());
-                    self.open(What::Switcher,Some(monitor),None);
+                    self.open_switcher_on(id,monitor);
                 }
             }else{self.finish_switch(id);}
         }
@@ -2368,6 +2370,7 @@ impl App {
         self.st.switch.clear();
         self.st.switch_selected = crate::switch_session::NO_SELECTION;
         self.switch_session.end();
+        self.discard_switch_return();
         if self.panel() == Some(&What::Switcher) {
             self.close_after_switch();
         }
@@ -2408,7 +2411,10 @@ impl App {
         if !self.switch_session.owns(id) || !keys::switch_allowed(id) { return; }
         let filter = !self.st.draft(Field::Filter).is_empty();
         match k {
-            VK_ESCAPE => return self.finish_switch(id),
+            VK_ESCAPE => {
+                self.return_cancelled_switch_focus(id);
+                return self.finish_switch(id);
+            }
             VK_LEFT => return self.choose(-1),
             VK_RIGHT => return self.choose(1),
             VK_UP | VK_DOWN => return self.go_switcher(if k == VK_UP { -1.0 } else { 1.0 }),

@@ -133,6 +133,23 @@ pub fn file_hit(f: &smooth_platform::files::Hit) -> Hit {
     h
 }
 
+/// Only the Start app catalogue may try new spellings. Fall back only if
+/// *none* of the existing display names match, so an upgrade cannot reorder
+/// the user's learned results or turn a typo into a system command.
+fn app_scores<'a>(st: &'a State, query: &str) -> Vec<(&'a smooth_platform::apps::App, i32)> {
+    let direct: Vec<_> = st.apps.iter().filter_map(|app| {
+        if query.is_empty() { Some((app, 0)) } else { search::score(query, &app.name).map(|s| (app, s)) }
+    }).collect();
+    if !direct.is_empty() { return direct; }
+    let mut by_program = st.apps.iter().filter(|a| a.native.arguments.trim().is_empty() && search::program_name(query, &a.target));
+    if let Some(app) = by_program.next() {
+        if by_program.next().is_none() { return vec![(app, 270)]; }
+    }
+    search::AppFallback::new(query).map_or_else(Vec::new, |fallback| {
+        st.apps.iter().filter_map(|a| fallback.score(&a.name).map(|s| (a, s))).collect()
+    })
+}
+
 /// Everything that can be answered at once. Files arrive later, from `file_hit`.
 pub fn results(st: &State, query: &str) -> Vec<Hit> {
     results_with_decimal(st, query, smooth_platform::util::decimal_style())
@@ -181,14 +198,12 @@ fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) ->
     }
     if st.browsing && (q.is_empty() || st.rank != Rank::Relevant) {
         let pins = crate::views::start::pinned(st);
-        let mut apps: Vec<_> = st
-            .apps
-            .iter()
-            .filter_map(|a| {
+        let mut apps: Vec<_> = app_scores(st, q)
+            .into_iter()
+            .filter_map(|(a, score)| {
                 if q.is_empty() && ["uninstall", "remove ", "деинсталлировать", "удалить "].iter().any(|prefix| a.name.to_lowercase().starts_with(prefix)) {
                     return None;
                 }
-                let score = if q.is_empty() { 0 } else { search::score(q, &a.name)? };
                 let opens = st.opens.get(&a.id).copied().unwrap_or(0);
                 let recent = st.screen.days.values().rev().take(14).filter_map(|d| d.get(&a.id)).sum::<i64>();
                 let relevance = (st.tasks.iter().any(|t| t.id == a.id && !t.windows.is_empty()) as i64 * 50)
@@ -225,7 +240,16 @@ fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) ->
         return vec![];
     }
     let mut v = vec![];
-    if let Some(x) = calc::eval_locale(q, decimal) {
+    if let Some(sum) = quickadd::day_sum(q, smooth_core::date::Date::of(st.now)) {
+        let (shown, copy) = match sum {
+            quickadd::DaySum::Date(date) => (date.key(), date.key()),
+            quickadd::DaySum::Days(n) => (
+                smooth_core::i18n::plural(n, "day", "days", ["dzień", "dni", "dni"], ["день", "дня", "дней"]),
+                n.to_string(),
+            ),
+        };
+        v.push(hit(&shown, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(copy), 1000));
+    } else if let Some(x) = calc::eval_locale(q, decimal) {
         let s = calc::show(x);
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
     }
@@ -236,12 +260,13 @@ fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) ->
     if let Some((name, url)) = search::shortcut_enabled(q, &st.cfg.search.disabled_shortcuts) {
         v.push(hit(&format!("{}: {}", name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }
-    for a in &st.apps {
-        if let Some(s) = search::score(q, &a.name) {
-            // Something already open or pinned is more likely to be meant.
-            let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
-            v.push(app_hit(st, a, s + known));
-        }
+    for (a, score) in app_scores(st, q) {
+        // Something already open or pinned is more likely to be meant.
+        let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
+        v.push(app_hit(st, a, score + known));
+    }
+    if st.timer.is_none() && [tr("Stopwatch"), "Stopwatch"].iter().any(|label| q.to_lowercase() == label.to_lowercase()) {
+        v.push(hit(tr("Stopwatch"), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Stopwatch, 950));
     }
     let commands: [(&'static str, char, Act); 13] = [
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
@@ -389,6 +414,46 @@ mod tests {
         }
         let hits=results_with_decimal(&st,"5,000+500",calc::DecimalStyle::Unknown);
         assert!(!hits.iter().any(|h|matches!(&h.act,Act::Copy(_))));
+    }
+    #[test]
+    fn stopwatch_search_is_an_explicit_action_only_without_a_timer() {
+        let mut st = state();
+        let hits = results(&st, "stopwatch");
+        assert!(matches!(hits[0].act, Act::Stopwatch));
+        assert!(hits[0].identity.is_some());
+        assert!(!results(&st, "stop").iter().any(|h| matches!(h.act, Act::Stopwatch)));
+        let now = std::time::Instant::now();
+        st.timer = Some(Timer { total: 60, ends: now + std::time::Duration::from_secs(60), paused: None, focus: true });
+        assert!(!results(&st, "stopwatch").iter().any(|h| matches!(h.act, Act::Stopwatch)));
+    }
+    #[test]
+    fn date_arithmetic_returns_a_copyable_result_not_a_calendar_edit() {
+        let mut st = state();
+        st.now = smooth_core::date::Date::new(2026, 12, 24).at(0);
+        let next = results(&st, "today+2");
+        assert_eq!(next[0].title, "2026-12-26");
+        assert!(matches!(&next[0].act, Act::Copy(s) if s == "2026-12-26"));
+        let difference = results(&st, "today - 2027-01-01");
+        assert!(matches!(&difference[0].act, Act::Copy(s) if s == "8"));
+        assert!(!results(&st, "2027-01-01").iter().any(|h| matches!(h.act, Act::Copy(_))));
+    }
+    #[test]
+    fn added_start_spellings_only_find_existing_catalogue_apps() {
+        let mut st = state();
+        let app = |id: &str, name: &str, target: &str| smooth_platform::apps::App {
+            id: id.into(), name: name.into(), target: target.into(), ..Default::default()
+        };
+        st.apps.extend([app("discord", "Discord", ""), app("registry", "Registry Editor", r"C:\Windows\regedit.exe")]);
+        for q in ["вшысщкв", "discrod"] {
+            assert_eq!(results(&st, q)[0].title, "Discord");
+        }
+        assert_eq!(results(&st, "regedit.exe")[0].title, "Registry Editor");
+        st.apps.push(app("alt", "An unrelated shortcut", r"C:\Windows\regedit.exe"));
+        assert!(!results(&st, "regedit.exe").iter().any(|h| h.title == "Registry Editor" || h.title == "An unrelated shortcut"));
+        st.apps.push(app("literal", "Discrod", ""));
+        assert_eq!(results(&st, "discrod")[0].title, "Discrod");
+        assert!(!results(&st, "discrod").iter().any(|h| h.title == "Discord"));
+        assert!(!results(&st, ">discrod").iter().any(|h| h.title == "Discord"));
     }
     #[test]
     fn the_obvious_answer_comes_first() {

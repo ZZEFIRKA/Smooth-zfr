@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// The established profile file; preview sidecars are not an upgrade source.
+pub const PROFILE_FILE: &str = "config.toml";
+
 macro_rules! choice {
     ($(#[$m:meta])* $n:ident { $($v:ident),+ }) => {
         $(#[$m])*

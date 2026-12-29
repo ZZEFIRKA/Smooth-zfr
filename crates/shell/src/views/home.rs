@@ -247,16 +247,17 @@ fn timer(ui: &mut Ui, r: Rect) {
     ui.card(r);
     let mut a = r.inset(10.0, 9.0);
     if let Some(t) = &st.timer {
-        let left = t.left().as_secs_f32();
+        let (shown, full) = t.shown();
         let ring = a.cut_left(34.0);
-        ui.p.ring(ring.cx(), ring.cy(), 13.0, 3.2, left / t.total.max(1) as f32, c.accent, c.track);
+        ui.p.ring(ring.cx(), ring.cy(), 13.0, 3.2, full, c.accent, c.track);
         a.cut_left(10.0);
-        ui.text(&countdown(left.ceil() as i64), a.cut_left(86.0), 20.0, 600, c.text);
+        ui.text(&shown, a.cut_left(86.0), 20.0, 600, c.text);
         ui.icon_button(a.cut_right(34.0), g::CLOSE, tr("End"), Act::TimerStop);
         a.cut_right(4.0);
         let (gl, l) = if t.paused.is_some() { (g::PLAY, tr("Resume")) } else { (g::PAUSE, tr("Pause")) };
         ui.icon_button(a.cut_right(34.0), gl, l, Act::TimerPause);
-        ui.text(if t.focus { tr("Focus: alerts are quiet") } else { tr("Timer") }, a, 12.5, 400, c.dim);
+        let label = if t.focus { tr("Focus: alerts are quiet") } else if t.counts_up() { tr("Stopwatch") } else { tr("Timer") };
+        ui.text(label, a, 12.5, 400, c.dim);
         return;
     }
     let focus = a.cut_right(118.0);
@@ -267,9 +268,11 @@ fn timer(ui: &mut Ui, r: Rect) {
         ui.button(a.cut_right(if n > 9 { 62.0 } else { 55.0 }), None, &format!("{n} {}", tr("min")), Kind::Normal, Act::Timer(n * 60)).label = format!("{} {n} {}", tr("Timer"), tr("min"));
         a.cut_right(6.0);
     }
-    ui.spot(a, tr("Set a timer"), 10.0, Act::Field(Field::Timer)).role = Role::Field;
-    ui.p.icon(g::TIMER, a.cut_left(20.0), 15.0, c.dim);
+    let stopwatch = a.cut_left(20.0);
+    ui.p.icon(g::TIMER, stopwatch, 15.0, c.dim);
+    ui.spot(stopwatch, tr("Stopwatch"), 10.0, Act::Stopwatch).tip = Some(tr("Stopwatch").into());
     a.cut_left(6.0);
+    ui.spot(a, tr("Set a timer"), 10.0, Act::Field(Field::Timer)).role = Role::Field;
     ui.edit(a, Field::Timer, tr("Timer: 1h 30…"), 13.0);
 }
 

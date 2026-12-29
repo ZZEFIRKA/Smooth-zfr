@@ -8,6 +8,7 @@ use smooth_core::config::*;
 use smooth_core::date::minutes;
 use smooth_core::i18n::{plural, tr};
 use smooth_core::release::Version;
+use smooth_core::settings_search;
 use smooth_core::usage::seats;
 use smooth_core::{rect, Rect};
 use std::rc::Rc;
@@ -56,9 +57,9 @@ fn navigation(w: f32, h: f32) -> Navigation {
     Navigation { width, columns, compact: true }
 }
 
-fn navigation_item(ui: &mut Ui, r: Rect, x: Page, selected: Page, compact: bool) {
+fn navigation_item(ui: &mut Ui, r: Rect, x: Page, selected: Option<Page>, compact: bool) {
     let c = ui.c;
-    let on = x == selected;
+    let on = Some(x) == selected;
     let (gl, name) = page(x);
     if on {
         ui.out.ring = Some((r, 12.0));
@@ -101,19 +102,20 @@ fn navigation_item(ui: &mut Ui, r: Rect, x: Page, selected: Page, compact: bool)
     }
 }
 
-fn search_box(ui: &mut Ui, mut r: Rect) {
-    if !ui.st.draft(Field::SettingsSearch).is_empty() {
-        let clear = r.cut_right(32.).center(28.,28.);
+fn search_box(ui: &mut Ui, mut r: Rect, sidebar: bool) {
+    let clear = (!ui.st.draft(Field::SettingsSearch).is_empty())
+        .then(|| r.cut_right(32.0).center(28.0, 28.0));
+    ui.field(r, Field::SettingsSearch, tr("Search settings"), sidebar.then_some(g::SEARCH), 13.0);
+    if let Some(clear) = clear {
         ui.icon_button(clear, g::CLOSE, tr("Clear search"), Act::ClearSettingsSearch);
     }
-    ui.field(r, Field::SettingsSearch, tr("Search settings"), None, 13.0);
 }
 
-fn settings_heading(ui: &mut Ui, p: Page, mut head: Rect, small: bool) {
+fn settings_heading(ui: &mut Ui, title: &str, mut head: Rect, small: bool, inline_search: bool) {
     ui.icon_button(head.cut_right(34.0).center(32.0, 32.0), g::CLOSE, tr("Close"), Act::Close);
-    if !small {
+    if inline_search {
         let search = head.cut_right((head.w * 0.43).min(243.0)).inset(6.0, 4.0);
-        search_box(ui, search);
+        search_box(ui, search, false);
     }
     let grab_area = head;
     let dots = head.cut_right(24.0);
@@ -122,16 +124,18 @@ fn settings_heading(ui: &mut Ui, p: Page, mut head: Rect, small: bool) {
             ui.p.circle(dots.cx() + x, dots.cy() + y, 1.15, ui.c.faint);
         }
     }
-    ui.text(page(p).1, head, if small { 17.0 } else { 20.0 }, 600, ui.c.text);
+    ui.text(title, head, if small { 17.0 } else { 20.0 }, 600, ui.c.text);
     let grip = ui.spot(grab_area, tr("Drag to move Settings"), 10.0, Act::SettingsGrip);
     grip.tip = Some(tr("Drag to move Settings").into());
-    grip.detail = page(p).1.into();
+    grip.detail = title.into();
 }
 
 pub fn draw(ui: &mut Ui, p: Page) {
     let c = ui.c;
     let mut a = ui.p.area();
     let plan = navigation(a.w, a.h);
+    let query = settings_search::query(ui.st.draft(Field::SettingsSearch));
+    let selected = query.is_empty().then_some(p);
     let nav_area = a.cut_left(plan.width);
     if plan.compact {
         let mut nav = nav_area.inset(6.0, 9.0);
@@ -141,7 +145,7 @@ pub fn draw(ui: &mut Ui, p: Page) {
         let h = (nav.h / rows as f32).min(36.0);
         for pages in Page::ALL.chunks(plan.columns) {
             for (&x, r) in pages.iter().zip(nav.cut_top(h).columns(plan.columns, 2.0)) {
-                navigation_item(ui, r.inset(0.0, 1.0), x, p, true);
+                navigation_item(ui, r.inset(0.0, 1.0), x, selected, true);
             }
         }
     } else {
@@ -152,17 +156,24 @@ pub fn draw(ui: &mut Ui, p: Page) {
         top.cut_left(10.0);
         ui.text(smooth_core::APP, top, 15.0, 600, c.text);
         nav.cut_top(6.0);
+        search_box(ui, nav.cut_top(34.0), true);
+        nav.cut_top(8.0);
+        // Keep all of the fork's pages in view at the old sidebar threshold.
+        let step = (nav.h / Page::ALL.len() as f32).min(36.0);
         for x in Page::ALL {
-            navigation_item(ui, nav.cut_top(36.0).inset(0.0, 1.5), x, p, false);
+            navigation_item(ui, nav.cut_top(step).inset(0.0, 1.5), x, selected, false);
         }
     }
     ui.p.fill(rect(a.x, a.y + 16.0, 1.0, (a.h - 32.0).max(0.0)), 0.0, c.line);
     let narrow = a.w < 490.0;
     let mut a = a.inset(if narrow { 14.0 } else { 26.0 }, if plan.compact { 12.0 } else { 16.0 });
-    settings_heading(ui, p, a.cut_top(if narrow { 36.0 } else { 42.0 }), narrow);
-    if narrow {
+    let title = selected.map_or_else(|| tr("Search settings"), |p| page(p).1);
+    settings_heading(ui, title, a.cut_top(if narrow { 36.0 } else { 42.0 }), narrow, plan.compact && !narrow);
+    // Compact rails have no room for an editable field; retain the old
+    // accessible fallback in the header or just above the scroll body.
+    if plan.compact && narrow {
         let search = a.cut_top(34.0).inset(0.0, 2.0);
-        search_box(ui, search);
+        search_box(ui, search, false);
     }
     a.cut_top(8.0);
     if ui.st.config_save_pending {
@@ -170,8 +181,7 @@ pub fn draw(ui: &mut Ui, p: Page) {
     }
     // Measure the page by laying it out without painting.
     let h = {
-        let query=ui.st.draft(Field::SettingsSearch).trim().to_lowercase();
-        let mut l = List { heading: None, ui,query, a: rect(0.0, 0.0, a.w, 1e5), dry: true };
+        let mut l = List { heading: None, section: "", ui, query, a: rect(0.0, 0.0, a.w, 1e5), dry: true };
         rows(&mut l, p);
         1e5 - l.a.h
     };
@@ -180,8 +190,8 @@ pub fn draw(ui: &mut Ui, p: Page) {
 
 pub fn body(ui: &mut Ui, p: Page) {
     let a = ui.p.area();
-    let query=ui.st.draft(Field::SettingsSearch).trim().to_lowercase();
-    rows(&mut List { heading: None, ui, a, dry: false,query }, p);
+    let query = settings_search::query(ui.st.draft(Field::SettingsSearch));
+    rows(&mut List { heading: None, section: "", ui, a, dry: false, query }, p);
 }
 
 fn wrapped_height(sh: &smooth_compose::painter::Shared, text: &str, size: f32, width: f32) -> f32 {
@@ -207,21 +217,20 @@ struct List<'u, 'a, 'p> {
     ui: &'u mut Ui<'a, 'p>,
     a: Rect,
     dry: bool,
-    query:String,
+    query: String,
     heading: Option<Page>,
+    section: &'static str,
 }
 
 type Pick<'x> = (&'x str, bool, Change);
 
 impl List<'_, '_, '_> {
     fn matches(&self,title:&str,sub:&str)->bool {
-        let query=&self.query;
-        if query.is_empty(){return true;}
-        let text=format!("{title} {sub}").to_lowercase();
-        query.split_whitespace().all(|word|text.contains(word))
+        settings_search::matches(&self.query, [title, sub, self.section])
     }
-    fn section(&mut self, s: &str) {
-        if !self.ui.st.draft(Field::SettingsSearch).trim().is_empty(){return;}
+    fn section(&mut self, s: &'static str) {
+        self.section = s;
+        if !self.query.is_empty() { return; }
         self.a.cut_top(8.0);
         let r = self.a.cut_top(28.0);
         if !self.dry {
@@ -248,6 +257,7 @@ impl List<'_, '_, '_> {
     fn setting_card(&mut self, title: &str, sub: &str, ctl: f32) -> Option<(Rect, Rect)> {
         if !self.matches(title,sub){return None;}
         self.group_heading();
+        let sub = if !self.query.is_empty() && sub.is_empty() { self.section } else { sub };
         let ctl = self.control_width(ctl);
         let available = self.control_width(f32::MAX);
         let beside = (available - ctl - if ctl > 0.0 { 14.0 } else { 0.0 }).max(1.0);
@@ -350,7 +360,7 @@ impl List<'_, '_, '_> {
         }
     }
     fn note(&mut self, s: &str) {
-        if !self.matches(s,""){return;}
+        if !settings_search::matches(&self.query, [s, "", ""]) { return; }
         self.group_heading();
         let w = self.a.w - 8.0;
         let h = self.ui.p.shared().measure(s, 12.5, 400, Some(w)).1;
@@ -459,14 +469,18 @@ fn spotify(l: &mut List, cfg: &Config) {
     }
 }
 
-fn rows(l:&mut List,p:Page) {
-    if l.ui.st.draft(Field::SettingsSearch).trim().is_empty(){ page_rows(l,p); return; }
-    let top=l.a.y;
+fn rows(l: &mut List, p: Page) {
+    if l.query.is_empty() { page_rows(l, p); return; }
+    let top = l.a.y;
     for page in Page::ALL {
         l.heading = Some(page);
-        page_rows(l,page);
+        l.section = "";
+        page_rows(l, page);
     }
-    if top==l.a.y && !l.dry {l.ui.center(tr("No results"),l.a.cut_top(60.),14.,400,l.ui.c.dim);}
+    if top == l.a.y {
+        let r = l.a.cut_top(60.0);
+        if !l.dry { l.ui.center(tr("No results"), r, 14.0, 400, l.ui.c.dim); }
+    }
 }
 
 fn display_panels(l:&mut List) {
@@ -1171,6 +1185,28 @@ fn page_rows(l: &mut List, p: Page) {
                 (Stage::Failed(e), _) => l.button(&title, e, tr("Look again"), Act::LookForUpdate),
                 (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("No newer version at last check"), last()), tr("Look again"), Act::LookForUpdate),
                 (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
+            }
+            if crate::update::rollback_ui_available() && !u.installing() {
+                let title = tr("Return to an earlier stable version");
+                if !l.query.is_empty() {
+                    l.button(title, "", tr("Open"), Act::Open(What::Settings(Page::About)));
+                } else {
+                    match &u.rollback {
+                        RollbackView::Checking { ticket, .. } => {
+                            l.button(title, tr("Checking the published version…"), tr("Cancel"), Act::CancelRollback(*ticket));
+                        }
+                        RollbackView::Confirm { ticket, offer, .. } => {
+                            let label = format!("Smooth-zfr {} → {}", Version::own(), offer.version());
+                            l.button(&label, tr("Smooth will restart; your settings are backed up."), tr("Confirm rollback"), Act::ConfirmRollback(*ticket));
+                            l.button(title, "", tr("Cancel"), Act::CancelRollback(*ticket));
+                        }
+                        RollbackView::Unavailable(reason) => l.button(title, reason, tr("Look again"), Act::LookForRollback),
+                        RollbackView::Closed if !u.busy() => {
+                            l.button(title, "", tr("Check earlier version"), Act::LookForRollback);
+                        }
+                        _ => {}
+                    }
+                }
             }
             l.toggle(tr("Show update tips"),"",cfg.general.update_tips,|c|c.general.update_tips^=true);
             l.section(tr("See what is new"));
@@ -1888,7 +1924,7 @@ mod tests {
             for width in [340u32,440,612]{
                 gfx.offscreen(width,1600,1.0,|p|{
                     let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:960.,h:720.});let a=ui.p.area();
-                    workspace_suggestions(&mut List{ui:&mut ui,a,query:String::new(),dry:false,heading:None});
+                    workspace_suggestions(&mut List{ui:&mut ui,a,query:String::new(),dry:false,heading:None,section:""});
                     assert!(ui.out.spots.iter().any(|s|matches!(s.act,Act::WorkspaceSuggestion(Action::Toggle{before:false,..}))));
                     assert!(!ui.out.spots.iter().any(|s|matches!(s.act,Act::WorkspaceSuggestion(Action::Bind(_)|Action::Apply(_)|Action::Dismiss(_)))));
                 })?;
@@ -1898,7 +1934,7 @@ mod tests {
             for width in [340u32,440,612]{
                 gfx.offscreen(width,1600,1.0,|p|{
                     let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:960.,h:720.});let a=ui.p.area();
-                    workspace_suggestions(&mut List{ui:&mut ui,a,query:String::new(),dry:false,heading:None});
+                    workspace_suggestions(&mut List{ui:&mut ui,a,query:String::new(),dry:false,heading:None,section:""});
                     assert!(ui.out.spots.iter().any(|s|matches!(s.act,Act::WorkspaceSuggestion(Action::Toggle{before:true,..}))));
                     assert!(ui.out.spots.iter().any(|s|matches!(s.act,Act::WorkspaceSuggestion(Action::Apply(_)))&&workspace_suggestion_action_current(&st,&s.act)));
                     assert!(ui.out.spots.iter().any(|s|matches!(s.act,Act::WorkspaceSuggestion(Action::Dismiss(_)))));
@@ -1964,7 +2000,7 @@ mod tests {
                 let before=st.cfg.clone();
                 gfx.offscreen(w,1300,1.0,|p|{
                     let a=p.area();let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:960.,h:720.});
-                    panel_merge(&mut List{heading:None,ui:&mut ui,a,dry:false,query:String::new()});
+                    panel_merge(&mut List{heading:None,ui:&mut ui,a,dry:false,query:String::new(),section:""});
                     let merges:Vec<_>=ui.out.spots.iter().filter(|s|matches!(s.act,Act::PanelMerge(_))).collect();
                     assert_eq!(merges.len(),1);
                     assert!(matches!(&merges[0].act,Act::PanelMerge(current) if current==&plan));
@@ -1978,7 +2014,7 @@ mod tests {
             st.retire_panel_merge();st.panel_merge_undo=draft.finish(&st.cfg.bar,st.panel_merge_revision);
             gfx.offscreen(410,1300,1.0,|p|{
                 let a=p.area();let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:960.,h:720.});
-                panel_merge(&mut List{heading:None,ui:&mut ui,a,dry:false,query:String::new()});
+                panel_merge(&mut List{heading:None,ui:&mut ui,a,dry:false,query:String::new(),section:""});
                 assert!(ui.out.spots.iter().any(|s|matches!(&s.act,Act::PanelMergeUndo(undo) if st.panel_merge_undo.as_ref()==Some(undo))&&s.role==Role::Button));
                 assert!(!ui.out.spots.iter().any(|s|matches!(s.act,Act::PanelMerge(_))));
             })?;
@@ -2124,8 +2160,8 @@ mod tests {
             for width in [260u32,440,612] {
                 gfx.offscreen(width,1600,1.0,|p|{
                     let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:960.,h:720.});
-                    let a=ui.p.area();let query=tr("Status order").to_lowercase();
-                    status_order(&mut List{ui:&mut ui,a,dry:false,query,heading:None});
+                    let a=ui.p.area();let query=settings_search::query(tr("Status order"));
+                    status_order(&mut List{ui:&mut ui,a,dry:false,query,heading:None,section:""});
                     let rows:Vec<_>=ui.out.spots.iter().filter(|s|matches!(s.act,Act::StatusSelect(..))).collect();
                     assert_eq!(rows.len(),status_order_items(&st,1).len());
                     assert_eq!(rows.iter().filter(|s|s.role==Role::Radio(true)).count(),1);
@@ -2148,6 +2184,77 @@ mod tests {
         let narrow = navigation(416.0, 620.0);
         assert!(narrow.compact && narrow.columns == 1 && narrow.width < 60.0);
         assert!(navigation(456.0, 180.0).columns >= 3);
+    }
+
+    #[test]
+    #[ignore = "requires Windows native offscreen text rendering; run alone"]
+    fn settings_sidebar_search_reaches_fork_controls_at_each_size() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::settings_sidebar_search_reaches_fork_controls_at_each_size")) { return Ok(()); }
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+        let gfx = Gfx::new()?;
+        for language in [Lang::En, Lang::Ru, Lang::Pl] {
+            smooth_core::i18n::set_language(language);
+            let mut cfg = Config::default();
+            cfg.bar.all_apps = false;
+            cfg.search.recent = false;
+            cfg.general.show_app_audio_routing = true;
+            let mut st = State::new(cfg, SystemLook { dark: true, transparency: true, animations: false, h24: true, language });
+            let baseline = st.cfg.clone();
+            for (w, h) in [(880, 620), (680, 512), (416, 290)] {
+                let (w_f, h_f) = (w as f32, h as f32);
+                let ctx = Ctx { apps: 0, monitor: 1, w: w_f, h: h_f };
+                let navigation = navigation(w_f, h_f);
+                for (query, expected) in [
+                    ("", None),
+                    ("per-app audio", Some("Show per-app audio routing")),
+                    ("second click", Some("Minimize on second click")),
+                    ("all apps in start", Some("All apps in Start")),
+                    ("show recent files", Some("Show recent files")),
+                    ("qzxy_no_result_774", None),
+                ] {
+                    st.field = Some(Field::SettingsSearch);
+                    st.drafts.insert(Field::SettingsSearch, smooth_core::edit::TextBox::new(query));
+                    gfx.offscreen(w, h, 1.0, |p| {
+                        let mut ui = Ui::new(p, &st, ctx);
+                        draw(&mut ui, Page::General);
+                        let spots = &ui.out.spots;
+                        let mut fields = spots.iter().filter(|s| matches!(s.act, Act::Field(Field::SettingsSearch)));
+                        let field = fields.next().expect("search still reachable");
+                        assert!(fields.next().is_none());
+                        assert_eq!(field.role, Role::Field);
+                        assert_eq!(field.r.right() <= navigation.width, !navigation.compact);
+                        assert!(ui.out.caret.is_some());
+                        let pages: Vec<_> = spots.iter().filter(|s| matches!(s.act, Act::Open(What::Settings(_)))).collect();
+                        assert_eq!(pages.len(), Page::ALL.len());
+                        assert_eq!(pages.iter().filter(|s| s.role == Role::Radio(true)).count(), usize::from(query.is_empty()));
+                        for page in pages {
+                            let (a, b) = (page.r, field.r);
+                            assert!(a.right() <= b.x || b.right() <= a.x || a.bottom() <= b.y || b.bottom() <= a.y);
+                        }
+                        let clears: Vec<_> = spots.iter().filter(|s| matches!(s.act, Act::ClearSettingsSearch)).collect();
+                        assert_eq!(clears.len(), usize::from(!query.is_empty()));
+                        if let Some(clear) = clears.first() { assert!(clear.r.x >= field.r.right()); }
+                        let (area, total) = ui.out.body.expect("settings scroll body");
+                        if !query.is_empty() && expected.is_none() {
+                            assert!((total - 72.0).abs() < 1.0, "empty state occupies visible space: {total}");
+                        }
+                        if let Some(expected) = expected {
+                            p.inner(rect(0.0, 0.0, area.w, total), |p| {
+                                let mut ui = Ui::new(p, &st, ctx);
+                                let mut l = List { ui: &mut ui, a: rect(0.0, 0.0, area.w, total), query: settings_search::query(query), dry: false, heading: None, section: "" };
+                                rows(&mut l, Page::General);
+                                assert!((l.a.y + 12.0 - total).abs() < 1.0, "measure and draw agree");
+                                assert!(l.ui.out.spots.iter().any(|s| s.label == tr(expected)), "{language:?} {w} {expected}");
+                            });
+                        }
+                    })?;
+                }
+            }
+            assert_eq!(st.cfg, baseline);
+        }
+        smooth_core::i18n::set_language(Lang::En);
+        Ok(())
     }
 
     #[test]
@@ -2186,7 +2293,7 @@ mod tests {
                         assert!(area.w > 0.0 && area.h > 0.0);
                         p.inner(rect(0.0, 0.0, area.w, total), |p| {
                             let mut ui = Ui::new(p, &st, ctx);
-                            let mut list = List { heading: None, ui: &mut ui, a: rect(0.0, 0.0, area.w, total), dry: false, query: String::new() };
+                            let mut list = List { heading: None, section: "", ui: &mut ui, a: rect(0.0, 0.0, area.w, total), dry: false, query: String::new() };
                             rows(&mut list, page);
                             assert!((list.a.y + 12.0 - total).abs() < 1.0, "measure/paint mismatch {language:?} {w}x{h} {page:?}");
                             for spot in &list.ui.out.spots {
@@ -2348,8 +2455,8 @@ mod tests {
                 let mut reset=None;
                 gfx.offscreen(width,2400,1.0,|p|{
                     let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:960.,h:720.});
-                    let a=ui.p.area();let query=tr("Panel anchors by display").to_lowercase();
-                    display_anchors(&mut List{ui:&mut ui,a,query,dry:false,heading:None});
+                    let a=ui.p.area();let query=settings_search::query(tr("Panel anchors by display"));
+                    display_anchors(&mut List{ui:&mut ui,a,query,dry:false,heading:None,section:""});
                     let spots=&ui.out.spots;
                     let row=|s:&&crate::ui::Spot|s.detail.contains("second-fixture")&&s.detail.contains(island_name(Island::Status));
                     let selected=spots.iter().filter(row).find(|s|s.role==Role::Radio(true)).unwrap();assert_eq!(selected.label,tr("Left"));

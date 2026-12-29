@@ -458,12 +458,14 @@ impl App {
             }
             Act::Timer(s) => self.timer(s, false),
             Act::Focus => self.timer(self.st.cfg.home.focus_minutes * 60, true),
+            Act::Stopwatch => {
+                if self.st.timer.is_none() {
+                    self.start_timer(Timer::stopwatch(Instant::now()));
+                }
+            }
             Act::TimerPause => {
                 if let Some(t) = &mut self.st.timer {
-                    match t.paused.take() {
-                        Some(left) => t.ends = Instant::now() + left,
-                        None => t.paused = Some(t.left()),
-                    }
+                    t.toggle_pause(Instant::now());
                 }
                 self.cancel(Tick::Second);
                 self.dirty |= topic::TIMER;
@@ -1013,6 +1015,10 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 }
             }
             Act::LookForUpdate => self.look_for_update(),
+            Act::LookForRollback if at.slot == Slot::Sheet => self.look_for_rollback(at.monitor),
+            Act::ConfirmRollback(ticket) if at.slot == Slot::Sheet => self.confirm_rollback(ticket, at.monitor),
+            Act::CancelRollback(ticket) if at.slot == Slot::Sheet => self.cancel_rollback(ticket, at.monitor),
+            Act::LookForRollback | Act::ConfirmRollback(_) | Act::CancelRollback(_) => {}
             Act::Update => self.install_update(self.run.trial),
             Act::ColorPicker => {
                 self.close(false);
@@ -1089,7 +1095,11 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         }
     }
     fn timer(&mut self, secs: i64, focus: bool) {
-        self.st.timer = Some(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus });
+        let secs = secs.max(1);
+        self.start_timer(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs as u64), paused: None, focus });
+    }
+    fn start_timer(&mut self, timer: Timer) {
+        self.st.timer = Some(timer);
         self.cancel(Tick::Second);
         self.dirty |= topic::TIMER;
         if self.panel() == Some(&What::Start) {

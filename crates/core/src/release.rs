@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
+#[path = "release_rollback.rs"] pub mod rollback;
 
 /// Where releases come from.
 pub const UPSTREAM: &str = "0.6.0";
@@ -253,6 +254,7 @@ pub struct UpdateArtifacts {
     pub parent_pid: u32,
     pub parent_created: u64,
     pub handover_started: bool,
+    pub manual_rollback: bool,
     pub previous: ArtifactIdentity,
     pub candidate: ArtifactIdentity,
 }
@@ -291,6 +293,12 @@ impl Memory {
                 was.filter(|w| *w < own).map(|_| News::Updated)
             }
         }
+    }
+    /// Legacy-compatible suppression after an explicit downgrade. An
+    /// unchanged automatic-updates preference must not immediately reinstall
+    /// the version just left. Newer unrelated releases keep normal semantics.
+    pub fn hold_after_downgrade(&mut self, previous: Version) {
+        self.rolled_back = previous.to_string();
     }
     pub fn auto_allowed(&self, version: Version) -> bool {
         Version::parse(&self.rolled_back) != Some(version) && Version::parse(&self.failed) != Some(version)
@@ -418,6 +426,18 @@ mod tests {
         assert!(cache.conditional_etag().is_none());
     }
 
+    #[test]
+    fn explicit_downgrade_holds_only_the_departed_version_in_legacy_memory() {
+        let prior = Version(1, 9, 0);
+        let mut m = Memory { ran: prior.to_string(), ..Default::default() };
+        m.hold_after_downgrade(prior);
+        let mut loaded: Memory = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(loaded.begin(Version(1, 8, 3)), None);
+        assert!(!loaded.auto_allowed(prior));
+        assert!(loaded.auto_allowed(Version(1, 9, 1)));
+        assert_eq!(loaded.begin(prior), Some(News::Updated));
+        assert!(loaded.auto_allowed(prior));
+    }
     #[test]
     fn rollback_failure_notice_does_not_erase_automatic_quarantine() {
         let installed = Version(1, 1, 4);

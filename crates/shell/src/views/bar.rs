@@ -952,20 +952,23 @@ fn pill(f: &mut Flow, st: &State) {
         }
         Pill::Timer => {
             let Some(t) = &st.timer else { return };
-            let left = t.left().as_secs_f32();
+            let (shown, full) = t.shown();
             f.gap(10.0);
             f.add(28.0, |ui, r| {
-                ui.p.ring(r.cx(), r.cy(), 12.0, 3.0, left / t.total.max(1) as f32, c.accent, c.track);
+                ui.p.ring(r.cx(), r.cy(), 12.0, 3.0, full, c.accent, c.track);
                 ui.p.icon(if t.focus { g::FOCUS } else { g::TIMER }, r, 11.0, c.dim);
             });
             f.gap(10.0);
-            f.sized(&countdown(left.ceil() as i64), &countdown(t.total), 15.0, 600, c.text);
+            let like = if t.counts_up() { shown.replace(|c: char| c.is_ascii_digit(), "0") } else { countdown(t.total) };
+            f.sized(&shown, &like, 15.0, 600, c.text);
             f.gap(8.0);
             f.text(
                 if t.paused.is_some() {
                     tr("Paused")
                 } else if t.focus {
                     tr("Focus")
+                } else if t.counts_up() {
+                    tr("Stopwatch")
                 } else {
                     tr("Timer")
                 },

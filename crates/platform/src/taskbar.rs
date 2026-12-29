@@ -161,22 +161,99 @@ pub fn replacing() -> bool { ownership().phase != Phase::Released }
 pub fn hidden() -> bool {
     note().exists()
 }
-pub fn hide() {
-    let epoch = ownership().request();
-    ask(move || {
-        if !ownership().current(epoch) { return; }
-        let state = (!hidden()).then(|| unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32);
-        if state.is_some_and(|s| smooth_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
-            return;
-        }
-        if !ownership().ready(epoch) { return; }
-        // Out of sight first: that needs no answer.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct ExplorerBar { hwnd:isize, pid:u32, birth:u64 }
+
+fn appbar_identity() -> Option<ExplorerBar> {
+    let (h,pid)=primary_identity()?;
+    // A surviving secondary bar is not evidence that the new primary is
+    // ready to report its original AppBar state.
+    (crate::wins::class(crate::util::hwnd(h))=="Shell_TrayWnd")
+        .then(||process_birth(pid)).flatten().map(|birth|ExplorerBar{hwnd:h,pid,birth})
+}
+
+fn observe_state(
+    mut identify: impl FnMut()->Option<ExplorerBar>,
+    read: impl FnOnce()->u32,
+) -> Option<(ExplorerBar,u32)> {
+    let before=identify()?;
+    let state=read();
+    (identify()==Some(before)).then_some((before,state))
+}
+
+#[derive(Default)]
+struct CoverWork { queued:bool, pending:Option<u64> }
+impl CoverWork {
+    fn request(&mut self,epoch:u64)->bool {
+        self.pending=Some(epoch);
+        !std::mem::replace(&mut self.queued,true)
+    }
+}
+static COVER_WORK:Mutex<CoverWork>=Mutex::new(CoverWork{queued:false,pending:None});
+
+fn cover_work()->std::sync::MutexGuard<'static,CoverWork> {
+    COVER_WORK.lock().unwrap_or_else(|e|e.into_inner())
+}
+
+fn queue_cover(epoch:u64) {
+    if cover_work().request(epoch){ask(reconcile_cover);}
+}
+
+fn reconcile_cover() {
+    // At most one queued and one latest follow-up, even if Explorer is slow
+    // while the watch timer and multiple TaskbarCreated events race.
+    let pending=cover_work().pending.take();
+    if let Some(epoch)=pending { take_or_refresh(epoch); }
+    let mut work=cover_work();
+    if work.pending.is_some(){ask(reconcile_cover);}else{work.queued=false;}
+}
+
+fn take_or_refresh(epoch:u64) {
+    if !ownership().current(epoch){return;}
+    let Some((bar,state))=observe_state(appbar_identity,||unsafe{
+        SHAppBarMessage(ABM_GETSTATE,&mut data(HWND::default())) as u32
+    })else{return;};
+    let marker=note();
+    if !marker.exists() {
+        // A missing marker after Ready means an external restore, not leave
+        // to take the bar again. Don't replace the original if Explorer is
+        // absent or changes during the state read.
+        let can_record={
+            let owner=ownership();
+            owner.current(epoch)&&owner.phase==Phase::Pending
+        };
+        // Persistence may wait. No owner lock is held while writing, just
+        // as no owner lock is held across an Explorer IPC. A released epoch
+        // cannot post any hides afterward, and its queued restore follows us.
+        if !can_record||smooth_core::store::write_atomic(&marker,state.to_string().as_bytes()).is_err(){return;}
+    }
+    if appbar_identity()!=Some(bar)||!ownership().ready(epoch){return;}
+    cover();
+    // A redundant SETSTATE makes Explorer rearrange bars and can briefly
+    // expose a secondary bar. Reprove the exact original primary before
+    // requesting the transition on that HWND, never on a new shell.
+    if state & ABS_AUTOHIDE==0 && appbar_identity()==Some(bar)
+        && ownership().current(epoch) && marker.exists(){
+        let mut d=data(crate::util::hwnd(bar.hwnd));
+        d.lParam=LPARAM(ABS_AUTOHIDE as isize);
+        unsafe{SHAppBarMessage(ABM_SETSTATE,&mut d);}
         cover();
-        if state.is_some() && ownership().current(epoch) {
-            set_state(ABS_AUTOHIDE);
-            cover();
-        }
-    });
+    }
+}
+
+pub fn hide() {
+    let epoch=ownership().request();
+    queue_cover(epoch);
+}
+
+/// The early-start watch must retry the original capture while Explorer is
+/// absent, but it doesn't run the synchronous AppBar query on a ready lease.
+pub fn cover_or_retry() {
+    let pending={
+        let owner=ownership();
+        (owner.phase==Phase::Pending).then_some(owner.epoch)
+    };
+    if let Some(epoch)=pending{queue_cover(epoch);}else{cover();}
 }
 /// Hide what Explorer has shown again.
 pub fn cover() {
@@ -223,14 +300,13 @@ fn hide_visible(h: HWND) {
 }
 /// After Explorer restarted: its new taskbar knows nothing of the old one.
 pub fn cover_again() {
-    let epoch = match &*ownership() { state if state.phase == Phase::Ready => state.epoch, _ => return };
+    let epoch={
+        let owner=ownership();
+        if owner.phase==Phase::Released{return;}
+        owner.epoch
+    };
     cover();
-    ask(move || {
-        if ownership().current(epoch) && hidden() {
-            set_state(ABS_AUTOHIDE);
-            cover();
-        }
-    });
+    queue_cover(epoch);
 }
 /// Put everything back, without waiting for Explorer longer than that. The guard does what is not done by then.
 pub fn give_back(time: Duration) {
@@ -706,6 +782,32 @@ pub fn place(args:&[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn original_state_requires_a_live_exact_primary_across_the_read(){
+        let original=ExplorerBar{hwnd:31,pid:17,birth:10};
+        assert_eq!(observe_state(||None,||panic!("no AppBar query before Explorer")),None);
+        for next in [None,Some(ExplorerBar{birth:11,..original}),Some(ExplorerBar{hwnd:32,..original})]{
+            let mut observed=[Some(original),next].into_iter();
+            assert_eq!(observe_state(||observed.next().unwrap(),||ABS_AUTOHIDE),None);
+        }
+        assert_eq!(observe_state(||Some(original),||ABS_AUTOHIDE),Some((original,ABS_AUTOHIDE)));
+        // Zero may be a valid original state, but never when no primary was found.
+        assert_eq!(observe_state(||Some(original),||0),Some((original,0)));
+    }
+
+    #[test]
+    fn cover_work_coalesces_bursts_but_retries_the_latest_takeover(){
+        let mut work=CoverWork::default();
+        assert!(work.request(1));
+        assert_eq!(work.pending.take(),Some(1));
+        assert!(!work.request(1));
+        assert!(!work.request(2));
+        assert_eq!(work.pending.take(),Some(2));
+        work.queued=false;
+        assert!(work.request(3));
+        assert_eq!(work.pending.take(),Some(3));
+    }
+
     #[test]
     fn delayed_takeover_cannot_rehide_after_returning_the_bar() {
         let mut owner = Ownership::new();

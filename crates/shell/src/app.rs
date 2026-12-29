@@ -284,6 +284,14 @@ fn game_input_hidden(game: bool, covered: bool, panel: bool, menu: bool, cargo: 
     game && covered && !panel && !menu && !cargo
 }
 
+struct SwitchFocusReturn {
+    scope:crate::switch_session::CancelFocus,
+    holder:wins::WindowBirth,
+    source:wins::WindowBirth,
+    raw:isize,
+    monitor:isize,
+}
+
 /// Settings are intentionally left open when the user switches apps.
 fn transient_panel(panel: Option<&What>) -> bool {
     panel.is_some_and(|p| !matches!(p, What::Settings(_) | What::Welcome(_) | What::Switcher))
@@ -617,6 +625,7 @@ pub struct App {
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
     pub(crate) switch_session: crate::switch_session::SwitchSession,
+    switch_return: Option<SwitchFocusReturn>,
     // What was copied; see `clips`.
     pub pasting: Option<crate::clips::Pasting>,
     pub flight: Option<crate::clips::Flight>,
@@ -890,7 +899,7 @@ impl App {
         // apparent empty list, even if the file becomes readable later.
         let (data,kept)=owned_data_preflight(&util::data_dir(),run).map_err(owned_data_error)?;
         let _ = std::fs::create_dir_all(util::data_dir());
-        let smooth_core::config::ConfigStartup {config:cfg,migrate_dock,first_write} = Config::load_for_startup(&file("config.toml")).map_err(|_| {
+        let smooth_core::config::ConfigStartup {config:cfg,migrate_dock,first_write} = Config::load_for_startup(&file(smooth_core::config::PROFILE_FILE)).map_err(|_| {
             // Do not start the shell, native pin import or a default settings
             // writer when the existing profile could not be read/preserved.
             smooth_core::i18n::set_language(util::system_look().language);
@@ -1016,6 +1025,7 @@ impl App {
             tray_click: None,
             starting: vec![],
             switch_session: Default::default(),
+            switch_return: None,
             pasting: None,
             flight: None,
             shots: Default::default(),
@@ -1505,10 +1515,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // The second hand: a running timer, or a song that is being looked at.
         let home = self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Home | What::Music));
         let playing = self.st.track.as_ref().is_some_and(|t| t.playing);
-        let running = self.st.timer.as_ref().filter(|t| t.paused.is_none()).map(|t| t.left());
-        if let Some(left) = running {
-            let ms = left.subsec_millis() as u64 + 2;
-            self.after(Tick::Second, if ms > 990 || left.is_zero() { 1 } else { ms });
+        let timer = self.st.timer.as_ref().and_then(|t| t.next_tick(Instant::now()));
+        if let Some(delay) = timer {
+            self.after(Tick::Second, delay);
         } else if home && playing {
             self.after(Tick::Second, 1000);
         }
@@ -1660,7 +1669,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Tick::Second => {
-                if self.st.timer.as_ref().is_some_and(|t| t.paused.is_none() && t.left().is_zero()) {
+                if self.st.timer.as_ref().is_some_and(Timer::over) {
                     self.timer_done();
                 }
                 self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Home | What::Music)) { topic::MEDIA } else { 0 };
@@ -1729,7 +1738,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if !self.run.trial && taskbar::replacing() {
                     // Foreground changes also happen while the fullscreen window is temporarily
                     // inactive or reclassified; the native bar still belongs to this takeover.
-                    taskbar::cover();
+                    taskbar::cover_or_retry();
                     self.after(Tick::Cover, 500);
                 }
             }
@@ -1982,7 +1991,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
             Ev::Visible(on) => {
-                if !on {self.cancel_status_drag();}
+                if !on {self.cancel_status_drag();self.retire_rollback_preview();}
                 if self.visible!=on{self.retire_battery_edits();}
                 self.screen_time();
                 self.visible = on;
@@ -2140,6 +2149,43 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     pub(crate) fn switch_gesture_current(&self,id:u64)->bool {
         self.switch_current_front(id).is_some()
+    }
+    /// A long gesture can briefly focus our input HWND above a game. Save a
+    /// return receipt only before that explicit open, while its raw previous
+    /// foreground and the exact visible destination are still known.
+    pub(crate) fn open_switcher_on(&mut self,id:u64,monitor:isize) {
+        use crate::switch_session::{CancelFocus,Target};
+        self.switch_return=(||{
+            if !self.local_anchor_inputs_current(){return None;}
+            let (raw,external,origin)=self.switch_snapshot()?;
+            if self.switch_session.origin(id)!=Some(origin)||external!=origin||
+                !(self.covered.contains(&monitor)||wins::fullscreen(raw).is_some()||win::hidden_pointer().is_some()){
+                return None;
+            }
+            let input=self.screen(monitor).filter(|s|s.profile_inputs_ready())?.input;
+            let source=wins::WindowBirth::capture(raw)?;
+            let holder=wins::WindowBirth::capture(input)?;
+            (source.pid()==origin.pid&&holder.pid()==std::process::id()&&source.pid()!=holder.pid()
+                &&wins::foreground()==raw&&keys::latest_switch()==id).then_some(SwitchFocusReturn{
+                    scope:CancelFocus{id,holder:Target{hwnd:input,pid:holder.pid()},origin},holder,source,raw,monitor,
+                })
+        })();
+        self.open(What::Switcher,Some(monitor),None);
+    }
+    pub(crate) fn discard_switch_return(&mut self) {self.switch_return=None;}
+    pub(crate) fn return_cancelled_switch_focus(&mut self,id:u64) {
+        let Some(p)=self.switch_return.take()else{return;};
+        let same_scene=self.shown.panel.as_ref().is_some_and(|s|s.what==What::Switcher&&s.monitor==p.monitor)
+            &&self.screen(p.monitor).is_some_and(|s|s.input==p.scope.holder.hwnd&&s.profile_inputs_ready());
+        if p.scope.id!=id||!same_scene||!self.local_anchor_inputs_current()||!p.holder.live()||!p.source.live()
+            ||wins::root_owner(p.raw)!=p.scope.origin.hwnd{return;}
+        let h=util::hwnd(p.raw);
+        if unsafe{!IsWindowVisible(h).as_bool()||IsIconic(h).as_bool()}
+            ||!p.scope.permits(keys::latest_switch(),self.switch_current_front(id))
+            ||wins::foreground()!=p.scope.holder.hwnd{return;}
+        // One normal foreground request only. Don't restore a minimized
+        // game, replay a key, call the elevated helper or keep retrying.
+        let _=win::focus_now(p.raw);
     }
     fn switch_target_live(target:crate::switch_session::Target)->bool{
         wins::exists(target.hwnd)&&wins::root_owner(target.hwnd)==target.hwnd&&wins::pid(util::hwnd(target.hwnd))==target.pid
@@ -3292,8 +3338,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.limits();
             }
             Msg::Release(a) => self.newest(a),
+            Msg::RollbackOffer(ticket, offer) => self.rollback_preview(ticket, offer),
             Msg::Fetched(v) => {
-                if self.run.updates_allowed() && st.update.busy() {
+                if self.run.updates_allowed() && st.update.installing() {
                     st.update.stage = Stage::Fetching(v);
                     self.dirty |= topic::UPDATE;
                 }
@@ -3657,6 +3704,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.st.display_profiles.retire_edits();
         self.st.retire_workspace_suggestion_edits();
         self.retire_battery_edits();
+        self.retire_rollback_preview();
         self.shown.panel=Some(Panel{what:What::Settings(ready.page),monitor:ready.placement.monitor,from:Rect::default()});
         apply_settings_resume(&mut self.st,&ready);
         self.settings_y=Some(ready.placement.scroll);
@@ -4607,6 +4655,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.cancel_file_search();
         }
         let fresh = self.panel() != Some(&what);
+        if fresh || self.shown.panel.as_ref().is_some_and(|p| p.monitor != monitor) {
+            self.retire_rollback_preview();
+        }
         if self.shown.panel.as_ref().is_some_and(|p|p.what==What::Quick(Quick::Sound)&&
             (what!=p.what||p.monitor!=monitor)){self.st.retire_sound_controls();}
         if what!=What::Music{self.spotify_initial_queue=None;}
@@ -4655,6 +4706,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        self.retire_rollback_preview();
         self.retire_battery_edits();
         self.cancel_pending_tray_toggle();
         if self.panel()==Some(&What::Quick(Quick::Sound))||what==What::Quick(Quick::Sound){self.st.retire_sound_controls();}
@@ -4972,6 +5024,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.watch_outside();
             return;
         };
+        if p.what == What::Settings(Page::About) { self.retire_rollback_preview(); }
         if matches!(p.what,What::Settings(_)){self.st.display_profiles.retire_edits();self.st.retire_panel_merge();self.st.retire_workspace_suggestion_edits();}
         if p.what==What::Quick(Quick::Sound){self.st.retire_sound_controls();}
         if matches!(p.what,What::Home|What::Music){self.clear_media_refresh();}
@@ -5516,6 +5569,82 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             t.until += Duration::from_secs(6);
         }
     }
+    fn rollback_pane_current(&self, monitor: isize) -> bool {
+        let what = What::Settings(Page::About);
+        self.run.updates_allowed() && self.visible && !self.quit && self.display_focus_current()
+            && smooth_core::settings_search::query(self.st.draft(Field::SettingsSearch)).is_empty()
+            && self.shown.menu.is_none()
+            && self.shown.panel.as_ref().is_some_and(|p| p.monitor == monitor && p.what == what)
+            && self.front() == self.screens.iter().position(|s| s.m.id == monitor).map(|i| (i, Slot::Sheet))
+            && self.screen(monitor).is_some_and(|s| s.profile_inputs_ready()
+                && s.surface(Slot::Sheet).is_some_and(|surface| surface.what == what))
+    }
+
+    pub(crate) fn look_for_rollback(&mut self, display: isize) {
+        if !self.rollback_pane_current(display) || self.st.update.busy() || self.st.update.rollback_probe.is_some()
+            || !crate::update::rollback_available() { return; }
+        let now = Instant::now();
+        if self.st.update.rollback_retry.is_some_and(|retry| now < retry) { return; }
+        // At most one preview worker, and repeated failed checks do not
+        // hammer anonymous GitHub API limits.
+        self.st.update.rollback_retry = Some(now + Duration::from_secs(30));
+        self.st.update.rollback_ticket = self.st.update.rollback_ticket.wrapping_add(1);
+        let ticket = self.st.update.rollback_ticket;
+        self.st.update.rollback_probe = Some(ticket);
+        self.st.update.rollback = RollbackView::Checking { ticket, display };
+        self.dirty |= topic::UPDATE;
+        crate::update::look_rollback(&self.link, ticket);
+    }
+
+    fn rollback_preview(&mut self, ticket: u64, result: std::result::Result<crate::update::RollbackOffer, String>) {
+        if self.st.update.rollback_probe != Some(ticket) { return; }
+        self.st.update.rollback_probe = None;
+        let RollbackView::Checking { ticket: current, display } = &self.st.update.rollback else { return; };
+        let display = *display;
+        if ticket != *current { return; }
+        if !self.rollback_pane_current(display) { self.retire_rollback_preview(); return; }
+        self.st.update.rollback = match result {
+            Ok(offer) => RollbackView::Confirm { ticket, display, since: Instant::now(), offer },
+            Err(why) => RollbackView::Unavailable(why),
+        };
+        self.dirty |= topic::UPDATE;
+    }
+
+    pub(crate) fn cancel_rollback(&mut self, ticket: u64, display: isize) {
+        if self.rollback_pane_current(display) && self.st.update.rollback.ticket() == Some(ticket) {
+            self.retire_rollback_preview();
+        }
+    }
+
+    pub(crate) fn retire_rollback_preview(&mut self) {
+        let previous = std::mem::take(&mut self.st.update.rollback);
+        if previous.pending() && self.st.cfg.general.updates { self.later(Tick::Update, LOOK); }
+        if !matches!(previous, RollbackView::Closed) { self.dirty |= topic::UPDATE; }
+    }
+
+    pub(crate) fn confirm_rollback(&mut self, ticket: u64, display: isize) {
+        if !self.rollback_pane_current(display) || !crate::update::rollback_available()
+            || self.st.update.installing() || self.st.update.stage == Stage::Looking { return; }
+        let RollbackView::Confirm { ticket: shown, display: where_shown, since, offer } = &self.st.update.rollback else { return; };
+        if *shown != ticket || *where_shown != display { return; }
+        if since.elapsed() >= Duration::from_secs(120) {
+            self.retire_rollback_preview();
+            return;
+        }
+        let offer = offer.clone();
+        if !self.memory.auto_allowed(offer.version()) || !self.flush_config(ConfigFlush::Explicit) {
+            self.retire_rollback_preview();
+            return;
+        }
+        // Consume before any worker starts. No click on an old rendered
+        // button, or an active update, can authorize a second transaction.
+        self.retire_rollback_preview();
+        self.st.update.stage = Stage::Fetching(0.0);
+        self.stop_elevated_input();
+        self.dirty |= topic::UPDATE;
+        crate::update::fetch_rollback(&self.link, offer, self.run.trial);
+    }
+
     pub fn look_for_update(&mut self) { self.check_update(true); }
 
     fn check_update(&mut self, asked: bool) {
@@ -5606,7 +5735,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// A timer goes on in the next copy.
     fn keep_timer(&self) {
         if self.timer_store_blocked { return; }
-        if let Some(t) = &self.st.timer {
+        // Preserve the saved countdown format so a rollback to 1.8.3 has
+        // no stopwatch sentinel or unknown persistence logic to consume.
+        if let Some(t) = self.st.timer.as_ref().filter(|t| !t.counts_up()) {
             let t = KeptTimer { total: t.total, left: t.left().as_millis() as i64, at: util::now(), paused: t.paused.is_some(), focus: t.focus };
             let _ = store::save(&file("timer.json"), &t);
         }
@@ -6239,7 +6370,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if self.config_save_blocked {self.unsaved.config=false;return false;}
         if !self.unsaved.config{return true;}
         if let Some(lease)=self.config_first_write.as_ref(){
-            match self.st.cfg.save_first(&file("config.toml"),lease){
+            match self.st.cfg.save_first(&file(smooth_core::config::PROFILE_FILE),lease){
                 Ok(true)=>{self.config_first_write=None;self.unsaved.config=false;return true;}
                 _=>{
                     // Preserve the fifth checkpoint's fail-closed first-write
@@ -6249,7 +6380,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
         }
-        let cfg=&self.st.cfg;let path=file("config.toml");
+        let cfg=&self.st.cfg;let path=file(smooth_core::config::PROFILE_FILE);
         let outcome=self.config_retry.attempt(&mut self.unsaved.config,Instant::now(),mode!=ConfigFlush::Scheduled,||cfg.save(&path).is_ok());
         let pending=self.config_retry.pending();
         if self.st.config_save_pending!=pending{

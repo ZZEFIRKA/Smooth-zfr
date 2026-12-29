@@ -646,6 +646,48 @@ fn ui_polish_start_responsive_tiles_and_footer_stay_reachable() -> windows::core
 }
 
 #[test]
+#[ignore = "requires Windows native offscreen rendering; run alone"]
+fn ui_polish_start_categories_hide_independently_without_repinning() -> windows::core::Result<()> {
+    if crate::isolated_graphics_test(concat!(module_path!(), "::ui_polish_start_categories_hide_independently_without_repinning")) { return Ok(()); }
+    use smooth_core::config::{Config, Lang};
+    use smooth_platform::util::SystemLook;
+    use windows::Win32::System::WinRT::*;
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+    let gfx = smooth_compose::Gfx::new()?;
+    let mut cfg = Config::default();
+    cfg.bar.native_start_pins = false;
+    cfg.bar.start_pins = Some(vec!["keep".into(), "folder-app".into()]);
+    cfg.bar.start_local_hidden = vec!["removed".into()];
+    cfg.bar.folders_enabled = true;
+    cfg.bar.folders.insert("Tools".into(), vec!["folder-app".into()]);
+    let mut st = State::new(cfg, SystemLook { dark: true, transparency: true, animations: false, h24: true, language: Lang::En });
+    st.apps = ["keep", "folder-app", "catalog-only", "removed"].into_iter().map(|id| {
+        smooth_platform::apps::App { id: id.into(), name: id.into(), ..Default::default() }
+    }).collect();
+    st.recent = vec![("Fixture document".into(), "fixture-document".into())];
+    let expected = tiles(&st);
+    assert_eq!(expected, [("keep".into(), false), ("Tools".into(), true)]);
+    let ctx = Ctx { apps: 0, monitor: 0, w: 960.0, h: 720.0 };
+    for (recent, all) in [(false, false), (true, false), (false, true), (true, true), (false, false)] {
+        st.cfg.search.recent = recent;
+        st.cfg.bar.all_apps = all;
+        gfx.offscreen(720, 440, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            body(&mut ui);
+            assert!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::Launch(id) if id=="keep")));
+            assert_eq!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::Launch(id) if id=="catalog-only")), all);
+            assert_eq!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::Url(path) if path=="fixture-document")), recent);
+        })?;
+        assert_eq!(tiles(&st), expected);
+        assert_eq!(st.cfg.bar.start_pins.as_deref().unwrap(), ["keep", "folder-app"]);
+        assert_eq!(st.cfg.bar.start_local_hidden, ["removed"]);
+        assert_eq!(st.cfg.bar.folders["Tools"], ["folder-app"]);
+    }
+    Ok(())
+}
+
+#[test]
 fn pins_grow_to_five_rows() {
     let mut st = State::new(smooth_core::config::Config::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
     let ctx = Ctx { apps: 0, monitor: 0, w: 2400.0, h: 1200.0 };

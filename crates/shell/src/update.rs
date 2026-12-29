@@ -90,8 +90,15 @@ pub fn look(link: &Link, mut cache: CheckCache) {
     });
 }
 
+#[path = "update_manual_rollback.rs"]
+mod manual;
+pub use manual::{fetch_rollback, look_rollback, rollback_available, rollback_ui_available, RollbackOffer};
+
 /// Fetch it and put it in place. When that has worked, this program only has to end.
 pub fn fetch(link: &Link, r: Release, trial: bool) {
+    fetch_inner(link, r, trial, None);
+}
+fn fetch_inner(link: &Link, r: Release, trial: bool, rollback: Option<RollbackOffer>) {
     let link = link.clone();
     thread("update", move || {
         let done = if !normal_runtime(trial) || !smooth_platform::elevated_input::medium_process() {
@@ -110,9 +117,12 @@ pub fn fetch(link: &Link, r: Release, trial: bool) {
             // Repair a vacated installation name before an unrelated download
             // failure, but never move files while an elevated helper remains.
             let recovered=if vacant(&path){wait_helper().and_then(|_|repair_displaced_self(&path))}else{Ok(())};
-            recovered.and_then(|_|bytes(&link,&r)).and_then(|b|{
+            recovered.and_then(|_| {
+                if let Some(offer) = rollback.as_ref() { manual::recheck(&path, offer)?; }
+                bytes(&link, &r)
+            }).and_then(|b|{
                 // Existing normal update closes its helper before replacement.
-                wait_helper().and_then(|_|replace(&path,&b,&r,trial))
+                wait_helper().and_then(|_|replace_with(&path,&b,&r,trial,rollback.as_ref()))
             })
         };
         link.send(Msg::Updated(done));
@@ -312,11 +322,21 @@ fn lock_verified_stage(path: &Path, r: &Release) -> Option<std::fs::File> {
     (proof.size == r.size && proof.digest == r.sum).then_some(f)
 }
 
+#[cfg(test)]
 fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), String> {
+    replace_with(exe, bytes, r, trial, None)
+}
+
+fn replace_with(exe: &Path, bytes: &[u8], r: &Release, trial: bool, rollback: Option<&RollbackOffer>) -> Result<(), String> {
     if !normal_runtime(trial) || !smooth_platform::elevated_input::medium_process() || smooth_platform::elevated_input::broker_active() {
         return Err(tr("Restart Smooth normally to install an update.").into());
     }
-    if r.version <= release::Version::own() || !verified_bytes(bytes, r) {
+    let own = release::Version::own();
+    let allowed = match rollback {
+        None => r.version > own,
+        Some(offer) => manual::swap_allowed(exe, offer, r, bytes),
+    };
+    if !allowed || !verified_bytes(bytes, r) {
         return Err(tr("What arrived is not what was published").into());
     }
     // An earlier try may have moved the running image out of its name and
@@ -342,6 +362,9 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
         return Err(tr("An existing update staging or backup file was left untouched.").into());
     }
     let (_, previous) = read_artifact(exe, false).ok_or_else(|| tr("Smooth cannot verify its own file").to_owned())?;
+    if rollback.is_some_and(|offer| !manual::match_source(offer, &previous)) {
+        return Err(manual::unavailable());
+    }
     let candidate = write_stage(&new, bytes).map_err(|e| format!("{} {e}", tr("Smooth cannot change its own file:")))?;
     let Some((lock, actual)) = read_artifact(&new, false) else {
         let _ = delete_owned(&new, &candidate);
@@ -356,7 +379,7 @@ fn replace(exe: &Path, bytes: &[u8], r: &Release, trial: bool) -> Result<(), Str
     }
     let record = UpdateArtifacts { executable: path_key(exe), previous_version: release::Version::own().to_string(),
         candidate_version: r.version.to_string(), parent_pid: std::process::id(), parent_created,
-        handover_started: false, previous, candidate };
+        handover_started: false, manual_rollback: rollback.is_some(), previous, candidate };
     // Serialize the short ownership commit and both renames, not download
     // or candidate version testing. Cleanup uses the exact same claim.
     let Some(swap_claim)=HandoverClaim::lock(&record)else{
@@ -512,7 +535,15 @@ fn matches_handover(record: &UpdateArtifacts, exe: &Path, pid: u32, created: u64
         && record.parent_pid == pid && record.parent_created == created
         && record.executable == path_key(exe) && record.candidate_version == version
         && release::Version::parse(&record.previous_version) == Some(release::Version::own())
-        && release::Version::parse(version).is_some_and(|v| v > release::Version::own())
+        && release::Version::parse(version).is_some_and(|v| {
+            let own = release::Version::own();
+            if record.manual_rollback {
+                manual::canonical_install(exe)
+                    && release::rollback::handover_allowed(own, v, &record.candidate)
+            } else {
+                v > own
+            }
+        })
 }
 
 fn recovery_error()->String {
@@ -635,6 +666,12 @@ pub fn hand_over(pid: u32, parent_created: u64, version: &str, args: &[String]) 
         drop(locked);
         started
     };
+    if record.manual_rollback && manual::backup_and_hold(&exe, &record).is_err() {
+        // A missing/unwritable profile or quarantine record cannot authorize
+        // launching an older build. Newer settings were never overwritten.
+        if restore_previous(&exe, &me, &record) { let _ = start_verified(&record.previous); }
+        return;
+    }
     let ok = start_verified(&record.candidate).is_some_and(|mut p| {
         let at = Instant::now();
         let mut seen = false;
@@ -867,7 +904,7 @@ mod tests {
             candidate_version: release::Version::own().to_string(),
             parent_pid: std::process::id(), parent_created: guard::current_creation().unwrap().wrapping_add(1), handover_started: false,
             previous: read_artifact(previous, false).unwrap().1,
-            candidate: read_artifact(candidate, false).unwrap().1 }
+            candidate: read_artifact(candidate, false).unwrap().1, manual_rollback: false }
     }
 
     #[test]
@@ -1042,7 +1079,7 @@ mod tests {
         let next=release::Version(99,99,99);
         let record=UpdateArtifacts{executable:path_key(&exe),previous_version:release::Version::own().to_string(),
             candidate_version:next.to_string(),parent_pid:std::process::id(),
-            parent_created:guard::current_creation().unwrap().wrapping_add(4919),handover_started:false,previous,candidate};
+            parent_created:guard::current_creation().unwrap().wrapping_add(4919),handover_started:false,manual_rollback:false,previous,candidate};
         let claim=HandoverClaim::lock(&record).unwrap();
         std::fs::write(&ledger,serde_json::to_vec(&record).unwrap()).unwrap();
         // Before and between moves the same transaction claim blocks

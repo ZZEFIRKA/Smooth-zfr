@@ -38,6 +38,7 @@ pub mod result_binding;
 pub mod removal;
 pub mod search;
 pub mod settings_display;
+pub mod settings_search;
 pub mod stash;
 pub mod switch_capture;
 pub mod store;

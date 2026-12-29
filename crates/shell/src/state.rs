@@ -419,6 +419,7 @@ pub enum Act {
     CloseWindow(isize),
     Media(os::media::Cmd),
     Timer(i64),
+    Stopwatch,
     Focus,
     TimerPause,
     TimerStop,
@@ -534,6 +535,9 @@ pub enum Act {
     ReleaseTour(bool),
     SwitchDev,
     LookForUpdate,
+    LookForRollback,
+    ConfirmRollback(u64),
+    CancelRollback(u64),
     Update,
     ColorPicker,
     Quit,
@@ -562,15 +566,76 @@ pub struct Hit {
 
 #[derive(Clone, Debug)]
 pub struct Timer {
+    /// Countdown duration; zero only for an explicitly started stopwatch.
     pub total: i64,
+    /// When a countdown ends, or when the stopwatch began.
     pub ends: Instant,
+    /// Frozen remaining/elapsed duration while paused.
     pub paused: Option<Duration>,
     pub focus: bool,
 }
 impl Timer {
-    pub fn left(&self) -> Duration {
-        self.paused.unwrap_or_else(|| self.ends.saturating_duration_since(Instant::now()))
+    pub fn stopwatch(now: Instant) -> Self {
+        Self { total: 0, ends: now, paused: None, focus: false }
     }
+    pub fn counts_up(&self) -> bool { self.total == 0 }
+    fn value_at(&self, now: Instant) -> Duration {
+        self.paused.unwrap_or_else(|| if self.counts_up() {
+            now.saturating_duration_since(self.ends)
+        } else {
+            self.ends.saturating_duration_since(now)
+        })
+    }
+    pub fn left(&self) -> Duration { self.value_at(Instant::now()) }
+    pub fn toggle_pause(&mut self, now: Instant) {
+        if let Some(value) = self.paused {
+            let at = if self.counts_up() { now.checked_sub(value) } else { now.checked_add(value) };
+            if let Some(at) = at {
+                self.ends = at;
+                self.paused = None;
+            }
+        } else {
+            self.paused = Some(self.value_at(now));
+        }
+    }
+    pub fn over(&self) -> bool { !self.counts_up() && self.paused.is_none() && self.left().is_zero() }
+    pub fn shown(&self) -> (String, f32) {
+        let v = self.left();
+        let f = v.as_secs_f32();
+        let (seconds, ring) = if self.counts_up() {
+            (v.as_secs() as i64, (v.as_secs() % 60) as f32 / 60.0)
+        } else {
+            (f.ceil() as i64, f / self.total.max(1) as f32)
+        };
+        (smooth_core::date::countdown(seconds), ring)
+    }
+    pub fn next_tick(&self, now: Instant) -> Option<u64> {
+        if self.paused.is_some() { return None; }
+        let v = self.value_at(now);
+        let millis = v.subsec_millis() as u64;
+        Some(if self.counts_up() { 1002 - millis }
+            else if millis > 988 || v.is_zero() { 1 } else { millis + 2 })
+    }
+}
+
+#[test]
+fn stopwatch_monotonic_pause_resume_and_tick_do_not_expire() {
+    let now = Instant::now();
+    let mut watch = Timer::stopwatch(now);
+    assert_eq!(watch.next_tick(now), Some(1002));
+    assert!(!watch.over());
+    assert!(!watch.focus);
+    watch.toggle_pause(now + Duration::from_millis(1500));
+    assert_eq!(watch.value_at(now + Duration::from_secs(8)), Duration::from_millis(1500));
+    assert_eq!(watch.next_tick(now + Duration::from_secs(8)), None);
+    assert_eq!(watch.shown().0, "0:01");
+    assert!(!watch.over());
+    watch.toggle_pause(now + Duration::from_secs(8));
+    assert_eq!(watch.value_at(now + Duration::from_millis(9250)), Duration::from_millis(2750));
+    assert_eq!(watch.next_tick(now + Duration::from_millis(9250)), Some(252));
+    let timer = Timer { total: 10, ends: now, paused: None, focus: true };
+    assert!(timer.over());
+    assert_eq!(timer.next_tick(now), Some(1));
 }
 
 /// Something the pill says for a few seconds.
@@ -606,6 +671,27 @@ pub struct Update {
     pub looked: Option<i64>,
     /// A manual request may join (but never duplicate) an automatic check.
     pub check_requested: bool,
+    pub rollback: RollbackView,
+    pub rollback_ticket: u64,
+    pub rollback_probe: Option<u64>,
+    pub rollback_retry: Option<Instant>,
+}
+#[derive(Clone, Debug, Default)]
+pub enum RollbackView {
+    #[default]
+    Closed,
+    Checking { ticket: u64, display: isize },
+    Confirm { ticket: u64, display: isize, since: Instant, offer: crate::update::RollbackOffer },
+    Unavailable(String),
+}
+impl RollbackView {
+    pub fn pending(&self) -> bool { matches!(self, Self::Checking { .. } | Self::Confirm { .. }) }
+    pub fn ticket(&self) -> Option<u64> {
+        match self {
+            Self::Checking { ticket, .. } | Self::Confirm { ticket, .. } => Some(*ticket),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Stage {
@@ -633,10 +719,10 @@ impl Update {
             self.check_requested |= asked;
             return false;
         }
-        !self.installing()
+        !self.installing() && !self.rollback.pending()
     }
     pub fn busy(&self) -> bool {
-        self.installing() || self.stage == Stage::Looking
+        self.installing() || self.stage == Stage::Looking || self.rollback.pending()
     }
 }
 

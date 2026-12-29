@@ -275,11 +275,81 @@ fn read(say: Say, text: &str, today: Date) -> Option<Entry> {
     (!title.is_empty()).then_some(Entry { title, day: day.unwrap_or(today), explicit_day: day.is_some(), minutes })
 }
 
+/// A calendar-only calculation in Start search. Never creates an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaySum { Date(Date), Days(u64) }
+
+pub fn day_sum(text: &str, today: Date) -> Option<DaySum> {
+    day_sum_with(&words(), text, today)
+}
+
+fn day_sum_with(say: Say, text: &str, today: Date) -> Option<DaySum> {
+    if text.len() > 160 || !good_day(today) { return None; }
+    let text = narrow(text).to_lowercase().replace('+', " + ");
+    let low: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+    let mut ops = low.iter().enumerate().filter(|(_, s)| matches!(s.as_str(), "+" | "-" | "−" | "–"));
+    let (at, op) = ops.next()?;
+    if at == 0 || at + 1 == low.len() || ops.next().is_some() { return None; }
+    let from = date_operand(say, &low[..at], today)?;
+    let rhs = &low[at+1..];
+    let [first, ..] = rhs else { return None };
+    // Two separate numeric tokens are not joined, and a missing separator
+    // can't transform an ISO date into a day count.
+    let digits = first.bytes().take_while(u8::is_ascii_digit).count();
+    let (num, suffix) = first.split_at(digits);
+    let unit = match rhs {
+        [_] => Some(suffix),
+        [_, unit] if suffix.is_empty() => Some(unit.as_str()),
+        _ => None,
+    };
+    if unit.is_some_and(|u| matches!(u, "" | "d" | "day" | "days" | "д" | "день" |
+        "дня" | "дней" | "dzień" | "dni"))
+    {
+        let delta: i64 = num.parse().ok()?;
+        if delta > 365_250 { return None; }
+        let date = from.add(if op == "+" { delta } else { -delta });
+        return good_day(date).then_some(DaySum::Date(date));
+    }
+    let to = date_operand(say, rhs, today).filter(|_| op != "+")?;
+    Some(DaySum::Days(from.days().abs_diff(to.days())))
+}
+
+fn good_day(d: Date) -> bool {
+    (1..=9999).contains(&d.y) && (1..=12).contains(&d.m) && (1..=d.month_len()).contains(&d.d)
+}
+fn date_operand(say: Say, low: &[String], today: Date) -> Option<Date> {
+    if let [word] = low {
+        if word.len() == 10 && word.as_bytes().iter().enumerate()
+            .all(|(i, b)| if matches!(i, 4 | 7) { *b == b'-' } else { b.is_ascii_digit() })
+        {
+            return Date::parse(word).filter(|d| good_day(*d));
+        }
+        let short = word.strip_suffix('.');
+        let parts = short.unwrap_or(word).split('.').map(|s| {
+            (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i32>().ok()).flatten()
+        }).collect::<Option<Vec<_>>>();
+        let day = |y, m: i32, d: i32| {
+            let d = Date::new(y, u8::try_from(m).ok()?, u8::try_from(d).ok()?);
+            good_day(d).then_some(d)
+        };
+        match parts.as_deref() {
+            Some([d, m]) if short.is_some() => return (today.y..=today.y + 8)
+                .filter_map(|y| day(y, *m, *d)).find(|x| *x >= today),
+            Some([y @ 1000..=9999, m, d]) => return day(*y, *m, *d),
+            Some([d, m, y @ 1000..=9999]) => return day(*y, *m, *d),
+            _ => {}
+        }
+    }
+    day_at(say, low, 0, today).filter(|(d, n)| *n == low.len() && good_day(*d)).map(|(d, _)| d)
+}
+
 /// The wide letters and signs of a Chinese or Japanese keyboard as ordinary ones.
-fn narrow(text: &str) -> String {
+pub(crate) fn narrow(text: &str) -> String {
     let one = |c: char| match c {
         '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
         '\u{3000}' => ' ',
+        '\u{0660}'..='\u{0669}' | '\u{06f0}'..='\u{06f9}' => (b'0' + (c as u32 & 15) as u8) as char,
+        '\u{066b}' => '.',
         c => c,
     };
     text.chars().map(one).collect()
@@ -302,30 +372,37 @@ pub fn timer(text: &str) -> Option<i64> {
     }
     None
 }
-/// `25`, `10m`, `1.5h`, `1h 30m`, `90s`, `1:30` → seconds.
+/// `25`, `10m`, `.5h`, `1h 30`, `90s`, `1:30`, `1:30:00` → seconds.
 pub fn duration(text: &str) -> Option<i64> { length(&words(), text) }
 fn length(say: Say, text: &str) -> Option<i64> {
     let t = narrow(text.trim()).to_lowercase();
     if let Ok(m) = t.parse::<i64>() {
         return (1..=1440).contains(&m).then(|| m * 60);
     }
-    if let Some((m, s)) = t.split_once(':') {
-        let (m,s)=(m.trim(),s.trim());
-        if m.is_empty() || s.is_empty() || !m.bytes().all(|b|b.is_ascii_digit()) || !s.bytes().all(|b|b.is_ascii_digit()) {return None;}
-        let seconds=s.parse::<i64>().ok()?;
-        if seconds>=60 {return None;}
-        let v = m.parse::<i64>().ok()?.checked_mul(60)?.checked_add(seconds)?;
+    if t.contains(':') {
+        let mut parts = t.split(':').map(|s| {
+            let s = s.trim();
+            (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i64>().ok()).flatten()
+        });
+        let (a, b) = (parts.next()??, parts.next()??);
+        let v = match parts.next() {
+            None if b < 60 => a.checked_mul(60)?.checked_add(b)?,
+            Some(Some(c)) if b < 60 && c < 60 && parts.next().is_none() =>
+                a.checked_mul(3600)?.checked_add(b * 60 + c)?,
+            _ => return None,
+        };
         return (v > 0 && v <= DAY_MAX).then_some(v);
     }
 
     let mut total = 0i64;
+    let mut prev: Option<(i64, bool)> = None;
     let mut rest = t.as_str();
     while !rest.is_empty() {
         // Consume a complete number before the unit. Punctuation is not a
         // separator to discard: otherwise 1.5h silently becomes fifteen hours.
         let number_end = rest.find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | ',')).unwrap_or(rest.len());
-        let (num, tail) = rest.split_at(number_end);
-        let tail = tail.trim_start();
+        let (num, after_number) = rest.split_at(number_end);
+        let tail = after_number.trim_start();
         let unit_end = tail.find(|c: char| !c.is_alphabetic()).unwrap_or(tail.len());
         let unit=&tail[..unit_end];
         let scales=[
@@ -334,12 +411,25 @@ fn length(say: Say, text: &str) -> Option<i64> {
             (1,has(say,|w|&w.seconds,unit)),
         ];
         let mut matches=scales.into_iter().filter(|(_,valid)|*valid);
-        let k=matches.next()?.0;
-        if matches.next().is_some() {return None;}
+        let bare = tail.is_empty() && unit.is_empty();
+        let k = if bare {
+            // Only a final lower unit, separated by whitespace, is implicit.
+            // Unlike "1h 30", "1h30" and "1h 30.5" are still ambiguous.
+            let (last, spaced) = prev?;
+            if !spaced || !num.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            let value = num.parse::<i64>().ok()?;
+            if value >= 60 { return None; }
+            match last { 3600 => 60, 60 => 1, _ => return None }
+        } else {
+            let k = matches.next()?.0;
+            if matches.next().is_some() { return None; }
+            k
+        };
         let decimal = num.split_once(['.', ',']);
         let (integer, fraction) = decimal.map_or((num, None), |(i,f)| (i, Some(f)));
-        if integer.is_empty() || !integer.bytes().all(|b| b.is_ascii_digit()) { return None; }
-        let mut seconds = integer.parse::<i64>().ok()?.checked_mul(k)?;
+        if !integer.bytes().all(|b| b.is_ascii_digit()) || (integer.is_empty() && fraction.is_none()) { return None; }
+        let whole = if integer.is_empty() { 0 } else { integer.parse::<i64>().ok()? };
+        let mut seconds = whole.checked_mul(k)?;
         if let Some(f) = fraction {
             if f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit()) { return None; }
             let scale = 10i64.pow(f.len() as u32);
@@ -347,7 +437,9 @@ fn length(say: Say, text: &str) -> Option<i64> {
         }
         total = total.checked_add(seconds)?;
         if total > DAY_MAX { return None; }
-        rest = tail[unit_end..].trim_start();
+        let next = &tail[unit_end..];
+        rest = next.trim_start();
+        prev = Some((k, rest.len() < next.len()));
     }
     (total > 0).then_some(total)
 }
@@ -516,13 +608,35 @@ mod tests {
         assert_eq!((e.title,e.day,e.minutes),("歯医者".into(),t.add(1),Some(900)));
     }
     #[test]
+    fn date_arithmetic_does_not_consume_prices_bare_dates_or_partial_entries() {
+        let t = Date::new(2026, 12, 24);
+        let sum = |text| day_sum_with(&some(), text, t);
+        for (text, date) in [("today+90", t.add(90)), ("friday - 2 days", t.add(-1)),
+            ("завтра − 3 дня", t.add(-2)), ("jutro + 3 dni", t.add(4)),
+            ("2028-02-29 - 1", Date::new(2028, 2, 28)),
+            ("1.2.2027 + 7", Date::new(2027, 2, 8))] {
+            assert_eq!(sum(text), Some(DaySum::Date(date)), "{text}");
+        }
+        assert_eq!(sum("24.12. - today"), Some(DaySum::Days(0)));
+        assert_eq!(sum("today - 2027-01-01"), Some(DaySum::Days(8)));
+        for text in ["2027-01-01", "2027-02-29 - 2", "today + 2 3", "today + 1.5",
+            "today + 9999999999999", "today + tomorrow", "today + 15 min",
+            "24.12 - today", "today - tomorrow meeting", "today + - 2",
+            "today +", "+ 1", "9999-12-31 + 1", "2027-00-01 + 2"] {
+            assert_eq!(sum(text), None, "{text}");
+        }
+    }
+    #[test]
     fn durations() {
         for (s, v) in [("25", 1500), ("10m", 600), ("1h 30m", 5400), ("1h30", 0), ("90s", 90), ("1ч 30 мин", 5400), ("90 секунд", 90), ("1:30", 90), ("5 min", 300), ("0", 0), ("abc", 0), ("99999999999999999999h", 0),
             ("1.5h", 5400), ("2,5 min", 150), ("0.5 h 10m", 2400), ("1,25ч30сек", 4530),
-            ("0.5s", 1), ("1..5h", 0), ("1,5.0h", 0), ("1.5", 0), (".5h", 0),
+            ("0.5s", 1), ("1..5h", 0), ("1,5.0h", 0), ("1.5", 0), (".5h", 1800),
             ("1.h", 0), ("-1.5h", 0), ("1!5h", 0), ("24.001h", 0),
             ("1:-30",0),("1:60",0),("5-10 min",0),("5/10m",0),("1 30m",0),("5m!",0),
-            ("1 hour 2 minutes",3720),("1 godzinę 2 minuty",3720),("45 sekund",45)] {
+            ("1 hour 2 minutes",3720),("1 godzinę 2 minuty",3720),("45 sekund",45),
+            ("1h 30",5400),("1ч 30",5400),("1 min 15",75),("1:30:00",5400),("٠:٠١:٠٥",65),
+            ("1h .5m",3630),("1h 60",0),("1h -3",0),("1h 30.5",0),("1h 30 5",0),
+            ("1:60:00",0),("1:00:60",0),("1:1:1:1",0),("1:+2:3",0),("24:00:01",0)] {
             assert_eq!(duration(s).unwrap_or(0), v, "{s}");
         }
     }

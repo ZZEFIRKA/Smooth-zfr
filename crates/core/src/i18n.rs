@@ -138,6 +138,7 @@ struct Head {
 struct Texts {
     one: HashMap<&'static str, &'static str>,
     forms: HashMap<&'static str, Vec<&'static str>>,
+    english_aliases: OnceLock<HashMap<&'static str, Vec<&'static str>>>,
 }
 
 fn list(v: &'static str) -> Vec<&'static str> {
@@ -203,7 +204,7 @@ impl Head {
 impl Texts {
     fn parse(source: &'static str) -> Texts {
         let (forms, one): (Vec<_>, Vec<_>) = lines(source, false).partition(|(k, _)| k.contains('|'));
-        Texts { one: one.into_iter().collect(), forms: forms.into_iter().map(|(k, v)| (k, list(v))).collect() }
+        Texts { one: one.into_iter().collect(), forms: forms.into_iter().map(|(k, v)| (k, list(v))).collect(), english_aliases: OnceLock::new() }
     }
 }
 
@@ -337,8 +338,18 @@ fn legacy_table(lang: Lang) -> Option<&'static HashMap<&'static str, &'static st
     Some(slot.get_or_init(|| data.lines().filter_map(|l| l.split_once(" = ")).filter(|(key, value)| !key.is_empty() && !value.is_empty()).collect()))
 }
 
-fn extra(lang:Lang,key:&str)->Option<&'static str>{
-    let (ru,pl)=match key {
+// Keep the forward catalog unchanged while also indexing its keys for search.
+macro_rules! supplemental_texts {
+    ($($key:literal => ($ru:literal, $pl:literal $(,)?),)*) => {
+        fn extra(lang: Lang, key: &str) -> Option<&'static str> {
+            let (ru, pl) = match key { $($key => ($ru, $pl),)* _ => return None };
+            match lang { Lang::Ru => Some(ru), Lang::Pl => Some(pl), _ => None }
+        }
+        const EXTRA_KEYS: &[&str] = &[$($key),*];
+    };
+}
+
+supplemental_texts! {
         "Suggest profiles by display layout"=>("Предлагать профили по конфигурации экранов","Sugeruj profile według układu ekranów"),
         "Applies the saved shared layout. Individual display settings stay."=>("Применяется общий сохранённый вид. Настройки отдельных экранов сохраняются.","Stosuje zapisany wspólny układ. Ustawienia poszczególnych ekranów pozostają."),
         "Preview only. Never applies automatically."=>("Только предложение. Без автоматического применения.","Tylko podgląd. Nigdy nie stosuje automatycznie."),
@@ -527,6 +538,7 @@ fn extra(lang:Lang,key:&str)->Option<&'static str>{
         "Frosting"=>("Матовость","Szron"),
         "Edge fade"=>("Плавный край","Wygaszenie krawędzi"),
         "Blur"=>("Размытие","Rozmycie"),
+        "Stopwatch"=>("Секундомер","Stoper"),
         "System palette"=>("Палитра системы","Barwy systemu"),
         "Ink and blue"=>("Ночной синий","Atrament i błękit"),
         "Warm white"=>("Тёплый белый","Ciepła biel"),
@@ -570,17 +582,49 @@ fn extra(lang:Lang,key:&str)->Option<&'static str>{
         "Last known battery level"=>("Последний известный заряд","Ostatni znany poziom baterii"),
         "Reported battery level; accuracy may vary"=>("Заряд по данным устройства; точность может различаться","Poziom baterii podawany przez urządzenie; dokładność może się różnić"),
         "More device batteries"=>("Другие устройства","Więcej baterii urządzeń"),
-        _=>return None,
-    };
-    match lang {Lang::Ru=>Some(ru),Lang::Pl=>Some(pl),_=>None}
+        "Return to an earlier stable version"=>("Откат к предыдущей стабильной версии","Powrót do wcześniejszej wersji stabilnej"),
+        "Checking the published version…"=>("Проверяем опубликованную версию…","Sprawdzanie opublikowanej wersji…"),
+        "Smooth will restart; your settings are backed up."=>("Smooth перезапустится и сохранит копию настроек.","Smooth uruchomi się ponownie i zachowa kopię ustawień."),
+        "Confirm rollback"=>("Подтвердить откат","Potwierdź powrót"),
+        "Check earlier version"=>("Проверить предыдущую версию","Sprawdź wcześniejszą wersję"),
+        "A verified stable rollback is not available for this installation."=>("Проверенная стабильная версия для отката недоступна для этой установки.","Brak zweryfikowanej stabilnej wersji dla tej instalacji."),
 }
 
-pub fn tr(en: &'static str) -> &'static str {
-    let c = current();
+fn translated(c: &Locale, en: &'static str) -> &'static str {
     legacy_table(c.lang).and_then(|t| t.get(en).copied()).or_else(||extra(c.lang,en))
         .or_else(|| c.texts().one.get(en).copied().filter(|v| !v.is_empty()))
         .unwrap_or(en)
 }
+
+pub fn tr(en: &'static str) -> &'static str {
+    translated(current(), en)
+}
+
+/// English labels for displayed text, for Settings lookup only. Use the same
+/// precedence as `tr` and retain all keys if translations share a label.
+pub(crate) fn english_aliases(shown: &str) -> &'static [&'static str] {
+    let c = current();
+    if c.lang == Lang::En || shown.is_empty() { return &[]; }
+    let texts = c.texts();
+    let map = texts.english_aliases.get_or_init(|| {
+        let mut map: HashMap<_, Vec<_>> = HashMap::new();
+        let supplemental = if matches!(c.lang, Lang::Ru | Lang::Pl) { EXTRA_KEYS } else { &[] };
+        for key in texts.one.keys().copied()
+            .chain(legacy_table(c.lang).into_iter().flat_map(|t| t.keys().copied()))
+            .chain(supplemental.iter().copied())
+        {
+            let value = translated(c, key);
+            if value != key { map.entry(value).or_default().push(key); }
+        }
+        for names in map.values_mut() {
+            names.sort_unstable();
+            names.dedup();
+        }
+        map
+    });
+    map.get(shown).map_or(&[], Vec::as_slice)
+}
+
 /// Does this language have a translated key? New catalogs deliberately fall
 /// back to the English key for fork-only strings; never use another language.
 pub fn known(lang: Lang, en: &str) -> bool {

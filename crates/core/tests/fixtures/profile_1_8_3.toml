@@ -1,0 +1,106 @@
+# Synthetic v1.8.3 storage shape. Not copied from any user's device.
+[general]
+language = "ru"
+scale_percent = 117
+panel_keys = [2, 0, 1]
+sound_win_g = true
+clock_seconds = true
+show_app_audio_routing = true
+updates = false
+welcomed = true
+
+[general.shortcuts]
+sound = "Ctrl+Shift+F8"
+start = "Ctrl+Shift+K"
+
+[look]
+theme = "light"
+accent = "#985432"
+glass = "wallpaper"
+
+[saved_themes.Studio]
+frost = 33
+fade = true
+[saved_themes.Studio.look]
+accent = "#446688"
+
+[workspaces.Travel]
+order = ["pill", "apps", "status"]
+positions = []
+groups = []
+hidden = ["control:network"]
+edge = "bottom"
+offset = 3
+gap = 8
+radius = 10
+hide = "covered"
+reserve = false
+screens = false
+labels = false
+magnify = false
+icons = 21
+player = 240
+split = false
+seconds = false
+[workspaces.Travel.appearance]
+frost = 17
+
+[bar]
+edge = "top"
+apps_on = "own"
+hide = "covered"
+order = ["status", { tray-group = 7 }, "apps", "pill"]
+pin_policy_version = 3
+pins = ["LocalDock"]
+dock_unpinned = ["DockUnpin"]
+start_pins = ["Work", "Play"]
+start_local_hidden = ["NativeUnpin"]
+native_start_pins = false
+native_taskbar_pins = false
+all_apps = false
+hidden_controls = ["control:network", "control:weather", "control:voice"]
+status_order = ["clock", "sound", "tray"]
+background_blur = 3
+background_frost = 37
+player_width = 308
+spotify_only = true
+discord_enabled = false
+tray_toggle = false
+show_hidden_tray = false
+
+[bar.folders]
+Desk = ["Play", "Work"]
+
+[[bar.positions]]
+island = { tray-group = 7 }
+anchor = "left"
+
+[[bar.tray_groups]]
+id = 7
+icons = ["control:headset", "app:sample"]
+
+[[bar.battery_pins]]
+name = "Sample mouse"
+id = "test-mouse"
+
+[bar.displays.'\\.\DISPLAY2']
+hidden = ["clipboard", "memory"]
+local_apps = true
+hide_start = true
+status_order = ["sound", "clock"]
+anchor_overrides = [{ island = "status", anchor = "center" }]
+
+[bar.displays.'\\.\DISPLAY3']
+hidden = ["network"]
+
+[home]
+media = true
+stash = false
+todo = false
+
+[search]
+recent = false
+
+[alerts.calendar_reminders]
+enabled = true
+before_minutes = [5, 37, 1440]

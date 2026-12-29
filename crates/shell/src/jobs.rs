@@ -75,6 +75,7 @@ pub enum Msg {
     Github(Vec<(Date, u8, u32)>),
     Limits(u64, u64, Vec<Plan>, Found),
     Release(crate::update::Answer),
+    RollbackOffer(u64, Result<crate::update::RollbackOffer, String>),
     /// How much of the new version is here, 0–1.
     Fetched(f32),
     /// It is in place, or what went wrong.

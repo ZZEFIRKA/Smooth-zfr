@@ -84,6 +84,21 @@ impl FocusLease{
     }
 }
 
+/// Cancelling without a target may return only the foreground this exact
+/// gesture borrowed. Unlike a completion, it never gets a stale initial try.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct CancelFocus {
+    pub id:u64,
+    pub holder:Target,
+    pub origin:Target,
+}
+impl CancelFocus {
+    pub fn permits(self,latest:u64,observed:Option<(Target,Target)>)->bool {
+        self.id!=0&&self.id==latest&&self.holder!=self.origin
+            &&observed==Some((self.holder,self.origin))
+    }
+}
+
 /// A quick A completion gets one ordinary foreground attempt even if physical
 /// B arrived before the UI drained A. It must not synthesize compatibility
 /// input, borrow foreground or keep retrying while the newer gesture owns Alt.
@@ -123,6 +138,16 @@ mod tests {
     use super::*;
     fn target(hwnd: isize, pid: u32) -> Target {
         Target { hwnd, pid }
+    }
+    #[test]
+    fn cancelled_switch_must_still_own_the_exact_borrowed_foreground() {
+        let p=CancelFocus{id:3,holder:target(1,2),origin:target(20,30)};
+        assert!(p.permits(3,Some((p.holder,p.origin))));
+        assert!(!p.permits(4,Some((p.holder,p.origin))));
+        assert!(!p.permits(3,None));
+        assert!(!p.permits(3,Some((target(1,99),p.origin))));
+        assert!(!p.permits(3,Some((p.holder,target(20,99)))));
+        assert!(!p.permits(3,Some((p.origin,p.origin))));
     }
     #[test]
     fn empty_filter_or_all_closed_windows_are_not_a_new_gesture() {
