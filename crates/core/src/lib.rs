@@ -29,6 +29,7 @@ pub mod ics;
 pub mod bubble;
 pub mod looks;
 pub mod layout;
+pub mod vertical_geometry;
 pub mod notification_access;
 pub mod owned_data;
 pub mod pins;
