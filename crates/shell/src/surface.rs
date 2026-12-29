@@ -91,7 +91,17 @@ fn keyboard_page_navigation_keeps_focus_in_current_viewport(){
 }
 
 /// The scrolled part. It is painted in strips, and only the ones near the view exist.
+static TOUCH_RENDER:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+fn next_touch_render()->u64{
+    use std::sync::atomic::Ordering::SeqCst;
+    TOUCH_RENDER.fetch_update(SeqCst,SeqCst,|old|old.checked_add(1)).ok().unwrap_or(0)
+}
+#[test]
+fn touch_render_receipts_are_distinct_positive_generations(){
+    let a=next_touch_render();let b=next_touch_render();assert!(a>0&&b>a);
+}
 struct Body {
+    touch_render:u64,
     clip: ContainerVisual,
     scroller: ContainerVisual,
     strips: BTreeMap<i32, Layer>,
@@ -131,9 +141,11 @@ impl Body {
         thumb.SetOpacity(if rail_width > 0.0 && crate::scrollbar::thumb(area.h,total,0.0).is_some() {0.45} else {0.0})?;
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, rail_width, area, total, scroll: 0.0, out: Out::default() })
+        Ok(Body { touch_render:0,clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, rail_width, area, total, scroll: 0.0, out: Out::default() })
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
+        // Retire the old hit-map before any partial renderer failure.
+        self.touch_render=0;
         let k = cx.scale;
         let last = ((self.total / TILE).ceil() as i32 - 1).max(0);
         let from = (((self.scroll - TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
@@ -189,6 +201,7 @@ impl Body {
                 }
             }
         }
+        self.touch_render=next_touch_render();
         Ok(())
     }
     fn update_ring(&mut self, cx: &Cx, w: &What) -> Result<()> {
@@ -324,6 +337,7 @@ pub const STEP: f32 = 6.0;
 /// One content of the glass. Another panel is a new page fading in; another list under the
 /// same chrome keeps this page and cross-fades only the list.
 pub struct Page {
+    touch_render:u64,
     root: ContainerVisual,
     above: ContainerVisual,
     chrome: Layer,
@@ -353,6 +367,7 @@ impl Page {
         glass.content.Children()?.InsertAtTop(&root)?;
         glass.above.Children()?.InsertAtTop(&above)?;
         Ok(Page {
+            touch_render:0,
             root,
             above,
             chrome,
@@ -393,6 +408,7 @@ impl Page {
         self.paint_with_body(cx, glass, w, at, true, swap)
     }
     fn paint_with_body(&mut self, cx: &Cx, glass: &Glass, w: &What, at: Rect, redraw_body: bool, swap: bool) -> Result<()> {
+        self.touch_render=0;
         let k = cx.scale;
         let p = px(at, k);
         if (p.w, p.h) != (self.size.w, self.size.h) {
@@ -461,6 +477,7 @@ impl Page {
             self.hover(cx, None)?;
             self.focus(cx, w, None)?;
         }
+        self.touch_render=next_touch_render();
         Ok(())
     }
 
@@ -938,6 +955,31 @@ impl Page {
         // Paint may replace body rows (e.g. a settings integration status
         // changes). Never carry a pre-scroll positional Place across it.
         Ok(choose(b,b.scroll).map_or(PageNavigation::ClearFocus,PageNavigation::Focus))
+    }
+
+    /// Both chrome and body must still be the same successfully composed
+    /// page. Zero/overflow and replaced pages never lend a receipt.
+    pub fn touch_stamp(&self,place:Place)->Option<(u64,u64)>{
+        let body=match place{Place::Chrome(_)=>self.touch_render,Place::Body(_)=>self.body.as_ref()?.touch_render};
+        (self.touch_render!=0&&body!=0).then_some((self.touch_render,body))
+    }
+    /// Only the list under the contact scrolls. A button or another column
+    /// elsewhere in the popup cannot accidentally get the same gesture.
+    pub fn touch_list(&self, x: f32, y: f32) -> bool {
+        self.body.as_ref().is_some_and(|b| b.limit() > 0.0 && b.area.contains(x, y))
+    }
+
+    pub fn touch_scroll(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
+        let Some(body) = &mut self.body else { return Ok(false); };
+        let start = body.scroll;
+        body.go(cx, w, start + by, None)?;
+        Ok(body.scroll != start)
+    }
+
+    pub fn touchpad_wheel(&mut self,cx:&Cx,w:&What,delta:i32)->Result<bool>{
+        let Some(body)=&mut self.body else{return Ok(false);};
+        body.go(cx,w,body.scroll-delta as f32/120.0*92.0,None)?;
+        Ok(body.limit()>0.0)
     }
 
     /// Returns whether there was anything to scroll. The pointer may be anywhere on the page.

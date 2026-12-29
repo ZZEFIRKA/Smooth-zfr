@@ -15,6 +15,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[path = "pointer_touch.rs"]
+mod pointer_touch;
+pub use pointer_touch::{keyboard,Touch,configure_touch,retire_touch,touch_enabled,touch_live,touch_completed};
+pub use smooth_core::touch_route::Ticket as TouchTicket;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Left,
@@ -41,7 +46,9 @@ pub enum Ev {
     Release(isize, Button, i32, i32, Option<NativeTrayUp>),
     /// The mouse was taken away in the middle of a drag.
     Lost,
-    Wheel(isize, i32, i32, i32),
+    Wheel(isize, i32, i32, i32, bool),
+    Touch(isize, Touch, TouchTicket, i32, i32),
+    Keyboard(isize,u64,Option<(i32, i32, i32, i32)>),
     Key(u16),
     Char(char),
     Ime(isize,Ime),
@@ -523,10 +530,9 @@ pub fn push(e: Ev) {
         if let Ev::Strip(h) = &e {
             if q.iter().any(|pending| matches!(pending,Ev::Strip(old) if old==h)) { return; }
         }
-        if let (Ev::Move(a, ..), Some(Ev::Move(b, ..))) = (&e, q.back()) {
-            if a == b {
-                q.pop_back();
-            }
+        if matches!((&e,q.back()),(Ev::Move(a,..),Some(Ev::Move(b,..))) if a==b)
+            ||matches!((&e,q.back()),(Ev::Touch(a,Touch::Move,t,..),Some(Ev::Touch(b,Touch::Move,u,..))) if a==b&&t==u) {
+            q.pop_back();
         }
         q.push_back(e);
     });
@@ -575,6 +581,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         let me = id(h);
         let (x, y) = ((l.0 & 0xffff) as i16 as i32, (l.0 >> 16 & 0xffff) as i16 as i32);
         let [shell, explorer, call] = IDS.get();
+        if let Some(result) = pointer_touch::dispatch(h, m, w, POINT { x, y }) {return result;}
+        if pointer_touch::promoted_touch(h,m){return LRESULT(0);}
+        if m==WM_NCDESTROY{pointer_touch::forget_window(h);}
         match m {
             WM_MOUSEMOVE => {
                 if WATCHED.replace(me) != me {
@@ -610,7 +619,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_MOUSEWHEEL => {
                 let mut p = POINT { x, y };
                 let _ = ScreenToClient(h, &mut p);
-                push(Ev::Wheel(me, (w.0 >> 16) as i16 as i32, p.x, p.y));
+                let delta = (w.0 >> 16) as i16 as i32;
+                push(Ev::Wheel(me,delta,p.x,p.y,touch_enabled()&&pointer_touch::touchpad()));
             }
             WM_SETCURSOR => {
                 if let Ok(c) = LoadCursorW(None, if TEXT_CURSOR.get() { IDC_IBEAM } else { IDC_ARROW }) {
@@ -864,6 +874,12 @@ pub fn nudge(h: isize) {
 /// Does one of our windows hold the mouse?
 pub fn captured() -> bool {
     unsafe { !GetCapture().is_invalid() }
+}
+pub fn capture_owner()->isize{unsafe{id(GetCapture())}}
+/// The caller began a synchronous touch tap with no capture. Only that
+/// exact input may release its temporary native mouse capture.
+pub fn release_touch_capture(origin:isize){
+    if smooth_core::touch_route::owns_tap_capture(origin,capture_owner()){capture(None);}
 }
 pub fn capture(h: Option<isize>) {
     unsafe {

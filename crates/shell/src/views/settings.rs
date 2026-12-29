@@ -772,6 +772,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.pick(tr("Hover previews"),tr("Only when pointing at apps"),picks!(cfg.bar.hover_previews,bar.hover_previews;tr("Always")=>HoverPreviews::Always,tr("Several windows")=>HoverPreviews::Several,tr("Off")=>HoverPreviews::Never));
             l.pick(tr("Drag to restore"),tr("Hold a file over an app icon"),picks!(cfg.bar.drag_delay,bar.drag_delay;tr("Off")=>0,tr("250 ms")=>250,tr("450 ms")=>450,tr("800 ms")=>800));
             l.slider(tr("Hover delay"), tr("Time before a preview appears"), SettingSlider::PreviewDelay);
+            l.toggle(tr("Experimental touchscreen"),tr("Tap, list scroll and keyboard only; use a mouse for tray and dragging"),cfg.bar.experimental_touch,|c|c.bar.experimental_touch^=true);
             l.toggle(tr("Magnify icons"), "", cfg.bar.magnify, |c| c.bar.magnify ^= true);
             l.toggle(tr("Show names while pointing"), "", cfg.bar.labels, |c| c.bar.labels ^= true);
             let show=st.settings_choice==Some(SettingsChoice::PinReview);

@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Things that happen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tick {BookSave, DragRestore,
+pub enum Tick {BookSave, DragRestore, TouchHold, TouchFling,
     Outside,
     Minute,
     /// Live wall-clock seconds, separate from timer/music and minute workers.
@@ -572,6 +572,7 @@ pub struct App {
     pub turned: i32,
     /// A separate short-lived wheel accumulator for Home's exact date grid.
     pub(crate) calendar_wheel: crate::input::CalendarWheel,
+    pub(crate) touch: crate::input::TouchState,
     pub grab: crate::input::Grab,
     pub focus_tray: bool,
     pub(crate) status_focus_next: Option<crate::input::StatusFocus>,
@@ -614,7 +615,7 @@ pub struct App {
     move_size_probes:u8,
     pub game: bool,
     bubble:(isize,smooth_core::bubble::Bubble),
-    visible: bool,
+    pub(crate) visible: bool,
     stats_scope: crate::stats_scope::Visibility,
     power_scope: crate::power_scope::Visibility,
     desktop_index_scope: os::desktop_index::Demand,
@@ -987,6 +988,7 @@ impl App {
             last: (0, 0),
             turned: 0,
             calendar_wheel: Default::default(),
+            touch: Default::default(),
             grab: crate::input::Grab::None,
             focus_tray: false,
             status_focus_next: None,
@@ -1690,6 +1692,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 self.after(Tick::Discord,if self.st.discord.is_some(){1400}else{3200});
             }
+            Tick::TouchHold => self.touch_hold(),
+            Tick::TouchFling => self.touch_fling(),
             Tick::GamePointer => self.update_game_pointer(),
             Tick::KeyboardLayout => {
                 if self.keyboard_layout_visible() {
@@ -1816,6 +1820,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Tick::DesktopIndex=>self.refresh_desktop_index(),
             Tick::Look => {
                 self.look_around();
+                if self.st.cfg.bar.experimental_touch{self.sync_touch_policy();}
                 if self.failed < GIVE_BACK && keys::needs_start() {
                     self.take_keys();
                 }
@@ -2007,6 +2012,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             }
             Ev::Active(h, on) => {
+                self.sync_touch_keyboard_scope();
                 if !on&&(self.tray_handoff.as_ref().is_some_and(|p|p.input()==h)||self.click_tray_activation.is_some_and(|p|p.down.input==h)){self.cancel_tray_loan();}
                 if !self.screens.iter().any(|s| s.input == h) {
                     return;
@@ -2022,6 +2028,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.active = front_is_ours;
                 if self.tray_menu.is_some(){self.tray_foreground(false);return;}
                 if lost {
+                    self.reset_touch();
                     if !self.soft && transient_panel(self.panel()) && !matches!(self.panel(), Some(What::Music | What::Quick(Quick::Tray))) {
                         self.close(false);
                     } else {
@@ -2083,12 +2090,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
             Ev::Visible(on) => {
-                if !on { self.clear_layout_hint(); self.reset_weather_detail(); self.st.retire_timer_actions(); self.local_calendar_refresh.invalidate(); self.retire_clip_ocr(); }
+                if !on { self.reset_touch(); self.clear_layout_hint(); self.reset_weather_detail(); self.st.retire_timer_actions(); self.local_calendar_refresh.invalidate(); self.retire_clip_ocr(); }
                 if !on && self.st.clip_qr.take().is_some() { self.dirty |= topic::CLIP_SELECTION; }
                 if !on {self.cancel_status_drag();self.retire_rollback_preview();}
                 if self.visible!=on{self.retire_battery_edits();}
                 self.screen_time();
                 self.visible = on;
+                self.sync_touch_policy();
                 if !on {self.clear_calendar_toast();self.revoke_desktop_index();}
                 self.sync_media_refresh(false);
                 self.sync_power_scope(false);
@@ -3666,6 +3674,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Observation::new(epoch,all.iter().map(|m|(m.id,Display{name:m.name.clone(),primary:m.primary,x:m.x,y:m.y,w:m.w,h:m.h,scale_bits:m.scale.to_bits()})).collect())
     }
     fn build(&mut self) -> Result<()> {
+        self.reset_touch();win::configure_touch(false);
         self.clear_layout_hint();
         self.revoke_desktop_index();
         keys::configure_system_tools(false,&[]);
@@ -3702,6 +3711,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         self.restyle();
         self.sync_system_tools_key();
+        self.sync_touch_policy();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
@@ -3710,6 +3720,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.revoke_desktop_index();
         self.st.retire_timer_actions();
         self.local_calendar_refresh.invalidate();
+        self.reset_touch();win::configure_touch(false);
         self.reset_weather_detail();
         keys::configure_system_tools(false,&[]);
         keys::configure_lock_hint(false);
@@ -3775,7 +3786,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 // Re-publish exact names and force a successful compose
                 // before creating any new input or visibility leases.
                 self.st.display_profiles.replace(now.iter().map(|m|(m.id,m.name.clone())).collect());
-                self.sync_system_tools_key();
+                self.sync_system_tools_key();self.sync_touch_policy();
                 self.update_drop_access();self.dirty|=topic::ALL;
                 self.after(Tick::RadioBattery,0);
             }
@@ -4125,6 +4136,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// The elevated helper owns configured Win gestures only after its authenticated handshake.
     /// Other hooks stay with the medium UI; ordinary app launches stay in that process too.
     fn take_keys(&mut self) {
+        self.sync_touch_policy();
         if !self.elevated_input_allowed() { self.stop_elevated_input(); }
         let policy = self.hook_policy();
         let local = policy.local_menu(self.elevated_owns_win);
@@ -4577,6 +4589,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn pointer(&self) -> (i32, i32) {
         if self.run.hands_off {
             self.last
+        } else if let Some(point)=self.touch.action_point {
+            point
         } else {
             util::cursor()
         }
@@ -5237,6 +5251,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.calendar_wheel.reset();
         if self.panel()==Some(&What::Home){self.st.retire_timer_actions();}
         self.st.settings_file.retire_view();
+        self.reset_touch();
         self.reset_weather_detail();
         self.retire_clip_ocr();
         self.st.clip_qr = None;
@@ -6395,6 +6410,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if was.bar.edge_glow&&!self.st.cfg.bar.edge_glow {
             for screen in &self.screens{screen.clear_edge_glow();}
         }
+        if was.bar.experimental_touch!=self.st.cfg.bar.experimental_touch{self.sync_touch_policy();}
         if was.bar.hover_previews!=self.st.cfg.bar.hover_previews{self.reconcile_hover_previews(true);}
         if was.general.layout_language_hint!=self.st.cfg.general.layout_language_hint{self.clear_layout_hint();}
         if !was.bar.locked&&self.st.cfg.bar.locked{self.cancel_locked_layout_drag();}
@@ -6790,6 +6806,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.st.cfg.ai.claude && !self.run.hands_off && !self.quit && self.claude_access.enabled()
     }
     pub fn quit(&mut self) {
+        self.reset_touch();win::configure_touch(false);
         self.revoke_desktop_index();
         self.claude_access.set_enabled(false);
         self.codex_access.set_enabled(false);
@@ -6798,6 +6815,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.clear_power_scope();
     }
     fn leave(&mut self) {
+        self.reset_touch();win::configure_touch(false);
         self.revoke_desktop_index();
         self.book_save();
         self.clear_media_refresh();self.revoke_spotify_demand();

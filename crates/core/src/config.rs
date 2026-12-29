@@ -399,6 +399,9 @@ pub struct Bar {
 
     pub magnify: bool,
     pub middle_click_closes: bool,
+    /// Experimental direct touch only; old mouse/pointer promotion is default.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub experimental_touch:bool,
     pub labels: bool,
     pub disk: DiskShows,
     /// Explicit custom dock app IDs. Native Windows taskbar following is opt-in.
@@ -804,6 +807,7 @@ impl Default for Bar {
 
             magnify: true,
             middle_click_closes: false,
+            experimental_touch:false,
             labels: true,
             disk: DiskShows::Free,
             pins: None,
@@ -1336,6 +1340,7 @@ impl Config {
             }
             // Old builds always used automatic previews. Keep the explicit
             // new policy in the exact backup, never rewrite other fields.
+            if let Some(touch)=bar.remove("experimental_touch"){if touch.as_bool().is_none(){return false;}}
             if let Some(previews)=bar.remove("hover_previews"){
                 if !matches!(previews.as_str(),Some("always"|"several"|"never")){return false;}
             }
@@ -2106,6 +2111,17 @@ mod tests {
         assert!(!Config::downgrade_profile(b"[bar]\nstatus_order=[\"virtual-desktops\",\"virtual-desktops\"]\n".to_vec()));
         assert!(!Config::downgrade_profile(b"[bar]\nstatus_order=[\"virtual-desktops\",\"unknown\"]\n".to_vec()));
         assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nvirtual_desktop_indicator=true\n".to_vec()));
+    }
+    #[test]
+    fn experimental_touch_defaults_off_and_only_the_known_bool_downgrades(){
+        let old=Config::parse("[bar]\npreview_ms=220\nall_screens=false\n");
+        assert!(!old.bar.experimental_touch);
+        assert!(!toml::to_string_pretty(&old).unwrap().contains("experimental_touch"));
+        let mut next=old.clone();next.bar.experimental_touch=true;
+        let text=toml::to_string_pretty(&next).unwrap();assert_eq!(Config::parse(&text),next);assert!(Config::downgrade_profile(text.as_bytes().to_vec()));
+        assert!(!Config::downgrade_profile(text.replace("experimental_touch = true","experimental_touch = 1").into_bytes()));
+        assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nexperimental_touch=true\n".to_vec()));
+        next.bar.experimental_touch=false;assert_eq!(next,old);
     }
     #[test]
     fn hover_previews_default_is_unchanged_and_only_exact_choices_downgrade(){

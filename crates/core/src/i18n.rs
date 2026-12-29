@@ -384,6 +384,8 @@ macro_rules! supplemental_texts {
 }
 
 supplemental_texts! {
+        "Experimental touchscreen"=>("Экспериментальный сенсорный ввод","Eksperymentalna obsługa dotyku"),
+        "Tap, list scroll and keyboard only; use a mouse for tray and dragging"=>("Касания, прокрутка списков и клавиатура; для трея и перетаскивания используйте мышь","Tylko stuknięcia, przewijanie list i klawiatura; zasobnik i przeciąganie obsługuj myszą"),
         "Hover previews"=>("Предпросмотр при наведении","Podgląd po najechaniu"),
         "Only when pointing at apps"=>("Только при наведении на приложения","Tylko po najechaniu na aplikacje"),
         "Several windows"=>("Несколько окон","Kilka okien"),

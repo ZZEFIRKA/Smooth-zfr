@@ -201,3 +201,38 @@ mod tests {
         assert_eq!(v, [2, 3, 1, 4]);
     }
 }
+
+/// How much of a screen's height is left above the keyboard on it, both as `left, top, right, bottom`.
+/// A small keyboard that floats somewhere, or one on another screen, takes nothing.
+pub fn above_keyboard(screen: (i32, i32, i32, i32), keyboard: (i32, i32, i32, i32)) -> i32 {
+    let (left, top, right, bottom) = (i64::from(screen.0),i64::from(screen.1),i64::from(screen.2),i64::from(screen.3));
+    let whole=(bottom-top).clamp(0,i64::from(i32::MAX));
+    let (kl,kt,kr,kb)=(i64::from(keyboard.0),i64::from(keyboard.1),i64::from(keyboard.2),i64::from(keyboard.3));
+    let across=kr.min(right)-kl.max(left);
+    let docked=right>left&&kr>kl&&kb>kt&&kt>top&&kt<bottom&&kb>=bottom-8&&across*2>right-left;
+    if docked {
+        // On a very low screen there is no place for both.
+        ((kt-top).max(whole/3).min(whole)) as i32
+    } else {
+        whole as i32
+    }
+}
+
+#[cfg(test)]
+mod touch_keyboard_tests {
+    use super::*;
+    #[test]
+    fn a_docked_keyboard_takes_room_and_a_floating_one_does_not() {
+        let screen = (0, 0, 2880, 1920);
+        assert_eq!(above_keyboard(screen, (0, 1100, 2880, 1920)), 1100);
+        assert_eq!(above_keyboard(screen, (1800, 1300, 2700, 1800)), 1920);
+        assert_eq!(above_keyboard(screen, (0, 200, 2880, 1920)), 640);
+        // Hidden below the edge, and on the screen next to it.
+        assert_eq!(above_keyboard(screen, (0, 1920, 2880, 2700)), 1920);
+        assert_eq!(above_keyboard(screen, (2880, 1100, 5760, 1920)), 1920);
+        assert_eq!(above_keyboard((-1920, -200, 0, 880), (-1920, 500, 0, 880)), 700);
+        assert_eq!(above_keyboard(screen,(2880,1100,0,1920)),1920);
+        assert_eq!(above_keyboard(screen,(0,1100,2880,900)),1920);
+        assert_eq!(above_keyboard((i32::MIN,i32::MIN,i32::MAX,i32::MAX),(i32::MIN,0,i32::MAX,i32::MAX)),i32::MAX);
+    }
+}

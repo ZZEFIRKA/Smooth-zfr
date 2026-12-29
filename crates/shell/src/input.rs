@@ -8,6 +8,10 @@ use crate::ui::Role;
 use crate::uia::Ask;
 use crate::views::topic;
 use crate::win::{self, Button, Ev};
+
+#[path = "touch_input.rs"]
+mod touch_input;
+pub(crate) use touch_input::TouchState;
 use smooth_core::config::{Island, IslandAnchor};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
@@ -142,8 +146,8 @@ const ISLAND_DRAG: f32 = 7.0;
 const TAKE_DRAG: f32 = 6.0;
 /// A click on a preview may be a hurried one.
 const WINDOW_DRAG: f32 = 14.0;
-/// How far one notch of the wheel scrolls.
-const NOTCH: f32 = 92.0;
+/// How far one ordinary mouse-wheel notch scrolls.
+const NOTCH:f32=92.0;
 
 // These are the existing layout gesture thresholds, not a blanket mouse
 // disable. In particular a file/clipboard drag, Start pin, actual window
@@ -251,6 +255,7 @@ impl App {
         // input must win over a delayed Settings viewport restoration.
         let fresh_input=match &e {
             Ev::Press(h,..)|Ev::Wheel(h,..)=>self.index(*h).is_some(),
+            Ev::Touch(h,win::Touch::Down,t,..)=>self.touch_policy()&&(win::touch_live(*t)||win::touch_completed(*t))&&matches!(self.grab,Grab::None)&&!win::captured()&&self.index(*h).is_some(),
             Ev::Key(_)|Ev::Char(_)|Ev::Ime(..)=>self.index(wins::foreground()).is_some(),
             _=>false,
         };
@@ -263,7 +268,10 @@ impl App {
             if !matches!(&e,Ev::Press(..)){self.cancel_tray_loan();self.cancel_spotify_volume_drag();}
         }
         match e {
-            Ev::Move(h, x, y) => self.moved(h, x, y),
+            Ev::Move(h, x, y) => {
+                if self.touch.in_progress(){self.cancel_touch_input();}
+                self.moved(h, x, y);
+            }
             Ev::Leave(h) => {
                 if self.waiting(Tick::GamePointer){self.update_game_pointer();}
                 // Automatic checks only pretend to have a pointer, so Windows says it is not here.
@@ -273,12 +281,23 @@ impl App {
                     }
                 }
             }
-            Ev::Press(h,b,x,y,native)=>self.press(h,b,x,y,native),
+            Ev::Press(h,b,x,y,native)=>{
+                if self.touch.in_progress(){self.cancel_touch_input();}
+                self.press(h,b,x,y,native);
+            },
             Ev::Release(h,b,x,y,native)=>self.release(h,b,x,y,native),
             // Letting go ourselves also reports this, perhaps after the next press.
             Ev::Lost if !win::captured() => self.let_go(),
-            Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
-            Ev::Key(k) => self.key_down(k),
+            Ev::Wheel(h, d, x, y, fine) => {
+                if self.touch.in_progress(){self.cancel_touch_input();}
+                self.wheel(h,d,x,y,fine&&self.touch_policy());
+            }
+            Ev::Touch(h,kind,ticket,x,y)=>self.touch_input(h,kind,ticket,(x,y)),
+            Ev::Keyboard(h,token,bounds)=>self.touch_keyboard_event(h,token,bounds),
+            Ev::Key(k) => {
+                if self.touch.in_progress(){self.cancel_touch_input();}
+                self.key_down(k);
+            }
             Ev::Char(c) => self.typed(c),
             Ev::Ime(h,ime) => {if wins::foreground()==h && self.index(h).is_some(){self.ime(ime);}},
             _ => {}
@@ -674,16 +693,17 @@ impl App {
             return self.let_go();
         }
         let (x, y) = self.screens[n].point(x, y);
-        self.point(n, Some((x, y)));
+        if self.touch.action_point.is_none(){self.point(n, Some((x, y)));}
         self.hide_tip();
         self.show_focus(None);
         let hit = self.screens[n].hit(&self.st, x, y);
+        if !self.touch_action_matches(n,hit){return;}
         if self.shown.menu.is_some() && !matches!(hit, Some((Slot::Menu, _))) {
             self.close_menu();
             // The menu was in the way of whatever is under it: this click only closed it.
             return;
         }
-        if button==Button::Left {
+        if self.touch.action_point.is_none()&&button==Button::Left {
             let scrollbar=hit.and_then(|(slot,_)| {
                 let s=self.screens[n].surface(slot)?;
                 let (lx,ly)=s.local(x,y)?;
@@ -739,6 +759,7 @@ impl App {
             return;
         };
         let place = place.unwrap();
+        if !self.touch_action_matches(n,Some((slot,Some(place)))){return;}
         let local_headset_menu=local_headset_right(slot,&spot,button);
         let tray=native.filter(|p|p.input==h&&p.button==button&&spot.native_tray==Some(p.rendered)&&spot.native_tray_current(&self.st));
         // A tray right-click hands focus over on release, after the click is confirmed.
@@ -895,7 +916,7 @@ impl App {
         let status_captured=matches!(&self.grab,Grab::Status(drag) if drag.win==h&&self.status_drag_current(drag));
         let local_captured=matches!(&self.grab,Grab::LocalIsland(drag) if drag.frame.input==h&&self.local_anchor_drag_current(drag));
         let grab = std::mem::replace(&mut self.grab, Grab::None);
-        win::capture(None);
+        if self.touch.action_point.is_some(){win::release_touch_capture(h);}else{win::capture(None);}
         match grab {
             Grab::Press {win,slot,place,label,search,button:b,tray,local_headset_menu,status,..} if win==h&&b==button=>{
                 self.squeeze(n, slot, false);
@@ -903,7 +924,7 @@ impl App {
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                if hit!=Some((slot,Some(place)))||spot.label!=label||spot.status!=status{return;}
+                if hit!=Some((slot,Some(place)))||spot.label!=label||spot.status!=status||!self.touch_action_matches(n,hit){return;}
                 let local=local_headset_menu&&local_headset_right(slot,&spot,button);
                 if !local {
                     if !spot.native_tray_current(&self.st){
@@ -1588,7 +1609,7 @@ impl App {
         self.dirty |= topic::TRAY;
     }
 
-    fn wheel(&mut self, h: isize, delta: i32, x: i32, y: i32) {
+    fn wheel(&mut self, h: isize, delta: i32, x: i32, y: i32, fine: bool) {
         if matches!(self.grab,Grab::Scrollbar{..}) {self.calendar_wheel.reset();return;}
         let Some(n) = self.index(h) else {self.calendar_wheel.reset();return};
         let (x, y) = self.screens[n].point(x, y);
@@ -1698,7 +1719,7 @@ impl App {
         }
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
             let what = s.what.clone();
-            s.page.scroll(cx, &what, -delta as f32 / 120.0 * NOTCH)
+            if fine{s.page.touchpad_wheel(cx,&what,delta)}else{s.page.scroll(cx,&what,-(delta as f32/120.0)*NOTCH)}
         });
         self.hover = None;
         self.point(n, Some((x, y)));
@@ -1799,6 +1820,8 @@ impl App {
         self.commit_field();
         self.last_ime=None;
         let recording=matches!(self.st.field,Some(Field::CustomShortcut(_)))||matches!(f,Some(Field::CustomShortcut(_)));
+        // Editor identity is about to change. Retire only the old exact keyboard.
+        self.close_touch_keyboard();
         self.st.field = f;
         if recording {keys::configure_custom(self.hook_policy().custom);self.sync_system_tools_key();}
         if let Some(f) = f {
