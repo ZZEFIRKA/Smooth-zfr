@@ -78,15 +78,26 @@ pub fn local_now() -> i64 {
     to_local(now())
 }
 
-/// Live host blur is supported on Windows 11 (build 22000+).
-/// Unavailable build metadata chooses the wallpaper/solid fallback.
-pub fn live_glass_supported() -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
+fn windows_build() -> u32 {
+    static BUILD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BUILD.get_or_init(|| {
         reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber")
-            .and_then(|v| v.parse::<u32>().ok())
-            .is_some_and(|build| build >= 22000)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
     })
+}
+
+/// Unknown builds and failed backdrop initialization fall back to wallpaper.
+pub fn live_glass_supported() -> bool {
+    windows_build() >= 22000 || win10_backdrop::available(windows_build())
+}
+
+#[path = "util_win10_backdrop.rs"]
+mod win10_backdrop;
+
+/// Run before setting layered-window opacity. The latter disables the Windows 10 backdrop.
+pub fn enable_win10_backdrop(window: isize) -> bool {
+    win10_backdrop::enable(window, windows_build())
 }
 
 pub fn reg_u32(root: HKEY, path: &str, name: &str) -> Option<u32> {
