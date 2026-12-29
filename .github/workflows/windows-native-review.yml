@@ -1,10 +1,8 @@
-name: Windows native review gate
-
-# One isolated review-branch creation; no PR, schedule, dispatch, or main trigger.
+name: 1.9 rebuild internal Spotify native gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9.0-rebuild-spotify-internal
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -12,40 +10,69 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-review
-  cancel-in-progress: true
+  group: zfr-190-review-native-spotify-internal
+  cancel-in-progress: false
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9.0-rebuild-spotify-internal' && github.event.created }}
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
     steps:
-      - name: Checkout exact review commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Checkout only the exact reviewed source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          ref: 06b12adf91d8223a1654c684f60f6170ab6f668d
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Install pinned Rust MSVC toolchain
-        shell: pwsh
+      - name: Verify source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "06b12adf91d8223a1654c684f60f6170ab6f668d"
+          test "$(git rev-parse 'HEAD^{tree}')" = "e774d91042dda086d19ab7a5a9db228d33a09f08"
+          git log -1 --format='%H %T %s'
+      - name: Prepare pinned Windows MSVC toolchain
         run: |
           rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc +1.90.0-x86_64-pc-windows-msvc --version
-
-      - name: Check all Windows-native targets
-        shell: pwsh
-        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --jobs 2
-
-      # Default tests only. The opt-in native desktop, account, hardware and
-      # live Spotify probes stay ignored. Fixtures use memory, loopback HTTP,
-      # uniquely named private kernel objects, and disposable child/files.
-      - name: Run default Windows-native tests
-        shell: pwsh
+      - name: Check Windows-native targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --no-default-features --jobs 2
+      - name: Run default tests only
+        run: SMOOTH_HOME="$RUNNER_TEMP/smooth190-tests" cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --no-default-features --jobs 2 -- --test-threads=1
+      - name: Prove internal-only volume and repeat targeted source tests
         run: |
-          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
-          cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-spotify-specific"
+          if git grep -n -E 'SpotifySessionMixer|SpotifySessionError|SpotifyLocalVolumeChoice|Msg::SpotifyLocalVolume|Source::Windows|Mode::Windows|ISimpleAudioVolume|SetMasterVolume' -- crates/shell/src/spotify.rs crates/shell/src/spotify_volume.rs crates/shell/src/spotify_web.rs crates/shell/src/views/home.rs crates/platform/src/audio_spotify_session.rs; then
+            echo "Spotify must never expose or route Windows mixer volume."
+            exit 1
+          fi
+          checked() {
+            local expected="$1"
+            shift
+            cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features --jobs 2 "$@" | tee "$RUNNER_TEMP/exact-fixture.log"
+            grep -Fq "test result: ok. $expected passed; 0 failed" "$RUNNER_TEMP/exact-fixture.log"
+          }
+          checked 2 -p smooth-core --test profile_1_8_3 -- --test-threads=1
+          checked 1 -p smooth-core --lib exact_retry_after_never_shortens_a_real_server_deadline -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth permission_errors_are_not_transient_or_inferred_from_arbitrary_text -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth liked_denial_is_independent_sticky_and_never_treats_unknown_as_false -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth spotify_volume_denial_matches_current_device_even_without_any_scalar -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth exact_denial_does_not_change_device_or_account_and_only_a_put_403_is_sticky -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth native_volume_must_be_the_unique_internal_slider_and_a_valid_measured_scalar -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth old_or_automatic_spotify_desktop_requests_can_only_read -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth displayed_transport_is_reproved_after_the_http_read -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth spotify_retry_after_never_shortens_and_missing_is_conservative -- --test-threads=1
+      - name: Run isolated offscreen Spotify and separate Sound fixtures
+        run: |
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-spotify-offscreen"
+          for test in spotify_internal_volume_is_read_only_without_live_device_authority adaptive_player_real_spots_preserve_exact_volume_and_transport_sources compact_mixer_actual_spots_show_only_current_requested_dropdown settings_sidebar_search_reaches_fork_controls_at_each_size; do
+            cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --bin smooth --locked --no-default-features --jobs 2 "$test" -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/exact-offscreen.log"
+            grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/exact-offscreen.log"
+          done
