@@ -17,10 +17,11 @@ impl Denial {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlayerIssue { Denied(Denial), Unavailable }
+pub enum PlayerIssue { Denied(Denial), Unavailable, RateLimited }
 impl PlayerIssue {
-    pub fn failed(error: &str) -> Self {
-        Denial::from_error(error).map_or(Self::Unavailable, Self::Denied)
+    pub fn failed(error:&str)->Self{
+        if error=="Spotify: 429" {Self::RateLimited}
+        else {Denial::from_error(error).map_or(Self::Unavailable,Self::Denied)}
     }
     pub fn can_reuse_previous(self) -> bool { self == Self::Unavailable }
 }
@@ -38,7 +39,7 @@ impl ReadAccess {
             None => self.player = None,
             Some(PlayerIssue::Denied(denial)) => self.player = Some(denial),
             // A transient error cannot erase a known permission refusal.
-            Some(PlayerIssue::Unavailable) => {},
+            Some(PlayerIssue::Unavailable|PlayerIssue::RateLimited)=>{},
         }
     }
     pub fn observed_collection(&mut self, denial: Option<Denial>, complete: bool) {
@@ -91,7 +92,9 @@ mod tests {
             assert_eq!(got, PlayerIssue::Denied(denial));
             assert!(!got.can_reuse_previous());
         }
-        for error in ["Spotify: 429", "Server said 403 in its body", "Spotify: HTTP 4030", "HTTP 403", "timeout"] {
+        assert_eq!(PlayerIssue::failed("Spotify: 429"),PlayerIssue::RateLimited);
+        assert!(!PlayerIssue::RateLimited.can_reuse_previous());
+        for error in ["HTTP 429", "Server said 403 in its body", "Spotify: HTTP 4030", "HTTP 403", "timeout"] {
             assert_eq!(PlayerIssue::failed(error), PlayerIssue::Unavailable);
             assert!(PlayerIssue::failed(error).can_reuse_previous());
         }

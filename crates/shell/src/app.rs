@@ -1524,7 +1524,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         // When does what the pill shows run out?
         let now = Instant::now();
-        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until)];
+        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until),self.st.lock_key_hint.map(|(_,until)|until)];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -1676,6 +1676,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Tick::Pill => {
                 let now = Instant::now();
+                if self.st.lock_key_hint.is_some_and(|(_,until)|until<=now){self.st.lock_key_hint=None;}
                 if self.st.toast.as_ref().is_some_and(|t| t.until <= now) {
                     self.st.toast = None;
                 }
@@ -2731,6 +2732,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let music_open = self.panel() == Some(&What::Music);
         let st = &mut self.st;
         match m {
+            Msg::Key(keys::Key::LockHint(event)) => {
+                if self.lock_key_hint_allowed()&&keys::lock_hint_current(event)
+                    &&self.screens.iter().any(|s|s.side==Side::Here&&!self.covered.contains(&s.m.id)
+                        &&self.st.bar_shows(s.m.id,Island::Pill)&&s.surface(Slot::Bar(Island::Pill)).is_some_and(|p|p.what==What::Island(Island::Pill))) {
+                    self.st.lock_key_hint=Some((event,Instant::now()+Duration::from_millis(1500)));
+                    self.dirty|=topic::PILL;
+                }
+            }
             Msg::Key(k) => {
                 if self.hook_policy().allows_local(k, self.elevated_owns_win) { self.key(k); }
             }
@@ -3493,6 +3502,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     fn build(&mut self) -> Result<()> {
         keys::configure_system_tools(false,&[]);
+        keys::configure_lock_hint(false);
         self.retire_battery_edits();
         // Recreated input HWNDs cannot inherit an old Settings action even
         // when the complete display observation is unchanged.
@@ -3530,6 +3540,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn invalidate_display_topology(&mut self) {
         self.reset_weather_detail();
         keys::configure_system_tools(false,&[]);
+        keys::configure_lock_hint(false);
         if self.switch_session.current().and_then(|id|self.switch_session.monitor(id)).is_some(){
             // The local switcher's monitor receipt was made before this
             // topology invalidation. Do not bind it to a later identical map.
@@ -3915,6 +3926,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let on=self.hook_policy().system_tools&&!self.elevated_owns_win;
         let monitors=if on {self.screens.iter().map(|s|s.m.id).collect()}else{Vec::new()};
         keys::configure_system_tools(on,&monitors);
+        // Both optional local policies follow display rebuild and editor
+        // retirement. The passive lock hint does not keep a hook alive.
+        keys::configure_lock_hint(self.lock_key_hint_allowed());
+    }
+    fn lock_key_hint_allowed(&self)->bool{
+        self.st.cfg.general.lock_key_hint&&self.visible&&!self.quit&&!self.game&&!self.run.hands_off&&!self.run.trial
+            &&self.run.hook_keys_allowed()&&self.failed<GIVE_BACK&&self.native_editor.is_none()
+            &&!matches!(self.st.field,Some(Field::CustomShortcut(_)))&&!self.st.display_profiles.pending()&&win::display_inputs_current()
     }
     fn sync_discrete_shortcuts(&self) {
         let policy=self.hook_policy();
@@ -4568,7 +4587,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         let st=&mut self.st;
         st.spotify.control_view=crate::spotify::view_epoch();
-        let selected=!st.spotify.transient_player&&st.spotify.fresh_player(now)
+        let selected=st.spotify.web_action_ready(now)
             &&st.spotify.provider.is_some_and(|p|p.web&&p.view==st.spotify.control_view)
             &&st.spotify.volume_deadline().is_some_and(|t|t>now)
             &&crate::spotify::current_volume_proof(&st.spotify)
@@ -6092,6 +6111,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        if !was.bar.locked&&self.st.cfg.bar.locked{self.cancel_locked_layout_drag();}
         if was.general.switch_this_screen!=self.st.cfg.general.switch_this_screen{
             self.cancel_switch_for_action();
         }
@@ -6164,6 +6184,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         if !was.general.ctrl_esc_key && self.st.cfg.general.ctrl_esc_key {self.st.ctrl_esc_gate.reenable();}
         if was.general.ctrl_esc_key!=self.st.cfg.general.ctrl_esc_key {self.sync_discrete_shortcuts();}
+        if was.general.lock_key_hint!=self.st.cfg.general.lock_key_hint {
+            self.st.lock_key_hint=None;
+            keys::configure_lock_hint(self.lock_key_hint_allowed());
+            self.dirty|=topic::PILL;
+        }
         let claude=(self.st.cfg.ai.claude||self.st.cfg.ai.claude_desktop)&&!self.run.hands_off&&!self.quit;
         let sources_changed=was.ai.claude_desktop!=self.st.cfg.ai.claude_desktop || was.ai.claude!=self.st.cfg.ai.claude;
         if sources_changed {self.claude_access.set_enabled(false);}

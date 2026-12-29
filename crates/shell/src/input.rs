@@ -36,6 +36,9 @@ pub enum Grab {
         x: f32,
         y: f32,
         drag: Option<String>,
+        /// The actual layout gesture available at mouse-down. A later
+        /// popup replacement cannot disguise a tray drag as a Start drag.
+        layout_origin:Option<f32>,
         status: Option<StatusItem>,
         take: Option<u64>,
     },
@@ -49,8 +52,9 @@ pub enum Grab {
     Scrollbar { win:isize, slot:Slot, what:What, key:crate::views::Key, grip:f32 },
     /// Drag the centre of Settings, keeping the point originally under the pointer.
     Settings(f32, f32),
-    /// An app being moved along the bar.
-    App(String, isize),
+    /// An app being moved along the bar, with the original relative order
+    /// and effective pins so a new lock can retire only its drag preview.
+    App(String, isize, Vec<String>, Vec<String>),
     Pin(String),
     /// The invisible Show Desktop target takes a normal click, not a drag.
     DesktopPress { win: isize, x: f32, y: f32, foreground: isize },
@@ -141,6 +145,34 @@ const WINDOW_DRAG: f32 = 14.0;
 /// How far one notch of the wheel scrolls.
 const NOTCH: f32 = 92.0;
 
+// These are the existing layout gesture thresholds, not a blanket mouse
+// disable. In particular a file/clipboard drag, Start pin, actual window
+// preview, slider, text edit or context click remains untouched.
+fn layout_press_threshold(slot:Slot,button:Button,drag:bool,status:bool,take:bool,tray_pop:bool,island_available:bool)->Option<f32>{
+    if button!=Button::Left||take{return None;}
+    match slot{
+        Slot::Bar(Island::Status) if status=>Some(APP_DRAG),
+        Slot::Pop if tray_pop&&drag=>Some(APP_DRAG),
+        Slot::Bar(Island::Status|Island::Apps|Island::TrayGroup(_)) if drag=>Some(APP_DRAG),
+        Slot::Bar(_) if !drag&&island_available=>Some(ISLAND_DRAG),
+        _=>None,
+    }
+}
+impl Grab {
+    fn layout_active(&self)->bool{
+        matches!(self,Self::App(..)|Self::IslandPress{..}|Self::Island(..)|Self::LocalIsland(_)|Self::TrayIcon{..}|Self::Status(_))
+    }
+    fn layout_press(&self,tray_pop:bool,island_available:bool)->Option<(f32,f32,f32)>{
+        let Self::Press{slot,button,x,y,drag,status,take,layout_origin,..}=self else{return None;};
+        let current=layout_press_threshold(*slot,*button,drag.is_some(),status.is_some(),take.is_some(),tray_pop,island_available);
+        let threshold=match (*layout_origin,current){(Some(a),Some(b))=>Some(a.min(b)),(a,b)=>a.or(b)};
+        threshold.map(|d|(*x,*y,d))
+    }
+    fn locked_cancel_at(&self,locked:bool,x:f32,y:f32,tray_pop:bool,island_available:bool)->bool{
+        locked&&(self.layout_active()||self.layout_press(tray_pop,island_available).is_some_and(|(px,py,d)|(x-px).hypot(y-py)>d))
+    }
+}
+
 impl App {
     fn index(&self, win: isize) -> Option<usize> {
         self.screens.iter().position(|s| s.input == win)
@@ -212,6 +244,11 @@ impl App {
         }
         self.at_the_edge(n);
         let (x, y) = self.screens[n].point(x, y);
+        if self.grab.locked_cancel_at(self.st.cfg.bar.locked,x,y,self.panel()==Some(&What::Quick(Quick::Tray)),self.shown.panel.is_none()||self.soft){
+            // A blocked drag must not become a launch merely because the
+            // pointer later comes back over the original app/widget.
+            self.cancel_locked_layout_drag();return;
+        }
         match &self.grab {
             Grab::None => {
                 self.point(n, Some((x, y)));
@@ -271,7 +308,7 @@ impl App {
                         let place = *place;
                         self.hide_tip();
                         self.feel(n, Slot::Bar(Island::Apps), place, None);
-                        self.grab = Grab::App(key, h);
+                        self.grab = Grab::App(key,h,self.st.order.clone(),self.st.effective_pins());
                         self.drag_app(n, x);
                     }
                     (Slot::Bar(i), None) if *win==h&&far > ISLAND_DRAG && (self.shown.panel.is_none() || self.soft) => {
@@ -592,6 +629,7 @@ impl App {
                             return;
                         }
                         Button::Left if self.shown.panel.is_none() || self.soft => {
+                            if self.st.cfg.bar.locked{return;}
                             win::capture(Some(h));
                             self.grab = Grab::IslandPress { win: h, island, x, y };
                             self.watch_outside();
@@ -689,7 +727,11 @@ impl App {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), search: crate::search_identity::pointer_key(&self.st,self.screens[n].m.id,slot,&spot,self.search_menu_for(slot)), button,x,y,drag:if spot.native_tray_current(&self.st){spot.drag.clone()}else{None},status:spot.status.clone(),take:spot.take,tray,local_headset_menu }
+                let drag=if spot.native_tray_current(&self.st){spot.drag.clone()}else{None};
+                let layout_origin=layout_press_threshold(slot,button,drag.is_some(),spot.status.is_some(),spot.take.is_some(),
+                    self.panel()==Some(&What::Quick(Quick::Tray)),self.shown.panel.is_none()||self.soft);
+                Grab::Press { win:h,slot,place,label:spot.label.clone(),search:crate::search_identity::pointer_key(&self.st,self.screens[n].m.id,slot,&spot,self.search_menu_for(slot)),
+                    button,x,y,drag,layout_origin,status:spot.status.clone(),take:spot.take,tray,local_headset_menu }
             }
         };
         self.watch_outside();
@@ -745,6 +787,10 @@ impl App {
             self.moved(h, x, y);
         }
         let (x, y) = self.screens[n].point(x, y);
+        if self.grab.locked_cancel_at(self.st.cfg.bar.locked,x,y,self.panel()==Some(&What::Quick(Quick::Tray)),self.shown.panel.is_none()||self.soft){
+            // A mouse-up can arrive with no intermediate move notification.
+            self.cancel_locked_layout_drag();return;
+        }
         let monitor = self.screens[n].m.id;
         // A queued mouse-up may arrive before the queued capture-loss event.
         // Snapshot the actual native capture before releasing it ourselves.
@@ -826,7 +872,7 @@ impl App {
                     }
                 }
             }
-            Grab::App(id, _) => self.drop_app(n, &id),
+            Grab::App(_,_,before,pins_before) => self.drop_app(Some(n),&before,&pins_before),
             Grab::Island(i, grip) => {
                 self.shown.held = None;
                 if button == Button::Left {
@@ -897,10 +943,9 @@ impl App {
                 self.end_spotify_volume_drag(win, slot, rect, pace, None, false);
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
-            Grab::App(id, win) => {
-                if let Some(n) = self.index(win) {
-                    self.drop_app(n, &id);
-                }
+            Grab::App(_,win,before,pins_before) => {
+                let n=self.index(win);
+                self.drop_app(n,&before,&pins_before);
             }
             Grab::Island(..)|Grab::LocalIsland(_) => {
                 self.shown.held = None;
@@ -1121,7 +1166,8 @@ impl App {
     }
 
     fn drag_app(&mut self, n: usize, x: f32) {
-        let Grab::App(id, _) = &self.grab else { return };
+        if self.st.cfg.bar.locked{return;}
+        let Grab::App(id,..) = &self.grab else { return };
         let id = id.clone();
         if unresolved_window(&id) { return; }
         let scale = self.screens[n].scale;
@@ -1142,7 +1188,22 @@ impl App {
             }
         }
     }
-    fn drop_app(&mut self, n: usize, _id: &str) {
+    fn drop_app(&mut self,n:Option<usize>,before:&[String],pins_before:&[String]){
+        if self.st.cfg.bar.locked{
+            // This drag may already have moved the task projection while the
+            // button was held. Restore just its preview, preserving new/live
+            // window records and explicit pin settings. No native focus/work.
+            for screen in &mut self.screens{
+                let _=screen.with(&self.st,self.motion,Slot::Bar(Island::Apps),|_,s|s.page.held=None);
+            }
+            let pins=self.st.effective_pins();
+            // A deliberate pin/unpin or native pin refresh may have arrived
+            // mid-drag. Honor that new authority, just as windows() does.
+            let changed=(pins.as_slice()!=pins_before).then_some(pins.as_slice());
+            smooth_core::tasks::cancel_drag_preview(&mut self.st.order,&mut self.st.tasks,before,changed);
+            self.dirty|=topic::APPS;return;
+        }
+        let Some(n)=n else{return;};
         let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| s.page.held = None);
         self.dirty |= topic::APPS;
         if self.st.cfg.bar.native_taskbar_pins { return; }
@@ -1153,6 +1214,7 @@ impl App {
         }
     }
     fn start_island_drag(&mut self, n: usize, i: Island, down_x: f32, x: f32) {
+        if self.st.cfg.bar.locked{self.cancel_locked_layout_drag();return;}
         let grip = self.screens[n].island(i).map_or(0.0, |r| down_x - r.cx());
         if self.soft {
             self.close(false);
@@ -1189,13 +1251,13 @@ impl App {
         Some(LocalAnchorFrame{monitor:s.m.clone(),input:s.input,show:s.show,scale:s.scale,w:s.ctx.w,h:s.ctx.h})
     }
     fn local_anchor_drag_current(&self,drag:&LocalAnchorDrag)->bool{
-        util::id(unsafe{GetCapture()})==drag.frame.input&&self.st.display_profiles.local_anchor_current(&self.st.cfg.bar,&drag.target)&&
+        !self.st.cfg.bar.locked&&util::id(unsafe{GetCapture()})==drag.frame.input&&self.st.display_profiles.local_anchor_current(&self.st.cfg.bar,&drag.target)&&
             self.index(drag.frame.input).and_then(|n|self.local_anchor_frame(n,drag.target.island())).as_ref()==Some(&drag.frame)
     }
     fn drop_local_anchor(&mut self,n:usize,drag:LocalAnchorDrag,x:f32,y:f32){
         // Mouse-up capture was proved before release. Recheck the surviving
         // screen/scope without capture now; never fall back to shared order.
-        if !self.st.display_profiles.local_anchor_current(&self.st.cfg.bar,&drag.target)||
+        if self.st.cfg.bar.locked||!self.st.display_profiles.local_anchor_current(&self.st.cfg.bar,&drag.target)||
             self.local_anchor_frame(n,drag.target.island()).as_ref()!=Some(&drag.frame){return;}
         let ctx=self.screens[n].ctx;
         if !local_anchor_drop_zone(crate::layout::edge_strip(&self.st,ctx),ctx.h,x,y){return;}
@@ -1205,6 +1267,7 @@ impl App {
         if applied{self.persist_pin_settings();}
     }
     fn drag_island(&mut self, n: usize, i: Island, x: f32) {
+        if self.st.cfg.bar.locked{return;}
         self.shown.held = Some((self.screens[n].m.id, i, x));
         self.dirty |= topic::VIEW;
     }
@@ -1219,7 +1282,7 @@ impl App {
             .unwrap_or_else(||crate::layout::anchor_at(x,screen.ctx.w))
     }
     fn place_island(&mut self, n: usize, i: Island, x: f32, anchor: IslandAnchor) {
-        if !win::display_inputs_current()||self.st.display_profiles.pending(){return;}
+        if self.st.cfg.bar.locked||!win::display_inputs_current()||self.st.display_profiles.pending(){return;}
         // This is the established shared placement path. A stale shared
         // gesture may never overwrite a newly explicit built-in local anchor.
         if Island::ALL.contains(&i)&&self.st.panels(self.screens[n].m.id).is_some_and(|p|p.compact||p.anchor_override(i).is_some()){return;}
@@ -1262,6 +1325,7 @@ impl App {
         Some(StatusFrame{monitor,island:surface.rect,scale:s.scale,rows})
     }
     fn start_status_drag(&mut self,n:usize,h:isize,key:StatusItem,place:Place,down:(f32,f32)){
+        if self.st.cfg.bar.locked{self.cancel_locked_layout_drag();return;}
         self.squeeze(n,STATUS_SLOT,false);
         self.feel(n,STATUS_SLOT,place,None);
         self.hide_tip();
@@ -1282,8 +1346,15 @@ impl App {
         }
     }
     fn status_drag_current(&self,drag:&StatusDrag)->bool{
-        util::id(unsafe{GetCapture()})==drag.win && self.st.display_profiles.status_current(&self.st.cfg.bar,&drag.target)
+        !self.st.cfg.bar.locked&&util::id(unsafe{GetCapture()})==drag.win && self.st.display_profiles.status_current(&self.st.cfg.bar,&drag.target)
             && self.index(drag.win).and_then(|n|self.status_frame(n)).as_ref()==Some(&drag.frame)
+    }
+    /// Retire only a bar/tray layout press or drag when the opt-in lock is
+    /// enabled. let_go's app branch explicitly rolls back a locked preview;
+    /// all other layout branches already release without mutating config.
+    pub(crate) fn cancel_locked_layout_drag(&mut self)->bool{
+        if !self.st.cfg.bar.locked||!self.grab.layout_active()&&self.grab.layout_press(self.panel()==Some(&What::Quick(Quick::Tray)),self.shown.panel.is_none()||self.soft).is_none(){return false;}
+        win::capture(None);self.let_go();true
     }
     /// Retire either of the explicitly scoped layout gestures without any
     /// fallback commit (display retirement, capture loss, new press, Escape).
@@ -1304,7 +1375,7 @@ impl App {
         }
     }
     fn drop_status(&mut self,n:usize,drag:StatusDrag,x:f32,y:f32){
-        if self.screens[n].m.id!=drag.target.monitor()||!self.st.display_profiles.status_current(&self.st.cfg.bar,&drag.target){return;}
+        if self.st.cfg.bar.locked||self.screens[n].m.id!=drag.target.monitor()||!self.st.display_profiles.status_current(&self.st.cfg.bar,&drag.target){return;}
         let hit=self.screens[n].hit(&self.st,x,y);
         if matches!(hit,Some((STATUS_SLOT,_))){
             let Some(next)=drag.frame.before(&drag.key,x,y)else{return;};
@@ -1363,6 +1434,7 @@ impl App {
     }
 
     fn drop_tray_icon(&mut self, n: usize, key: String, from: Option<u16>, x: f32, y: f32) {
+        if self.st.cfg.bar.locked{return;}
         let keys = self.st.tray_keys.clone();
         if !key.starts_with("control:") && keys.index(&key).is_none() {
             return;
@@ -2197,6 +2269,7 @@ impl App {
 
     pub fn key(&mut self, k: keys::Key) {
         use keys::Key;
+        if matches!(k,Key::LockHint(_)){return;} // passive local Msg only, never a shortcut or helper action
         // Never reinterpret a stale or privileged Custom event as a built-in
         // Win shortcut. These actions run in the same medium UI only.
         let k=match k{
@@ -2225,7 +2298,7 @@ impl App {
             }
         };
         match k {
-            Key::Custom(_)=>return, // handled before dispatch
+            Key::Custom(_)|Key::LockHint(_)=>return, // handled before dispatch
             Key::Win | Key::CtrlEsc(..) => {
                 if let Key::CtrlEsc(h,pid)=k {
                     if !keys::ctrl_escape_current(h,pid) {return;}
@@ -2708,6 +2781,55 @@ mod tests {
         assert!(!local_anchor_drop_zone(top,720.,f32::NAN,1.));
     }
     use super::*;
+
+    #[test]
+    fn locked_layout_rejects_only_existing_drag_gestures_not_clicks_or_start() {
+        let press=|slot,button,drag,status:Option<StatusItem>,take|Grab::Press{
+            win:1,slot,place:Place::Body(0),label:"fixture".into(),search:None,tray:None,local_headset_menu:false,
+            button,x:0.,y:0.,drag:if drag{Some("drag-key".into())}else{None},layout_origin:None,status,take,
+        };
+        let watched=[
+            (press(Slot::Bar(Island::Apps),Button::Left,true,None,None),false,true,APP_DRAG),
+            (press(STATUS_SLOT,Button::Left,true,None,None),false,true,APP_DRAG),
+            (press(STATUS_SLOT,Button::Left,false,Some(StatusItem::Clock),None),false,true,APP_DRAG),
+            (press(STATUS_SLOT,Button::Left,false,Some(StatusItem::Battery("receiver:exact".into())),None),false,false,APP_DRAG),
+            (press(Slot::Bar(Island::TrayGroup(3)),Button::Left,true,None,None),false,true,APP_DRAG),
+            (press(Slot::Pop,Button::Left,true,None,None),true,false,APP_DRAG),
+            (press(Slot::Bar(Island::Pill),Button::Left,false,None,None),false,true,ISLAND_DRAG),
+        ];
+        for (g,tray,can_island,threshold) in &watched{
+            assert!(!g.locked_cancel_at(false,50.,0.,*tray,*can_island));
+            assert!(!g.locked_cancel_at(true,*threshold,0.,*tray,*can_island));
+            assert!(g.locked_cancel_at(true,*threshold+0.1,0.,*tray,*can_island));
+        }
+        for (g,tray,can_island) in [
+            (press(Slot::Pop,Button::Left,true,None,None),false,true), // Start pins
+            (press(Slot::Pop,Button::Left,false,None,None),false,true), // real window preview
+            (press(Slot::Bar(Island::Apps),Button::Right,true,None,None),false,true),
+            (press(Slot::Bar(Island::Apps),Button::Middle,true,None,None),false,true),
+            (press(Slot::Bar(Island::Clipboard),Button::Left,false,None,Some(3)),false,true),
+            (press(Slot::Bar(Island::Pill),Button::Left,false,None,None),false,false),
+            (press(Slot::Sheet,Button::Left,false,None,None),false,true),
+        ]{assert!(!g.locked_cancel_at(true,100.,0.,tray,can_island));}
+        // The popup changed from Tray to Start while the exact old press
+        // was held; the stale tray key cannot slip into Start's drag path.
+        let mut old_tray=press(Slot::Pop,Button::Left,true,None,None);
+        if let Grab::Press{layout_origin,..}=&mut old_tray{*layout_origin=Some(APP_DRAG);}
+        assert!(!old_tray.locked_cancel_at(true,APP_DRAG,0.,false,true));
+        assert!(old_tray.locked_cancel_at(true,APP_DRAG+0.1,0.,false,true));
+        assert!(!old_tray.locked_cancel_at(false,100.,0.,false,true));
+        let actual_start=press(Slot::Pop,Button::Left,true,None,None);
+        assert!(!actual_start.locked_cancel_at(true,100.,0.,false,true));
+        // If a non-layout press has become a tray layout candidate instead,
+        // the current threshold also prevents the newly reclassified drag.
+        assert!(actual_start.locked_cancel_at(true,100.,0.,true,true));
+        for g in [Grab::App("id".into(),1,vec!["other".into()],vec![]),Grab::IslandPress{win:1,island:Island::Apps,x:0.,y:0.},Grab::Island(Island::Apps,0.),Grab::TrayIcon{key:"tray".into(),from:None}]{
+            assert!(g.locked_cancel_at(true,0.,0.,false,true));assert!(!g.locked_cancel_at(false,100.,0.,false,true));
+        }
+        for g in [Grab::Pin("start".into()),Grab::Window,Grab::Settings(0.,0.),Grab::DesktopPress{win:1,x:0.,y:0.,foreground:2},Grab::BookGrip(1,0.,0.,[0.;4])]{
+            assert!(!g.locked_cancel_at(true,100.,0.,true,true));
+        }
+    }
 
     #[test]
     fn keyboard_shortcuts_move_the_panel_to_the_pointer_monitor_on_first_press() {

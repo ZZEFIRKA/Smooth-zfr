@@ -10,6 +10,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 #[path="keys_custom.rs"] mod custom;
 pub use custom::{CustomEvent,configure_custom};
+#[path="keys_lock_hint.rs"] mod lock_hint;
+pub use lock_hint::{Event as LockHintEvent,Kind as LockKind};
 use smooth_core::custom_shortcuts::{Capture as CustomCapture,Decision as CustomDecision,Sample as CustomSample};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,6 +48,8 @@ pub enum Key {
     VolumeUp,
     VolumeDown,
     Mute,
+    /// Passive local lock-key measurement. Never consumed or sent by the helper.
+    LockHint(LockHintEvent),
 }
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -852,6 +856,58 @@ pub fn busy() -> bool {
     [VK_LWIN, VK_RWIN, VK_SHIFT, VK_CONTROL, VK_MENU, VK_RETURN, VK_V].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
 }
 
+// This option never starts a hook or changes a key verdict. Keep only the
+// two ephemeral physical lock-key samples on the existing local hook thread.
+static LOCK_HINT_POLICY:AtomicU64=AtomicU64::new(0);
+thread_local!{static LOCK_HINTS:RefCell<lock_hint::Observer>=RefCell::new(Default::default());}
+pub fn configure_lock_hint(on:bool){
+    let _=LOCK_HINT_POLICY.fetch_update(SeqCst,SeqCst,|old|lock_hint::next_revision(old,on));
+}
+fn lock_hint_revision()->Option<u64>{
+    if PHYSICAL_ONLY.load(SeqCst)||!WANTED.load(SeqCst)||THREAD.load(SeqCst)==0{return None;}
+    lock_hint::active_revision(LOCK_HINT_POLICY.load(SeqCst))
+}
+pub fn lock_hint_valid(revision:u64)->bool{lock_hint_revision()==Some(revision)}
+fn lock_hint_origin()->Option<lock_hint::Origin>{
+    unsafe {
+        let h=GetForegroundWindow();if h.is_invalid(){return None;}
+        let mut pid=0;let thread=GetWindowThreadProcessId(h,Some(&mut pid));
+        let mut again_pid=0;
+        (pid!=0&&thread!=0&&GetForegroundWindow()==h&&GetWindowThreadProcessId(h,Some(&mut again_pid))==thread&&again_pid==pid)
+            .then_some(lock_hint::Origin{hwnd:crate::util::id(h),pid,thread})
+    }
+}
+pub fn lock_hint_current(e:LockHintEvent)->bool{
+    lock_hint_valid(e.sample.revision)&&lock_hint::fresh(unsafe{GetTickCount64()}as u32,e.sample.at,1000)
+        &&lock_hint_origin()==Some(e.sample.origin)
+        // Expensive medium/fullscreen checks belong at local UI dispatch,
+        // not inside the low-level hook. Unproved/elevated foregrounds stay silent.
+        &&system_tools_origin()==Some((e.sample.origin.hwnd,e.sample.origin.pid))
+        &&lock_hint_origin()==Some(e.sample.origin)&&lock_hint_valid(e.sample.revision)
+}
+// Sample the documented low toggle bit, not !old or the asynchronous
+// "pressed recently" bit. The release sees the earlier passed press, if
+// Windows made that queue state available. Missing/unchanged is no notice.
+fn lock_hint_sample(k:&KBDLLHOOKSTRUCT,w:WPARAM,eligible:bool)->Option<(LockKind,Option<lock_hint::Sample>,bool,bool)>{
+    let v=VIRTUAL_KEY(k.vkCode as u16);
+    let kind=match v {VK_CAPITAL=>LockKind::Caps,VK_NUMLOCK=>LockKind::Num,_=>return None};
+    let revision=lock_hint_revision()?;
+    let down=matches!(w.0 as u32,WM_KEYDOWN|WM_SYSKEYDOWN);
+    let injected=k.flags.0&(LLKHF_INJECTED.0|LLKHF_LOWER_IL_INJECTED.0)!=0||k.dwExtraInfo==OURS;
+    let sample=(eligible&&!injected).then_some(revision).and_then(|revision|{
+        let origin=lock_hint_origin()?;
+        let on=unsafe{GetKeyState(v.0 as i32)}&1!=0;
+        (lock_hint_valid(revision)&&lock_hint_origin()==Some(origin)).then_some(lock_hint::Sample{origin,revision,at:k.time,on})
+    });
+    let first=sample.is_some()&&down&&unsafe{GetAsyncKeyState(v.0 as i32)}>=0;
+    Some((kind,sample,down,first))
+}
+fn lock_hint_passed(sample:Option<(LockKind,Option<lock_hint::Sample>,bool,bool)>,passed:bool){
+    let Some((kind,sample,down,first))=sample else{return;};
+    let e=LOCK_HINTS.with_borrow_mut(|o|o.observe(kind,sample.filter(|s|passed&&lock_hint_valid(s.revision)),down,first));
+    if let Some(e)=e {STATE.with_borrow(|(_,post)|{if let Some(p)=post.as_ref(){p(Key::LockHint(e));}});}
+}
+
 unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if code == HC_ACTION as i32 {
@@ -1048,9 +1104,16 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 // captured chord, let its actual release finish before unhooking.
                 if !privileged&&!WANTED.load(SeqCst)&&!custom::held()&&!SYSTEM_TOOLS_HELD.load(SeqCst){PostQuitMessage(0);}
                 if verdict.swallow {
+                    lock_hint_passed(lock_hint_sample(k,w,false),false);
                     return LRESULT(1);
                 }
             }
+            // No lock observation influences this result or extends hook
+            // lifetime. A downstream hook may still reject this physical key.
+            let sample=lock_hint_sample(k,w,true);
+            let passed=CallNextHookEx(None,code,w,l);
+            lock_hint_passed(sample,passed.0==0);
+            return passed;
         }
         CallNextHookEx(None, code, w, l)
     }
@@ -1113,6 +1176,7 @@ pub fn start_elevated(post: Post<Key>) -> bool {
     SOUND.store(false, SeqCst);
     CTRL_ESCAPE.store(false,SeqCst);
     configure_system_tools(false,&[]);
+    configure_lock_hint(false);
     ALT_TAB.store(false, Relaxed);
     VOLUME.store(false, Relaxed);
     start(post);
@@ -1127,6 +1191,7 @@ pub fn needs_start() -> bool {
 /// old physical target is still held (and all other hooks are disabled), let
 /// the matching real release run on the hook thread before exiting.
 pub fn stop_when_custom_idle(){
+    configure_lock_hint(false);
     WANTED.store(false,SeqCst);
     cancel_switching();
     if !custom::held()&&!SYSTEM_TOOLS_HELD.load(SeqCst){stop();}
@@ -1135,6 +1200,7 @@ pub fn stop_when_custom_idle(){
 pub fn stop() {
     configure_custom(smooth_core::custom_shortcuts::Map::EMPTY);
     configure_system_tools(false,&[]);
+    configure_lock_hint(false);
     SYSTEM_TOOLS_HELD.store(false,SeqCst);
     WANTED.store(false, SeqCst);
     cancel_switching();

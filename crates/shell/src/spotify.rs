@@ -9,12 +9,16 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Dwm::{DwmGetWindowAttribute,DWMWA_CLOAKED},
-        System::{Com::*, Variant::VARIANT},
+        System::{Com::*, Ole::*, Variant::{VARIANT,VT_I4}},
         UI::{Accessibility::*, WindowsAndMessaging::*},
     },
 };
 #[path = "spotify_art.rs"]
 mod art;
+#[path = "spotify_native_actions.rs"]
+mod native_actions;
+pub use native_actions::DesktopActions;
+use native_actions::{Entry,Footer,Row,footer_phase};
 type Element = IUIAutomationElement;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +87,7 @@ pub web:bool,pub playing:bool,pub ids:std::collections::HashMap<(usize,usize),St
     pub items: Vec<(String, String)>,
     pub status: String,
     pub native_target: Option<DesktopReceipt>,
+    pub native_actions:DesktopActions,
     pub player_issue: Option<crate::spotify_reads::PlayerIssue>,
     pub shuffle: bool,
     pub repeat: bool,
@@ -179,32 +184,74 @@ impl Snapshot {
             self.volume=None;self.volume_observed_at=None;
         }
     }
+    pub fn web_action_ready(&self,now:std::time::Instant)->bool{
+        self.web&&!self.transient_player&&self.fresh_player(now)&&self.auth.is_some_and(|auth|
+            crate::spotify_web::rate_proof_current(auth,self.player_observed_at,now))
+    }
+    /// Do not convert an actual but pre-limit observation into new
+    /// transport or volume authority. Keep it as stale display data only.
+    pub(crate) fn apply_rate_policy(&mut self,auth:crate::spotify_web::Ticket)->bool{
+        let stale=!crate::spotify_web::rate_proof_current(auth,self.player_observed_at,std::time::Instant::now());
+        if stale{self.retire_rate_controls();}
+        stale
+    }
+    fn retire_rate_controls(&mut self){
+        use crate::spotify_reads::PlayerIssue;
+        self.volume=None;self.volume_observed_at=None;
+        self.volume_report_stale=self.read_only_volume.is_some();
+        self.transient_player=true;
+        if !matches!(self.player_issue,Some(PlayerIssue::Denied(_))){
+            self.player_issue=Some(PlayerIssue::RateLimited);
+        }
+    }
     pub fn visible_status(&self) -> Option<&str> {
         use crate::spotify_reads::{Denial, PlayerIssue};
-        self.player_issue.map(|issue| tr(match issue {
+        let rate_held=self.web&&self.auth.is_some_and(|auth|crate::spotify_web::rate_remaining(auth).is_some());
+        let issue=if rate_held&&!matches!(self.player_issue,Some(PlayerIssue::Denied(_))){
+            Some(PlayerIssue::RateLimited)
+        }else{self.player_issue};
+        issue.map(|issue| tr(match issue {
             PlayerIssue::Denied(Denial::Unauthorized) => "Spotify playback authorization failed (HTTP 401)",
             PlayerIssue::Denied(Denial::Forbidden) => "Spotify playback access denied (HTTP 403)",
             PlayerIssue::Unavailable => "Spotify player temporarily unavailable",
+            PlayerIssue::RateLimited => "Spotify rate limit. Retry later.",
         })).or_else(|| (!self.status.is_empty()).then_some(self.status.as_str()))
     }
     pub fn connect_selected(&self,native:bool)->Option<&ConnectPlayer>{
         self.connect.as_ref().filter(|d| {
             self.web && self.provider.is_some_and(|p|p.web)
-                && (!native || (d.computer && !self.transient_player && !d.title.trim().is_empty()))
+                && (!native || (d.computer && self.web_action_ready(std::time::Instant::now()) && !d.title.trim().is_empty()))
         })
+    }
+    fn native_command_ready(&self,cmd:&Command)->bool{
+        if matches!(cmd,Command::Read){return true;}
+        if self.native_target.is_none(){return false;}
+        if let Some(slot)=footer_slot(cmd){return self.native_actions.footer[slot].is_some();}
+        match cmd {
+            Command::Pick(label)=>self.native_actions.pick(label).is_some(),
+            Command::Play(index,title)=>self.native_actions.play(*index,title).is_some(),
+            Command::Device(..)|Command::Transport(..)|Command::Player(..)|Command::Select(..)=>false,
+            _=>true,
+        }
+    }
+    /// The current local footer is drawn from GSMTC, not a possibly older
+    /// accessibility queue. Never let a click on one song change another.
+    pub fn native_footer_displayed(&self,cmd:&Command,track:Option<&smooth_platform::media::Track>)->bool{
+        self.web||footer_slot(cmd).is_none_or(|slot|track.is_some_and(|t|
+            smooth_platform::media::spotify_source(&t.app)&&self.native_actions.footer_matches(slot,&t.title,&t.artist)))
     }
     /// Preserve library navigation while cached rows refresh, but never render
     /// an unbound Web mutation. Native-over-remote footer controls stay native.
     pub fn rendered_command(&self,cmd:Command,native:bool)->Option<Command>{
         if !self.web {
-            return (matches!(cmd,Command::Read)||self.native_target.is_some()).then_some(cmd);
+            return self.native_command_ready(&cmd).then_some(cmd);
         }
         if matches!(cmd,Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..)) {
             return Some(cmd);
         }
         // Cached readback is a bounded volume-only continuity aid, not new
         // authority to start/skip/like from an unavailable Web player.
-        if self.transient_player{return None;}
+        if !self.web_action_ready(std::time::Instant::now()){return None;}
         let d=self.connect.as_ref().filter(|_|self.provider.is_some_and(|p|p.web))?;
         let action=match cmd {
             Command::Select(1,row,id)=>ConnectAction::Select(ConnectRows::Collection(self.collection.clone()?),row,id),
@@ -219,10 +266,10 @@ impl Snapshot {
     }
     pub fn current_command(&self,cmd:&Command,native:bool)->bool{
         if !self.web{
-            return matches!(cmd,Command::Read)||self.native_target.is_some()&&!matches!(cmd,Command::Device(..));
+            return self.native_command_ready(cmd);
         }
         match cmd {
-            Command::Device(action,id)=>!self.transient_player&&self.connect.as_ref().is_some_and(|d|d.id==*id && self.provider.is_some_and(|p|p.web) && match action {
+            Command::Device(action,id)=>self.web_action_ready(std::time::Instant::now())&&self.connect.as_ref().is_some_and(|d|d.id==*id && self.provider.is_some_and(|p|p.web) && match action {
                 ConnectAction::Select(rows,row,id)=>match rows{
                     ConnectRows::Collection(uri)=>self.collection.as_ref()==Some(uri)&&self.ids.get(&(1,*row))==Some(id),
                     ConnectRows::Queue{history}=>self.history==*history&&self.ids.get(&(2,*row))==Some(id),
@@ -333,12 +380,17 @@ impl DesktopEffect {
     }
 }
 fn press(desk:&DesktopWindow, el: &Element, allowed:&impl Fn()->bool,effect:&DesktopEffect) -> Result<()> {
+    press_proved(desk,el,allowed,effect,||true)
+}
+fn press_proved(desk:&DesktopWindow,el:&Element,allowed:&impl Fn()->bool,effect:&DesktopEffect,semantic:impl Fn()->bool)->Result<()> {
     unsafe {
         if let Ok(b) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+            if !desk.current(allowed)||!semantic(){return Err(desktop_changed());}
             desk.element_current(el,allowed)?;
             return effect.call(||b.Invoke());
         }
         let toggle=el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)?;
+        if !desk.current(allowed)||!semantic(){return Err(desktop_changed());}
         desk.element_current(el,allowed)?;
         effect.call(||toggle.Toggle())
     }
@@ -351,6 +403,219 @@ fn list(u: &IUIAutomation, el: &Element, kind: UIA_CONTROLTYPE_ID) -> Result<IUI
 }
 fn play_name(label: &str) -> Option<&str> {
     ["Play ", "Pause ", "Воспроизвести ", "Приостановить "].iter().find_map(|prefix| label.strip_prefix(prefix))
+}
+fn footer_slot(cmd:&Command)->Option<usize>{match cmd{
+    Command::Shuffle=>Some(0),Command::Repeat=>Some(1),Command::Like=>Some(2),_=>None,
+}}
+fn footer_candidate(label:&str)->Option<usize>{
+    let label=label.to_lowercase();
+    if label.contains("shuffle")||label.contains("перемеш"){Some(0)}
+    else if label.contains("repeat")||label.contains("повтор"){Some(1)}
+    else if label.contains("liked songs")||label.contains("понравившиеся")||matches!(label.as_str(),"add to playlist"|"add to library"|"add to other playlist"){Some(2)}
+    else{None}
+}
+/// Runtime IDs aren't Spotify track URIs. They bind the live accessibility
+/// elements used by the inspected Desktop, and are never persisted or logged.
+struct RuntimeArray(*mut SAFEARRAY);
+impl Drop for RuntimeArray{
+    fn drop(&mut self){unsafe{let _=SafeArrayDestroy(self.0);}}
+}
+fn native_id(desk:&DesktopWindow,el:&Element)->Option<Vec<i32>>{
+    unsafe{
+        if u32::try_from(el.CurrentProcessId().ok()?).ok()?!=desk.receipt.birth.pid(){return None;}
+        let array=el.GetRuntimeId().ok()?;
+        if array.is_null(){return None;}
+        let array=RuntimeArray(array);
+        let a=array.0;
+        if SafeArrayGetDim(a)!=1||SafeArrayGetElemsize(a)!=4||SafeArrayGetVartype(a).ok()?!=VT_I4{return None;}
+        let lo=SafeArrayGetLBound(a,1).ok()?;
+        let hi=SafeArrayGetUBound(a,1).ok()?;
+        if !(1..=64).contains(&(i64::from(hi)-i64::from(lo)+1)){return None;}
+        let mut out=Vec::new();
+        for i in lo..=hi{
+            let mut value=0i32;
+            SafeArrayGetElement(a,&i,(&mut value as *mut i32).cast()).ok()?;
+            out.push(value);
+        }
+        Some(out)
+    }
+}
+fn unique_property(u:&IUIAutomation,root:&Element,prop:UIA_PROPERTY_ID,names:&[&str])->Option<Element>{
+    unsafe{
+        let mut found=None;
+        for value in names{
+            let all=root.FindAll(TreeScope_Descendants,&u.CreatePropertyCondition(prop,&VARIANT::from(*value)).ok()?).ok()?;
+            match all.Length().ok()?{
+                0=>{},1 if found.is_none()=>found=Some(all.GetElement(0).ok()?),_=>return None,
+            }
+        }
+        found
+    }
+}
+fn native_row_artist(u:&IUIAutomation,row:&Element)->Option<String>{
+    unsafe{
+        let artists=list(u,row,UIA_HyperlinkControlTypeId).ok()?;
+        let len=artists.Length().ok()?;
+        if !(1..=16).contains(&len){return None;}
+        let mut names=Vec::new();
+        for i in 0..len{
+            let label=artists.GetElement(i).ok()?.CurrentName().ok()?.to_string();
+            if label.trim().is_empty(){return None;}
+            names.push(label);
+        }
+        Some(names.join(", "))
+    }
+}
+fn explicit_play(label:&str)->bool{label.starts_with("Play ")||label.starts_with("Воспроизвести ")}
+fn pick_stamp(desk:&DesktopWindow,context:&[i32],b:&Element)->Option<Row>{
+    let phase=unsafe{b.CurrentName().ok()?.to_string()};
+    // A Pause row is not a request to start another song.
+    if !explicit_play(&phase){return None;}
+    let (title,artist)=play_name(&phase)?.split_once(" by ")?;
+    if title.trim().is_empty()||artist.trim().is_empty(){return None;}
+    let id=native_id(desk,b)?;
+    Some(Row{context:context.to_vec(),item:id.clone(),button:id,title:title.into(),artist:artist.into(),phase})
+}
+/// Re-enumerate the actual selected grid and its unique named action just
+/// before Invoke, not a cached COM object from an earlier scrolling page.
+fn exact_button(desk:&DesktopWindow,b:&Element,id:&[i32],phase:&str)->bool{
+    native_id(desk,b).is_some_and(|actual|actual==id)&&unsafe{b.CurrentName().is_ok_and(|s|s.to_string()==phase)}
+}
+fn live_pick(desk:&DesktopWindow,u:&IUIAutomation,root:&Element,prior:&Row,label:&str)->Option<Row>{
+    unsafe{
+        let grids=list(u,root,UIA_DataGridControlTypeId).ok()?;
+        let len=grids.Length().ok()?;
+        if !(1..=14).contains(&len){return None;}
+        let mut found=None;
+        for i in 0..len {
+            let grid=grids.GetElement(i).ok()?;
+            if native_id(desk,&grid).as_ref()!=Some(&prior.context){continue;}
+            if found.is_some(){return None;}
+            let controls=list(u,&grid,UIA_ButtonControlTypeId).ok()?;
+            let n=controls.Length().ok()?;
+            if !(1..=480).contains(&n){return None;}
+            let mut seen=false;
+            for j in 0..n{
+                let b=controls.GetElement(j).ok()?;
+                if play_name(&b.CurrentName().ok()?.to_string())!=Some(label){continue;}
+                if seen{return None;}
+                seen=true;
+                found=Some(pick_stamp(desk,&prior.context,&b)?);
+            }
+            if !seen{return None;}
+        }
+        found
+    }
+}
+fn current_song(desk:&DesktopWindow,u:&IUIAutomation,root:&Element)->Option<Row>{
+    let q=unique_property(u,root,UIA_AutomationIdPropertyId,&["queue-panel"])?;
+    let now=unique_property(u,&q,UIA_NamePropertyId,&["Now playing","Сейчас играет"])?;
+    unsafe{
+        let rows=list(u,&now,UIA_TreeItemControlTypeId).ok()?;
+        if rows.Length().ok()?!=1{return None;}
+        let row=rows.GetElement(0).ok()?;
+        let title=row.CurrentName().ok()?.to_string();
+        if title.trim().is_empty(){return None;}
+        Some(Row{context:native_id(desk,&now)?,item:native_id(desk,&row)?,button:vec![],title,
+            artist:native_row_artist(u,&row)?,phase:"current".into()})
+    }
+}
+fn footer_stamp(desk:&DesktopWindow,b:&Element,song:&Row,slot:usize)->Option<Footer>{
+    let label=unsafe{b.CurrentName().ok()?.to_string()};
+    footer_phase(slot,&label).then_some(())?;
+    Some(Footer{song:song.clone(),control:native_id(desk,b)?,phase:label})
+}
+fn live_footer(desk:&DesktopWindow,u:&IUIAutomation,root:&Element,slot:usize)->Option<Footer>{
+    let song=current_song(desk,u,root)?;
+    let bar=unique_property(u,root,UIA_NamePropertyId,&["Now playing bar","Панель воспроизведения","Pasek odtwarzania"])?;
+    unsafe{
+        let controls=bar.FindAll(TreeScope_Descendants,&u.CreateTrueCondition().ok()?).ok()?;
+        let n=controls.Length().ok()?;
+        if !(1..=256).contains(&n){return None;}
+        let mut found=None;
+        for i in 0..n{
+            let b=controls.GetElement(i).ok()?;
+            if ![UIA_ButtonControlTypeId,UIA_CheckBoxControlTypeId].contains(&b.CurrentControlType().ok()?)
+                ||footer_candidate(&b.CurrentName().ok()?.to_string())!=Some(slot){continue;}
+            if found.is_some(){return None;}
+            found=Some(footer_stamp(desk,&b,&song,slot)?);
+        }
+        // The current track may advance while Chromium enumerates controls.
+        // Reconfirm the song after that slow scan.
+        if current_song(desk,u,root).as_ref()!=Some(&song){return None;}
+        found
+    }
+}
+fn queue_stamp(desk:&DesktopWindow,u:&IUIAutomation,context:&[i32],row:&Element,title:&str,artist:&str)->Option<(Row,Element)>{
+    unsafe{
+        if title.trim().is_empty()||artist.trim().is_empty(){return None;}
+        let controls=list(u,row,UIA_ButtonControlTypeId).ok()?;
+        let n=controls.Length().ok()?;
+        if !(1..=32).contains(&n){return None;}
+        let mut found=None;
+        for i in 0..n{
+            let b=controls.GetElement(i).ok()?;
+            let phase=b.CurrentName().ok()?.to_string();
+            if !explicit_play(&phase){continue;}
+            if found.is_some(){return None;}
+            let stamp=Row{context:context.to_vec(),item:native_id(desk,row)?,button:native_id(desk,&b)?,title:title.into(),artist:artist.into(),phase};
+            found=Some((stamp,b));
+        }
+        found
+    }
+}
+fn current_queue(u:&IUIAutomation,root:&Element,history:bool)->Option<Element>{
+    unsafe{
+        let tabs=list(u,root,UIA_TabItemControlTypeId).ok()?;
+        let n=tabs.Length().ok()?;
+        if !(1..=256).contains(&n){return None;}
+        let mut selected=None;
+        for i in 0..n{
+            let tab=tabs.GetElement(i).ok()?;
+            let is_history=match tab.CurrentName().ok()?.to_string().as_str(){
+                "Recently played"|"Недавно прослушано"|"Недавно прослушанные"=>true,
+                "Queue"|"Очередь"=>false,_=>continue,
+            };
+            let on=tab.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).ok()?.CurrentIsSelected().ok()?.as_bool();
+            if on{
+                if selected.is_some(){return None;}
+                selected=Some(is_history);
+            }
+        }
+        if selected!=Some(history){return None;}
+    }
+    if history{
+        unique_property(u,root,UIA_AutomationIdPropertyId,&["history-panel"])
+    }else{unique_property(u,root,UIA_AutomationIdPropertyId,&["queue-panel"])}
+}
+fn live_queue_row(desk:&DesktopWindow,u:&IUIAutomation,root:&Element,history:bool,index:usize)->Option<Row>{
+    let q=current_queue(u,root,history)?;
+    unsafe{
+        let rows=list(u,&q,UIA_TreeItemControlTypeId).ok()?;
+        let n=rows.Length().ok()?;
+        let skip=usize::from(!history&&unique_property(u,&q,UIA_NamePropertyId,&["Now playing","Сейчас играет"]).is_some());
+        // When the Now-playing group exists, verify its one observed row
+        // really precedes the queue before treating the first row as skipped.
+        if skip==1&&current_song(desk,u,root)?.item!=native_id(desk,&rows.GetElement(0).ok()?)?{return None;}
+        if n>0{
+            let i=i32::try_from(index.checked_add(skip)?).ok()?;
+            if i>=n.min(51){return None;}
+            let row=rows.GetElement(i).ok()?;
+            return queue_stamp(desk,u,&native_id(desk,&q)?,&row,&row.CurrentName().ok()?.to_string(),&native_row_artist(u,&row)?).map(|(stamp,_)|stamp);
+        }
+        if !history{return None;}
+        let buttons=list(u,&q,UIA_ButtonControlTypeId).ok()?;
+        let n=buttons.Length().ok()?;
+        if !(1..=180).contains(&n){return None;}
+        let mut pos=0;
+        for i in 0..n{
+            let b=buttons.GetElement(i).ok()?;
+            if play_name(&b.CurrentName().ok()?.to_string()).is_none(){continue;}
+            if pos==index{return pick_stamp(desk,&native_id(desk,&q)?,&b);}
+            pos+=1;
+        }
+        None
+    }
 }
 fn invoke_tab(desk:&DesktopWindow,el:&Element,allowed:&impl Fn()->bool,effect:&DesktopEffect)->Result<()>{
     unsafe {
@@ -440,7 +705,7 @@ fn native_volume_must_be_the_unique_internal_slider_and_a_valid_measured_scalar(
 }
 // Native RangeValue is read-only. Playback continues to use exact GSMTC
 // separately when Spotify's window is unavailable or minimized.
-fn read(cmd:&Command,desk:Option<&DesktopWindow>,allowed:&impl Fn()->bool,effect:&DesktopEffect)->Result<Snapshot>{
+fn read(cmd:&Command,desk:Option<&DesktopWindow>,allowed:&impl Fn()->bool,effect:&DesktopEffect,prior:Option<&DesktopActions>)->Result<Snapshot>{
     let mut snap=Snapshot::default();
     let Some(desk)=desk.filter(|d|d.current(allowed)) else {
         if effect.started.get(){return Err(desktop_changed());}
@@ -464,7 +729,8 @@ fn read(cmd:&Command,desk:Option<&DesktopWindow>,allowed:&impl Fn()->bool,effect
         let controls = bar.FindAll(TreeScope_Descendants, &u.CreateTrueCondition()?)?;
         snap.ready = true;
         let mut queue = None;
-        let mut action = None;
+        let mut footer_controls:[Option<Element>;3]=[None,None,None];
+        let mut footer_count=[0u32;3];
         for i in 0..controls.Length()? {
             let el = controls.GetElement(i)?;
             if ![UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId].contains(&el.CurrentControlType()?) {
@@ -490,20 +756,27 @@ fn read(cmd:&Command,desk:Option<&DesktopWindow>,allowed:&impl Fn()->bool,effect
             } else {
                 continue;
             };
-            if &kind == cmd {
-                action = Some(el);
+            if let Some(slot)=footer_slot(&kind){
+                footer_count[slot]+=1;
+                footer_controls[slot]=Some(el);
             }
         }
         let panel = || find(&u, &root, UIA_AutomationIdPropertyId, "queue-panel");
-        if matches!(cmd, Command::Shuffle | Command::Repeat | Command::Like) {
-            if let Some(el) = action {
-                press(desk,&el,allowed,effect)?
-            } else {
-                snap.status = tr("This control is unavailable for this track").into();
-                return Ok(snap);
+        if controls.Length()?<=256{
+            if let Some(song)=current_song(desk,&u,&root){
+                for slot in 0..3{
+                    if footer_count[slot]==1{
+                        snap.native_actions.footer[slot]=footer_controls[slot].as_ref().and_then(|b|footer_stamp(desk,b,&song,slot));
+                    }
+                }
             }
+        }
+        if let Some(slot)=footer_slot(cmd){
+            let expected=prior.and_then(|p|p.footer[slot].as_ref()).ok_or_else(desktop_changed)?;
+            let el=footer_controls[slot].as_ref().filter(|_|snap.native_actions.footer[slot].as_ref()==Some(expected)).ok_or_else(desktop_changed)?;
+            press_proved(desk,el,allowed,effect,||live_footer(desk,&u,&root,slot).as_ref()==Some(expected)&&exact_button(desk,el,&expected.control,&expected.phase))?;
             std::thread::sleep(Duration::from_millis(320));
-            return read(&Command::Read,Some(desk),allowed,effect);
+            return read(&Command::Read,Some(desk),allowed,effect,None);
         }
         let mut covers = art::Covers::default();
         let bottom = bar.CurrentBoundingRectangle().map_or(0, |r| r.top);
@@ -521,6 +794,7 @@ fn read(cmd:&Command,desk:Option<&DesktopWindow>,allowed:&impl Fn()->bool,effect
                 continue;
             }
             let buttons = list(&u, &grid, UIA_ButtonControlTypeId)?;
+            let grid_identity=if !library&&buttons.Length()?<=480&&grids.Length()?<=14{native_id(desk,&grid)}else{None};
             let mut previous = None;
             let mut edge = None;
             for i in 0..buttons.Length()?.min(480) {
@@ -548,7 +822,7 @@ fn read(cmd:&Command,desk:Option<&DesktopWindow>,allowed:&impl Fn()->bool,effect
                                         break;
                                     }
                                 }
-                                return read(&Command::Read,Some(desk),allowed,effect);
+                                return read(&Command::Read,Some(desk),allowed,effect,None);
                             }
                         }
                     }
@@ -557,13 +831,18 @@ fn read(cmd:&Command,desk:Option<&DesktopWindow>,allowed:&impl Fn()->bool,effect
                     }
                     snap.library.push((full.to_owned(), String::new()));
                 } else {
+                    let proof=if snap.native_actions.tracks.len()<128{
+                        grid_identity.as_deref().and_then(|id|pick_stamp(desk,id,&b))
+                    }else{None};
                     if let Command::Pick(wanted) = cmd {
                         if wanted == full {
-                            press(desk,&b,allowed,effect)?;
+                            let expected=prior.and_then(|p|p.pick(wanted)).filter(|old|Some(*old)==proof.as_ref()).ok_or_else(desktop_changed)?;
+                            press_proved(desk,&b,allowed,effect,||live_pick(desk,&u,&root,expected,wanted).as_ref()==Some(expected)&&exact_button(desk,&b,&expected.button,&expected.phase))?;
                             std::thread::sleep(Duration::from_millis(350));
-                            return read(&Command::Read,Some(desk),allowed,effect);
+                            return read(&Command::Read,Some(desk),allowed,effect,None);
                         }
                     }
+                    snap.native_actions.tracks.push(Entry{label:full.into(),target:proof});
                     snap.heading = heading.clone();
                     if let Ok(r) = b.CurrentBoundingRectangle() {
                         covers.add(1, snap.tracks.len(), r);
@@ -576,7 +855,7 @@ fn read(cmd:&Command,desk:Option<&DesktopWindow>,allowed:&impl Fn()->bool,effect
                     desk.element_current(&b,allowed)?;
                     effect.call(||scroll.ScrollIntoView())?;
                     std::thread::sleep(Duration::from_millis(400));
-                    return read(&Command::Read,Some(desk),allowed,effect);
+                    return read(&Command::Read,Some(desk),allowed,effect,None);
                 }
             }
         }
@@ -620,7 +899,7 @@ fn read(cmd:&Command,desk:Option<&DesktopWindow>,allowed:&impl Fn()->bool,effect
                     }
                 }
                 std::thread::sleep(Duration::from_millis(150));
-                return read(&Command::Read,Some(desk),allowed,effect);
+                return read(&Command::Read,Some(desk),allowed,effect,None);
             }
         }
         let q = if snap.history { find(&u, &root, UIA_AutomationIdPropertyId, "history-panel").unwrap_or(q) } else { q };
@@ -628,28 +907,32 @@ fn read(cmd:&Command,desk:Option<&DesktopWindow>,allowed:&impl Fn()->bool,effect
         // The first tree item belongs to the separate 'Now playing' grid.
         let now = ["Now playing", "Сейчас играет"].iter().find_map(|n| find(&u, &q, UIA_NamePropertyId, n));
         let skip = if now.is_some() && !snap.history { 1 } else { 0 };
+        snap.native_actions.history=snap.history;
+        let queue_identity=current_queue(&u,&root,snap.history).and_then(|v|native_id(desk,&v))
+            .filter(|id|native_id(desk,&q).as_ref()==Some(id))
+            .filter(|_|skip==0||current_song(desk,&u,&root).is_some_and(|song|rows.GetElement(0).ok().and_then(|row|native_id(desk,&row)).as_ref()==Some(&song.item)));
         for i in skip..rows.Length()?.min(51) {
             let row = rows.GetElement(i)?;
             let title = name(&row);
-            let artists = list(&u, &row, UIA_HyperlinkControlTypeId)?;
-            let artist = (0..artists.Length()?).filter_map(|j| artists.GetElement(j).ok().map(|e| name(&e))).collect::<Vec<_>>().join(", ");
-            if let Command::Play(index, expected) = cmd {
-                if *index == snap.items.len() && expected == &title {
-                    let buttons = list(&u, &row, UIA_ButtonControlTypeId)?;
-                    for j in 0..buttons.Length()? {
-                        let b = buttons.GetElement(j)?;
-                        let text = name(&b);
-                        if text.starts_with("Play ") || text.starts_with("Воспроизвести ") {
-                            press(desk,&b,allowed,effect)?;
-                            std::thread::sleep(Duration::from_millis(450));
-                            return read(&Command::Read,Some(desk),allowed,effect);
-                        }
-                    }
+            let strict_artist=native_row_artist(&u,&row);
+            let proof=queue_identity.as_deref().zip(strict_artist.as_deref()).and_then(|(id,artist)|queue_stamp(desk,&u,id,&row,&title,artist));
+            let artist=if let Some(artist)=strict_artist{artist}else{
+                let artists=list(&u,&row,UIA_HyperlinkControlTypeId)?;
+                (0..artists.Length()?).filter_map(|j|artists.GetElement(j).ok().map(|e|name(&e))).collect::<Vec<_>>().join(", ")
+            };
+            if let Command::Play(index,wanted)=cmd{
+                if *index==snap.items.len()&&wanted==&title{
+                    let expected=prior.filter(|p|p.history==snap.history).and_then(|p|p.play(*index,wanted)).ok_or_else(desktop_changed)?;
+                    let (stamp,b)=proof.as_ref().filter(|(stamp,_)|stamp==expected).ok_or_else(desktop_changed)?;
+                    press_proved(desk,b,allowed,effect,||live_queue_row(desk,&u,&root,snap.history,*index).as_ref()==Some(stamp)&&exact_button(desk,b,&stamp.button,&stamp.phase))?;
+                    std::thread::sleep(Duration::from_millis(450));
+                    return read(&Command::Read,Some(desk),allowed,effect,None);
                 }
             }
             if let Ok(r) = row.CurrentBoundingRectangle() {
                 covers.add(2, snap.items.len(), r);
             }
+            snap.native_actions.queue.push(Entry{label:title.clone(),target:proof.map(|(stamp,_)|stamp)});
             snap.items.push((title, artist));
         }
         if snap.history && snap.items.is_empty() {
@@ -659,13 +942,16 @@ fn read(cmd:&Command,desk:Option<&DesktopWindow>,allowed:&impl Fn()->bool,effect
                 let s = name(&b);
                 let Some(full) = play_name(&s) else { continue };
                 let (title, artist) = full.split_once(" by ").unwrap_or((full, ""));
+                let proof=if buttons.Length()?<=180{queue_identity.as_deref().and_then(|id|pick_stamp(desk,id,&b))}else{None};
                 if let Command::Play(n, wanted) = cmd {
                     if *n == snap.items.len() && wanted == title {
-                        press(desk,&b,allowed,effect)?;
+                        let expected=prior.filter(|p|p.history==snap.history).and_then(|p|p.play(*n,wanted)).filter(|old|Some(*old)==proof.as_ref()).ok_or_else(desktop_changed)?;
+                        press_proved(desk,&b,allowed,effect,||live_queue_row(desk,&u,&root,true,*n).as_ref()==Some(expected)&&exact_button(desk,&b,&expected.button,&expected.phase))?;
                         std::thread::sleep(Duration::from_millis(350));
-                        return read(&Command::Read,Some(desk),allowed,effect);
+                        return read(&Command::Read,Some(desk),allowed,effect,None);
                     }
                 }
+                snap.native_actions.queue.push(Entry{label:title.into(),target:proof});
                 snap.items.push((title.into(), artist.into()));
             }
         }
@@ -843,6 +1129,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
             let mut last_connection=None;let mut revision=0u64;let mut last_device:Option<(String,bool)>=None;
             let mut desktop:Option<DesktopWindow>=None;
             let mut desktop_published:Option<DesktopReceipt>=None;
+            let mut desktop_actions=DesktopActions::default();
             let mut recent:Option<RecentPlayer>=None;
             for (epoch,expected,cmd,action,manual_refresh) in rx {
                 if matches!(cmd,Command::Read){READING.store(false,SeqCst);}
@@ -861,7 +1148,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                     revision=revision.saturating_add(1);last_connection=Some(connection);
                     // Cleared account-specific cached lists/queue/player, even
                     // when both the old and new providers are Web.
-                    web=Default::default();last_device=None;recent=None;desktop=None;desktop_published=None;
+                    web=Default::default();last_device=None;recent=None;desktop=None;desktop_published=None;desktop_actions=DesktopActions::default();
                     if changed||connection.is_some(){CONTROL.set(Mode::Off,true);}
                 }
                 // A failed library permission never ends an otherwise
@@ -895,7 +1182,8 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                         let Some(seen)=proof.player_observed_at else{return;};
                         proof.apply_web_volume_denial(ticket);
                         proof.volume_failure_serial=failure.1;
-                        recent=Some(RecentPlayer::capture(epoch,ticket,failure.1,seen,&proof));
+                        if proof.apply_rate_policy(ticket){recent=None;}
+                        else{recent=Some(RecentPlayer::capture(epoch,ticket,failure.1,seen,&proof));}
                         bind_player(&mut proof,epoch,Some(ticket),&mut revision,&mut last_device);
                         link.send(crate::jobs::Msg::SpotifyEarly(epoch,proof));
                     })}
@@ -912,7 +1200,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                     // against the next visible Spotify process or window.
                     let query=if effectful&&!can_effect{&Command::Read}else{&cmd};
                     let effect=DesktopEffect::default();
-                    let mut native=read(query,selected.as_ref(),&local_current,&effect)
+                    let mut native=read(query,selected.as_ref(),&local_current,&effect,can_effect.then_some(&desktop_actions))
                         .unwrap_or_else(|_|Snapshot{status:tr(if effect.acknowledged.get(){
                             "Spotify Desktop accepted the action; refresh to see the result."
                         }else if effect.started.get(){
@@ -921,10 +1209,11 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                             "Spotify Desktop changed. Refresh and try again."
                         }).into(),..Default::default()});
                     if effectful&&!automatic&&!can_effect{native.status=tr("Spotify Desktop changed. Refresh and try again.").into();}
-                    if effect.started.get()||desktop_published!=native.native_target{
+                    if effect.started.get()||desktop_published!=native.native_target||desktop_actions!=native.native_actions{
                         revision=revision.saturating_add(1);
                         desktop_published=native.native_target;
                     }
+                    desktop_actions=native.native_actions.clone();
                     desktop=selected;
                     native
                 };
@@ -937,7 +1226,9 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                 if let Some(ticket)=connection{
                     let current_failure=volume_failure();
                     snap.volume_failure_serial=current_failure.1;
-                    if let Some(seen)=snap.player_observed_at {
+                    if snap.apply_rate_policy(ticket){
+                        recent=None;
+                    }else if let Some(seen)=snap.player_observed_at {
                         snap.apply_web_volume_denial(ticket);
                         if failure==current_failure{
                             recent=Some(RecentPlayer::capture(epoch,ticket,current_failure.1,seen,&snap));
@@ -1009,9 +1300,9 @@ fn web_volume_worker(link:&crate::jobs::Link)->&'static Sender<()>{
     TX.get_or_init(||{
         let(tx,rx)=channel();let link=link.clone();
         util::thread("spotify Connect volume",move||{
-            // Independent from slow playlist/queue pagination. Cache only
-            // this worker's own rate limit; the auth lifecycle serializes
-            // local session commits and never holds its lock over HTTP.
+            // Independent from slow playlist/queue pagination, but the
+            // exact authorized account shares one server Retry-After gate.
+            // Neither auth nor rate mutex remains locked over HTTP.
             let mut web=crate::spotify_web::Library::default();
             let mut last=None;
             for () in rx{
@@ -1101,7 +1392,8 @@ fn delayed_player_read_does_not_replace_newer_measured_volume(){
 }
 #[test]
 fn rendered_connect_actions_never_borrow_native_session_or_retarget(){
-    let mut q=Snapshot{web:true,provider:Some(ProviderKey{web:true,view:7,revision:4}),..Default::default()};
+    let mut q=Snapshot{web:true,provider:Some(ProviderKey{web:true,view:7,revision:4}),
+        auth:Some(crate::spotify_web::fixture_ticket()),player_observed_at:Some(std::time::Instant::now()),..Default::default()};
     let c=smooth_platform::media::Cmd::Toggle;
     assert!(q.rendered_command(Command::Transport(c),false).is_none());
     assert!(q.rendered_command(Command::Select(1,0,"X".into()),false).is_none());
@@ -1149,6 +1441,15 @@ fn rendered_connect_actions_never_borrow_native_session_or_retarget(){
     assert!(q.connect_selected(true).is_none());
     assert!(q.rendered_command(Command::Transport(c),true).is_none());
     assert!(q.rendered_command(Command::Transport(c),false).is_some());
+    // An aged/stale display cannot remain a writable action lease.
+    q.player_observed_at=Some(std::time::Instant::now()-Duration::from_secs(21));
+    assert!(q.rendered_command(Command::Transport(c),false).is_none());
+    q.player_observed_at=Some(std::time::Instant::now());
+    q.read_only_volume=Some(29);
+    q.retire_rate_controls();
+    assert!(q.volume.is_none()&&q.volume_report_stale&&q.transient_player);
+    assert_eq!(q.read_only_volume,Some(29));
+    assert!(q.rendered_command(Command::Transport(c),false).is_none());
     q.connect=None;
     assert!(!q.current_command(&action,false));
 }
@@ -1169,6 +1470,7 @@ fn separate_player_issue_never_replaces_the_library_status_or_rows() {
 fn empty_or_transient_connect_computer_cannot_mask_an_exact_native_track() {
     let mut snap = Snapshot {
         web: true, provider: Some(ProviderKey { web: true, view: 4, revision: 1 }),
+        auth:Some(crate::spotify_web::fixture_ticket()),player_observed_at:Some(std::time::Instant::now()),
         connect: Some(ConnectPlayer {
             id: "connect-computer".into(), name: "Desktop".into(), computer: true,
             title: "  ".into(), artist: String::new(), uri: None, artwork: None,
@@ -1189,13 +1491,13 @@ fn empty_or_transient_connect_computer_cannot_mask_an_exact_native_track() {
 
 pub fn preview() -> Snapshot {
     // Offscreen demos can inspect a proved window, but never mutate it.
-    read(&Command::Read,window(None,&||true).as_ref(),&||true,&DesktopEffect::default()).unwrap_or_default()
+    read(&Command::Read,window(None,&||true).as_ref(),&||true,&DesktopEffect::default(),None).unwrap_or_default()
 }
 #[test]
 #[ignore = "requires a running Spotify desktop client"]
 fn live_queue() {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
-    let q = read(&Command::Read,window(None,&||true).as_ref(),&||true,&DesktopEffect::default()).unwrap();
+    let q = read(&Command::Read,window(None,&||true).as_ref(),&||true,&DesktopEffect::default(),None).unwrap();
     for col in 0..3 {
         println!("art {col}: {}", q.art.keys().filter(|k| k.0 == col).count());
     }

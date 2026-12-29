@@ -226,6 +226,12 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                         v.push(i(g::FOLDER, tr("Show in folder"), Act::Reveal(f.clone())));
                     }
                 }
+                StashKind::Text(_) if st.cfg.feeds.clipboard && x.color().is_some() => {
+                    use smooth_core::clipboard_colour::{Format,Target};
+                    for target in [Format::Rgb,Format::Hsl].into_iter().filter_map(|format|Target::for_item(x,format)) {
+                        v.push(i(g::COPY,&target.css(),Act::StashColourCopy(target)));
+                    }
+                }
                 StashKind::Text(_) if x.link().is_some() => v.extend(x.link().map(|l| i(g::GLOBE, tr("Open link"), Act::Url(l.into())))),
                 StashKind::Image(p) => {
                     v.extend([i(g::WINDOW, tr("Open"), Act::Url(p.clone())), i(g::EDIT, tr("Edit a copy"), Act::Edit(p.clone())), i(g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))])
@@ -269,4 +275,31 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
         q.cut_left(12.0);
         ui.text(&i.label, q, 13.0, 400, col);
     }
+}
+
+#[test]
+fn colour_menu_adds_only_explicit_verified_css_rows_and_keeps_old_actions() {
+    use smooth_core::{config::{Config,Lang},stash::{StashItem,StashKind}};
+    use smooth_platform::util::SystemLook;
+    let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:false,animations:false,h24:true,language:Lang::En});
+    st.cfg.feeds.clipboard=true;
+    st.stash.items=vec![StashItem{id:1,at:1,pinned:false,kind:StashKind::Text("#336699".into()),picture:None}];
+    let values=items(&st,0,&Menu::Stash(1));
+    let colour:Vec<_>=values.iter().flatten().filter_map(|row| match row.act {
+        Act::StashColourCopy(target)=>Some((target,row.label.as_str())),_=>None,
+    }).collect();
+    assert_eq!(colour.len(),2);
+    assert_eq!(colour[0].1,"rgb(51, 102, 153)");assert_eq!(colour[1].1,"hsl(210, 50%, 40%)");
+    assert!(values.iter().flatten().any(|row|matches!(row.act,Act::StashCopy(1))));
+    assert!(values.iter().flatten().any(|row|matches!(row.act,Act::StashDelete(1))));
+    let stale=Act::StashColourCopy(colour[0].0);
+    assert!(crate::ui::action_available(&st,&stale));
+    st.cfg.feeds.clipboard=false;
+    assert!(!crate::ui::action_available(&st,&stale));
+    assert!(!items(&st,0,&Menu::Stash(1)).iter().flatten().any(|row|matches!(row.act,Act::StashColourCopy(_))));
+    st.cfg.feeds.clipboard=true;
+    st.stash.items[0].kind=StashKind::Text("#123456".into());
+    assert!(!crate::ui::action_available(&st,&stale));
+    st.stash.items[0].kind=StashKind::Text("#+12345".into());
+    assert!(!items(&st,0,&Menu::Stash(1)).iter().flatten().any(|row|matches!(row.act,Act::StashColourCopy(_))));
 }

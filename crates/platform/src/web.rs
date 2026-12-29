@@ -44,6 +44,9 @@ pub fn request(url: &str, limit: usize, so_far: impl FnMut(usize), method: &str,
 pub struct Response {
     pub meta: smooth_core::release::HttpMeta,
     pub body: Vec<u8>,
+    /// False when the body exceeded its bound or ended in a read error.
+    /// A valid received HTTP status is still available to the caller.
+    pub complete: bool,
 }
 
 /// The release checker needs HTTP status and backoff headers even on errors.
@@ -54,7 +57,12 @@ pub fn response(url: &str, limit: usize, headers: &str) -> Result<Response> {
 /// The exact status and rate-limit headers survive an error body. Headered
 /// requests still have redirects disabled in the shared transport.
 pub fn response_method(url: &str, limit: usize, method: &str, headers: &str) -> Result<Response> {
-    request_inner(url, limit, |_| {}, method, headers, "", true)
+    response_with_body(url,limit,method,headers,"")
+}
+/// The exact server status and Retry-After also survive POST/PUT with a body.
+/// Headered requests retain the existing NEVER redirect policy.
+pub fn response_with_body(url:&str,limit:usize,method:&str,headers:&str,body:&str)->Result<Response>{
+    request_inner(url,limit,|_|{},method,headers,body,true)
 }
 
 fn response_header(r: *mut c_void, name: &str) -> Option<String> {
@@ -119,6 +127,7 @@ fn request_inner(url: &str, limit: usize, mut so_far: impl FnMut(usize), method:
             }
         } else { smooth_core::release::HttpMeta { code, ..Default::default() } };
         let mut out = vec![];
+        let mut complete=true;
         let mut b = [0u8; 16384];
         loop {
             let mut n = 0;
@@ -128,6 +137,7 @@ fn request_inner(url: &str, limit: usize, mut so_far: impl FnMut(usize), method:
                     // even if the error body drops; an incomplete success
                     // document is not valid release metadata.
                     if (200..300).contains(&code) { out.clear(); }
+                    complete=false;
                     break;
                 }
                 return Err(e);
@@ -136,6 +146,7 @@ fn request_inner(url: &str, limit: usize, mut so_far: impl FnMut(usize), method:
             if out.len().saturating_add(n as usize) > limit {
                 if with_status {
                     if (200..300).contains(&code) { out.clear(); }
+                    complete=false;
                     break;
                 }
                 return Err(Error::new(E_INVALIDARG, "Response exceeds size limit"));
@@ -143,7 +154,7 @@ fn request_inner(url: &str, limit: usize, mut so_far: impl FnMut(usize), method:
             out.extend_from_slice(&b[..n as usize]);
             so_far(out.len());
         }
-        Ok(Response { meta, body: out })
+        Ok(Response { meta, body: out, complete })
     }
 }
 
@@ -202,6 +213,48 @@ mod tests {
     }
 
     #[test]
+    fn winhttp_body_mutation_keeps_exact_rate_limit_without_replaying() {
+        let port=TcpListener::bind(("127.0.0.1",0)).unwrap();
+        let address=port.local_addr().unwrap();
+        port.set_nonblocking(true).unwrap();
+        let body=r#"{"synthetic":true}"#;
+        let server=std::thread::spawn(move||{
+            let at=Instant::now();
+            let mut socket=loop{
+                if let Ok((c,_))=port.accept(){break c;}
+                assert!(at.elapsed()<Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            socket.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request=Vec::new();
+            let mut bytes=[0;512];
+            loop {
+                let n=socket.read(&mut bytes).unwrap();
+                assert!(n>0&&request.len()<8192);
+                request.extend_from_slice(&bytes[..n]);
+                if let Some(end)=request.windows(4).position(|w|w==b"\r\n\r\n"){
+                    if request.len()>=end+4+body.len(){
+                        assert!(request.starts_with(b"PUT /player HTTP/"));
+                        assert_eq!(&request[end+4..],body.as_bytes());
+                        break;
+                    }
+                }
+            }
+            socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            // The one response cannot trigger an implicit request replay.
+            drop(socket);
+            assert!(port.accept().is_err());
+        });
+        let r=response_with_body(&format!("http://{address}/player"),64,"PUT","Content-Type: application/json\r\n",body).unwrap();
+        server.join().unwrap();
+        assert_eq!(r.meta.code,429);
+        assert!(r.complete&&r.body.is_empty());
+        assert_eq!(r.meta.retry_after_seconds(10),Some(3600));
+    }
+
+    #[test]
     fn winhttp_preserves_rate_limit_headers_and_status_from_loopback_fixture() {
         let body = "rate limited";
         let reply = format!("HTTP/1.1 403 Forbidden\r\nRetry-After: 123\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1800001234\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -224,6 +277,8 @@ mod tests {
         let invalid = fixture(reply, None, "");
         assert_eq!(invalid.meta.code, 200);
         assert!(invalid.body.is_empty(), "oversized success cannot be parsed as complete metadata");
+        assert!(!invalid.complete);
+        assert!(!limited.complete);
     }
 
     #[test]

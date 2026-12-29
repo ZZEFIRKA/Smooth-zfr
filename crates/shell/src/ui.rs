@@ -111,6 +111,7 @@ pub fn action_available(st: &State, act: &Act) -> bool {
         Act::SystemTool(t)=>st.cfg.general.system_tools_key && smooth_platform::system_tools::available(*t),
         Act::Open(What::Menu(Menu::SystemTools))=>st.cfg.general.system_tools_key,
         Act::Field(_) | Act::WifiPasswordField(_) => st.field_for_action(act).is_some(),
+        Act::StashColourCopy(target)=>st.cfg.feeds.clipboard&&target.current(&st.stash,std::time::Instant::now()),
         Act::StashCopy(id)|Act::StashDelete(id)|Act::Open(What::Menu(Menu::Stash(id)))=>
             st.stash.fresh(*id,std::time::Instant::now()).is_some(),
         Act::Paste(id)|Act::StashPin(id)=>st.stash.fresh(*id,std::time::Instant::now()).is_some_and(|i|i.can_keep()),

@@ -280,13 +280,14 @@ impl MenuGuard {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClipCommand {
     CopyCode(u64), Copy(u64), Paste(u64), Pin(u64), SetPinned(u64,bool), Delete(u64), Menu(u64),
-    ClearSnapshot(Vec<u64>), Qr(crate::clips::QrTarget, bool),
+    ClearSnapshot(Vec<u64>), Qr(crate::clips::QrTarget, bool), Colour(smooth_core::clipboard_colour::Target),
 }
 impl ClipCommand {
     fn of(act: &Act) -> Option<Self> {
         Some(match act {
             Act::CopyCode(id) => Self::CopyCode(*id),
             Act::StashCopy(id) => Self::Copy(*id),
+            Act::StashColourCopy(target)=>Self::Colour(*target),
             Act::StashQr(target, show) => Self::Qr(target.clone(), *show),
             Act::Paste(id) => Self::Paste(*id),
             Act::StashPin(id) => Self::Pin(*id),
@@ -782,6 +783,17 @@ mod tests {
         }
         assert_ne!(activation_key(&Act::CopyCode(10), None), activation_key(&Act::StashCopy(10), None));
         assert_ne!(activation_key(&Act::StashCopy(10), None), activation_key(&Act::StashDelete(10), None));
+        use smooth_core::{clipboard_colour::{Target,Format},stash::{StashItem,StashKind}};
+        let colour=StashItem{id:10,at:1,pinned:false,kind:StashKind::Text("#112233".into()),picture:None};
+        let rgb=Act::StashColourCopy(Target::for_item(&colour,Format::Rgb).unwrap());
+        let hsl=Act::StashColourCopy(Target::for_item(&colour,Format::Hsl).unwrap());
+        assert!(activation_key(&rgb,None).is_some());
+        assert_ne!(activation_key(&rgb,None),activation_key(&hsl,None));
+        assert_ne!(activation_key(&rgb,None),activation_key(&Act::StashCopy(10),None));
+        let newer=StashItem{at:2,..colour};
+        let old=press_key(&rgb,&Act::None,None);
+        let new=Act::StashColourCopy(Target::for_item(&newer,Format::Rgb).unwrap());
+        assert_ne!(old,press_key(&new,&Act::None,None));
         assert!(activation_key(&Act::StashClear, None).is_none()); // old non-positional command
         for (a,b) in [
             (Act::StashSetPinned(10,true),Act::StashSetPinned(10,false)),

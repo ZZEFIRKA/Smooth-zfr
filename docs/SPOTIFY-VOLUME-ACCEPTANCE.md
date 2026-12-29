@@ -48,7 +48,8 @@ player updates the measured Smooth-zfr level, and the reverse where
 permitted. Hosted tests cover synthetic source/authorization/GUI
 boundaries only and use no account, physical device, or installation.
 
-Follow-up: age stalled Web proofs out of the action surface while
-allowing identified cached metadata, and apply a shared
-authorization-scoped server Retry-After deadline to read/library/action
-workers. Do not replay an accepted or uncertain mutation.
+The fifth checkpoint ages stalled Web proofs out of the action surface
+while identified cached metadata remains read-only. Player, library, action
+and internal-volume workers obey one authorization-scoped server
+Retry-After deadline. Earlier read receipts do not rearm controls after
+the hold. Never replay an accepted or uncertain mutation.

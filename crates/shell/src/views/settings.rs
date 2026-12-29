@@ -644,6 +644,7 @@ fn page_rows(l: &mut List, p: Page) {
                 Act::ShowAppAudioRouting(!cfg.general.show_app_audio_routing));
             l.section(tr("Quick settings"));
             l.toggle(tr("Show slider percentages"), tr("Brightness and volume in Quick settings"), cfg.general.quick_slider_percent, |c| c.general.quick_slider_percent ^= true);
+            quick_tile_order(l);
             l.section(tr("Windows"));
             l.toggle(tr("Offer to reopen apps"),tr("Ask after signing in"),cfg.general.resume_apps,|c|c.general.resume_apps^=true);
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
@@ -734,6 +735,9 @@ fn page_rows(l: &mut List, p: Page) {
                 );
                 display_panels(l);
             }
+            let locked=cfg.bar.locked;
+            l.switch(tr("Lock bar layout"),tr("Prevent dragging apps, widgets, panels and tray items. Menus and Settings still work."),locked,
+                Act::Set(Rc::new(move |c|c.bar.locked=!locked)));
             l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
             l.pick(
                 tr("Hide by itself"),
@@ -753,6 +757,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Start folders"), tr("Group pinned apps by dragging"), cfg.bar.folders_enabled, |c| c.bar.folders_enabled ^= true);
             l.slider(tr("App icon size"), "", SettingSlider::IconSize);
             l.slider(tr("Player width"), tr("Also applies to screenshot previews"), SettingSlider::PlayerWidth);
+            l.toggle(tr("Lock key indicator"),tr("Briefly show Caps Lock or Num Lock on the visible pill"),cfg.general.lock_key_hint,|c|c.general.lock_key_hint^=true);
             l.toggle(tr("Separate audio button"), "", cfg.bar.split_controls, |c| c.bar.split_controls ^= true);
             l.toggle(tr("Combined Home panel"), tr("Open music, timer, tasks and notifications together"), cfg.bar.classic_home, |c| c.bar.classic_home ^= true);
             l.toggle(tr("Close buttons in Alt+Tab"), "", cfg.bar.switch_close, |c| c.bar.switch_close ^= true);
@@ -1208,6 +1213,8 @@ fn page_rows(l: &mut List, p: Page) {
                         RollbackView::Confirm { ticket, offer, .. } => {
                             let label = format!("Smooth-zfr {} → {}", Version::own(), offer.version());
                             l.button(&label, tr("Smooth will restart and back up your settings. New options may be unavailable."), tr("Confirm rollback"), Act::ConfirmRollback(*ticket));
+                            if cfg.bar.locked{l.note(tr("The earlier version does not support the layout lock."));}
+                            if !cfg.general.quick_tile_order.is_default(){l.note(tr("The earlier version uses the original Quick tile order."));}
                             l.button(title, "", tr("Cancel"), Act::CancelRollback(*ticket));
                         }
                         RollbackView::Unavailable(reason) => l.button(title, reason, tr("Look again"), Act::LookForRollback),
@@ -1325,6 +1332,43 @@ fn status_order(l:&mut List){
         for spot in &mut l.ui.out.spots[before..]{spot.role=Role::Radio(on);}
     }
     if let Some(query)=query{l.query=query;}
+}
+
+fn quick_tile_order(l: &mut List) {
+    use smooth_core::quick_tile_order::{Tile::*, DEFAULT};
+    let st=l.ui.st;
+    let title=tr("Quick tile order");
+    let help=tr("Reorder the eight shortcuts without moving sound, network or sliders");
+    let open=st.settings_choice==Some(SettingsChoice::QuickTileOrder);
+    let matches=l.matches(title,help);
+    l.button(title,help,if open{tr("Hide")}else{tr("Choose")},Act::SettingsChoice(SettingsChoice::QuickTileOrder));
+    if !open || !matches{return;}
+    let query=std::mem::take(&mut l.query);
+    let order=st.cfg.general.quick_tile_order.effective();
+    for (index,tile) in order.into_iter().enumerate(){
+        let name=match tile{
+            Quiet=>tr("Quiet"),Focus=>tr("Focus"),Theme=>tr("Theme"),Screenshot=>tr("Screenshot"),
+            ColourPicker=>tr("Colour picker"),NightLight=>tr("Night light"),Cast=>tr("Cast"),Accessibility=>tr("Accessibility"),
+        };
+        let edit=|later|Act::Set(Rc::new(move |cfg|{
+            cfg.general.quick_tile_order.move_tile(order,tile,later);
+        }));
+        let earlier=if index>0{edit(false)}else{Act::None};
+        let later=if index+1<order.len(){edit(true)}else{Act::None};
+        let from=l.ui.out.spots.len();
+        l.pick_actions(name,&(index+1).to_string(),&[
+            (tr("Move earlier"),!matches!(&earlier,Act::None),earlier),
+            (tr("Move later"),!matches!(&later,Act::None),later),
+        ]);
+        for spot in &mut l.ui.out.spots[from..]{
+            spot.role=if matches!(&spot.act,Act::None){Role::Label}else{Role::Button};
+            spot.detail=name.into();
+        }
+    }
+    if order!=DEFAULT{
+        l.button(title,"",tr("Reset"),Act::Set(Rc::new(move |c|c.general.quick_tile_order.reset(order))));
+    }
+    l.query=query;
 }
 
 fn calendar_reminders(l:&mut List, cfg:&smooth_core::calendar_reminders::Settings) {
@@ -2001,6 +2045,7 @@ mod tests {
         let source=st.panel_merge_source.clone().unwrap();
         let old=Merge::preview(&st.cfg.bar,&source,b,st.panel_merge_preview_revision).unwrap();
         let act=Act::PanelMerge(old.clone());assert!(panel_merge_action_current(&st,&act));
+        st.cfg.bar.locked=true;assert!(panel_merge_action_current(&st,&act),"lock must not disable explicit keyboard merge");
         st.select_panel_merge_source(c);st.select_panel_merge_source(a);
         assert!(!panel_merge_action_current(&st,&act),"source selection ABA retires the rendered action");
         let plan=Merge::preview(&st.cfg.bar,st.panel_merge_source.as_ref().unwrap(),b,st.panel_merge_preview_revision).unwrap();
@@ -2172,6 +2217,8 @@ mod tests {
         st.settings_choice=Some(SettingsChoice::StatusOrder);st.status_selected=Some(one.clone());
         let step=Step::new(&rows,&one,Direction::Later).unwrap();
         assert!(status_order_action_current(&st,&Act::StatusMove(target.clone(),step.clone())));
+        st.cfg.bar.locked=true;
+        assert!(status_order_action_current(&st,&Act::StatusMove(target.clone(),step.clone())),"lock must not disable explicit keyboard reordering");
         st.status_selected=Some(two.clone());assert!(!status_order_action_current(&st,&Act::StatusMove(target.clone(),step.clone())));
         st.status_selected=Some(one.clone());
         let d=st.cfg.bar.default_status_order();
@@ -2251,6 +2298,7 @@ mod tests {
                     ("second click", Some("Minimize on second click")),
                     ("all apps in start", Some("All apps in Start")),
                     ("show recent files", Some("Show recent files")),
+                    ("lock bar layout", Some("Lock bar layout")),
                     ("qzxy_no_result_774", None),
                 ] {
                     st.field = Some(Field::SettingsSearch);
@@ -2286,6 +2334,13 @@ mod tests {
                                 rows(&mut l, Page::General);
                                 assert!((l.a.y + 12.0 - total).abs() < 1.0, "measure and draw agree");
                                 assert!(l.ui.out.spots.iter().any(|s| s.label == tr(expected)), "{language:?} {w} {expected}");
+                                if expected=="Lock bar layout"{
+                                    let row=l.ui.out.spots.iter().find(|s|s.label==tr(expected)).unwrap();
+                                    assert_eq!(row.navigation_role(&st),Role::Toggle(false));
+                                    let Act::Set(change)=&row.act else{panic!("expected one explicit setting action");};
+                                    let mut cfg=baseline.clone();change(&mut cfg);change(&mut cfg);
+                                    assert!(cfg.bar.locked);cfg.bar.locked=false;assert_eq!(cfg,baseline);
+                                }
                             });
                         }
                     })?;

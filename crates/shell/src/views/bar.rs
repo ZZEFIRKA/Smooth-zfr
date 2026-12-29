@@ -156,6 +156,9 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                 (format!("{} – {} · Spotify Connect ({})",d.title,d.artist,d.name),Act::Toggle(What::Music))
             },
             Pill::Timer => (tr("Timer").into(), Act::Toggle(What::Home)),
+            // Like the existing volume hint this does not change the usual
+            // player/Home target and cannot toggle a keyboard lock state.
+            Pill::LockKey(kind,on)=>(format!("{} · {}",lock_key_name(kind),tr(if on{"On"}else{"Off"})),Act::Toggle(if st.cfg.bar.classic_home{What::Home}else{What::Music})),
             Pill::Next(_) => (tr("Calendar").into(), Act::Toggle(if st.cfg.bar.classic_home { What::Home } else { What::Calendar })),
             _ => (tr("Music").to_string(), Act::Toggle(if st.cfg.bar.classic_home { What::Home } else { What::Music })),
         }),
@@ -859,6 +862,9 @@ pub fn shot_place(st: &State) -> Option<Rect> {
     Some(rect(SHOT_GAP, (pill_rest(st) - SHOT_H) / 2.0, w, SHOT_H))
 }
 
+fn lock_key_name(kind:smooth_platform::keys::LockKind)->&'static str{
+    match kind{smooth_platform::keys::LockKind::Caps=>"Caps Lock",smooth_platform::keys::LockKind::Num=>"Num Lock"}
+}
 fn pill(f: &mut Flow, st: &State) {
     let c = f.c;
     match st.pill() {
@@ -1050,6 +1056,11 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(10.0);
             f.icon(if k.copied { g::CHECK } else { g::COPY }, 14.0, if k.copied { c.good } else { c.dim });
             f.gap(18.0);
+        }
+        Pill::LockKey(kind,on) => {
+            f.gap(16.0);f.icon(g::KEYBOARD,16.0,c.text);f.gap(10.0);
+            f.text(lock_key_name(kind),13.0,600,c.text);f.gap(10.0);
+            f.text(tr(if on{"On"}else{"Off"}),12.5,500,if on{c.good}else{c.dim});f.gap(16.0);
         }
         Pill::Volume => {
             let v = if st.sound.muted { 0.0 } else { st.sound.volume };
@@ -1441,6 +1452,78 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    #[ignore="Windows synthetic offscreen layout-lock preservation; no live shell or devices"]
+    fn locked_bar_keeps_status_dock_and_detached_hit_maps_unchanged()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::locked_bar_keeps_status_dock_and_detached_hit_maps_unchanged")){return Ok(());}
+        use smooth_core::{config::{BatteryPin,DisplayPanels,IslandAnchor,IslandPosition,Lang},tasks::Task};
+        use smooth_platform::radio_battery::{Device,Kind,Source};
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.now=13*3600+5*60;st.main=1;
+        st.display_profiles.replace(vec![(1,"first".into()),(2,"second".into())]);
+        st.cfg.bar.displays.insert("second".into(),DisplayPanels{anchor_overrides:vec![IslandPosition{island:Island::Status,anchor:IslandAnchor::Left}],..Default::default()});
+        st.radio_devices=Some(vec![Device{id:"receiver:exact".into(),name:"Battery fixture".into(),kind:Kind::Mouse,battery:Some(75),
+            charging:None,source:Source::Hidpp,container:None,estimated:false}]);
+        st.cfg.bar.battery_pins=vec![BatteryPin{name:"Battery fixture".into(),id:Some("receiver:exact".into())}];
+        let group=Island::TrayGroup(st.cfg.bar.place_tray_icon("control:clock".into(),None,None).unwrap());
+        st.cfg.bar.pins=Some(vec!["fixture-dock".into()]);st.cfg.repair();
+        st.tasks=vec![Task{id:"fixture-dock".into(),windows:vec![],pinned:true},Task{id:"fixture-running".into(),windows:vec![101],pinned:false}];
+        st.order=st.tasks.iter().map(|t|t.id.clone()).collect();
+        let original=st.cfg.clone();
+        for (monitor,width,scale) in [(1,1920.,1.0f32),(2,960.,1.5f32),(2,960.,2.0f32)]{
+            let render=|st:&State|->windows::core::Result<_>{
+                let mut ctx=Ctx{apps:0,monitor,w:width,h:740.};
+                let positions=crate::layout::islands(st,&gfx.shared,&mut ctx,None);
+                assert_eq!(ctx.apps,2);
+                let mut images=Vec::new();
+                for island in [Island::Apps,Island::Status,group]{
+                    let (w,h)=size(st,&gfx.shared,ctx,island);let mut hits=Vec::new();let mut sprites=Vec::new();
+                    let pixels=gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                        let mut ui=Ui::new(p,st,ctx);draw(&mut ui,island);
+                        let spots=&ui.out.spots;
+                        match island{
+                            Island::Apps=>{
+                                for id in ["fixture-dock","fixture-running"]{
+                                    let spot=spots.iter().find(|s|matches!(&s.act,Act::App(key) if key==id)).unwrap();
+                                    assert!(matches!(&spot.alt,Act::Open(What::Menu(Menu::App(key))) if key==id));
+                                    assert_eq!(spot.navigation_role(st),Role::Button);
+                                }
+                            }
+                            Island::Status=>{
+                                let battery=spots.iter().find(|s|s.status.as_ref()==Some(&StatusItem::Battery("receiver:exact".into()))).unwrap();
+                                assert!(matches!(battery.act,Act::Toggle(What::Quick(Quick::Bluetooth))));
+                                assert_eq!(battery.navigation_role(st),Role::Button);
+                            }
+                            _=>{
+                                let clock=spots.iter().find(|s|s.drag.as_deref()==Some("control:clock")).unwrap();
+                                assert!(matches!(clock.act,Act::Toggle(What::Calendar|What::Home)));
+                                assert_eq!(clock.navigation_role(st),Role::Button);
+                            }
+                        }
+                        hits=spots.iter().map(|s|(s.r,s.status.clone(),s.drag.clone(),s.label.clone(),s.detail.clone(),s.navigation_role(st),s.tip.clone())).collect();
+                        sprites=ui.out.sprites.iter().map(|sprite|(sprite.key.clone(),sprite.r)).collect();
+                    })?;
+                    images.push((island,pixels,hits,sprites));
+                }
+                Ok((positions,images))
+            };
+            st.cfg.bar.locked=false;let unlocked=render(&st)?;
+            st.cfg.bar.locked=true;let locked=render(&st)?;
+            assert_eq!(locked.0,unlocked.0,"per-monitor arrangement must stay unchanged");
+            for (a,b) in locked.1.iter().zip(&unlocked.1){
+                assert_eq!(a.0,b.0);assert!(a.1==b.1,"pixel change in locked {:?}",a.0);
+                assert_eq!(a.2,b.2,"hit identity change in {:?}",a.0);assert_eq!(a.3,b.3,"sprite change in {:?}",a.0);
+            }
+        }
+        st.cfg.bar.locked=false;assert_eq!(st.cfg,original);
+        Ok(())
+    }
+
     #[test]
     fn clock_can_detach_dock_and_return() {
         let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});

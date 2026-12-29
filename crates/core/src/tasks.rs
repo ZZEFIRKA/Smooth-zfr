@@ -38,6 +38,18 @@ pub fn arrange(order: &mut Vec<String>, pins: &[String], windows: &[(isize, Stri
     }).collect()
 }
 
+/// Undo only a cancelled drag preview, not a window arrival or deliberate
+/// pin/unpin. Surviving original IDs regain their relative order; newly seen
+/// IDs keep their current relative order at the end. An authoritative pin
+/// change during the held gesture keeps the same pins-first semantics used
+/// by the live task projection; it is not rolled back with the preview.
+/// No native read or pin mutation is needed to restore the task records.
+pub fn cancel_drag_preview(order:&mut [String],tasks:&mut [Task],before:&[String],changed_pins:Option<&[String]>){
+    order.sort_by_key(|id|before.iter().position(|old|old==id).unwrap_or(usize::MAX));
+    if let Some(pins)=changed_pins{pins_first(order,pins);}
+    tasks.sort_by_key(|task|order.iter().position(|id|id==&task.id).unwrap_or(usize::MAX));
+}
+
 /// What is left of `tasks` for a screen that shows only its own windows. `pins`: whether pinned apps stay without one.
 pub fn only(tasks: &[Task], pins: bool, here: impl Fn(isize) -> bool) -> Vec<Task> {
     let own = tasks.iter().map(|t| Task { id: t.id.clone(), windows: t.windows.iter().copied().filter(|w| here(*w)).collect(), pinned: t.pinned });
@@ -262,6 +274,32 @@ mod tests {
         let t = arrange(&mut o, &s(&["a", "c", "b"]), &w[..2], &[]);
         assert_eq!(ids(&t), "xacb");
         assert_eq!(ids(&arrange(&mut o, &s(&["a"]), &w, &s(&["x"]))), "xaby");
+    }
+    #[test]
+    fn cancel_drag_preview_restores_only_order_and_keeps_new_running_windows() {
+        let before=s(&["a","b","gone","x"]);
+        let pins=s(&["a","b"]);
+        let mut order=s(&["b","x","later","a","new"]);
+        let windows=[(9,"new".into()),(2,"x".into()),(3,"later".into())];
+        let mut rows=arrange(&mut order,&pins,&windows,&[]);
+        let original_rows=rows.clone();
+        cancel_drag_preview(&mut order,&mut rows,&before,None);
+        assert_eq!(order,s(&["a","b","x","later","new"]));
+        assert!(!order.contains(&"gone".into()));
+        assert_eq!(rows.iter().map(|t|t.id.clone()).collect::<Vec<_>>(),order);
+        for row in &rows{assert!(original_rows.contains(row));}
+        assert_eq!(rows.iter().filter(|t|t.pinned).map(|t|t.id.clone()).collect::<Vec<_>>(),pins);
+        // A genuine pin-list change while the drag was held is already a
+        // committed edit. Its authority takes precedence over old order.
+        let pins=s(&["new","b","a"]);
+        let mut order=s(&["b","x","later","a","new"]);
+        let mut rows=arrange(&mut order,&pins,&windows,&[]);
+        let old=rows.clone();
+        cancel_drag_preview(&mut order,&mut rows,&before,Some(&pins));
+        assert_eq!(order,s(&["new","b","a","x","later"]));
+        assert_eq!(rows.iter().map(|t|t.id.clone()).collect::<Vec<_>>(),order);
+        for row in &rows{assert!(old.contains(row));}
+        assert_eq!(rows.iter().filter(|t|t.pinned).map(|t|t.id.clone()).collect::<Vec<_>>(),pins);
     }
     #[test]
     fn excluded_imports_are_unpinned_not_hidden_and_raw_order_is_preserved() {

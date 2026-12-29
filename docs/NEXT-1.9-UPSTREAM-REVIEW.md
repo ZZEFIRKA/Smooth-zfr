@@ -34,3 +34,26 @@ Alt+Tab, Escape, taskbar/Explorer restart and registration, retained profiles
 including disabled items, and native OS recovery. Do not consider a compile or
 offscreen test proof of all fullscreen modes. Do not publish a release from
 this branch.
+
+## Fifth cumulative checkpoint
+
+- Keep Spotify volume internal-only. Prior Web reads cannot restore actions
+  across the full authorization-scoped shared Retry-After. Identified cached
+  playback stays visibly last known; independently proved native playback can
+  take precedence. Require live rendered native row/track/control evidence
+  for ancillary actions rather than guessing from an ambiguous UIA tree.
+- Add explicit CSS RGB/HSL text copy for an exact regular clipboard hex
+  color, not automatic paste, history, cloud or permission changes.
+- Add an optional pointer-drag layout lock, leaving intentional menu,
+  keyboard or Settings changes available. Explicitly changed pins win over
+  a retired live preview. Preserve old layout defaults and raw profile.
+- Add optional, measured Caps Lock and Num Lock hints on an already visible
+  pill. No forced reveal, extra hook, injected input or elevated helper
+  command. Actual Windows hook delivery remains a physical test.
+- Add a collapsed editor for the eight existing Quick tiles, with exactly
+  the old order by default. Change only tile position, not Network, Sound,
+  the sliders or the native actions.
+
+Local calendar file preview, OCR, settings file transfer, virtual desktops,
+new language catalogs, GPU and vertical bars are separate lanes. Do not
+count their prototypes as returned end-user features until their own gates.

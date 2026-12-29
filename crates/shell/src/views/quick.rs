@@ -438,6 +438,80 @@ fn slider_value(ui: &mut Ui, r: Rect, value: f32, muted: bool) {
     }
 }
 
+#[test]
+#[ignore = "requires isolated Windows offscreen rendering; synthetic layout only"]
+fn quick_tile_order_moves_only_existing_tile_slots_and_retains_sound_and_network_actions() -> windows::core::Result<()> {
+    if crate::isolated_graphics_test(concat!(module_path!(), "::quick_tile_order_moves_only_existing_tile_slots_and_retains_sound_and_network_actions")) { return Ok(()); }
+    use smooth_core::quick_tile_order::{Tile, DEFAULT};
+    use smooth_platform::power::Screen;
+    use windows::Win32::System::WinRT::*;
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{
+        dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA,
+    })?};
+    let gfx=smooth_compose::Gfx::new()?;
+    let mut st=synthetic_mixer();
+    st.screens=vec![Screen{monitor:1,ticket:42,level:0.6}];
+    st.cfg.bar.split_controls=false;
+    let ctx=Ctx{apps:1,monitor:1,w:1000.,h:760.};
+    let (w,h)=size(&st,ctx,Quick::Main);
+    let sound=size(&st,ctx,Quick::Sound);
+    let paint=|st:&State, q, (w,h):(f32,f32)| {
+        let mut rows=Vec::new();
+        let pixels=gfx.offscreen(w.ceil() as u32,h.ceil() as u32,1.0,|p|{
+            let mut ui=Ui::new(p,st,ctx);
+            draw(&mut ui,q);
+            rows=ui.out.spots.iter().map(|s|(s.r,s.label.clone(),s.act.clone())).collect();
+        })?;
+        Ok::<_,windows::core::Error>((pixels,rows))
+    };
+    let (_,old)=paint(&st,Quick::Main,(w,h))?;
+    let (sound_before,_)=paint(&st,Quick::Sound,sound)?;
+    assert!(st.cfg.general.quick_tile_order.move_tile(DEFAULT,Tile::Quiet,true));
+    assert_eq!(size(&st,ctx,Quick::Main),(w,h));
+    let (_,changed)=paint(&st,Quick::Main,(w,h))?;
+    let (sound_after,_)=paint(&st,Quick::Sound,sound)?;
+    assert_eq!(sound_before,sound_after);
+    let position=|rows:&[(Rect,String,Act)],label:&str|rows.iter().find(|r|r.1==label).map(|r|r.0);
+    let old_quiet=position(&old,tr("Quiet")).expect("stock Quiet");
+    let old_focus=position(&old,tr("Focus")).expect("stock Focus");
+    assert_eq!(position(&changed,tr("Quiet")),Some(old_focus));
+    assert_eq!(position(&changed,tr("Focus")),Some(old_quiet));
+    let quiet=changed.iter().find(|r|r.1==tr("Quiet")).unwrap();
+    let Act::Set(edit)=&quiet.2 else { panic!("Quiet action changed") };
+    let mut cfg=st.cfg.clone();
+    edit(&mut cfg);
+    let mut expected=st.cfg.clone();expected.alerts.do_not_disturb^=true;
+    assert_eq!(cfg,expected);
+    assert!(changed.iter().any(|r|r.1==tr("Focus")&&matches!(&r.2,Act::Focus)));
+    for label in [tr("Brightness"),tr("Volume"),tr("Volume mixer"),tr("Screenshot"),tr("Colour picker")]{
+        assert_eq!(position(&old,label),position(&changed,label),"{label}");
+    }
+    let controls=|rows:&[(Rect,String,Act)]|rows.iter().filter_map(|r|match &r.2{
+        Act::Slide(s)=>Some((r.0,s.clone())),_=>None,
+    }).collect::<Vec<_>>();
+    assert_eq!(controls(&old),controls(&changed));
+    Ok(())
+}
+
+fn small_tile(st: &State, dark: bool, tile: smooth_core::quick_tile_order::Tile) -> (char, &'static str, Option<bool>, Act) {
+    use smooth_core::quick_tile_order::Tile::*;
+    match tile {
+        Quiet => (g::BELL, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true))),
+        Focus => {
+            let focus = st.timer.as_ref().is_some_and(|t| t.focus);
+            (g::FOCUS, tr("Focus"), Some(focus), if focus { Act::TimerStop } else { Act::Focus })
+        }
+        Theme => (g::BRUSH, if dark { tr("Dark") } else { tr("Light") }, Some(dark),
+            Act::Set(Rc::new(move |c| c.look.theme = if dark { smooth_core::config::Theme::Light } else { smooth_core::config::Theme::Dark }))),
+        Screenshot => (g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
+        ColourPicker => (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
+        NightLight => (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into())),
+        Cast => (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
+        Accessibility => (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into())),
+    }
+}
+
 fn main(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let n = &st.net;
@@ -477,26 +551,10 @@ wide(ui,row[1],if st.sound.devices.iter().any(|d|d.id==st.sound.device && d.head
         a.cut_top(10.0);
     }
 
-    let focus = st.timer.as_ref().is_some_and(|t| t.focus);
-    let tiles: [(char, &str, Option<bool>, Act); 8] = [
-        (g::BELL, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true))),
-        (g::FOCUS, tr("Focus"), Some(focus), if focus { Act::TimerStop } else { Act::Focus }),
-        (g::BRUSH, if c.dark { tr("Dark") } else { tr("Light") }, Some(c.dark), {
-            let dark = c.dark;
-            Act::Set(Rc::new(move |c| c.look.theme = if dark { smooth_core::config::Theme::Light } else { smooth_core::config::Theme::Dark }))
-        }),
-        (g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
-        (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
-        (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into())),
-        (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
-        (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into())),
-    ];
-    let mut it = tiles.into_iter();
-    for _ in 0..2 {
-        for r in a.cut_top(66.0).columns(4, 8.0) {
-            if let Some((gl, l, on, act)) = it.next() {
-                small(ui, r, gl, l, on, act);
-            }
+    for row in st.cfg.general.quick_tile_order.effective().chunks(4) {
+        for (&tile, r) in row.iter().zip(a.cut_top(66.0).columns(4, 8.0)) {
+            let (glyph, name, on, act) = small_tile(st, c.dark, tile);
+            small(ui, r, glyph, name, on, act);
         }
         a.cut_top(8.0);
     }

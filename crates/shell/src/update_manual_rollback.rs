@@ -228,7 +228,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let cfg = dir.join("config.toml");
         let backup = dir.join("backup.toml");
-        let bytes = b"# exact original bytes\n[general]\nupdates = false\n[bar]\nhidden_controls = [\"control:network\"]\n";
+        let bytes = b"# exact original bytes\n[general]\nupdates = false\n[bar]\nlocked = true\nhidden_controls = [\"control:network\"]\n";
         std::fs::write(&cfg, bytes).unwrap();
         assert!(compatible_183(&dir).is_ok());
         let stash = dir.join("stash.json");
@@ -246,6 +246,10 @@ mod tests {
         assert!(copy_profile(&cfg, &backup).is_err());
         assert_eq!(std::fs::read(&backup).unwrap(), bytes);
         std::fs::remove_file(&backup).unwrap();
+        let invalid=b"[bar]\nlocked = \"yes\"\n";
+        std::fs::write(&cfg,invalid).unwrap();
+        assert!(copy_profile(&cfg,&backup).is_err());
+        assert_eq!(std::fs::read(&cfg).unwrap(),invalid);assert!(!backup.exists());
         std::fs::write(&cfg, b"[confused").unwrap();
         assert!(copy_profile(&cfg, &backup).is_err());
         assert!(!backup.exists());

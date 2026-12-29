@@ -47,6 +47,7 @@ mod resume;
 mod discord;
 mod spotify;
 mod spotify_reads;
+mod spotify_rate;
 mod spotify_volume;
 mod spotify_web;
 mod state;

@@ -197,6 +197,21 @@ impl App {
                 }
             }
         }
+        // Colour conversion is offered only by an exact still-rendered
+        // current stash context item, never a generic Copy(String) callback.
+        if let Act::StashColourCopy(target)=&a {
+            if !self.local_anchor_inputs_current()||!self.st.cfg.feeds.clipboard||at.slot!=Slot::Menu
+                ||!matches!(menu,Some((What::Menu(Menu::Stash(id)),m)) if *id==target.id()&&m==at.monitor)
+                ||!target.current(&self.st.stash,Instant::now())
+                ||!self.shown.panel.as_ref().is_some_and(|p|p.monitor==at.monitor&&matches!(p.what,What::Clips|What::Home|What::Shot))
+                ||!self.screen(at.monitor).is_some_and(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone
+                    &&s.surface(Slot::Menu).is_some_and(|surface|surface.what==What::Menu(Menu::Stash(target.id()))
+                        &&surface.page.order().into_iter().any(|place|
+                            surface.page.spot(place).is_some_and(|spot|matches!(spot.act,Act::StashColourCopy(t) if t==*target))
+                            &&surface.page.place(place).is_some_and(|r|r.offset(surface.rect.x,surface.rect.y)==at.from)))){
+                return;
+            }
+        }
         // Closing a search-origin menu must not lose its exact target guard
         // before dispatch or before entering its uninstall confirmation.
         let inherited = if at.slot == Slot::Menu {
@@ -439,6 +454,7 @@ impl App {
                 if provider!=self.st.spotify.provider || provider.is_some_and(|p|p.view!=crate::spotify::view_epoch())
                     || (provider.is_none()&&!matches!(cmd,Sp::Read))
                     || (self.st.spotify.web && self.st.spotify.auth!=crate::spotify_web::connection())
+                    || !self.st.spotify.native_footer_displayed(&cmd,self.st.track.as_ref())
                     || !self.st.spotify.current_command(&cmd,self.st.track.is_some()){
                     self.st.spotify.status=tr("Playback moved to another device. Try again.").into();
                     self.dirty|=topic::MEDIA;
@@ -528,6 +544,14 @@ impl App {
             }
             Act::Paste(id) => self.copy_item(id),
             Act::StashCopy(id) => self.copy_item(id),
+            Act::StashColourCopy(target)=>{
+                // Recheck the item even after retiring the menu. Copy only,
+                // no paste, history insertion or writing a derived item to disk.
+                if !self.local_anchor_inputs_current()||!self.st.cfg.feeds.clipboard||!target.current(&self.st.stash,Instant::now()){return;}
+                if clipboard::write_private_text(self.link_host(),&target.css()){
+                    self.close(true);self.say(tr("Copied"),"");
+                }
+            }
             Act::StashQr(target, show) => self.clip_qr(target, show),
             Act::Sort(s) => self.sort_clips(s),
             Act::Edit(p) => self.draw_on(p),

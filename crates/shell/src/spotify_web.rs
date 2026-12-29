@@ -23,6 +23,38 @@ pub(crate) fn fixture_ticket()->Ticket{lifecycle::State::new().ready().unwrap()}
 use collection_cache::CollectionFreshness;
 use std::sync::{Mutex,MutexGuard};
 static AUTH:Mutex<lifecycle::State>=Mutex::new(lifecycle::State::new());
+use crate::spotify_rate::{Permit,RateHold};
+static RATE:Mutex<RateHold<Ticket>>=Mutex::new(RateHold::new());
+pub(crate) const RATE_LIMITED:&str="Spotify: 429";
+fn rate()->MutexGuard<'static,RateHold<Ticket>>{RATE.lock().unwrap_or_else(|e|e.into_inner())}
+pub(crate) fn rate_remaining(ticket:Ticket)->Option<i64>{rate().remaining(ticket,Instant::now())}
+pub(crate) fn rate_proof_current(ticket:Ticket,observed:Option<Instant>,now:Instant)->bool{
+    rate().observation_current(ticket,observed,now)
+}
+fn rate_permit(ticket:Ticket)->std::result::Result<Permit<Ticket>,RateFailure>{
+    if connection()!=Some(ticket){return Err(RateFailure::Changed);}
+    rate().permit(ticket,Instant::now()).map_err(RateFailure::Limited)
+}
+fn rate_response_current(ticket:Ticket,permit:Permit<Ticket>)->bool {
+    rate().current(ticket,permit,Instant::now())
+}
+fn server_limit(ticket:Ticket,meta:&smooth_core::release::HttpMeta)->Option<i64>{
+    if meta.code!=429{return None;}
+    let seconds=crate::spotify_volume::retry_delay(meta.retry_after_seconds(util::now()));
+    // A real late 429 can retire other same-account work even after the
+    // originating panel closed; another account must never inherit it.
+    with_current_connection(ticket,||{rate().record(ticket,ticket,Instant::now(),seconds);});
+    Some(seconds)
+}
+enum RateFailure {Changed,Limited(i64)}
+impl RateFailure {
+    fn message(self)->String{
+        match self {Self::Changed=>changed(),Self::Limited(_)=>RATE_LIMITED.into()}
+    }
+    fn volume(self)->VolumeError{
+        match self {Self::Changed=>changed().into(),Self::Limited(seconds)=>VolumeError::RateLimited{seconds,accepted:false}}
+    }
+}
 const SESSION: &str = "spotify-session.dat";
 const REVOKED:&str="spotify-auth.revoked";
 const MAX_SESSION:u64=256*1024;
@@ -59,11 +91,13 @@ pub fn begin_login(new_client:Option<&str>)->Result<Ticket>{
         smooth_core::store::write_atomic(&file("spotify-client.txt"),id.as_bytes()).map_err(|_|tr("Cannot save Spotify client ID"))?;
     }else{client()?;}
     *preload()=Preload::default();
+    rate().clear();
     a.begin_login().ok_or_else(changed)
 }
 pub fn disconnect()->Result<()>{
     let mut a=authority();a.revoke();
     *preload()=Preload::default();
+    rate().clear();
     // Serialize against all local session commits. An old HTTP result cannot
     // recreate either the saved session or its app-owned staging file.
     // A separate nonsecret tombstone has a different temp filename from the
@@ -119,9 +153,15 @@ fn exchange(ticket:Ticket,id:&str,params:&str,previous:&str,expected:Option<&[u8
     ensure(ticket)?;
     // A refresh cannot act as a login, or vice versa.
     if ticket.is_login()==expected.is_some(){return Err(changed());}
-    let data = web::request("https://accounts.spotify.com/api/token", 65536, |_| {}, "POST", "Content-Type: application/x-www-form-urlencoded\r\n", &format!("client_id={id}&{params}"))
-        .map_err(|_| tr("Reconnect Spotify"))?;
-    let mut t: Value = serde_json::from_slice(&data).map_err(|_| tr("Bad token response"))?;
+    let permit=if ticket.is_login(){None}else{Some(rate_permit(ticket).map_err(RateFailure::message)?)};
+    let response=web::response_with_body("https://accounts.spotify.com/api/token",65536,"POST",
+        "Content-Type: application/x-www-form-urlencoded\r\n",&format!("client_id={id}&{params}"))
+        .map_err(|_|tr("Reconnect Spotify"))?;
+    if server_limit(ticket,&response.meta).is_some(){return Err(RATE_LIMITED.into());}
+    if permit.is_some_and(|p|!rate_response_current(ticket,p)){return Err(RATE_LIMITED.into());}
+    if !(200..300).contains(&response.meta.code){return Err(tr("Reconnect Spotify").into());}
+    if !response.complete{return Err(tr("Bad token response").into());}
+    let mut t: Value = serde_json::from_slice(&response.body).map_err(|_| tr("Bad token response"))?;
     if t["refresh_token"].is_null() {
         t["refresh_token"] = json!(previous);
     }
@@ -248,12 +288,15 @@ fn token(ticket:Ticket)->Result<String>{
     ensure(ticket)?;
     Ok(t["access_token"].as_str().ok_or(tr("Reconnect Spotify"))?.into())
 }
-fn decode_success(method: &str, bytes: &[u8]) -> Result<Value> {
-    // WinHTTP already checked the status; writes do not promise a JSON response.
-    if method != "GET" || bytes.is_empty() {
-        return Ok(Value::Null);
+fn decode_success(method:&str,status:u32,complete:bool,bytes:&[u8])->Result<Value>{
+    // An actual successful write needs no response body. A genuine 204 GET
+    // has no active player, unlike an empty/truncated 200 observation.
+    if method!="GET"{return Ok(Value::Null);}
+    if !complete{return Err(tr("Spotify response error").into());}
+    if status==204{
+        return if bytes.is_empty(){Ok(Value::Null)}else{Err(tr("Spotify response error").into())};
     }
-    serde_json::from_slice(bytes).map_err(|_| tr("Spotify response error").into())
+    serde_json::from_slice(bytes).map_err(|_|tr("Spotify response error").into())
 }
 /// Cancellation cannot undo an already-started HTTP call, but it can stop
 /// that result and every next library page from occupying the old view.
@@ -265,47 +308,64 @@ fn scoped_read<T>(allowed:&impl Fn()->bool,read:impl FnOnce()->Result<T>)->Resul
 }
 struct Api(String,Ticket);
 impl Api {
-    fn new(ticket:Ticket)->Result<Self>{Ok(Self(token(ticket)?,ticket))}
-    fn send(&self, path: &str, method: &str, body: &str) -> Result<Value> {
-        // Reject an old bearer before starting any follow-on read or mutation.
-        // An already-started HTTP request cannot be undone on disconnect.
-        if connection()!=Some(self.1){return Err(changed());}
-        let bytes = web::request(&format!("https://api.spotify.com/v1/{path}"), 8 << 20, |_| {}, method, &format!("Authorization: Bearer {}\r\nContent-Type: application/json\r\n", self.0), body)
-            .map_err(|e| match e.code().0 as u32 {
-                code if code == (0x8019_0000 | 401) => "Spotify: HTTP 401".into(),
-                code if code == (0x8019_0000 | 403) => "Spotify: HTTP 403".into(),
-                code if code == (0x8019_0000 | 429) => "Spotify: 429".into(),
-                _ => format!("Spotify: {}", e.message()),
-            });
-        if connection()!=Some(self.1){return Err(changed());}
-        decode_success(method,&bytes?)
+    fn new(ticket:Ticket)->Result<Self>{
+        rate_permit(ticket).map_err(RateFailure::message)?;
+        Ok(Self(token(ticket)?,ticket))
     }
-    /// Classify only a rejection of the exact volume PUT as device denial.
-    /// The same transport preserves Retry-After on both pre- and post-write
-    /// GET. An HTTP success is not a fabricated measured level.
-    fn volume_exchange(&self,path:&str,method:&str,allowed:&impl Fn()->bool)
+    fn send(&self,path:&str,method:&str,body:&str,observed:Option<Instant>)->Result<Value>{
+        let permit=rate_permit(self.1).map_err(RateFailure::message)?;
+        if method!="GET"&&(observed.is_none()||!rate_proof_current(self.1,observed,Instant::now())){
+            return Err(RATE_LIMITED.into());
+        }
+        let result=web::response_with_body(&format!("https://api.spotify.com/v1/{path}"),
+            if method=="GET"{8<<20}else{8192},method,&format!("Authorization: Bearer {}\r\nContent-Type: application/json\r\n",self.0),body);
+        let response=result.map_err(|e|format!("Spotify: {}",e.message()))?;
+        let limited=server_limit(self.1,&response.meta).is_some();
+        if connection()!=Some(self.1){return Err(changed());}
+        if limited{return Err(RATE_LIMITED.into());}
+        let code=response.meta.code;
+        if !(200..300).contains(&code){return Err(format!("Spotify: HTTP {code}"));}
+        if method=="GET"&&!rate_response_current(self.1,permit){return Err(RATE_LIMITED.into());}
+        // A 2xx write remains accepted if another worker was rate limited
+        // while it was in flight. Its following read will acquire a new permit.
+        decode_success(method,code,response.complete,&response.body)
+    }
+    /// Only the exact Spotify volume PUT may attest a denied volume write.
+    /// All Spotify Web requests share the same auth-scoped server hold.
+    fn volume_exchange(&self,path:&str,method:&str,allowed:&impl Fn()->bool,observed:Option<Instant>)
         ->std::result::Result<Value,VolumeError>{
-        if connection()!=Some(self.1)||!allowed(){return Err(changed().into());}
+        if !allowed(){return Err(changed().into());}
+        let permit=rate_permit(self.1).map_err(RateFailure::volume)?;
+        if method!="GET"&&(observed.is_none()||!rate_proof_current(self.1,observed,Instant::now())){
+            return Err(VolumeError::RateLimited{seconds:rate_remaining(self.1).unwrap_or(1),accepted:false});
+        }
         let result=web::response_method(&format!("https://api.spotify.com/v1/{path}"),
             if method=="PUT"{8192}else{8<<20},method,
             &format!("Authorization: Bearer {}\r\nContent-Type: application/json\r\n",self.0));
-        if connection()!=Some(self.1){return Err(changed().into());}
         let response=result.map_err(|e|VolumeError::Other(format!("Spotify: {}",e.message())))?;
+        let limited=server_limit(self.1,&response.meta);
+        if connection()!=Some(self.1){return Err(changed().into());}
         let code=response.meta.code;
         if crate::spotify_volume::denied_put(method,code){return Err(VolumeError::Denied);}
-        if code==429{
-            let seconds=crate::spotify_volume::retry_delay(response.meta.retry_after_seconds(util::now()));
-            return Err(VolumeError::RateLimited{seconds,accepted:false});
-        }
+        if let Some(seconds)=limited{return Err(VolumeError::RateLimited{seconds,accepted:false});}
         if !allowed(){return Err(changed().into());}
         if !(200..300).contains(&code){return Err(format!("Spotify: HTTP {code}").into());}
-        decode_success(method,&response.body).map_err(Into::into)
+        if method=="GET"&&!rate_response_current(self.1,permit){
+            return Err(VolumeError::RateLimited{seconds:rate_remaining(self.1).unwrap_or(1),accepted:false});
+        }
+        decode_success(method,code,response.complete,&response.body).map_err(Into::into)
     }
     fn get(&self, path: &str) -> Result<Value> {
-        self.send(path, "GET", "")
+        self.send(path,"GET","",None)
     }
     fn get_scoped(&self,path:&str,allowed:&impl Fn()->bool)->Result<Value>{
         scoped_read(allowed,||self.get(path))
+    }
+    fn player(&self,allowed:&impl Fn()->bool)->Result<(Value,Instant)>{
+        // A successful read must retain its conservative request-start time,
+        // not appear newly observed if a sibling's 429 arrives meanwhile.
+        let started=Instant::now();
+        self.get_scoped("me/player",allowed).map(|p|(p,started))
     }
     fn pages(&self, path: &str, kind: &str,allowed:&impl Fn()->bool) -> Result<Vec<Row>> {
         let mut rows = vec![];
@@ -352,7 +412,6 @@ pub struct Library {
     player: Value,
     player_seen:Option<Instant>,
     liked_read: LikedRead,
-    backoff: i64,
     transport_stale: bool,
     reads: ReadAccess,
 }
@@ -371,6 +430,7 @@ fn preload() -> MutexGuard<'static,Preload> {
 }
 pub fn maintain_library() {
     let Some(ticket)=connection() else { *preload()=Preload::default(); return };
+    if rate_remaining(ticket).is_some(){return;}
     let selected={
         let mut c=preload();
         if c.pending==Some(ticket) || c.denied==Some(ticket) || c.next>util::now() {return;}
@@ -600,19 +660,22 @@ impl Library {
         playback(rows,index,uri,context)
     }
     pub fn set_volume(&mut self,ticket:Ticket,expected_device:&str,percent:u8,allowed:impl Fn()->bool)->std::result::Result<(u8,Instant),VolumeError> {
-        if self.backoff > util::now() {
-            return Err(tr("Spotify rate limit. Retry later.").into());
+        if let Some(seconds)=rate_remaining(ticket){
+            return Err(VolumeError::RateLimited{seconds,accepted:false});
         }
-        let result: std::result::Result<(u8,Instant),VolumeError> = (|| {
-            let api=Api::new(ticket)?;
-            let player=api.volume_exchange("me/player","GET",&allowed)?;
+        (|| {
+            let api=Api::new(ticket).map_err(|error|if error==RATE_LIMITED{
+                VolumeError::RateLimited{seconds:rate_remaining(ticket).unwrap_or(1),accepted:false}
+            }else{VolumeError::Other(error)})?;
+            let observed=Instant::now();
+            let player=api.volume_exchange("me/player","GET",&allowed,None)?;
             let (device, _) = volume_device(&player["device"]).ok_or(tr("Start playback on a Spotify device that supports remote volume."))?;
             if device != expected_device {
                 return Err(tr("Spotify playback moved to another device. Refresh and try again.").into());
             }
             if !allowed(){return Err(tr("Playback moved to another device. Try again.").into());}
             let percent = percent.min(100);
-            api.volume_exchange(&format!("me/player/volume?volume_percent={percent}&device_id={}", encode(device)),"PUT",&allowed)?;
+            api.volume_exchange(&format!("me/player/volume?volume_percent={percent}&device_id={}", encode(device)),"PUT",&allowed,Some(observed))?;
             // Never turn the successful HTTP acknowledgement into a fabricated percent.
             // Query the same device. A device may quantize or apply the command asynchronously.
             let mut actual = None;
@@ -621,12 +684,12 @@ impl Library {
                     if !allowed(){return Err(changed().into());}
                     std::thread::sleep(Duration::from_millis(180));
                 }
-                let observed=api.volume_exchange("me/player","GET",&allowed).map_err(|error|
+                let seen=Instant::now();
+                let observed=api.volume_exchange("me/player","GET",&allowed,None).map_err(|error|
                     match error{
                         VolumeError::RateLimited{seconds,..}=>VolumeError::RateLimited{seconds,accepted:true},
                         other=>VolumeError::Other(format!("{} {}",tr("Spotify accepted the volume request but readback failed:"),other.message())),
                     })?;
-                let seen=Instant::now();
                 let observed_volume = verified_volume(&observed["device"], expected_device)?;
                 self.player["device"] = observed["device"].clone();
                 actual = Some((observed_volume,seen));
@@ -635,13 +698,7 @@ impl Library {
                 }
             }
             actual.ok_or_else(|| tr("Spotify accepted the volume request but did not confirm a value.").into())
-        })();
-        if let Err(VolumeError::RateLimited{seconds,..})=&result {
-            // The wall clock is reported in whole seconds; don't permit
-            // another request just before the real server wait elapses.
-            self.backoff=util::now().saturating_add(*seconds).saturating_add(1);
-        }
-        result
+        })()
     }
 
     fn run(&mut self,ticket:Ticket,cmd:&Command,manual_refresh:bool,player_proof:&mut Option<(Value,Instant)>,allowed:impl Fn()->bool,mut early:impl FnMut(Snapshot))->Result<RunOutcome> {
@@ -650,8 +707,7 @@ impl Library {
         // error in a library endpoint cannot erase an authoritative remote
         // device result and accidentally enable native fallback.
         let prefetched=if matches!(cmd,Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..)) {
-            let player=api.get_scoped("me/player",&allowed)?;
-            let proof=(player,Instant::now());
+            let proof=api.player(&allowed)?;
             self.liked_read.keep_player(proof.0["item"]["uri"].as_str());
             *player_proof=Some(proof.clone());
             // The very same actual GET can make volume available while
@@ -663,8 +719,8 @@ impl Library {
             return accepted_then_refresh(
                 self,
                 |lib| {
-                    let player=api.get_scoped("me/player",&allowed)?;
-                    *player_proof=Some((player.clone(),Instant::now()));
+                    let (player,seen)=api.player(&allowed)?;
+                    *player_proof=Some((player.clone(),seen));
                     let (verb,path,body,device_write)=match action {
                         ConnectAction::Transport(control,uri,playing)=>{
                             let (verb,path)=bound_transport(control,&player,uri,*playing)?;
@@ -697,7 +753,7 @@ impl Library {
                     // Even an uncertain HTTP outcome cannot restore the old
                     // pre-write proof as though no mutation had been attempted.
                     *player_proof=None;
-                    let written=api.send(if device_write{&scoped}else{&path},verb,&body);
+                    let written=api.send(if device_write{&scoped}else{&path},verb,&body,Some(seen));
                     if matches!(action,ConnectAction::Like(..)){
                         // A read already in flight cannot prove the liked list
                         // after this write, even if its HTTP reply arrives later.
@@ -721,9 +777,9 @@ impl Library {
                     // playlist or collection pages before the current player
                     // reports back. The normal read can refresh the library
                     // separately and yield to the next rendered mutation.
-                    let player=api.get_scoped("me/player",&allowed)?;
+                    let (player,seen)=api.player(&allowed)?;
                     copy.liked_read.keep_player(player["item"]["uri"].as_str());
-                    copy.player=player;copy.player_seen=Some(Instant::now());
+                    copy.player=player;copy.player_seen=Some(seen);
                     Ok(())
                 },
             );
@@ -814,7 +870,7 @@ impl Library {
         Ok(())
     }
     fn load_queue(&mut self, api: &Api, prefetched: Option<(Value,Instant)>,manual_refresh:bool, allowed: &impl Fn()->bool, liked:&mut LikedRead) -> Result<()> {
-        let (player,seen)=match prefetched{Some(proof)=>proof,None=>(api.get_scoped("me/player",allowed)?,Instant::now())};
+        let (player,seen)=match prefetched{Some(proof)=>proof,None=>api.player(allowed)?};
         // History is independent of the queue. Do not incur an extra request or
         // discard history on devices that do not expose a Connect queue.
         let (queue,key)=if self.history{(api.get_scoped("me/player/recently-played?limit=50",allowed)?,"items")}
@@ -822,7 +878,7 @@ impl Library {
                 // A device without a Connect queue can still browse and play the library.
                 let queue=match api.get_scoped("me/player/queue",allowed) {
                     Ok(value)=>value,
-                    Err(error) if !allowed() || error.contains("429") || error==changed()
+                    Err(error) if !allowed() || error==RATE_LIMITED || error==changed()
                         || Denial::from_error(&error).is_some()=>return Err(error),
                     Err(_)=>Value::Null,
                 };
@@ -851,7 +907,7 @@ impl Library {
         self.queue = queue[key].as_array().into_iter().flatten().filter_map(|v| Row::from(v.get("track").unwrap_or(v), tr("Track"))).collect();
         if allowed(){Ok(())}else{Err(changed())}
     }
-    fn outcome_status(&mut self, cmd: &Command, outcome: Result<RunOutcome>, now: i64) -> String {
+    fn outcome_status(&mut self,cmd:&Command,outcome:Result<RunOutcome>)->String{
         match outcome {
             Ok(RunOutcome::Fresh) => {
                 self.transport_stale = false;
@@ -866,22 +922,18 @@ impl Library {
             }
             Ok(RunOutcome::TransportAcceptedStale(error)) => {
                 self.transport_stale = true;
-                if error.contains("429") {
-                    self.backoff = now + 120;
+                if error==RATE_LIMITED {
                     tr("Playback accepted; refresh later").into()
                 } else {
                     tr("Playback accepted; library stale").into()
                 }
             }
             Err(error) => {
-                if error.contains("429") {
-                    self.backoff = now + 120;
-                }
-                if self.transport_stale && matches!(cmd, Command::Read) {
+                if self.transport_stale&&matches!(cmd,Command::Read){
                     tr("Playback accepted; refresh later").into()
-                } else {
-                    error
-                }
+                }else if error==RATE_LIMITED{
+                    tr("Spotify rate limit. Retry later.").into()
+                }else{error}
             }
         }
     }
@@ -910,7 +962,7 @@ impl Library {
     }
     /// One actual configured-player GET, without any playlist, collection,
     /// queue, history or native-window accessibility reads. Share the same
-    /// provider worker and existing backoff/device proof, not another account.
+    /// provider proof and the one auth-scoped server deadline, not another account.
     pub fn automatic_full_read(&self) -> bool { self.reads.automatic_full() }
     pub fn player_only(&mut self,ticket:Ticket,allowed:impl Fn()->bool)->Snapshot{
         if let Some(denied)=self.reads.player {
@@ -918,10 +970,8 @@ impl Library {
             q.player_issue=Some(PlayerIssue::Denied(denied));
             return q;
         }
-        let result=if self.backoff>util::now(){Err(tr("Spotify rate limit. Retry later.").into())}
-            else if !allowed(){Err(changed())}
-            else{scoped_read(&allowed,||Api::new(ticket)).and_then(|api|api.get_scoped("me/player",&allowed).map(|p|(p,Instant::now())))};
-        if result.as_ref().is_err_and(|e|e.contains("429")){self.backoff=util::now()+120;}
+        let result=if !allowed(){Err(changed())}
+            else{scoped_read(&allowed,||Api::new(ticket)).and_then(|api|api.player(&allowed))};
         if allowed(){
             if let Ok((player,_))=&result{self.liked_read.keep_player(player["item"]["uri"].as_str());}
         }
@@ -930,11 +980,12 @@ impl Library {
             q.player_issue=result.as_ref().err().map(|e|PlayerIssue::failed(e));
             self.reads.observed_player(q.player_issue);
         }
+        q.apply_rate_policy(ticket);
         q
     }
     pub fn snapshot(&mut self,ticket:Ticket,cmd:&Command,manual_refresh:bool,allowed:impl Fn()->bool,early:impl FnMut(Snapshot))->Snapshot {
         let mut player_proof=None;
-        let outcome=if self.backoff>util::now(){Err(tr("Spotify rate limit. Retry later.").into())}else{self.run(ticket,cmd,manual_refresh,&mut player_proof,&allowed,early)};
+        let outcome=self.run(ticket,cmd,manual_refresh,&mut player_proof,&allowed,early);
         let fresh=matches!(&outcome,Ok(RunOutcome::Fresh));
         let failed=outcome.is_err();
         // A failed/uncertain write cannot reuse the pre-write player proof.
@@ -942,8 +993,8 @@ impl Library {
         // and volume visible despite a forbidden mutation (e.g. 403). Never
         // retry the write here or bridge a rate-limited/revoked view.
         if matches!(cmd,Command::Device(..))&&player_proof.is_none()&&allowed()
-            &&outcome.as_ref().is_err_and(|e|!e.contains("429")){
-            player_proof=scoped_read(&allowed,||Api::new(ticket)).and_then(|api|api.get_scoped("me/player",&allowed)).ok().map(|p|(p,Instant::now()));
+            &&outcome.as_ref().is_err_and(|e|e!=RATE_LIMITED)&&rate_remaining(ticket).is_none(){
+            player_proof=scoped_read(&allowed,||Api::new(ticket)).and_then(|api|api.player(&allowed)).ok();
         }
         let read_only=matches!(cmd,Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..));
         let error=outcome.as_ref().err();
@@ -964,7 +1015,7 @@ impl Library {
                 else if c.denied==Some(ticket) { c.denied=None; }
             }
         }
-        let status=self.outcome_status(cmd,outcome,util::now());
+        let status=self.outcome_status(cmd,outcome);
         let proof=if fresh{self.player_seen.map(|seen|(&self.player,seen))}else{player_proof.as_ref().map(|(p,seen)|(p,*seen))};
         let mut q=self.player_snapshot(proof,read_only,failed);
         self.rows(&mut q, true);
@@ -977,6 +1028,7 @@ impl Library {
             Denial::Unauthorized=>"Spotify library authorization failed (HTTP 401)",
             Denial::Forbidden=>"Spotify library access denied (HTTP 403)",
         }).into());
+        q.apply_rate_policy(ticket);
         q
     }
     pub fn cached_library(&self,ticket:Ticket)->Option<Snapshot>{
@@ -1050,13 +1102,12 @@ fn accepted_transport_survives_failed_library_refresh_without_retrying_mutation(
         |copy| {
             copy.tracks.clear(); // A paged library read may fail after modifying local lists.
             copy.player = json!({"is_playing":true});
-            Err("HTTP 429".into())
+            Err(RATE_LIMITED.into())
         },
     );
-    assert_eq!(result.as_ref().unwrap(), &RunOutcome::TransportAcceptedStale("HTTP 429".into()));
-    assert_eq!(state.outcome_status(&Command::Transport(smooth_platform::media::Cmd::Toggle), result, 10), "Playback accepted; refresh later");
-    assert_eq!(state.backoff, 130);
-    assert_eq!(state.outcome_status(&Command::Read, Err("Library unavailable".into()), 131), "Playback accepted; refresh later");
+    assert_eq!(result.as_ref().unwrap(), &RunOutcome::TransportAcceptedStale(RATE_LIMITED.into()));
+    assert_eq!(state.outcome_status(&Command::Transport(smooth_platform::media::Cmd::Toggle), result), "Playback accepted; refresh later");
+    assert_eq!(state.outcome_status(&Command::Read, Err("Library unavailable".into())), "Playback accepted; refresh later");
     assert_eq!(writes, 1);
     assert_eq!(state.player["is_playing"], false);
     assert_eq!(state.tracks[0].label, "Previous snapshot");
@@ -1068,12 +1119,16 @@ fn accepted_transport_survives_failed_library_refresh_without_retrying_mutation(
 
 #[test]
 fn successful_empty_and_non_json_mutations_are_not_json_errors() {
-    assert_eq!(decode_success("PUT", b"").unwrap(), Value::Null);
-    assert_eq!(decode_success("POST", b"Accepted").unwrap(), Value::Null);
-    assert_eq!(decode_success("DELETE", b"").unwrap(), Value::Null);
-    assert_eq!(decode_success("GET", b"").unwrap(), Value::Null);
-    assert_eq!(decode_success("GET", br#"{"is_playing":true}"#).unwrap()["is_playing"], true);
-    assert!(decode_success("GET", b"Not JSON").is_err());
+    assert_eq!(decode_success("PUT",204,true,b"").unwrap(), Value::Null);
+    assert_eq!(decode_success("POST",202,false,b"Accepted").unwrap(), Value::Null);
+    assert_eq!(decode_success("DELETE",204,true,b"").unwrap(), Value::Null);
+    assert_eq!(decode_success("GET",204,true,b"").unwrap(), Value::Null);
+    assert_eq!(decode_success("GET",200,true,br#"{"is_playing":true}"#).unwrap()["is_playing"], true);
+    assert!(decode_success("GET",200,true,b"Not JSON").is_err());
+    assert!(decode_success("GET",200,true,b"").is_err());
+    assert!(decode_success("GET",200,false,br#"{}"#).is_err());
+    assert!(decode_success("GET",204,false,b"").is_err());
+    assert!(decode_success("GET",204,true,b"{}").is_err());
 }
 
 #[test]

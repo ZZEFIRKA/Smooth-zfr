@@ -163,6 +163,7 @@ pub enum SettingsChoice {
     Themes,
     Language,
     StatusDate,
+    QuickTileOrder,
     Colour(ColourSetting),
 }
 
@@ -431,6 +432,7 @@ pub enum Act {
     /// Copy it and put it where the user was writing.
     Paste(u64),
     StashCopy(u64),
+    StashColourCopy(smooth_core::clipboard_colour::Target),
     StashQr(crate::clips::QrTarget, bool),
     StashPin(u64),
     /// Explicit desired state from a particular rendered clipboard row.
@@ -791,6 +793,7 @@ pub enum Pill {
     /// Agents that wait or work, when there is nothing else to tell.
     Agents,
     Volume,
+    LockKey(os::keys::LockKind,bool),
     Toast,
     Shot,
     Code,
@@ -935,6 +938,7 @@ pub struct State {
     pub code: Option<Code>,
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
+    pub lock_key_hint: Option<(os::keys::LockHintEvent,Instant)>,
     pub tray: Vec<os::tray::Icon>,
     pub tray_paths:Vec<String>,
     pub tray_keys: smooth_core::tray_keys::Keys,
@@ -1128,6 +1132,7 @@ impl State {
             code: None,
             shot: None,
             volume_until: None,
+            lock_key_hint: None,
             tray: vec![],
             tray_paths:vec![],
             tray_keys: Default::default(),
@@ -1775,7 +1780,7 @@ impl State {
     pub fn spotify_control(&self)->Option<&(crate::spotify_volume::Source,u8)>{
         if self.external_media()||self.spotify.control_view!=crate::spotify::view_epoch()
             ||!self.spotify.provider.is_some_and(|p|p.web&&p.view==self.spotify.control_view)
-            ||self.spotify.transient_player||!self.spotify.fresh_player(Instant::now())
+            ||!self.spotify.web_action_ready(Instant::now())
             ||!crate::spotify::current_volume_proof(&self.spotify)
             ||self.spotify.volume_deadline().is_none_or(|t|t<=Instant::now()){return None;}
         let web=self.spotify.connect_selected(self.track.is_some());
@@ -1854,6 +1859,8 @@ impl State {
             Pill::Resume
         } else if self.timer.is_some() {
             Pill::Timer
+        } else if let Some((event,_))=self.lock_key_hint.filter(|(event,until)|self.cfg.general.lock_key_hint&&*until>now&&os::keys::lock_hint_valid(event.sample.revision)){
+            Pill::LockKey(event.kind,event.sample.on)
         } else if self.track.is_some()||self.pill_connect().is_some() {
             Pill::Media
         } else if let Some(i) = self.next_event() {

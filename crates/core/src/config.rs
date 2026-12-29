@@ -243,6 +243,9 @@ pub struct General {
     /// Optional local system-tools menu; old profiles keep native Win+X.
     #[serde(skip_serializing_if="switch_screen_off")]
     pub system_tools_key: bool,
+    /// Optional passive lock-key indicator on an already visible existing pill.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub lock_key_hint: bool,
     /// Explicit local-only extra shortcuts; Windows defaults are separate.
     pub shortcuts:crate::custom_shortcuts::Bindings,
     pub clock: Clock,
@@ -256,6 +259,9 @@ pub struct General {
     /// Optional text in the existing Quick Main sliders, never mixer layout.
     #[serde(skip_serializing_if="quick_slider_percent_off")]
     pub quick_slider_percent: bool,
+    /// Explicit order of the existing Quick tiles, omitted at the stock order.
+    #[serde(skip_serializing_if="crate::quick_tile_order::Order::is_default")]
+    pub quick_tile_order: crate::quick_tile_order::Order,
     pub week_starts_monday: bool,
     pub welcomed: bool,
     /// Ask GitHub for new versions.
@@ -330,6 +336,10 @@ pub struct Bar {
     pub displays: BTreeMap<String, DisplayPanels>,
     pub edge: Edge,
     pub order: Vec<Island>,
+    /// Optional pointer gesture lock. Explicit settings/menu layout edits
+    /// remain available; old profiles omit this key entirely.
+    #[serde(skip_serializing_if="bar_lock_off")]
+    pub locked: bool,
     pub all_screens: bool,
     /// Only with a bar on every screen.
     pub apps_on: AppsOn,
@@ -515,6 +525,7 @@ pub struct Ai {
 
 fn switch_screen_off(value:&bool)->bool{!*value}
 fn quick_slider_percent_off(value:&bool)->bool{!*value}
+fn bar_lock_off(value:&bool)->bool{!*value}
 
 impl Default for General {
     fn default() -> Self {
@@ -536,12 +547,14 @@ impl Default for General {
             panel_keys: [0,1,2],
             ctrl_esc_key: false,
             system_tools_key: false,
+            lock_key_hint: false,
             shortcuts:Default::default(),
             clock: Clock::Auto,
             clock_seconds: false,
             status_date: DateShows::Day,
             show_app_audio_routing: false,
             quick_slider_percent: false,
+            quick_tile_order: Default::default(),
             week_starts_monday: true,
             welcomed: false,
             resume_apps:true,
@@ -713,6 +726,7 @@ impl Default for Bar {
             displays: BTreeMap::new(),
             edge: Edge::Bottom,
             order: vec![Clipboard, Pill, Apps, Status],
+            locked: false,
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: true,
@@ -1184,13 +1198,24 @@ impl Config {
         if read.bad_encoding { return false; }
         let Ok(mut original) = read.text.parse::<toml::Table>() else { return false; };
         if let Some(Table(general)) = original.get_mut("general") {
+            if let Some(order) = general.remove("quick_tile_order") {
+                if !crate::quick_tile_order::Order::valid_roll_back_value(order) { return false; }
+            }
             if let Some(status_date) = general.remove("status_date") {
                 if !matches!(status_date.as_str(), Some("day" | "windows" | "full" | "off")) { return false; }
             }
-            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key"] {
+            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key", "lock_key_hint"] {
                 if let Some(extra) = general.remove(reviewed) {
                     if extra.as_bool().is_none() { return false; }
                 }
+            }
+        }
+        // The global 1.9-only layout drag lock has no meaning in 1.8.3.
+        // Accept this known bool only; never extend the frozen old shape or
+        // drop an unknown nested layout field. The raw backup keeps the key.
+        if let Some(Table(bar))=original.get_mut("bar"){
+            if let Some(locked)=bar.remove("locked"){
+                if locked.as_bool().is_none(){return false;}
             }
         }
         // This is the actual disk encoder; Value::try_from promotes f32
@@ -1302,6 +1327,18 @@ fn older_stable_profile_rejects_loss_except_the_reviewed_additive_status_date() 
 }
 
 #[cfg(test)]
+#[test]
+fn older_stable_profile_allows_only_the_reviewed_typed_global_layout_lock(){
+    let raw=b"# retain these bytes in rollback backup\n[bar]\nlocked = true\nhidden_controls = [\"control:network\"]\n";
+    assert!(Config::downgrade_profile(raw.to_vec()));
+    assert!(Config::downgrade_profile(b"[bar]\nlocked = false\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[bar]\nlocked = \"yes\"\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[bar]\nlocked = 1\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[bar]\nlocked = true\nunreviewed = true\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[bar.displays.test]\nlocked = true\n".to_vec()));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -1393,6 +1430,28 @@ mod tests {
         assert!(!invalid.general.win_key);
     }
     #[test]
+    fn quick_tile_order_is_additive_only_and_exact_for_a_stable_profile() {
+        use crate::quick_tile_order::{Tile, DEFAULT};
+        let old=Config::parse("[general]\nwin_key=false\nshow_app_audio_routing=true\n[bar]\nall_screens=false\n");
+        assert!(!toml::to_string(&old).unwrap().contains("quick_tile_order"));
+        assert_eq!(old.general.quick_tile_order.effective(),DEFAULT);
+        let mut reordered=old.clone();
+        assert!(reordered.general.quick_tile_order.move_tile(DEFAULT,Tile::Quiet,true));
+        let raw=toml::to_string(&reordered).unwrap();
+        assert_eq!(Config::parse(&raw),reordered);
+        assert!(Config::downgrade_profile(raw.into_bytes()));
+        for invalid in ["[\"quiet\", \"focus\"]","[\"quiet\", \"hidden-action\"]","true"]{
+            let raw=format!("[general]\nwin_key=false\nquick_tile_order={invalid}");
+            let cfg=Config::parse(&raw);
+            assert!(!cfg.general.win_key);
+            assert_eq!(cfg.general.quick_tile_order.effective(),DEFAULT);
+            assert!(!Config::downgrade_profile(raw.into_bytes()));
+        }
+        let current=reordered.general.quick_tile_order.effective();
+        reordered.general.quick_tile_order.reset(current);
+        assert_eq!(reordered,old);
+    }
+    #[test]
     fn seconds_on_current_clock_is_opt_in_and_round_trips_without_changing_hour_format() {
         assert!(!Config::default().general.clock_seconds);
         for (choice, hour_format) in [("auto", Clock::Auto), ("h24", Clock::H24), ("h12", Clock::H12)] {
@@ -1407,6 +1466,36 @@ mod tests {
         }
         assert!(!Config::parse("[general]\nclock_seconds=false\n").general.clock_seconds);
         assert!(!Config::parse("[general]\nclock_seconds=\"invalid\"\n").general.clock_seconds);
+    }
+    #[test]
+    fn bar_drag_lock_is_opt_in_and_preserves_old_layout_and_workspace_edits() {
+        let mut original=Config::default();
+        original.bar.start_pins=Some(vec!["start-app".into()]);
+        original.bar.dock_unpinned.push("excluded-app".into());
+        original.bar.pins=Some(vec!["dock-app".into()]);
+        original.bar.hidden_controls.push("control:weather".into());
+        original.bar.place_tray_icon("control:clock".into(),None,None);
+        original.bar.edge=Edge::Top;
+        original.save_workspace("Old arrangement".into());
+        original.bar.edge=Edge::Bottom;
+        let baseline=Config::parse(&toml::to_string_pretty(&original).unwrap());
+        let old_text=toml::to_string_pretty(&baseline).unwrap();
+        assert!(!baseline.bar.locked&&!old_text.contains("locked ="));
+        let mut chosen=baseline.clone();chosen.bar.locked=true;
+        let text=toml::to_string_pretty(&chosen).unwrap();
+        assert!(text.contains("locked = true"));
+        assert_eq!(Config::parse(&text),chosen);
+        let mut invalid=old_text.parse::<toml::Table>().unwrap();
+        invalid.get_mut("bar").unwrap().as_table_mut().unwrap().insert("locked".into(),toml::Value::String("invalid".into()));
+        assert_eq!(Config::parse(&toml::to_string_pretty(&invalid).unwrap()),baseline);
+        let mut switched=chosen.clone();
+        // Deliberate profile selection is allowed even with dragging locked,
+        // and cannot silently turn this global guard back off.
+        switched.switch_workspace("Old arrangement");
+        assert!(switched.bar.locked);assert_eq!(switched.bar.edge,Edge::Top);
+        switched.undo_workspace();assert!(switched.bar.locked);assert_eq!(switched.bar.edge,Edge::Bottom);
+        let mut returned=Config::parse(&text);returned.bar.locked=false;
+        assert_eq!(returned,baseline);assert_eq!(toml::to_string_pretty(&returned).unwrap(),old_text);
     }
     #[test]
     fn quick_slider_percent_is_opt_in_and_does_not_change_sound_or_panel_preferences() {
@@ -1722,6 +1811,19 @@ mod tests {
         let text=toml::to_string_pretty(&next).unwrap();
         assert_eq!(Config::parse(&text),next);
         assert_eq!(Config::parse(&text.replace("system_tools_key = true","system_tools_key = 3")),c);
+    }
+    #[test]
+    fn lock_key_hint_opt_in_is_omitted_and_never_rewrites_existing_bindings_or_order(){
+        let old="[general]\nwin_key=false\nalt_tab=false\n[bar]\nall_screens=false\n";
+        let c=Config::parse(old);
+        assert!(!c.general.lock_key_hint&&!c.general.win_key&&!c.general.alt_tab&&!c.bar.all_screens);
+        assert!(!toml::to_string_pretty(&c).unwrap().contains("lock_key_hint"));
+        let mut next=c.clone();next.general.lock_key_hint=true;
+        let text=toml::to_string_pretty(&next).unwrap();
+        assert_eq!(Config::parse(&text),next);
+        assert!(Config::downgrade_profile(text.as_bytes().to_vec()));
+        assert!(!Config::downgrade_profile(text.replace("lock_key_hint = true","lock_key_hint = 5").into_bytes()));
+        assert_eq!(Config::parse(&text.replace("lock_key_hint = true","lock_key_hint = 5")),c);
     }
     #[test]
     fn one_bad_value_costs_one_value() {
