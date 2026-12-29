@@ -1041,6 +1041,7 @@ impl App {
             Act::TraySplit(id) => self.set(|c| c.bar.split_tray_group(id)),
             Act::TrayRemove(id) => self.set(|c| c.bar.remove_tray_group(id)),
 
+
             Act::SystemTool(tool)=>{
                 self.expect();self.close(false);
                 util::thread("system tool",move||{smooth_platform::system_tools::open(tool);});

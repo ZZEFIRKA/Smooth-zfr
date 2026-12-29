@@ -954,6 +954,8 @@ pub struct State {
     pub in_use: os::privacy::InUse,
 
     pub stats: os::stats::Stats,
+    pub gpu: os::gpu::Reading,
+    pub gpu_past: smooth_core::gpu::Past,
     pub cpu: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
@@ -1051,6 +1053,11 @@ impl State {
     pub fn timer_extension(&self,now:Instant)->Option<TimerExtension>{
         self.timer.as_ref()?.extension(self.timer_revision,now)
     }
+    pub fn gpu_top_reset(&mut self) {
+        self.gpu=Default::default();
+        self.gpu_past=Default::default();
+    }
+
     pub(crate) fn retire_battery_edits(&mut self){
         self.battery_edit_generation=self.battery_edit_generation.saturating_add(1);
     }
@@ -1163,6 +1170,8 @@ impl State {
             plans: vec![],
             in_use: Default::default(),
             stats: Default::default(),
+            gpu: Default::default(),
+            gpu_past: Default::default(),
             cpu: Default::default(),
             traffic: Default::default(),
             top: vec![],

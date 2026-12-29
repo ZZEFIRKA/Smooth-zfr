@@ -48,6 +48,7 @@ pub mod topic {
     /// A live wall-clock second, not a minute/calendar or timer refresh.
     pub const CLOCK_SECONDS: u32 = 1 << 25;
     pub const PLAYERS: u32 = 1 << 26;
+    pub const GPU_CARDS: u32 = 1 << 27;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -90,8 +91,8 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::Status) => CLOCK | CLOCK_SECONDS | NET | SOUND | POWER | WEATHER | PRIVACY | TRAY,
         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
         What::Island(I::TrayGroup(_)) => TRAY | ICONS | VIEW | CLOCK | CLOCK_SECONDS | NET | SOUND | POWER | WEATHER | PRIVACY,
-        What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
-        What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS,
+        What::Island(I::Memory | I::Cpu | I::Gpu | I::Disk | I::Network) => STATS,
+        What::Widget(I::Memory | I::Cpu | I::Gpu | I::Disk | I::Network) => STATS | ICONS,
         What::Island(I::Ai) | What::Widget(I::Ai) => LIMITS | CLOCK,
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
@@ -111,6 +112,7 @@ pub fn topics(w: &What) -> u32 {
         What::Carried(_) => APPS | ICONS,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
+        What::Settings(Page::Bar) => VIEW | EDIT | ICONS | UPDATE | GPU_CARDS,
         What::Settings(Page::Alerts) => VIEW | EDIT | ICONS | UPDATE | NOTES,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE,
     }

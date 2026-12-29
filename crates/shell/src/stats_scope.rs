@@ -2,6 +2,7 @@
 //! No native reads; a queued result may populate only its current surface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Scope {
+    pub gpu: Option<(u64, smooth_platform::gpu::Demand)>,
     pub capacity: Option<u64>,
     pub activity: Option<u64>,
     pub top: Option<(u64, bool)>, // true: rank by memory, false: rank by CPU
@@ -12,9 +13,20 @@ impl Scope {
     pub fn top_accepts(self, reported: Self) -> bool { self.top.is_some() && self.top == reported.top }
 }
 #[derive(Default)]
-pub(crate) struct Visibility { next: u64, scope: Scope, top_target: Option<(isize, bool)> }
+pub(crate) struct Visibility { next: u64, scope: Scope, top_target: Option<(isize, bool)>, gpu_target: Option<(Option<isize>, smooth_platform::gpu::Demand)> }
 impl Visibility {
     pub fn current(&self) -> Scope { self.scope }
+    pub fn revise_gpu(&mut self, target: Option<(Option<isize>, smooth_platform::gpu::Demand)>, grant: bool) {
+        let target = target.filter(|target| grant || self.gpu_target == Some(*target));
+        if target != self.gpu_target {
+            self.gpu_target = target;
+            // Zero is the disabled worker gate. Never issue it on overflow.
+            self.scope.gpu=target.and_then(|(_,demand)|{
+                let lease=self.next.checked_add(1)?;
+                self.next=lease;Some((lease,demand))
+            });
+        }
+    }
     fn lease(&mut self) -> u64 { self.next = self.next.wrapping_add(1); self.next }
     /// Before composition/acceptance, only revoke old leases. Granting new
     /// ones requires a freshly composed matching surface.
@@ -92,4 +104,27 @@ mod tests {
         assert!(!switch.top_accepts(moved) && !switch.activity_accepts(moved));
         assert_eq!(v.revise(true,false,Some((2,true)),false),None);
     }
+}
+
+#[test]
+fn gpu_lease_needs_the_current_visible_surface() {
+    let mut v = Visibility::default();
+    let demand = smooth_platform::gpu::Demand { selected: Default::default(), details: true };
+    let old = Some((Some(1), demand));
+    v.revise_gpu(old, false);
+    assert!(v.current().gpu.is_none());
+    v.revise_gpu(old, true);
+    let first = v.current().gpu.unwrap().0;
+    v.revise_gpu(Some((Some(2), demand)), false);
+    assert!(v.current().gpu.is_none());
+    v.revise_gpu(old, true);
+    assert_ne!(v.current().gpu.unwrap().0, first);
+}
+
+#[test]
+fn gpu_lease_never_wraps_into_disabled_zero(){
+    let mut v=Visibility{next:u64::MAX,..Default::default()};
+    let demand=smooth_platform::gpu::Demand{selected:Default::default(),details:false};
+    v.revise_gpu(Some((None,demand)),true);
+    assert!(v.current().gpu.is_none());
 }

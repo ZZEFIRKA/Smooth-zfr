@@ -57,6 +57,7 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
         }
         What::Widget(i) => match i {
             Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
+            Island::Gpu => (370.0, (PAD * 2.0 + 240.0 + TOP as f32 * 38.0).min(max)),
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
             Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
@@ -177,6 +178,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             ui.p.chart(r, &h, 2.0, load_color(&c, st.stats.cpu), true);
             top(ui, a, false);
         }
+        Island::Gpu => gpu(ui, a),
         Island::Network => {
             meter_title(ui, &mut a, i, tr("Network"), if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name });
             let r = a.cut_top(138.0);
@@ -278,6 +280,56 @@ fn share(v: f32) -> String {
         s
     }
 }
+fn gpu(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let Some(card) = st.gpu.chosen() else {
+        title(ui, &mut a, tr("Graphics card"), "");
+        ui.center(tr("GPU data unavailable"), a, 13.0, 400, c.dim);
+        return;
+    };
+    title(ui, &mut a, &card.name, "");
+    let plot = a.cut_top(76.0);
+    ui.card(plot);
+    let mut inset = plot.inset(12.0, 8.0);
+    let load = card.load.map(percent).unwrap_or_else(|| "—".into());
+    ui.text(&load, inset.cut_left(80.0), 25.0, 600, c.text);
+    let history = st.gpu_past.of(card.id.raw());
+    if let Some(v) = card.load.filter(|_| history.len() >= 2) {
+        let values: Vec<_> = history.iter().copied().collect();
+        ui.p.chart(inset, &values, 2.0, load_color(&c, v), true);
+    }
+    ui.text(tr("Busiest reported GPU engine"),a.cut_top(18.0),11.5,400,c.dim);
+    a.cut_top(4.0);
+    let mem = a.cut_top(76.0);
+    let (dedicated, shared) = card.memory.as_ref().map(|m| (bytes(m.dedicated),bytes(m.shared))).unwrap_or_else(|| ("—".into(),"—".into()));
+    for (r, label, value) in [
+        (mem.columns(2, 8.0)[0], tr("Dedicated GPU memory"), dedicated),
+        (mem.columns(2, 8.0)[1], tr("Shared GPU memory"), shared),
+    ] {
+        ui.card(r);
+        let mut r = r.inset(10.0, 10.0);
+        ui.text(label,r.cut_top(18.0),11.5,400,c.dim);
+        ui.text(&value,r,17.0,600,c.text);
+    }
+    if let Some(m)=&card.memory{
+        ui.text(&format!("{}: {}",tr("Reported memory instance"),m.physical),a.cut_top(18.0),11.5,400,c.dim);
+    }
+    a.cut_top(8.0);
+    ui.text(tr("Works the hardest"),a.cut_top(28.0),12.5,600,c.dim);
+    if !st.gpu.top_available{
+        ui.text(tr("Awaiting refresh"),a.cut_top(22.0),12.5,400,c.dim);
+        return;
+    }
+    for (path, load) in st.gpu.top.iter().take(TOP) {
+        if a.h < 38.0 { break; }
+        let mut row = a.cut_top(38.0);
+        ui.picture(&IconRef::App(path.clone()), row.cut_left(26.0).center(24.0, 24.0));
+        row.cut_left(10.0);
+        ui.right(&percent(*load), row.cut_right(74.0), 12.5, 600, c.text);
+        ui.text(&st.app_name(path), row, 13.0, 400, c.text);
+    }
+}
+
 fn top(ui: &mut Ui, mut a: Rect, memory: bool) {
     let (st, c) = (ui.st, ui.c);
     ui.text(if memory { tr("Takes the most memory") } else { tr("Works the hardest") }, a.cut_top(28.0), 12.5, 600, c.dim);

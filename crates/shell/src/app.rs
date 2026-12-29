@@ -616,6 +616,7 @@ pub struct App {
     bubble:(isize,smooth_core::bubble::Bubble),
     visible: bool,
     stats_scope: crate::stats_scope::Visibility,
+    gpu_lease: std::sync::Arc<std::sync::atomic::AtomicU64>,
     power_scope: crate::power_scope::Visibility,
     desktop_index_scope: os::desktop_index::Demand,
     level_feed: crate::level_feed::LevelFeed,
@@ -944,6 +945,7 @@ impl App {
         st.claude_ready = st.cfg.ai.claude && !run.hands_off && crate::install::claude_ready();
         st.autostart = crate::install::autostart();
         let media_refresh=media::RefreshGate::default();
+        let gpu_lease = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let to = Services {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start_with_refresh(link.post(Msg::Track), link.post(Msg::Players), media_refresh.clone()),
@@ -956,7 +958,7 @@ impl App {
             notes_prompted: false,
             light: power::brightness(link.post(Msg::Screens)),
             power_reader: jobs::PowerReader::new(&link),
-            stats: jobs::stats(&link),
+            stats: jobs::stats(&link, gpu_lease.clone()),
             clips: jobs::clips(&link, st.cfg.feeds.clipboard && !run.hands_off),
             loader: Loader::new(&link),
         };
@@ -1025,6 +1027,7 @@ impl App {
             bubble:Default::default(),
             visible: true,
             stats_scope: crate::stats_scope::Visibility::default(),
+            gpu_lease,
             power_scope: Default::default(),
             desktop_index_scope: Default::default(),
             level_feed: Default::default(),
@@ -1379,24 +1382,49 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             _ => None,
         });
         let old = self.stats_scope.current();
-        let Some(scope) = self.stats_scope.revise(disk_bar || disk_widget, activity, top, grant) else { return; };
-        self.apply_stats_scope(old, scope, grant);
+        self.stats_scope.revise(disk_bar || disk_widget, activity, top, grant);
+        let native_visible=|h|unsafe{IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
+        let gpu_panel=widget.filter(|p|p.what==What::Widget(Island::Gpu)&&self.screens.iter().any(|s|
+            s.m.id==p.monitor&&native_visible(s.show)&&native_visible(s.input))).map(|p|p.monitor);
+        let enabled = visible && !self.run.trial && !self.quit && !self.game
+            && win::display_inputs_current() && !self.st.display_profiles.pending()
+            && self.st.cfg.bar.order.contains(&Island::Gpu);
+        let gpu_bar = enabled && self.screens.iter().any(|s|
+            s.profile_inputs_ready() && native_visible(s.show)&&native_visible(s.input)
+            && self.st.bar_shows(s.m.id,Island::Gpu) && s.side.shows(Island::Gpu) &&
+            s.surface(Slot::Bar(Island::Gpu)).is_some_and(|p| p.what == What::Island(Island::Gpu)));
+        let gpu = (enabled && (gpu_bar || gpu_panel.is_some())).then_some((gpu_panel, os::gpu::Demand {
+            selected: self.st.cfg.bar.gpu,
+            details: gpu_panel.is_some(),
+        }));
+        self.stats_scope.revise_gpu(gpu, grant);
+        let scope = self.stats_scope.current();
+        if old != scope { self.apply_stats_scope(old, scope, grant); }
     }
 
     fn apply_stats_scope(&mut self, old: crate::stats_scope::Scope, scope: crate::stats_scope::Scope, grant: bool) {
         if old.capacity != scope.capacity { self.st.stats.disks.clear(); }
         if old.activity != scope.activity { for d in &mut self.st.stats.disks { d.busy = None; } }
         if old.top != scope.top { self.st.top.clear(); }
+        if old.gpu != scope.gpu {
+            self.gpu_lease.store(scope.gpu.map_or(0, |(lease,_)| lease), std::sync::atomic::Ordering::Release);
+            self.dirty |= topic::GPU_CARDS;
+            // The new lease cannot present samples or chart points from
+            // its retired surface/identity while the worker establishes a
+            // new baseline, even if the preferred model is unchanged.
+            self.st.gpu_top_reset();
+        }
         self.dirty |= topic::STATS;
         let _ = self.to.stats.send(jobs::StatsRequest::Visibility(scope));
-        if grant && (scope.capacity.is_some() || scope.top.is_some()) { self.later(Tick::Stats, 0); }
+        if grant && (scope.capacity.is_some() || scope.top.is_some() || scope.gpu.is_some()) { self.later(Tick::Stats, 0); }
     }
 
     fn clear_stats_scope(&mut self) {
         let old = self.stats_scope.current();
-        if let Some(scope) = self.stats_scope.revise(false, false, None, false) {
-            self.apply_stats_scope(old, scope, false);
-        }
+        self.stats_scope.revise(false, false, None, false);
+        self.stats_scope.revise_gpu(None, false);
+        let scope = self.stats_scope.current();
+        if old != scope { self.apply_stats_scope(old, scope, false); }
     }
 
     /// Exact rendered and still visible Power panel. Other Quick pages do
@@ -1578,7 +1606,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let bar=self.visible && !self.game && self.screens.iter().any(|s| s.side==Side::Here &&
             s.profile_inputs_ready() && s.bar.iter().any(|(i,p)| measured(i) && self.st.bar_shows(s.m.id,*i) && p.what==What::Island(*i)));
         let scope = self.stats_scope.current();
-        let stats = self.visible && !self.run.hands_off && (scope.capacity.is_some() || scope.top.is_some()
+        let stats = self.visible && !self.run.hands_off && (scope.capacity.is_some() || scope.top.is_some() || scope.gpu.is_some()
             || widget.is_some_and(|i| measured(&i)) || bar);
         if stats && !self.waiting(Tick::Stats) {
             // Real numbers as soon as possible: the processor's load needs two looks.
@@ -3233,7 +3261,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 // Keep the existing covered-mode move-end coverage refresh.
                 if self.st.cfg.bar.hide==Hide::Covered{self.after(Tick::Look,60);}
             }
-            Msg::Stats(mut s, top, scope) => {
+            Msg::Stats(mut s, top, gpu, scope) => {
                 let current = self.stats_scope.current();
                 if !current.capacity_accepts(scope) {
                     // A queued capacity result must not replace the currently
@@ -3253,6 +3281,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     st.traffic.pop_front();
                 }
                 st.stats = s;
+                if current.gpu.is_some() && current.gpu == scope.gpu {
+                    if let Some(reading) = gpu {
+                        st.gpu_past.next(reading.cards.iter().filter_map(|card| Some((card.id.raw(), card.load?))), 60);
+                        let summary = |card: &os::gpu::Card| (card.id,card.key);
+                        if !st.gpu.cards.iter().map(summary).eq(reading.cards.iter().map(summary)) {
+                            self.dirty |= topic::GPU_CARDS;
+                        }
+                        st.gpu = reading;
+                    }
+                }
                 if current.top_accepts(scope) {
                     if let Some(t) = top { st.top = t; }
                 }
@@ -5183,7 +5221,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.st.screen_day = 0;
                 self.screen_time();
             }
-            What::Widget(Island::Memory | Island::Cpu | Island::Disk | Island::Network) => {
+            What::Widget(Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network) => {
                 self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }

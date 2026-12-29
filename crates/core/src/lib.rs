@@ -17,6 +17,8 @@ pub mod status_order;
 pub mod palette_code;
 pub mod settings_bundle;
 pub mod config;
+pub mod gpu;
+pub mod gpu_metrics;
 pub mod display_profiles;
 pub mod config_persistence;
 pub mod date;
