@@ -280,13 +280,14 @@ impl MenuGuard {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ClipCommand {
     CopyCode(u64), Copy(u64), Paste(u64), Pin(u64), SetPinned(u64,bool), Delete(u64), Menu(u64),
-    ClearSnapshot(Vec<u64>),
+    ClearSnapshot(Vec<u64>), Qr(crate::clips::QrTarget, bool),
 }
 impl ClipCommand {
     fn of(act: &Act) -> Option<Self> {
         Some(match act {
             Act::CopyCode(id) => Self::CopyCode(*id),
             Act::StashCopy(id) => Self::Copy(*id),
+            Act::StashQr(target, show) => Self::Qr(target.clone(), *show),
             Act::Paste(id) => Self::Paste(*id),
             Act::StashPin(id) => Self::Pin(*id),
             Act::StashSetPinned(id,on) => Self::SetPinned(*id,*on),

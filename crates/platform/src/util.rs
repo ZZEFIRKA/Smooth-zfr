@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::{GetDateFormatEx, DATE_SHORTDATE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
@@ -23,6 +24,16 @@ pub fn id(h: HWND) -> isize {
 pub fn text(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())])
 }
+/// The date as Windows writes it using the user's regional short date format.
+pub fn system_short_date(day: smooth_core::date::Date) -> Option<String> {
+    let time = SYSTEMTIME { wYear: day.y.try_into().ok()?, wMonth: day.m.into(), wDay: day.d.into(), ..Default::default() };
+    let mut buffer = [0u16; 128];
+    let count = unsafe { GetDateFormatEx(PCWSTR::null(), DATE_SHORTDATE, Some(&time), PCWSTR::null(), Some(&mut buffer), PCWSTR::null()) };
+    let count = usize::try_from(count).ok()?;
+    if count <= 1 || count > buffer.len() || buffer[count - 1] != 0 { return None; }
+    String::from_utf16(&buffer[..count - 1]).ok()
+}
+
 /// Take over a string allocated by COM.
 pub fn take(p: PWSTR) -> String {
     unsafe {

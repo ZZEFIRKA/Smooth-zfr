@@ -2293,18 +2293,34 @@ impl App {
                         let owner=front.hwnd;
                         let fallback = self.screens.iter().any(|s| s.input == foreground || s.input == owner)
                             .then_some(self.st.active);
+                        let scope=if self.st.cfg.general.switch_this_screen{
+                            // Freeze the same display on which this gesture
+                            // will open, including the own-only focus rule.
+                            let own=self.screens.iter().find(|s|s.input==owner).map(|s|s.m.id);
+                            let m=crate::switch_session::open_monitor(front,origin,own,self.here());
+                            let Some(scope)=self.capture_switch_monitor(m) else{keys::finish_switch(id);return;};
+                            Some(scope)
+                        }else{None};
                         self.windows();
                         // Window enumeration can change fullscreen/hook policy.
                         if !keys::switch_allowed(id)||!self.display_focus_current()||!self.switch_snapshot().is_some_and(|(_,_,current)|current==origin) {
                             keys::finish_switch(id);return;
                         }
-                        let targets: Vec<_> = self.st.wins.iter().filter_map(|w| {
+                        let candidates: Vec<_> = self.st.wins.iter().filter_map(|w| {
                             let pid = wins::pid(util::hwnd(w.hwnd));
-                            (pid != 0).then_some(crate::switch_session::Target { hwnd: w.hwnd, pid })
+                            // Do not infer a local candidate just from a
+                            // nearest-monitor fallback on an offscreen HWND.
+                            let monitor=if scope.is_some_and(|s|w.monitor==s.monitor&&!wins::on_monitor(w.hwnd,s.monitor)){0}else{w.monitor};
+                            (pid != 0).then_some((crate::switch_session::Target { hwnd: w.hwnd, pid },monitor))
                         }).collect();
+                        let (targets,scope)=crate::switch_session::scope_targets(candidates,scope);
+                        if scope.is_some_and(|s|!self.switch_monitor_current(s)){
+                            keys::finish_switch(id);return;
+                        }
                         let (order, selected) = crate::views::switcher::seed_switch(
                             targets.iter().map(|w| w.hwnd).collect(), foreground, owner, fallback, back);
-                        self.switch_session.begin(id, origin, order.iter().filter_map(|h| targets.iter().find(|t| t.hwnd == *h).copied()).collect());
+                        self.switch_session.begin_scoped(id, origin,
+                            order.iter().filter_map(|h| targets.iter().find(|t| t.hwnd == *h).copied()).collect(),scope);
                         self.st.switch = order;
                         self.st.switch_selected = selected;
                         self.st.drafts.remove(&Field::Filter);
@@ -2323,12 +2339,17 @@ impl App {
                 // Capture the actual chosen identity before refreshing, so a
                 // disappearing selection cannot become a different target.
                 let to = self.st.switch.get(self.st.switch_selected).copied().and_then(|h| self.live_switch_target(h));
+                let scope=self.switch_session.monitor(id);
                 let monitor = self.shown.panel.as_ref().filter(|p| p.what == What::Switcher)
-                    .map(|p| p.monitor).unwrap_or_else(|| self.here());
+                    .map(|p| p.monitor).or_else(||scope.map(|s|s.monitor)).unwrap_or_else(|| self.here());
                 let front=self.switch_current_front(id);
                 if to.is_none(){self.return_cancelled_switch_focus(id);}
                 self.finish_switch(id);
                 if let (Some(target),Some((front,origin))) = (to,front) {
+                    // Closing can retire the display. Reprove the frozen
+                    // screen and actual chosen HWND once more at selection.
+                    if scope.is_some_and(|s|!self.switch_monitor_current(s)
+                        ||s.restricted().is_some_and(|m|!wins::on_monitor(target.hwnd,m))){return;}
                     self.select_completed_switch_window(target.hwnd, monitor, target.pid,id,front,origin);
                 }
             }
@@ -2347,7 +2368,8 @@ impl App {
                     // Without a proven external owner, keep that own-only
                     // gesture on its monitor rather than moving its input.
                     let own=self.screens.iter().find(|s|s.input==front.hwnd).map(|s|s.m.id);
-                    let monitor=crate::switch_session::open_monitor(front,origin,own,self.here());
+                    let monitor=self.switch_session.monitor(id).map_or_else(||
+                        crate::switch_session::open_monitor(front,origin,own,self.here()),|s|s.monitor);
                     self.open_switcher_on(id,monitor);
                 }
             }else{self.finish_switch(id);}
@@ -2391,6 +2413,7 @@ impl App {
         self.refresh_switch_targets_only();
         if !self.switch_gesture_current(id){self.finish_switch(id);return None;}
         (self.switch_session.target(h) == Some(target) && self.st.switch.contains(&h)
+            && self.switch_session.restricted_monitor().is_none_or(|m|wins::on_monitor(h,m))
             && wins::pid(util::hwnd(h)) == target.pid).then_some(target)
     }
     pub(crate) fn close_switch_window(&mut self, h: isize) {

@@ -261,9 +261,9 @@ fn weather(ui: &mut Ui, mut a: Rect) {
     }
     a.cut_top(10.0);
     let (lo, hi) = w.days.iter().take(5).fold((f32::MAX, f32::MIN), |m, d| (m.0.min(d.1), m.1.max(d.2)));
-    for (n, (d, l, h, s)) in w.days.iter().take(5).enumerate() {
+    for (d, l, h, s) in w.days.iter().take(5) {
         let mut r = a.cut_top(27.0);
-        let name = if n == 0 { tr("Today").to_string() } else { capital(weekday(d.weekday())) };
+        let name = if *d == w.today { tr("Today").to_string() } else { capital(weekday(d.weekday())) };
         ui.text(&name, r.cut_left(108.0), 13.0, 400, c.text);
         ui.p.text(sky_glyph(*s, true), r.cut_left(34.0), Ui::style(15.0, 400, c.text, smooth_compose::Align::Center));
         ui.right(&degrees(st, *l), r.cut_left(38.0), 12.5, 400, c.dim);

@@ -88,6 +88,100 @@ fn file_batch_notice(lang: Lang) -> &'static str {
     }
 }
 
+/// An exact, already-visible stash link. The preview does not fetch or open
+/// a URL, read the system clipboard or write the encoded matrix to disk.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct QrTarget {
+    id: u64,
+    url: Box<str>,
+}
+impl std::fmt::Debug for QrTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QrTarget").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+pub(crate) struct QrPreview {
+    pub(crate) target: QrTarget,
+    pub(crate) code: smooth_core::qr::Code,
+}
+
+fn qr_text(item: &smooth_core::stash::StashItem) -> Option<&str> {
+    let url = item.link()?;
+    // Do not encode queries, fragments, credentials or hidden controls.
+    // A plain path can still be private: the visible detail always requires
+    // deliberate action, and neither the URL nor its picture is published.
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest.split('/').next()?;
+    let host = if let Some((host, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 { return None; }
+        host
+    } else { authority };
+    if host.len() > 253 || !host.strip_suffix('.').unwrap_or(host).split('.').all(|label|
+        !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        || url.len() > 512 || !url.is_ascii() || url.contains(['?', '#', '\\'])
+        || url.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(url)
+}
+impl QrTarget {
+    pub(crate) fn for_item(item: &smooth_core::stash::StashItem) -> Option<Self> {
+        (item.id != 0).then_some(())?;
+        Some(Self { id: item.id, url: qr_text(item)?.into() })
+    }
+    fn current(&self, st: &State) -> bool {
+        st.cfg.feeds.clipboard && st.clips.get(st.selected) == Some(&self.id)
+            && st.stash.fresh(self.id, Instant::now()).and_then(qr_text) == Some(&*self.url)
+    }
+    pub(crate) fn active(&self, st: &State) -> bool {
+        self.current(st) && st.clip_qr.as_ref().is_some_and(|p| p.target == *self)
+    }
+    pub(crate) fn available(&self, st: &State, show: bool) -> bool {
+        self.current(st) && self.active(st) != show
+    }
+}
+#[test]
+fn qr_requires_visible_exact_ordinary_link_and_never_uses_code_offers() {
+    use smooth_core::{config::Config, stash::StashItem};
+    let text = |id, s: &str| StashItem { id, at: 1, pinned: false, kind: StashKind::Text(s.into()), picture: None };
+    let a = text(1, "https://example.test/one");
+    let b = text(2, "https://example.test/two");
+    let key = QrTarget::for_item(&a).unwrap();
+    let mut st = State::new(Config::default(), util::SystemLook {
+        dark: true, transparency: false, animations: false, h24: true, language: Lang::En,
+    });
+    st.cfg.feeds.clipboard = true;
+    st.stash.items = vec![a.clone(), b.clone()];
+    st.clips = vec![1, 2];
+    st.selected = 0;
+    assert!(key.available(&st, true));
+    st.clip_qr = Some(QrPreview { target: key.clone(), code: smooth_core::qr::code(&key.url).unwrap() });
+    assert!(key.available(&st, false));
+    assert!(!key.available(&st, true));
+    st.selected = 1;
+    assert!(!key.available(&st, true) && !key.active(&st));
+    st.selected = 0;
+    st.stash.items[0].kind = b.kind.clone();
+    assert!(!key.available(&st, true) && !key.active(&st));
+    st.stash.items[0] = a.clone();
+    st.stash.items.push(a.clone());
+    assert!(!key.available(&st, true) && !key.active(&st));
+    st.stash.items.pop();
+    st.cfg.feeds.clipboard = false;
+    assert!(!key.active(&st));
+    let code = StashItem { kind: StashKind::Code { code: "111111".into(), from: "fixture".into() }, ..a };
+    assert!(QrTarget::for_item(&code).is_none());
+    for bad in ["http://example.test", "https://user:pass@example.test/page", "https://example.test/?code=1",
+        "https://example.test/#secret", "https:///empty", r"https://example.test\other",
+        "https://example.test/\u{202e}bad", "file:///C:/Users/data"] {
+        assert!(QrTarget::for_item(&text(3, bad)).is_none(), "{bad}");
+    }
+    assert!(QrTarget::for_item(&text(3, &format!("https://example.test/{}", "a".repeat(513)))).is_none());
+    assert!(!format!("{key:?}").contains("example"));
+}
+
 impl App {
     /// Something was copied somewhere.
     pub fn copied(&mut self, capture: Capture) {
@@ -229,6 +323,17 @@ impl App {
 
     // The list.
 
+    pub(crate) fn clip_qr(&mut self, target: QrTarget, show: bool) {
+        if self.panel() != Some(&What::Clips) || self.run.hands_off || self.run.trial
+            || self.soft || self.shown.menu.is_some() || !self.clipboard_preview_visible() || !target.available(&self.st, show) {
+            return;
+        }
+        self.st.clip_qr = if show {
+            smooth_core::qr::code(&target.url).map(|code| QrPreview { target, code })
+        } else { None };
+        self.dirty |= topic::CLIP_SELECTION;
+    }
+
     /// Look up what the list shows, and stay with what was selected.
     pub fn list_clips(&mut self) {
         let st = &mut self.st;
@@ -236,6 +341,7 @@ impl App {
         st.clips = st.stash.find(st.draft(Field::Clips), st.sort);
         let at = on.and_then(|o| st.clips.iter().position(|c| *c == o));
         st.selected = at.unwrap_or(st.selected.min(st.clips.len().saturating_sub(1)));
+        if st.clip_qr.as_ref().is_some_and(|p| !p.target.current(st)) { st.clip_qr = None; }
         self.dirty |= topic::LISTS;
     }
     pub fn open_clips(&mut self) {
@@ -250,6 +356,7 @@ impl App {
     }
     /// Another list: begin at its top.
     pub fn first_clip(&mut self) {
+        self.st.clip_qr = None;
         self.st.clips.clear();
         self.list_clips();
         self.st.selected = self.st.newest();
@@ -265,6 +372,7 @@ impl App {
         let Some(Act::Paste(id) | Act::StashCopy(id) | Act::StashSetPinned(id,_) | Act::StashDelete(id)) =
             self.screens.iter().find(|s| s.input == h).and_then(|s| s.spot(slot, place)).map(|(s, _)| s.act.clone()) else { return };
         if let Some(i) = self.st.clips.iter().position(|c| *c == id).filter(|i| *i != self.st.selected) {
+            self.st.clip_qr = None;
             self.st.selected = i;
             self.dirty |= topic::CLIP_SELECTION;
         }
@@ -311,6 +419,7 @@ impl App {
                 return true;
             }
         };
+        if to != self.st.selected { self.st.clip_qr = None; }
         self.st.selected = to;
         self.reveal = true;
         self.dirty |= topic::VIEW;

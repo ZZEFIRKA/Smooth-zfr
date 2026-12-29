@@ -310,6 +310,14 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
             ui.icon_button(row.cut_right(50.0).center(48.0,48.0),glyph,label,act).tip=Some(label.into());
         }
     }
+    if row.w >= 44.0 && st.cfg.feeds.clipboard {
+        if let Some(target) = crate::clips::QrTarget::for_item(i) {
+            let on = target.active(st);
+            let name = if on { tr("Hide QR code") } else { tr("Show link as QR code") };
+            ui.icon_button(row.cut_left(42.0).center(38.0, 38.0), '\u{ED14}', name, Act::StashQr(target, !on))
+                .tip = Some(name.into());
+        }
+    }
     a.cut_bottom(10.0);
 
     let mut facts = vec![ago(st, i.at), about(i,ui.st.cfg.alerts.mask_codes)];
@@ -323,6 +331,10 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     }
     a.cut_bottom(8.0);
 
+    if let Some(preview) = st.clip_qr.as_ref().filter(|p| p.target.active(st)) {
+        draw_qr(ui, &preview.code, a);
+        return;
+    }
     if let Some(p) = i.face() {
         // The small one stands in until the large one is there.
         let large = st.icon(&format!("{BIG}{p}"));
@@ -380,6 +392,31 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
         _ => tile(ui, i, a.center(96.0, 96.0), 22.0),
     }
 }
+/// Keep the entire four-module quiet zone and use the same integer-sized
+/// squares in light and dark themes. Do not show an unreadably small pattern.
+fn draw_qr(ui: &mut Ui, code: &smooth_core::qr::Code, a: Rect) {
+    use smooth_core::color::Color;
+    let width = (code.size + 8) as f32;
+    let cell = (a.w.min(a.h).min(300.0) / width).floor();
+    if cell < 2.0 {
+        ui.center(tr("Not enough room for a readable QR code"), a, 12.5, 400, ui.c.dim);
+        return;
+    }
+    let area = a.center(cell * width, cell * width);
+    ui.p.fill(area, 0.0, Color::WHITE);
+    for y in 0..code.size {
+        let mut x = 0;
+        while x < code.size {
+            let run = (x..code.size).take_while(|x| code.dark(*x, y)).count();
+            if run > 0 {
+                ui.p.fill(rect(area.x + (x + 4) as f32 * cell, area.y + (y + 4) as f32 * cell,
+                    run as f32 * cell, cell), 0.0, Color::BLACK);
+            }
+            x += run + 1;
+        }
+    }
+}
+
 /// A picture as large as fits, but a small one is not blown up much.
 fn framed(ui: &Ui, b: &smooth_compose::Bitmap, a: Rect) {
     let (w, h) = (b.w as f32, b.h as f32);
@@ -527,6 +564,45 @@ mod row_review_tests {
         }
         assert!(clear_snapshot(&st,Instant::now()).is_none());
         assert!(st.stash.live_items(Instant::now()).is_empty());
+    }
+
+    #[test]
+    #[ignore="Windows native offscreen QR preview and controls; run alone"]
+    fn clipboard_qr_adds_only_a_bound_button_to_the_existing_link_detail() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::clipboard_qr_adds_only_a_bound_button_to_the_existing_link_detail")) { return Ok(()); }
+        use windows::Win32::System::WinRT::*;
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+        let gfx = smooth_compose::Gfx::new()?;
+        let mut st = state();
+        let link = "https://example.test/fixture";
+        st.stash.push(StashKind::Text(link.into()), 1, None);
+        let id = st.stash.items[0].id;
+        st.clips = vec![id];
+        st.selected = 0;
+        let target = crate::clips::QrTarget::for_item(st.stash.get(id).unwrap()).unwrap();
+        let mut old = None;
+        for (enabled, show) in [(false, false), (true, false), (true, true), (false, true)] {
+            st.cfg.feeds.clipboard = enabled;
+            st.clip_qr = show.then(|| crate::clips::QrPreview { target: target.clone(), code: smooth_core::qr::code(link).unwrap() });
+            gfx.offscreen(340, 380, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, Ctx { apps: 0, monitor: 0, w: 340.0, h: 380.0 });
+                closer(&mut ui, st.stash.get(id).unwrap(), rect(0.0, 0.0, 320.0, 360.0));
+                let delete = ui.out.spots.iter().find(|s| matches!(s.act, Act::StashDelete(i) if i == id)).unwrap().r;
+                if let Some(before) = old {
+                    assert_eq!((delete.x, delete.y, delete.w, delete.h), before);
+                } else {
+                    old = Some((delete.x, delete.y, delete.w, delete.h));
+                }
+                let button = ui.out.spots.iter().find(|s| matches!(&s.act, Act::StashQr(k, on) if k == &target && *on != show));
+                assert_eq!(button.is_some(), enabled);
+                if let Some(button) = button {
+                    assert!(button.r.right() <= delete.x && !button.label.contains(link));
+                    assert!(crate::search_identity::activation_key(&button.act, None).is_some());
+                }
+            })?;
+        }
+        Ok(())
     }
 
     #[test]

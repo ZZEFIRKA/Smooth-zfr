@@ -46,6 +46,37 @@ pub fn parse_snapshot<T: DeserializeOwned>(raw: Vec<u8>) -> io::Result<T> {
     parse(store::decode_text(raw))
 }
 
+/// Reuse the 1.8.3 JSON types without starting any process or writer.
+pub fn downgrade_store(kind: Kind, raw: Vec<u8>) -> io::Result<()> {
+    use serde::Serialize;
+    fn preserved(old: &serde_json::Value, again: &serde_json::Value) -> bool {
+        use serde_json::Value::{Array, Object};
+        match (old, again) {
+            (Object(a), Object(b)) => a.iter().all(|(k, v)| b.get(k).is_some_and(|got| preserved(v, got))),
+            (Array(a), Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, got)| preserved(v, got)),
+            _ => old == again,
+        }
+    }
+    fn checked<T: DeserializeOwned + Serialize>(raw: Vec<u8>) -> io::Result<()> {
+        let read = store::decode_text(raw);
+        let invalid = || io::Error::from(io::ErrorKind::InvalidData);
+        if read.bad_encoding { return Err(invalid()); }
+        let original: serde_json::Value = serde_json::from_str(&read.text).map_err(|_| invalid())?;
+        let typed: T = serde_json::from_str(&read.text).map_err(|_| invalid())?;
+        let again = serde_json::to_value(typed).map_err(|_| invalid())?;
+        if preserved(&original, &again) { Ok(()) } else { Err(invalid()) }
+    }
+    match kind {
+        Kind::Todos => checked::<Vec<Todo>>(raw),
+        Kind::Events => checked::<Vec<OwnEvent>>(raw),
+        Kind::HiddenEvents => checked::<Vec<HiddenEvent>>(raw),
+        Kind::Stash => checked::<Stash>(raw),
+        Kind::Screen => checked::<ScreenTime>(raw),
+        Kind::Opens => checked::<HashMap<String, u64>>(raw),
+        Kind::Timer => checked::<store::KeptTimer>(raw),
+    }
+}
+
 impl OwnedData {
     pub fn load(root: &Path) -> Result<Self, Kind> {
         Self::load_with(|kind| store::read_checked(&root.join(kind.file())))
@@ -83,6 +114,21 @@ mod tests {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!("smooth-data-preflight-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
         fs::create_dir(&p).unwrap(); p
+    }
+    #[test]
+    fn downgrade_refuses_sealed_and_lossy_stores_without_converting() {
+        let sealed = b"Smooth sealed 1\nsynthetic sealed payload";
+        assert!(downgrade_store(Kind::Stash, sealed.to_vec()).is_err());
+        let ordinary = serde_json::to_vec(&Stash::default()).unwrap();
+        assert!(downgrade_store(Kind::Stash, ordinary).is_ok());
+        let future = br#"{"items":[],"next":1,"format":2}"#;
+        assert!(downgrade_store(Kind::Stash, future.to_vec()).is_err());
+        let lossy = br#"[{"title":"Test","start":100,"all_day":null,"new_field":true}]"#;
+        assert!(downgrade_store(Kind::Events, lossy.to_vec()).is_err());
+        assert!(downgrade_store(Kind::Events, br#"[{"title":"Test","start":100}]"#.to_vec()).is_ok());
+        let new_timer = br#"{"total":1000,"left":1000,"at":100,"paused":false,"focus":false,"lap":1}"#;
+        assert!(downgrade_store(Kind::Timer, new_timer.to_vec()).is_err());
+        assert!(downgrade_store(Kind::Timer, serde_json::to_vec(&KeptTimer::default()).unwrap()).is_ok());
     }
     #[test]
     fn genuine_missing_then_valid_stores_load_without_writes() {

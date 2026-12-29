@@ -764,6 +764,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.events = vec![ev("Design review", "Small room", 0, 990, 45), ev("Dinner with Ola", "", 0, 1140, 90), ev("Dentist", "", 2, 600, 30), ev("Release day", "", 4, 540, 60)];
     st.own = vec![OwnEvent::on_day("Call the bank".into(),day,Some(17*60+30))];
     st.weather = Some(Weather {
+        today: day,
         temp: 17.0,
         feels: 15.4,
         wind: 14.0,

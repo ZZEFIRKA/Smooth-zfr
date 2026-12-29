@@ -116,6 +116,7 @@ pub fn action_available(st: &State, act: &Act) -> bool {
         Act::CopyCode(id)=>st.code.as_ref().is_some_and(|c|c.copyable(*id,std::time::Instant::now()) &&
             st.stash.fresh(*id,std::time::Instant::now()).is_some_and(|i|matches!(&i.kind, smooth_core::stash::StashKind::Code{code,from} if code==&c.digits && from==&c.from))),
         Act::StashClearSnapshot(ids)=>crate::views::clips::clear_snapshot(st,std::time::Instant::now()).as_ref()==Some(ids),
+        Act::StashQr(target, show) => target.available(st, *show),
         Act::DisplayProfile(edit) => st.display_profiles.valid(&st.cfg.bar,edit),
         Act::WorkspaceSuggestion(_)=>crate::views::settings::workspace_suggestion_action_current(st,act),
         Act::PanelMergeSelect(_)|Act::PanelMergeBack(_)|Act::PanelMerge(_)|Act::PanelMergeUndo(_)=>

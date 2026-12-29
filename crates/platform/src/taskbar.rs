@@ -182,30 +182,49 @@ fn observe_state(
 }
 
 #[derive(Default)]
-struct CoverWork { queued:bool, pending:Option<u64> }
+struct CoverWork { queued:Option<u64>, pending:Option<u64> }
 impl CoverWork {
-    fn request(&mut self,epoch:u64)->bool {
+    fn request(&mut self,epoch:u64)->Option<u64> {
         self.pending=Some(epoch);
-        !std::mem::replace(&mut self.queued,true)
+        if self.queued.is_none(){self.queued=Some(epoch);Some(epoch)}else{None}
     }
+    fn start(&mut self,epoch:u64)->bool {
+        // A queue position belongs to the epoch that originally requested
+        // it. Never consume a successor created after a queued restore.
+        if self.queued!=Some(epoch)||self.pending!=Some(epoch){return false;}
+        self.pending=None;
+        true
+    }
+    fn finish(&mut self,epoch:u64)->Option<u64>{
+        if self.queued!=Some(epoch){return None;}
+        self.queued=self.pending;
+        self.queued
+    }
+    fn release(&mut self){ self.pending=None; }
 }
-static COVER_WORK:Mutex<CoverWork>=Mutex::new(CoverWork{queued:false,pending:None});
+static COVER_WORK:Mutex<CoverWork>=Mutex::new(CoverWork{queued:None,pending:None});
 
 fn cover_work()->std::sync::MutexGuard<'static,CoverWork> {
     COVER_WORK.lock().unwrap_or_else(|e|e.into_inner())
 }
 
-fn queue_cover(epoch:u64) {
-    if cover_work().request(epoch){ask(reconcile_cover);}
+fn schedule_cover(work:&mut CoverWork,epoch:u64){
+    if let Some(ticket)=work.request(epoch){ask(move||reconcile_cover(ticket));}
 }
 
-fn reconcile_cover() {
+fn queue_cover(epoch:u64) {
+    let mut work=cover_work();
+    // Reject a retry sampled before a release or a subsequent takeover.
+    if ownership().current(epoch){schedule_cover(&mut work,epoch);}
+}
+
+fn reconcile_cover(epoch:u64) {
     // At most one queued and one latest follow-up, even if Explorer is slow
     // while the watch timer and multiple TaskbarCreated events race.
-    let pending=cover_work().pending.take();
-    if let Some(epoch)=pending { take_or_refresh(epoch); }
+    let run=cover_work().start(epoch);
+    if run{take_or_refresh(epoch);}
     let mut work=cover_work();
-    if work.pending.is_some(){ask(reconcile_cover);}else{work.queued=false;}
+    if let Some(next)=work.finish(epoch){ask(move||reconcile_cover(next));}
 }
 
 fn take_or_refresh(epoch:u64) {
@@ -242,8 +261,11 @@ fn take_or_refresh(epoch:u64) {
 }
 
 pub fn hide() {
+    // Serialize ownership transitions with their position on the worker.
+    // No Explorer IPC runs under this lock.
+    let mut work=cover_work();
     let epoch=ownership().request();
-    queue_cover(epoch);
+    schedule_cover(&mut work,epoch);
 }
 
 /// The early-start watch must retry the original capture while Explorer is
@@ -310,17 +332,26 @@ pub fn cover_again() {
 }
 /// Put everything back, without waiting for Explorer longer than that. The guard does what is not done by then.
 pub fn give_back(time: Duration) {
-    ownership().release();
-    revoke_strip_authority();
-    ask(restore_saved);
+    {
+        let mut work=cover_work();
+        ownership().release();
+        work.release();
+        // Enqueue restore before a later epoch can request its position.
+        revoke_strip_authority();
+        ask(restore_saved);
+    }
     if !time.is_zero() {
         finish(time);
     }
 }
 /// Put everything back. Safe to call at any time, from any process, but it waits for Explorer.
 pub fn restore() {
-    ownership().release();
-    revoke_strip_authority();
+    {
+        let mut work=cover_work();
+        ownership().release();
+        work.release();
+        revoke_strip_authority();
+    }
     restore_saved();
 }
 
@@ -798,14 +829,61 @@ mod tests {
     #[test]
     fn cover_work_coalesces_bursts_but_retries_the_latest_takeover(){
         let mut work=CoverWork::default();
-        assert!(work.request(1));
-        assert_eq!(work.pending.take(),Some(1));
-        assert!(!work.request(1));
-        assert!(!work.request(2));
-        assert_eq!(work.pending.take(),Some(2));
-        work.queued=false;
-        assert!(work.request(3));
-        assert_eq!(work.pending.take(),Some(3));
+        assert_eq!(work.request(1),Some(1));
+        assert_eq!(work.request(1),None);
+        assert!(work.start(1));
+        assert_eq!(work.request(1),None);
+        assert_eq!(work.finish(1),Some(1));
+        assert!(work.start(1));
+        assert_eq!(work.finish(1),None);
+        assert_eq!(work.request(2),Some(2));
+    }
+
+    #[test]
+    fn queued_old_cover_cannot_overtake_restore_with_a_new_epoch(){
+        let mut owner=Ownership::new();
+        let mut work=CoverWork::default();
+        let mut queue=std::collections::VecDeque::new();
+        let first=owner.request();
+        queue.push_back(work.request(first));
+        owner.release();work.release();queue.push_back(None); // restore
+        let second=owner.request();
+        assert_ne!(first,second);
+        assert_eq!(work.request(second),None);
+        assert_eq!(queue.pop_front(),Some(Some(first)));
+        assert!(!work.start(first),"old work must not touch the new epoch");
+        queue.push_back(work.finish(first));
+        assert_eq!(queue.pop_front(),Some(None),"restore must run first");
+        assert_eq!(queue.pop_front(),Some(Some(second)));
+        assert!(work.start(second));
+        assert!(owner.ready(second));
+        assert_eq!(work.finish(second),None);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn release_while_reconciling_preserves_the_next_epochs_queue_position(){
+        let mut owner=Ownership::new();
+        let mut work=CoverWork::default();
+        let first=owner.request();
+        assert_eq!(work.request(first),Some(first));
+        assert!(work.start(first));
+        assert_eq!(work.request(first),None); // same-epoch follow-up
+        owner.release();work.release(); // cancels follow-up; restore queued
+        let second=owner.request();
+        assert_eq!(work.request(second),None);
+        // Old in-flight query cannot mark Ready for the new epoch.
+        assert!(!owner.ready(first));
+        // It must finish by scheduling a *new* job behind queued restore.
+        assert_eq!(work.finish(first),Some(second));
+        assert!(!work.start(first));
+        assert_eq!(work.finish(first),None);
+        assert!(work.start(second));
+        assert_eq!(work.finish(second),None);
+        // A final release with no successor cancels the queued retry.
+        assert_eq!(work.request(second),Some(second));
+        owner.release();work.release();
+        assert!(!work.start(second));assert_eq!(work.finish(second),None);
     }
 
     #[test]

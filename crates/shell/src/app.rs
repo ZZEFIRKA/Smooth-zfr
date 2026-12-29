@@ -657,6 +657,7 @@ pub struct App {
     native_editor: Option<NativeEditorWatch>,
     start_read_at: Option<Instant>,
     start_stamp: Vec<(u64, Option<std::time::SystemTime>)>,
+    weather_refresh: smooth_core::calendar_sync::Refresh,
     calendar_refresh: smooth_core::calendar_sync::Refresh,
     calendar_snapshot: smooth_core::calendar_sync::Snapshot<smooth_core::ics::Event>,
     calendar_reminders: crate::calendar_alerts::Runtime,
@@ -1050,6 +1051,7 @@ impl App {
             native_editor: None,
             start_read_at: None,
             start_stamp: vec![],
+            weather_refresh: Default::default(),
             calendar_refresh: Default::default(),
             calendar_snapshot: Default::default(),
             calendar_reminders: Default::default(),
@@ -1835,7 +1837,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Tick::Weather => {
                 if let Some(t) = &self.st.cfg.weather.town {
-                    jobs::weather(&self.link, t);
+                    if let Some(ticket) = self.weather_refresh.begin() {
+                        jobs::weather(&self.link, ticket, t);
+                    }
                     self.after(Tick::Weather, 30 * 60_000);
                 }
             }
@@ -1960,6 +1964,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if self.st.cfg.feeds.clipboard { self.to.clips.request(); }
             }
             Ev::Settings(what) => {
+                if self.st.invalidate_status_date() { self.dirty |= topic::VIEW; }
                 // SPI_SETDESKWALLPAPER
                 if what == 0x14 {
                     self.wallpaper();
@@ -1991,6 +1996,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
             Ev::Visible(on) => {
+                if !on && self.st.clip_qr.take().is_some() { self.dirty |= topic::CLIP_SELECTION; }
                 if !on {self.cancel_status_drag();self.retire_rollback_preview();}
                 if self.visible!=on{self.retire_battery_edits();}
                 self.screen_time();
@@ -2141,8 +2147,22 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         (self.switch_front_raw()==Some((raw,front)))
             .then_some((raw,front,crate::switch_session::origin(front,own,previous)))
     }
+    pub(crate) fn capture_switch_monitor(&self,monitor:isize)->Option<crate::switch_session::MonitorScope>{
+        let epoch=win::display_epoch();
+        let input=self.screen(monitor).filter(|s|s.profile_inputs_ready())?.input;
+        let scope=crate::switch_session::MonitorScope::new(monitor,input,epoch);
+        self.switch_monitor_current(scope).then_some(scope)
+    }
+    pub(crate) fn switch_monitor_current(&self,scope:crate::switch_session::MonitorScope)->bool{
+        self.st.cfg.general.switch_this_screen&&self.display_focus_current()
+            &&scope.current(win::display_epoch(),
+                self.screen(scope.monitor).filter(|s|s.profile_inputs_ready()).map(|s|s.input))
+    }
     pub(crate) fn switch_current_front(&self,id:u64)->Option<(crate::switch_session::Target,crate::switch_session::Target)> {
         if !self.display_focus_current()||!keys::switch_allowed(id){return None;}
+        let scope=self.switch_session.monitor(id);
+        if self.st.cfg.general.switch_this_screen!=scope.is_some()
+            ||scope.is_some_and(|s|!self.switch_monitor_current(s)){return None;}
         let expected=self.switch_session.origin(id)?;
         let (_,front,origin)=self.switch_snapshot()?;
         (expected==origin).then_some((front,origin))
@@ -3292,14 +3312,21 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.close_stale_search_menu();
                 }
             }
-            Msg::Weather(w) => match w {
-                Some(w) => {
-                    st.diagnostics.weather = Some(Instant::now());
-                    st.weather = Some(w);
-                    self.dirty |= topic::WEATHER;
+            Msg::Weather(id, w) => match self.weather_refresh.finish(id) {
+                smooth_core::calendar_sync::Finished::Accept if st.cfg.weather.town.is_some() => {
+                    if let Some(w) = w {
+                        st.diagnostics.weather = Some(Instant::now());
+                        st.weather = Some(w);
+                        self.dirty |= topic::WEATHER;
+                    } else {
+                        // Retain the last good forecast for this exact town.
+                        self.later(Tick::Weather, 60_000);
+                    }
                 }
-                // Perhaps there is no network yet.
-                None => self.later(Tick::Weather, 60_000),
+                smooth_core::calendar_sync::Finished::Retry if st.cfg.weather.town.is_some() => {
+                    self.later(Tick::Weather, 0);
+                }
+                _ => {}
             },
             Msg::Towns(v) => {
                 st.towns = v;
@@ -3508,6 +3535,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
+        if self.switch_session.current().and_then(|id|self.switch_session.monitor(id)).is_some(){
+            // The local switcher's monitor receipt was made before this
+            // topology invalidation. Do not bind it to a later identical map.
+            self.cancel_switch_for_action();
+        }
+        if self.st.clip_qr.take().is_some() { self.dirty |= topic::CLIP_SELECTION; }
         self.st.observe_workspace_topology(None);
         self.st.retire_panel_merge();
         self.status_focus_next=None;
@@ -4091,7 +4124,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub(crate) fn refresh_switch_targets_only(&mut self) {
         if !self.switch_session.active() { return; }
         let list = self.lister.list();
-        let live = list.iter().filter_map(|w| {
+        let local=self.switch_session.restricted_monitor();
+        let live = list.iter().filter(|w|local.is_none_or(|m|w.monitor==m&&wins::on_monitor(w.hwnd,m))).filter_map(|w| {
             let pid = wins::pid(util::hwnd(w.hwnd));
             (pid != 0).then_some(crate::switch_session::Target { hwnd: w.hwnd, pid })
         });
@@ -4152,7 +4186,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
         if self.switch_session.active() {
-            let live = st.wins.iter().filter_map(|w| {
+            let local=self.switch_session.restricted_monitor();
+            let live = st.wins.iter().filter(|w|local.is_none_or(|m|w.monitor==m&&wins::on_monitor(w.hwnd,m))).filter_map(|w| {
                 // A Store app's listed pid can belong to its hosted content;
                 // compare the actual HWND owner PID in both snapshots.
                 let pid = wins::pid(util::hwnd(w.hwnd));
@@ -4567,6 +4602,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         st.spotify_volume.retain_source(source.as_ref());
         if local&&!selected&&!transition{self.later(Tick::SpotifyLocalVolume,1000);}else{self.cancel(Tick::SpotifyLocalVolume);}
     }
+    pub(crate) fn clipboard_preview_visible(&self) -> bool {
+        self.visible && self.panel() == Some(&What::Clips)
+    }
     pub fn panel(&self) -> Option<&What> {
         self.shown.panel.as_ref().map(|p| &p.what)
     }
@@ -4606,6 +4644,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// keyboard later; this avoids wallpaper engines seeing our monitor-sized input HWND as
     /// a foreground fullscreen application just because a volume slider or a menu opened.
     pub fn open_with_keyboard(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, keyboard: bool) {
+        self.st.clip_qr = None;
         if self.panel()==Some(&What::Notebook){self.book_save();}
         self.retire_battery_edits();
         self.cancel_pending_tray_toggle();
@@ -4706,6 +4745,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        self.st.clip_qr = None;
         self.retire_rollback_preview();
         self.retire_battery_edits();
         self.cancel_pending_tray_toggle();
@@ -5005,6 +5045,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn close(&mut self, back: bool) { self.close_inner(back, true); }
     pub(crate) fn close_after_switch(&mut self) { self.close_inner(false, false); }
     fn close_inner(&mut self, back: bool, cancel_switch: bool) {
+        self.st.clip_qr = None;
         self.status_focus_next=None;
         self.panel_merge_focus_next=None;
         self.cancel_status_drag();
@@ -6062,7 +6103,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        if was.general.switch_this_screen!=self.st.cfg.general.switch_this_screen{
+            self.cancel_switch_for_action();
+        }
         self.st.theme_share_changed(&was);
+        let date_changed = was.general.status_date != self.st.cfg.general.status_date;
+        if date_changed { self.st.invalidate_status_date(); }
         if was.workspace_suggestions!=self.st.cfg.workspace_suggestions||
             ((was.workspace_suggestions.enabled||self.st.cfg.workspace_suggestions.enabled)&&
              (was.workspaces!=self.st.cfg.workspaces||was.bar.displays!=self.st.cfg.bar.displays||
@@ -6071,11 +6117,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         if smooth_core::panel_merge::layout_changed(&was.bar,&self.st.cfg.bar)
             ||was.general.interface_percent()!=self.st.cfg.general.interface_percent()
-            ||was.general.clock_seconds!=self.st.cfg.general.clock_seconds||was.look.compact!=self.st.cfg.look.compact
+            ||was.general.clock_seconds!=self.st.cfg.general.clock_seconds||date_changed||was.look.compact!=self.st.cfg.look.compact
             ||was.look.font!=self.st.cfg.look.font||was.previous_workspace!=self.st.cfg.previous_workspace {
             self.st.retire_panel_merge();
         }
-        if was.bar!=self.st.cfg.bar||was.general.interface_percent()!=self.st.cfg.general.interface_percent(){
+        if was.bar!=self.st.cfg.bar||was.general.interface_percent()!=self.st.cfg.general.interface_percent()||date_changed{
             self.cancel_status_drag();
         }
         if was.bar.status_order!=self.st.cfg.bar.status_order||was.bar.displays!=self.st.cfg.bar.displays||was.bar.all_screens!=self.st.cfg.bar.all_screens{
@@ -6083,12 +6129,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             // sequence later returns to an identical value.
             self.st.display_profiles.retire_edits();
         }
-        if was.bar.status_order!=self.st.cfg.bar.status_order{
-            // The same positional hit slot will now describe another widget.
+        if was.bar.status_order!=self.st.cfg.bar.status_order||date_changed{
+            // The same positional hit slot may now describe another widget.
             for screen in &mut self.screens{screen.invalidate_profile_inputs();}
             let status=Slot::Bar(Island::Status);
-            if self.hover.is_some_and(|(_,s,_)|s==status){self.hover=None;self.shown.tip=None;self.cancel(Tick::Tip);}
-            if self.focus.is_some_and(|(_,s,_)|s==status){self.show_focus(None);}
+            let affected=|s| s==status || (date_changed && matches!(s,Slot::Bar(_)));
+            if self.hover.is_some_and(|(_,s,_)|affected(s)){self.hover=None;self.shown.tip=None;self.cancel(Tick::Tip);}
+            if self.focus.is_some_and(|(_,s,_)|affected(s)){self.show_focus(None);}
         }
         if was.bar.battery_pins!=self.st.cfg.bar.battery_pins||was.bar.headsetcontrol!=self.st.cfg.bar.headsetcontrol
             ||was.bar.displays!=self.st.cfg.bar.displays||was.bar.all_screens!=self.st.cfg.bar.all_screens
@@ -6297,10 +6344,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.look_around();
             }
         }
+        if !now.feeds.clipboard { self.st.clip_qr = None; }
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
         }
         if was.weather.town != now.weather.town {
+            self.weather_refresh.invalidate();
             self.st.diagnostics.weather = None;
             self.st.weather = None;
             self.st.towns.clear();

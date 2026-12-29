@@ -9,7 +9,7 @@ use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Ai, Count, Detail, DiskShows, Island, APP_ICON_MIN, APP_ICON_MAX};
 use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
-use smooth_core::i18n::{plural, tr, weekday_short};
+use smooth_core::i18n::{plural, tr};
 use smooth_core::{rect, Rect};
 use smooth_core::status_order::Item as StatusItem;
 
@@ -717,7 +717,10 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
                 let clock=st.current_clock();
                 let now=smooth_core::i18n::long_date(day)+", "+&clock;
                 chunk(f,tr("Calendar"),now,Act::Toggle(if bar.classic_home{What::Home}else{What::Calendar}),&mut |f|{
-                    f.text(&format!("{} {}",weekday_short(day.weekday()),day.d),13.0,400,c.dim);f.gap(7.0);
+                    let date = st.status_date();
+                    if !date.is_empty() {
+                        f.text(&date,13.0,400,c.dim);f.gap(7.0);
+                    }
                     if st.cfg.general.clock_seconds{
                         let w=current_clock_width(st,f.sh,&clock,13.5,600).ceil()+1.0;
                         f.add(w,|ui,r|ui.text(&clock,r,13.5,600,c.text));
@@ -1281,6 +1284,88 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Windows native offscreen date format, clock and Settings fixture"]
+    fn date_formats_keep_the_old_clock_layout_until_chosen() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::date_formats_keep_the_old_clock_layout_until_chosen")) { return Ok(()); }
+        use smooth_core::config::{Clock, DateShows, DisplayPanels, Lang};
+        use windows::Win32::System::WinRT::*;
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_STA
+        })? };
+        let gfx = smooth_compose::Gfx::new()?;
+        for language in [Lang::En, Lang::Ru, Lang::Pl] {
+            smooth_core::i18n::set_language(language);
+            let mut st = State::new(Default::default(), SystemLook { dark: true, transparency: true, animations: false, h24: true, language });
+            let day = Date::new(2026, 12, 24);
+            st.now = day.at(13 * 60 + 5) + 7;
+            st.cfg.general.clock = Clock::H24;
+            st.cfg.general.clock_seconds = true;
+            let old_date = format!("{} {}", smooth_core::i18n::weekday_short(day.weekday()), day.d);
+            let removed_width = gfx.shared.measure(&old_date, 13.0, 400, None).0.ceil() + 1.0 + 7.0;
+            let ctx = Ctx { apps: 0, monitor: 1, w: 940.0, h: 620.0 };
+            for detached in [false, true] {
+                let group = detached.then(|| st.cfg.bar.place_tray_icon("control:clock".into(), None, None).unwrap());
+                let island = group.map_or(Island::Status, Island::TrayGroup);
+                st.cfg.general.status_date = DateShows::Day;
+                assert_eq!(st.status_date(), old_date);
+                let old_width = size(&st, &gfx.shared, ctx, island).0;
+                for &mode in DateShows::ALL {
+                    st.cfg.general.status_date = mode;
+                    let (w, h) = size(&st, &gfx.shared, ctx, island);
+                    if mode == DateShows::Off {
+                        assert!((old_width - w - removed_width).abs() <= 1.0);
+                    }
+                    if mode == DateShows::Day { assert_eq!(w, old_width); }
+                    gfx.offscreen((w * 1.5).ceil() as u32, (h * 1.5).ceil() as u32, 1.5, |p| {
+                        let mut ui = Ui::new(p, &st, ctx);
+                        draw(&mut ui, island);
+                        let spot = ui.out.spots.iter().find(|s| s.drag.as_deref() == Some("control:clock")).unwrap();
+                        assert!(matches!(spot.act, Act::Toggle(What::Home | What::Calendar)));
+                        assert!(spot.detail.ends_with("13:05:07"));
+                        assert!(spot.r.right() <= w + 0.1);
+                    })?;
+                }
+                if let Some(id) = group { st.cfg.bar.remove_tray_group(id); }
+            }
+            // The preexisting secondary-monitor "apps & time" profile never
+            // gains a date even if an opt-in format is chosen elsewhere.
+            st.display_profiles.replace(vec![(2, "compact-fixture".into())]);
+            st.cfg.bar.displays.insert("compact-fixture".into(), DisplayPanels::apps_and_time());
+            let compact_ctx = Ctx { monitor: 2, ..ctx };
+            assert!(st.time_only(2));
+            let original = size(&st, &gfx.shared, compact_ctx, Island::Status);
+            for &mode in DateShows::ALL {
+                st.cfg.general.status_date = mode;
+                assert_eq!(size(&st, &gfx.shared, compact_ctx, Island::Status), original);
+                assert_eq!(st.clock(13 * 60 + 5), "13:05");
+            }
+            st.settings_choice = Some(SettingsChoice::StatusDate);
+            for width in [260u32, 416, 612] {
+                gfx.offscreen(width, 1800, 1.0, |p| {
+                    let mut ui = Ui::new(p, &st, ctx);
+                    crate::views::settings::body(&mut ui, Page::General);
+                    let options: Vec<_> = ui.out.spots.iter().filter(|s| matches!(s.role, Role::Radio(_)) && s.detail == tr("Date format")).collect();
+                    assert_eq!(options.len(), DateShows::ALL.len());
+                    assert_eq!(options.iter().filter(|s| s.role == Role::Radio(true)).count(), 1);
+                    for (&mode, s) in DateShows::ALL.iter().zip(options) {
+                        assert!(s.r.x >= 0.0 && s.r.right() <= width as f32 + 0.1);
+                        let Act::Set(set) = &s.act else { panic!("no date action") };
+                        let mut cfg = st.cfg.clone();
+                        set(&mut cfg);
+                        let mut expected = st.cfg.clone();
+                        expected.general.status_date = mode;
+                        assert_eq!(cfg, expected);
+                    }
+                })?;
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);
+        Ok(())
+    }
+
+    #[test]
     #[ignore="Windows native offscreen rendering; synthetic wireless batteries only"]
     fn multiple_device_battery_badges_render_and_overflow_on_small_displays()->windows::core::Result<()>{
         if crate::isolated_graphics_test(concat!(module_path!(),"::multiple_device_battery_badges_render_and_overflow_on_small_displays")){return Ok(());}
@@ -1328,7 +1413,7 @@ mod tests {
             threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
         let gfx=smooth_compose::Gfx::new()?;
         let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
-        st.weather=Some(Weather{temp:1.,feels:1.,wind:0.,humidity:0.,sky:Sky::Clear,day:true,hours:vec![],days:vec![]});
+        st.weather=Some(Weather{today:smooth_core::date::Date::new(2026,12,24),temp:1.,feels:1.,wind:0.,humidity:0.,sky:Sky::Clear,day:true,hours:vec![],days:vec![]});
         st.radio_devices=Some(vec![("receiver:a",Kind::Mouse),("receiver:b",Kind::Headset)].into_iter().map(|(id,kind)|Device{
             id:id.into(),name:"Same name".into(),kind,battery:Some(75),charging:Some(true),source:Source::Hidpp,container:None,estimated:false,
         }).collect());

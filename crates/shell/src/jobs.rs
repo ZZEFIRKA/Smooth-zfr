@@ -69,7 +69,7 @@ pub enum Msg {
     Name(String, String),
     Recent(Vec<(String, String)>),
     Files(u64, String, Vec<os::files::Hit>),
-    Weather(Option<Weather>),
+    Weather(u64, Option<Weather>),
     Towns(Vec<Town>),
     Events(u64, Option<Vec<(String, Option<Vec<Event>>, Option<CopyKind>)>>),
     Github(Vec<(Date, u8, u32)>),
@@ -460,13 +460,24 @@ pub fn files(link: &Link, query: String) -> u64 {
     turn
 }
 
-pub fn weather(link: &Link, t: &Town) {
+pub fn weather(link: &Link, ticket: Ticket, t: &Town) {
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={:.3}&longitude={:.3}&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day&hourly=temperature_2m,weather_code,precipitation_probability&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=7",
         t.lat, t.lon
     );
-    let link = link.clone();
-    thread("weather", move || link.send(Msg::Weather(os::web::get(&url).ok().and_then(|j| feeds::weather(&j)))));
+    let id = ticket.id();
+    let done = link.clone();
+    let started = std::thread::Builder::new().name("weather".into()).stack_size(512 * 1024).spawn(move || {
+        let found = std::panic::catch_unwind(|| {
+            if !ticket.current() { return None; }
+            let json = os::web::get(&url).ok()?;
+            if !ticket.current() { return None; }
+            feeds::weather(&json)
+        }).ok().flatten();
+        done.send(Msg::Weather(id, found));
+    });
+    // Finish the exact ticket even when the worker could not start.
+    if started.is_err() { link.send(Msg::Weather(id, None)); }
 }
 pub fn towns(link: &Link, name: &str) {
     let lang = smooth_core::i18n::language_code();

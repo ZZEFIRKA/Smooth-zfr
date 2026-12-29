@@ -4,7 +4,7 @@
 use super::{ArtifactIdentity, RELEASE_METADATA_LIMIT, REPO, Release, Version};
 use serde_json::Value;
 
-pub const TARGET: Version = Version(1, 8, 3);
+const TARGET: Version = Version(1, 8, 3);
 const SOURCE: Version = Version(1, 9, 0);
 const ID: u64 = 500361276;
 const ASSET: u64 = 956248478;
@@ -14,7 +14,38 @@ const SIZE: u64 = 9_717_248;
 // the trust anchor: the endpoint cannot substitute a same-tag rebuild.
 const SUM: &str = "abec96c28502999717ae86040c1f4d812a77d1dd186bba7a0374981745b40474";
 
-pub fn supported_source(own: Version) -> bool { own == SOURCE }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProfilePair {
+    /// Confirmed by the fork's original 1.8.3 readers, not upstream 0.7.1.
+    Fork183,
+}
+struct Bridge {
+    from: Version,
+    to: Version,
+    profile: ProfilePair,
+    release_id: u64,
+    asset_id: u64,
+    size: u64,
+    sum: &'static str,
+}
+
+/// Stable-only compatibility matrix. New releases add a reviewed row, not
+/// an unrestricted range: older schemas and release assets are not fungible.
+const BRIDGES: &[Bridge] = &[Bridge {
+    from: SOURCE, to: TARGET, profile: ProfilePair::Fork183,
+    release_id: ID, asset_id: ASSET, size: SIZE, sum: SUM,
+}];
+
+fn bridge(own: Version) -> Option<&'static Bridge> {
+    BRIDGES.iter().filter(|row| row.from == own && row.to < own).max_by_key(|row| row.to)
+}
+
+pub fn target_version(own: Version) -> Option<Version> { Some(bridge(own)?.to) }
+pub fn profile_pair(own: Version, destination: Version) -> Option<ProfilePair> {
+    let row = bridge(own)?;
+    (destination == row.to).then_some(row.profile)
+}
+pub fn supported_source(own: Version) -> bool { bridge(own).is_some() }
 
 fn published(json: &str, version: Version) -> Option<(u64, u64, Release)> {
     if json.len() > RELEASE_METADATA_LIMIT { return None; }
@@ -41,13 +72,14 @@ pub fn published_source(json: &str, own: Version) -> Option<Release> {
 }
 
 pub fn target(json: &str, own: Version) -> Option<Release> {
-    if !supported_source(own) { return None; }
-    let (id, asset, release) = published(json, TARGET)?;
-    (id == ID && asset == ASSET && release.size == SIZE && release.sum == SUM).then_some(release)
+    let row = bridge(own)?;
+    let (id, asset, release) = published(json, row.to)?;
+    (id == row.release_id && asset == row.asset_id && release.size == row.size && release.sum == row.sum)
+        .then_some(release)
 }
 
 pub fn handover_allowed(own: Version, destination: Version, candidate: &ArtifactIdentity) -> bool {
-    supported_source(own) && destination == TARGET && candidate.size == SIZE && candidate.digest == SUM
+    bridge(own).is_some_and(|row| destination == row.to && candidate.size == row.size && candidate.digest == row.sum)
 }
 
 /// The installed desktop build and the pinned downgrade are AMD64 PE32+.
@@ -85,6 +117,10 @@ mod tests {
         let f = fixture(TARGET, ID, ASSET, SIZE, SUM);
         assert!(target(&f.to_string(), SOURCE).is_some());
         assert!(target(&f.to_string(), TARGET).is_none());
+        assert_eq!(target_version(SOURCE), Some(TARGET));
+        assert_eq!(profile_pair(SOURCE, TARGET), Some(ProfilePair::Fork183));
+        assert!(target_version(TARGET).is_none());
+        assert!(profile_pair(SOURCE, Version(1, 8, 2)).is_none());
         for (k, bad) in [("draft", json!(true)), ("prerelease", json!(true)), ("published_at", Value::Null),
             ("id", json!(ID + 1)), ("tag_name", json!("1.8.3"))] {
             let mut other = f.clone(); other[k] = bad;

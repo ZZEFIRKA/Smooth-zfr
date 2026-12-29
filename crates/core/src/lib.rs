@@ -32,6 +32,7 @@ pub mod notification_access;
 pub mod owned_data;
 pub mod pins;
 pub mod player_layout;
+pub mod qr;
 pub mod quickadd;
 pub mod release;
 pub mod result_binding;

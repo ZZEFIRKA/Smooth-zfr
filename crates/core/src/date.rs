@@ -73,6 +73,25 @@ impl Date {
     }
 }
 
+/// Text next to the live status-bar clock. The Windows regional formatter is
+/// consulted only for its two explicit choices. An unavailable or implausibly
+/// long custom format leaves the old compact date visible.
+pub fn status_date(day: Date, how: crate::config::DateShows, windows_date: impl FnOnce() -> Option<String>) -> String {
+    use crate::config::DateShows;
+    let weekday = crate::i18n::weekday_short(day.weekday());
+    let compact = || format!("{weekday} {}", day.d);
+    match how {
+        DateShows::Day => compact(),
+        DateShows::Off => String::new(),
+        DateShows::Windows | DateShows::Full => {
+            let Some(short) = windows_date().filter(|s| !s.trim().is_empty() && s.chars().count() <= 48 && !s.chars().any(char::is_control)) else {
+                return compact();
+            };
+            if how == DateShows::Full { format!("{weekday} {short}") } else { short }
+        }
+    }
+}
+
 /// Minutes after midnight.
 pub fn minutes(secs: i64) -> i64 {
     secs.rem_euclid(DAY) / 60
@@ -153,6 +172,25 @@ pub fn exact(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_date_preserves_original_compact_text_and_keeps_native_lookup_opt_in() {
+        use crate::config::{DateShows, Lang};
+        let day = Date::new(2026, 12, 24);
+        for locale in [Lang::En, Lang::Ru, Lang::Pl, Lang::Ja] {
+            crate::i18n::set_language(locale);
+            let weekday = crate::i18n::weekday_short(day.weekday());
+            let old = format!("{weekday} {}", day.d);
+            assert_eq!(status_date(day, DateShows::Day, || panic!("no native call in the default")), old);
+            assert_eq!(status_date(day, DateShows::Off, || panic!("no native call when hidden")), "");
+            assert_eq!(status_date(day, DateShows::Windows, || Some("24.12.2026".into())), "24.12.2026");
+            assert_eq!(status_date(day, DateShows::Full, || Some("24.12.2026".into())), format!("{weekday} 24.12.2026"));
+            for invalid in [None, Some("  ".into()), Some("X".repeat(49)), Some("x\ny".into())] {
+                assert_eq!(status_date(day, DateShows::Windows, || invalid.clone()), old);
+                assert_eq!(status_date(day, DateShows::Full, || invalid), old);
+            }
+        }
+    }
     #[test]
     fn round_trips_and_weekdays() {
         for z in -200_000..200_000 {

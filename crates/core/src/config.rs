@@ -58,6 +58,13 @@ choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Springy, Calm, Instant });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
 choice!(Clock { Auto, H24, H12 });
+choice!(
+    /// The status-bar date only. Keep the existing compact weekday/day by default.
+    DateShows { Day, Windows, Full, Off }
+);
+impl DateShows {
+    fn is_default(&self) -> bool { *self == Self::Day }
+}
 choice!(Units { Celsius, Fahrenheit });
 choice!(Lang { Auto, En, Pl, Ru, Cs, De, Es, Fr, It, Hu, Pt, Vi, Tr, Ja, ZhCn, ZhTw, Ko });
 impl Lang {
@@ -220,6 +227,9 @@ pub struct General {
     /// Request a narrow, UAC-approved input helper only when elevated app support is needed.
     pub elevated_input: bool,
     pub alt_tab: bool,
+    /// Optional switcher-only scope; old profiles stay all-displays.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub switch_this_screen: bool,
     pub media_keys: bool,
     /// Win+V opens our list of copied things.
     pub clips_key: bool,
@@ -235,6 +245,9 @@ pub struct General {
     pub clock: Clock,
     /// Draw real seconds on current-time clocks, independently of agenda times.
     pub clock_seconds: bool,
+    /// Optional addition: older profiles never gain an explicit date format key.
+    #[serde(skip_serializing_if = "DateShows::is_default")]
+    pub status_date: DateShows,
     /// Simple mixer by default; only the per-app route controls are hidden.
     pub show_app_audio_routing: bool,
     pub week_starts_monday: bool,
@@ -494,6 +507,8 @@ pub struct Ai {
     pub accounts: BTreeMap<String, Seat>,
 }
 
+fn switch_screen_off(value:&bool)->bool{!*value}
+
 impl Default for General {
     fn default() -> Self {
         Self {
@@ -505,6 +520,7 @@ impl Default for General {
             win_key: true,
             elevated_input: true,
             alt_tab: true,
+            switch_this_screen:false,
             media_keys: true,
             clips_key: true,
             notifications_key: false,
@@ -515,6 +531,7 @@ impl Default for General {
             shortcuts:Default::default(),
             clock: Clock::Auto,
             clock_seconds: false,
+            status_date: DateShows::Day,
             show_app_audio_routing: false,
             week_starts_monday: true,
             welcomed: false,
@@ -1142,6 +1159,33 @@ impl Config {
         }
         c
     }
+    /// Check that the stable settings decoder would retain the user's keys
+    /// and values. Reviewed additive 1.9 options are only available in the
+    /// source version and remain in the exact local backup.
+    pub fn downgrade_profile(raw: Vec<u8>) -> bool {
+        use toml::Value::{Array, Table};
+        fn preserved(old: &toml::Value, again: &toml::Value) -> bool {
+            match (old, again) {
+                (Table(a), Table(b)) => a.iter().all(|(k, v)| b.get(k).is_some_and(|got| preserved(v, got))),
+                (Array(a), Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, got)| preserved(v, got)),
+                _ => old == again,
+            }
+        }
+        let read = crate::store::decode_text(raw);
+        if read.bad_encoding { return false; }
+        let Ok(mut original) = read.text.parse::<toml::Table>() else { return false; };
+        if let Some(Table(general)) = original.get_mut("general") {
+            if let Some(status_date) = general.remove("status_date") {
+                if !matches!(status_date.as_str(), Some("day" | "windows" | "full" | "off")) { return false; }
+            }
+            if let Some(switch_this_screen) = general.remove("switch_this_screen") {
+                if switch_this_screen.as_bool().is_none() { return false; }
+            }
+        }
+        let Ok(saved) = toml::Value::try_from(Self::parse(&read.text)) else { return false; };
+        preserved(&Table(original), &saved)
+    }
+
     /// Read-only callers never rename or back up the actual profile. Existing
     /// unreadable or malformed settings are an error, not a fresh install.
     pub fn load(path: &Path) -> std::io::Result<Config> {
@@ -1223,6 +1267,22 @@ impl Config {
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
         crate::store::write_atomic(path, text.as_bytes())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn older_stable_profile_rejects_loss_except_the_reviewed_additive_status_date() {
+    let keep = b"# exact fixture\n[general]\nupdates = false\n[bar]\nhidden_controls = [\"control:network\"]\n";
+    assert!(Config::downgrade_profile(keep.to_vec()));
+    for variant in ["day", "windows", "full", "off"] {
+        let data = format!("[general]\nupdates = false\nstatus_date = \"{variant}\"\n");
+        assert!(Config::downgrade_profile(data.into_bytes()));
+    }
+    assert!(Config::downgrade_profile(b"[general]\nswitch_this_screen = true\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[general]\nswitch_this_screen = 5\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[general]\nstatus_date = 5\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[general]\nunreviewed = true\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[".to_vec()));
 }
 
 #[cfg(test)]
@@ -1331,6 +1391,31 @@ mod tests {
         }
         assert!(!Config::parse("[general]\nclock_seconds=false\n").general.clock_seconds);
         assert!(!Config::parse("[general]\nclock_seconds=\"invalid\"\n").general.clock_seconds);
+    }
+    #[test]
+    fn status_date_is_additive_and_only_an_explicit_choice_is_saved() {
+        let mut old = Config::default();
+        old.general.clock = Clock::H12;
+        old.general.clock_seconds = true;
+        old.general.show_app_audio_routing = true;
+        old.bar.hidden_controls.push("control:weather".into());
+        old.bar.start_pins = Some(vec!["first".into(), "second".into()]);
+        old.search.recent = false;
+        old.look.theme = Theme::Dark;
+        let old_text = toml::to_string_pretty(&old).unwrap();
+        assert!(!old_text.contains("status_date"));
+        let baseline = Config::parse(&old_text);
+        assert_eq!(baseline.general.status_date, DateShows::Day);
+        for (&mode, encoded) in DateShows::ALL.iter().zip(["day", "windows", "full", "off"]) {
+            let mut changed = baseline.clone();
+            changed.general.status_date = mode;
+            let text = toml::to_string_pretty(&changed).unwrap();
+            assert_eq!(text.contains(&format!("status_date = \"{encoded}\"")), mode != DateShows::Day);
+            assert_eq!(Config::parse(&text), changed);
+        }
+        let mut bad = old_text.parse::<toml::Table>().unwrap();
+        bad.get_mut("general").unwrap().as_table_mut().unwrap().insert("status_date".into(), toml::Value::String("bad-date".into()));
+        assert_eq!(Config::parse(&toml::to_string_pretty(&bad).unwrap()), baseline);
     }
     #[test]
     fn headset_battery_selection_is_opt_in_and_persists() {
@@ -1574,6 +1659,20 @@ mod tests {
         assert!(loaded.bar.tray_groups.is_empty());
         assert_eq!(loaded.bar.positions,Bar::default().positions);
         assert_eq!(loaded.bar.anchor(Island::Status),IslandAnchor::Right);
+    }
+    #[test]
+    fn old_switcher_profiles_keep_existing_choices_and_omit_the_new_default() {
+        let old="[general]\nname = \"Ola\"\nalt_tab = false\nclock_seconds = true\n[bar]\nall_screens = false";
+        let c=Config::parse(old);
+        assert!(!c.general.alt_tab && !c.general.switch_this_screen && c.general.clock_seconds);
+        assert!(!c.bar.all_screens);
+        let serialized=toml::to_string_pretty(&c).unwrap();
+        assert!(!serialized.contains("switch_this_screen"),"no new stored key for old profiles");
+        let mut opted=c.clone();opted.general.switch_this_screen=true;
+        let text=toml::to_string_pretty(&opted).unwrap();
+        assert!(text.contains("switch_this_screen = true"));
+        assert_eq!(Config::parse(&text),opted);
+        assert_eq!(Config::parse(&text.replace("switch_this_screen = true","switch_this_screen = \"invalid\"")),c);
     }
     #[test]
     fn one_bad_value_costs_one_value() {

@@ -161,6 +161,7 @@ pub enum SettingsChoice {
     DisplayAnchors,
     Themes,
     Language,
+    StatusDate,
     Colour(ColourSetting),
 }
 
@@ -427,6 +428,7 @@ pub enum Act {
     /// Copy it and put it where the user was writing.
     Paste(u64),
     StashCopy(u64),
+    StashQr(crate::clips::QrTarget, bool),
     StashPin(u64),
     /// Explicit desired state from a particular rendered clipboard row.
     StashSetPinned(u64,bool),
@@ -841,6 +843,9 @@ pub struct State {
     /// Local time in seconds.
     pub now: i64,
     pub now_utc: i64,
+    /// Cache only the explicitly requested regional date, not the clock.
+    /// The bounded refresh also picks up changes to Windows' regional format.
+    status_short_date: RefCell<Option<(Date, i64, Option<String>)>>,
     pub user: String,
     /// Only enabled by the real interactive shell, never by demo/off-screen rendering.
     pub current_user_picture: bool,
@@ -971,6 +976,7 @@ pub struct State {
     pub search_generation: u64,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
+    pub(crate) clip_qr: Option<crate::clips::QrPreview>,
     pub sort: Sort,
     /// Which of them, in search or the clipboard list.
     pub selected: usize,
@@ -1053,6 +1059,7 @@ impl State {
             settings_at: None,
             now,
             now_utc,
+            status_short_date: Default::default(),
             user: String::new(),
             current_user_picture: false,
             pin_drag: None,
@@ -1153,6 +1160,7 @@ impl State {
             results: vec![],
             search_generation: 0,
             clips: vec![],
+            clip_qr: None,
             sort: Sort::All,
             selected: 0,
             screen_day: 0,
@@ -1199,6 +1207,26 @@ impl State {
     /// Only the live clock uses the seconds preference; event times use clock().
     pub fn current_clock(&self) -> String {
         smooth_core::date::wall_clock(self.now, self.h24(), self.cfg.general.clock_seconds)
+    }
+    pub fn status_date(&self) -> String {
+        let day = self.today();
+        smooth_core::date::status_date(day, self.cfg.general.status_date, || {
+            let mut cache = self.status_short_date.borrow_mut();
+            if let Some((cached_day, at, value)) = cache.as_ref() {
+                // The sample is stable throughout measurement and painting.
+                if *cached_day == day && self.now_utc.checked_sub(*at).is_some_and(|age| (0..30).contains(&age)) {
+                    return value.clone();
+                }
+            }
+            let value = os::util::system_short_date(day);
+            *cache = Some((day, self.now_utc, value.clone()));
+            value
+        })
+    }
+    pub fn invalidate_status_date(&self) -> bool {
+        use smooth_core::config::DateShows;
+        self.status_short_date.borrow_mut().take();
+        matches!(self.cfg.general.status_date, DateShows::Windows | DateShows::Full)
     }
     pub fn retire_workspace_suggestion_edits(&mut self){
         self.workspace_suggestion_revision=self.workspace_suggestion_revision.saturating_add(1);

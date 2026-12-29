@@ -483,6 +483,7 @@ impl App {
             }
             Act::Paste(id) => self.copy_item(id),
             Act::StashCopy(id) => self.copy_item(id),
+            Act::StashQr(target, show) => self.clip_qr(target, show),
             Act::Sort(s) => self.sort_clips(s),
             Act::Edit(p) => self.draw_on(p),
             Act::StashPin(id) => {

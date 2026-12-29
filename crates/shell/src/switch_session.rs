@@ -8,12 +8,42 @@ pub(crate) const NO_SELECTION: usize = usize::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Gesture { New, Repeat, Stale }
+/// The opted-in monitor is frozen at the start of this one physical
+/// gesture, never a later pointer sample. A screen with no local targets
+/// initially keeps the normal global list (still on the original screen).
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct MonitorScope {
+    pub monitor:isize,
+    input:isize,
+    epoch:u64,
+    local_only:bool,
+}
+impl MonitorScope{
+    pub fn new(monitor:isize,input:isize,epoch:u64)->Self{
+        Self{monitor,input,epoch,local_only:false}
+    }
+    pub fn current(self,epoch:u64,input:Option<isize>)->bool{
+        self.monitor!=0&&self.input!=0&&epoch!=u64::MAX&&self.epoch==epoch&&input==Some(self.input)
+    }
+    pub fn restricted(self)->Option<isize>{self.local_only.then_some(self.monitor)}
+}
+/// Choose the scope from the original proven HWND list. Never enlarge a
+/// previously restricted gesture after a local window leaves or closes.
+pub(crate) fn scope_targets(targets:Vec<(Target,isize)>,mut scope:Option<MonitorScope>)->(Vec<Target>,Option<MonitorScope>){
+    if let Some(s)=&mut scope{
+        s.local_only=targets.iter().any(|(_,monitor)|*monitor==s.monitor);
+    }
+    let restricted=scope.and_then(MonitorScope::restricted);
+    (targets.into_iter().filter(|(_,monitor)|restricted.is_none_or(|m|m==*monitor)).map(|(target,_)|target).collect(),scope)
+}
+
 #[derive(Default)]
 pub(crate) struct SwitchSession {
     gesture: Option<u64>,
     latest: u64,
     origin: Option<Target>,
     targets: Vec<Target>,
+    monitor: Option<MonitorScope>,
 }
 impl SwitchSession {
     pub fn classify(&self, id: u64) -> Gesture {
@@ -21,12 +51,23 @@ impl SwitchSession {
         else if id == 0 || id <= self.latest { Gesture::Stale }
         else { Gesture::New }
     }
-    pub fn begin(&mut self, id: u64, origin: Target, targets: Vec<Target>) {
+    #[cfg(test)]
+    pub fn begin(&mut self,id:u64,origin:Target,targets:Vec<Target>){
+        self.begin_scoped(id,origin,targets,None);
+    }
+    pub fn begin_scoped(&mut self,id:u64,origin:Target,targets:Vec<Target>,scope:Option<MonitorScope>) {
         if self.classify(id) != Gesture::New { return; }
         self.gesture = Some(id);
         self.latest = id;
         self.origin = Some(origin);
         self.targets = targets;
+        self.monitor=scope;
+    }
+    pub fn monitor(&self,id:u64)->Option<MonitorScope>{
+        self.owns(id).then_some(self.monitor).flatten()
+    }
+    pub fn restricted_monitor(&self)->Option<isize>{
+        self.monitor.and_then(MonitorScope::restricted)
     }
     pub fn current(&self) -> Option<u64> { self.gesture }
     pub fn origin(&self, id: u64) -> Option<Target> { self.owns(id).then_some(self.origin).flatten() }
@@ -62,6 +103,7 @@ impl SwitchSession {
         self.gesture = None;
         self.origin = None;
         self.targets.clear();
+        self.monitor=None;
     }
 }
 /// The recorded external owner is meaningful only while it is actually the
@@ -139,6 +181,49 @@ mod tests {
     fn target(hwnd: isize, pid: u32) -> Target {
         Target { hwnd, pid }
     }
+    #[test]
+    fn only_the_opted_in_monitor_filters_and_empty_monitor_falls_back_in_original_order(){
+        let targets=vec![(target(5,1),20),(target(8,3),10),(target(3,5),20),(target(10,4),30)];
+        let all:Vec<_>=targets.iter().map(|(t,_)|*t).collect();
+        let local=MonitorScope::new(20,88,7);
+        let (filtered,scope)=scope_targets(targets.clone(),Some(local));
+        let scope=scope.unwrap();
+        assert_eq!(filtered,[target(5,1),target(3,5)]);
+        assert_eq!(scope.restricted(),Some(20));
+        assert_eq!(scope_targets(targets.clone(),None),(all.clone(),None));
+        let (fallback,scope)=scope_targets(targets,Some(MonitorScope::new(11,99,7)));
+        assert_eq!(fallback,all);
+        assert_eq!(scope.unwrap().restricted(),None);
+        assert_eq!(scope.unwrap().monitor,11);
+    }
+
+    #[test]
+    fn frozen_scope_never_expands_after_selected_window_moves_or_the_monitor_changes(){
+        let local=MonitorScope::new(20,88,7);
+        let (targets,scope)=scope_targets(vec![(target(5,1),20),(target(8,3),10)],Some(local));
+        let mut s=SwitchSession::default();
+        s.begin_scoped(1,target(90,9),targets,scope);
+        let scope=s.monitor(1).unwrap();
+        assert!(scope.current(7,Some(88)));
+        assert!(!scope.current(8,Some(88)),"same handle after hotplug is not the previous monitor");
+        assert!(!scope.current(7,Some(89)),"a rebuilt input window is a different scene");
+        assert!(!scope.current(7,None));
+        let mut shown=vec![5];let mut selected=0;
+        // Adapter filters the fresh enumerator to restricted_monitor().
+        let live=[(target(5,1),10),(target(8,3),10)].into_iter().filter_map(|(t,m)|
+            (s.restricted_monitor()==Some(m)).then_some(t)).collect::<Vec<_>>();
+        assert!(s.retain_live(live,&mut shown,&mut selected));
+        assert!(shown.is_empty()&&!s.has_targets()&&selected==NO_SELECTION);
+        assert_eq!(s.restricted_monitor(),Some(20),"don't widen an empty active gesture");
+        s.end();
+        assert!(s.monitor(1).is_none());
+        s.begin(2,target(90,9),vec![target(8,3)]);
+        assert!(s.monitor(2).is_none());
+        s.begin_scoped(1,target(90,9),vec![],Some(scope));
+        s.begin_scoped(2,target(90,9),vec![],Some(scope));
+        assert!(s.monitor(2).is_none(),"old or repeated receipt cannot change the active scope");
+    }
+
     #[test]
     fn cancelled_switch_must_still_own_the_exact_borrowed_foreground() {
         let p=CancelFocus{id:3,holder:target(1,2),origin:target(20,30)};

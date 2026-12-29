@@ -637,6 +637,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.slider(tr("Size"), tr("Applied when you release the control"), SettingSlider::Scale);
             l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, tr("24 h") => Clock::H24, tr("12 h") => Clock::H12));
             l.toggle(tr("Show seconds"), "", cfg.general.clock_seconds, |c| c.general.clock_seconds ^= true);
+            date_format(l);
             l.toggle(tr("Week starts on Monday"), "", cfg.general.week_starts_monday, |c| c.general.week_starts_monday ^= true);
             l.section(tr("Sound"));
             l.switch(tr("Show per-app audio routing"),tr("Existing Windows output assignments are kept."),cfg.general.show_app_audio_routing,
@@ -1007,6 +1008,9 @@ fn page_rows(l: &mut List, p: Page) {
             }
             l.section(tr("Windows shortcuts"));
             l.toggle("Alt+Tab", tr("Live window switcher; type to filter, Del closes"), cfg.general.alt_tab, |c| c.general.alt_tab ^= true);
+            if cfg.general.alt_tab{
+                l.toggle(tr("Alt+Tab: only windows on this display"),tr("Uses the switcher screen. If it is empty, show all windows."),cfg.general.switch_this_screen,|c|c.general.switch_this_screen^=true);
+            }
             l.toggle(tr("Volume keys"), tr("The pill shows the volume instead of the Windows bubble"), cfg.general.media_keys, |c| c.general.media_keys ^= true);
             l.toggle(
                 "Win+V",
@@ -1197,7 +1201,7 @@ fn page_rows(l: &mut List, p: Page) {
                         }
                         RollbackView::Confirm { ticket, offer, .. } => {
                             let label = format!("Smooth-zfr {} → {}", Version::own(), offer.version());
-                            l.button(&label, tr("Smooth will restart; your settings are backed up."), tr("Confirm rollback"), Act::ConfirmRollback(*ticket));
+                            l.button(&label, tr("Smooth will restart and back up your settings. New options may be unavailable."), tr("Confirm rollback"), Act::ConfirmRollback(*ticket));
                             l.button(title, "", tr("Cancel"), Act::CancelRollback(*ticket));
                         }
                         RollbackView::Unavailable(reason) => l.button(title, reason, tr("Look again"), Act::LookForRollback),
@@ -1754,6 +1758,36 @@ fn themes(l:&mut List) {
         }
     }
     l.button(tr("Reset appearance"),tr("Keep your saved themes and layout"),tr("Reset"),Act::Set(Rc::new(|c|Appearance::default().apply(c))));
+}
+
+fn date_format(l: &mut List) {
+    let label = |mode: DateShows| match mode {
+        DateShows::Day => tr("Weekday + day"),
+        DateShows::Windows => tr("Windows date"),
+        DateShows::Full => tr("Weekday + date"),
+        DateShows::Off => tr("Hide date"),
+    };
+    let title = tr("Date format");
+    let help = tr("Only next to the bar clock");
+    let mode = l.ui.st.cfg.general.status_date;
+    let choice = SettingsChoice::StatusDate;
+    let open = l.ui.st.settings_choice == Some(choice);
+    // Expand into full-width rows rather than four narrow segments: the
+    // longer translated formats stay reachable on compact Settings screens.
+    let caption = format!("{}  {}", label(mode), if open { "⌃" } else { "⌄" });
+    l.button(title, help, &caption, Act::SettingsChoice(choice));
+    if open && l.matches(title, help) {
+        for &candidate in DateShows::ALL {
+            let r = l.a.cut_top(34.0).inset(16.0, 2.0);
+            if !l.dry {
+                let act = Act::Set(Rc::new(move |c| c.general.status_date = candidate));
+                let selected = candidate == mode;
+                let s = l.ui.button(r, None, label(candidate), if selected { Kind::Primary } else { Kind::Normal }, act);
+                s.role = Role::Radio(selected);
+                s.detail = title.into();
+            }
+        }
+    }
 }
 
 fn language_choices() -> Vec<(Lang, &'static str)> {

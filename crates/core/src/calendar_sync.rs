@@ -7,7 +7,7 @@ const MAX_DEPTH: usize = 32;
 pub(crate) const MAX_EVENTS: usize = 20_000;
 
 /// One worker at a time. Configuration changes invalidate its ticket, so a
-/// slow response from a removed subscription cannot restore its events.
+/// slow response from a departed source cannot restore its data.
 #[derive(Default)]
 pub struct Refresh {
     generation: Arc<AtomicU64>,
@@ -27,8 +27,8 @@ impl Ticket {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finished {
     Accept,
-    /// A configuration edit invalidated the in-flight request. The new set
-    /// of subscriptions gets one fresh request after this worker exits.
+    /// A configuration edit invalidated the in-flight request. The current
+    /// sources can get one fresh request after this worker exits.
     Retry,
     Ignore,
 }

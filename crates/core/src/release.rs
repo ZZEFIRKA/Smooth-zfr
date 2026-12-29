@@ -297,8 +297,17 @@ impl Memory {
     /// Legacy-compatible suppression after an explicit downgrade. An
     /// unchanged automatic-updates preference must not immediately reinstall
     /// the version just left. Newer unrelated releases keep normal semantics.
-    pub fn hold_after_downgrade(&mut self, previous: Version) {
+    pub fn can_hold_after_downgrade(&self, previous: Version, destination: Version) -> bool {
+        destination < previous && self.failed.is_empty()
+            && (self.rolled_back.is_empty() || Version::parse(&self.rolled_back) == Some(previous))
+    }
+    pub fn hold_after_downgrade(&mut self, previous: Version, destination: Version) -> bool {
+        // The legacy reader has one quarantine slot. Do not lose evidence
+        // about a different failed release or allow begin() to replace a hold
+        // before its next automatic update check.
+        if !self.can_hold_after_downgrade(previous, destination) { return false; }
         self.rolled_back = previous.to_string();
+        true
     }
     pub fn auto_allowed(&self, version: Version) -> bool {
         Version::parse(&self.rolled_back) != Some(version) && Version::parse(&self.failed) != Some(version)
@@ -430,13 +439,24 @@ mod tests {
     fn explicit_downgrade_holds_only_the_departed_version_in_legacy_memory() {
         let prior = Version(1, 9, 0);
         let mut m = Memory { ran: prior.to_string(), ..Default::default() };
-        m.hold_after_downgrade(prior);
+        assert!(m.hold_after_downgrade(prior, Version(1, 8, 3)));
         let mut loaded: Memory = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
         assert_eq!(loaded.begin(Version(1, 8, 3)), None);
         assert!(!loaded.auto_allowed(prior));
         assert!(loaded.auto_allowed(Version(1, 9, 1)));
         assert_eq!(loaded.begin(prior), Some(News::Updated));
         assert!(loaded.auto_allowed(prior));
+    }
+    #[test]
+    fn a_manual_downgrade_never_clears_an_older_failed_update_receipt() {
+        let prior = Version(1, 9, 0);
+        let target = Version(1, 8, 3);
+        let mut m = Memory { failed: "1.9.1".into(), ..Default::default() };
+        assert!(!m.hold_after_downgrade(prior, target));
+        assert_eq!(m.failed, "1.9.1");
+        m.begin(prior);
+        assert!(!m.hold_after_downgrade(prior, target));
+        assert_eq!(m.rolled_back, "1.9.1");
     }
     #[test]
     fn rollback_failure_notice_does_not_erase_automatic_quarantine() {

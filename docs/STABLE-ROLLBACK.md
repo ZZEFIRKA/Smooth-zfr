@@ -34,3 +34,36 @@ Files-enabled copy. Test accepting/canceling, stale confirmation, malformed
 profile, stale metadata, renamed or tag-only asset, candidate launch failure,
 and normal autostart with both auto-update preferences. Synthetic fixtures
 do not launch a live updater or touch a user's installed profile.
+
+## 1.8.3 profile compatibility
+
+| Store | Check before offering, during approval, and after normal quit |
+| --- | --- |
+| `config.toml` | Typed TOML with no lost values. Reviewed additive status-date and same-screen switcher options remain in the raw backup and are unavailable in 1.8.3. |
+| To-dos, events, hidden events, clipboard, usage, screen time, timer | Exact 1.8.3 plain JSON types and value retention; no defaulting malformed or incompatible data. A sealed clipboard store from the rejected 1.9.0 is a blocker, not a request to decrypt or delete it. |
+| Calendar reminder ledger, note preferences, resume list | Bounded original JSON structures; no guessing or rewrite on failure. |
+| Note bodies, clipboard images, Spotify credentials and caches | Same readers and format in this compatible pair; no content scan, decryption, migration, or modification in the rollback flow. Check the Notes root is local and not a reparse point. |
+
+The mutable schema readers are version-pair dependencies. A change to one of
+them is a release blocker for this downgrade unless the 1.8.3 reader remains
+compatible, or the allowlist entry is removed. Metadata and tagged source
+compatibility are separate from an actual successful downgrade test.
+
+## Extending the rollback table
+
+`crates/core/src/release_rollback.rs` contains an audited one-way matrix.
+The current review keeps the application at 1.8.3; its own version matches
+no source row. The prospective 1.9.0 source needs an actual eligible
+published binary before the row can match an installation, so the existing
+tag-only 1.9.0 is not a valid source. Do not repoint that tag to activate the
+feature. If the corrected version is released under another number, update
+the reviewed source version in the matrix after verifying that exact build
+and its 1.8.3 compatibility.
+
+Each additional row must specify its own source version, stable target
+release ID, executable asset ID, byte count and provenance-checked digest,
+and an explicit stored-data compatibility policy. Review all writing
+formats and launch/recovery guarantees, then run cancellation, failed
+startup, incompatible profile, Dev/preview exclusion and successful reboot
+tests on a disposable installed Windows client. The UI offers the newest
+compatible reviewed target for the running version, not all GitHub tags.
