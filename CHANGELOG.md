@@ -1,11 +1,13 @@
 # Changelog
 
-## [1.9.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.9.0) - Unreleased
+## [1.9.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.9.0) - 2026-12-29
 
 - Smooth 0.7.1 brings a new Start, bar and calendar. Import pinned apps and folders and keep the original settings file.
+- Hide recent files and all apps independently. Legacy custom layouts, Discord placement modes and Spotify controls differ from 1.8.3.
 - Alt+Tab stays with Smooth in games when enabled. The bar uses the new Explorer taskbar recovery logic.
 
 - Новый «Пуск», панель и календарь из Smooth 0.7.1. Закрепления и папки переносятся, исходный файл настроек сохраняется.
+- Недавние файлы и все приложения можно скрывать отдельно. Компоновки, расположение Discord и управление Spotify отличаются от 1.8.3.
 - В играх включённый Alt+Tab остаётся за Smooth. Обновлено скрытие панели задач при перезапуске Проводника.
 
 ## [1.8.3](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.8.3) - 2026-12-28
