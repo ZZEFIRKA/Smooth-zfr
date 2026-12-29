@@ -19,6 +19,10 @@ macro_rules! choice {
 }
 
 choice!(Edge { Bottom, Top });
+choice!(Mount { Shared, Horizontal, Left, Right });
+impl Mount {
+    pub fn shared(&self)->bool{*self==Self::Shared}
+}
 choice!(IslandAnchor { Center, Left, Right });
 choice!(
     /// Existing open-app marker or one of two explicitly chosen alternatives.
@@ -187,6 +191,8 @@ pub enum Island {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplayPanels {
+    #[serde(skip_serializing_if="Mount::shared")]
+    pub mount: Mount,
     pub hidden: Vec<Island>,
     pub time_only: bool,
     pub local_apps: bool,
@@ -378,6 +384,8 @@ pub const APP_ICON_MAX: u16 = 32;
 pub struct Bar {
     /// The Windows display name, never a transient HMONITOR.
     pub displays: BTreeMap<String, DisplayPanels>,
+    #[serde(skip_serializing_if="Mount::shared")]
+    pub mount: Mount,
     pub edge: Edge,
     pub order: Vec<Island>,
     /// Optional pointer gesture lock. Explicit settings/menu layout edits
@@ -792,6 +800,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             displays: BTreeMap::new(),
+            mount: Mount::Shared,
             edge: Edge::Bottom,
             order: vec![Clipboard, Pill, Apps, Status],
             locked: false,
@@ -1450,6 +1459,21 @@ impl Config {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn old_profile_does_not_guess_or_silently_discard_mount_orientation(){
+    let raw=b"[bar]\nedge=\"top\"\n[bar.displays.other]\ncompact=true\nhide_start=true\n";
+    let cfg=Config::parse(std::str::from_utf8(raw).unwrap());
+    assert_eq!(cfg.bar.mount,Mount::Shared);assert_eq!(cfg.bar.displays["other"].mount,Mount::Shared);
+    assert!(!toml::to_string(&cfg).unwrap().contains("mount ="));
+    assert!(Config::downgrade_profile(raw.to_vec()));
+    for value in ["\"left\"","\"right\"","\"horizontal\"","\"mystery\"","5"]{
+        assert!(!Config::downgrade_profile(format!("[bar]\nmount={value}\n").into_bytes()));
+        assert!(!Config::downgrade_profile(format!("[bar.displays.other]\nmount={value}\n").into_bytes()));
+    }
+    let mut next=cfg.clone();next.bar.mount=Mount::Left;next.save_workspace("Side".into());next.bar.mount=Mount::Shared;
+    assert!(!Config::downgrade_profile(toml::to_string(&next).unwrap().into_bytes()));
+}
 #[cfg(test)]
 #[test]
 fn older_stable_profile_rejects_loss_except_the_reviewed_additive_status_date() {

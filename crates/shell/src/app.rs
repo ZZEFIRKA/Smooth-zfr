@@ -1205,7 +1205,8 @@ impl App {
         self.timers.iter().map(|t| t.1).chain(next).min()
     }
 
-    fn refresh(&mut self, dirty: u32) {
+    fn refresh(&mut self, mut dirty: u32) {
+        if self.prepare_side_layouts(){self.reserve_current();dirty|=topic::ALL;}
         let mut failed = false;
         let target=self.settings_restoring.then(||self.shown.panel.as_ref()
             .filter(|p|matches!(p.what,What::Settings(_))).map(|p|p.monitor)).flatten();
@@ -2786,6 +2787,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             return;
         }
+        // The equality branch above deliberately retains the existing actual
+        // timeline receipt for an equal metadata sample. Its freshly observed
+        // timestamp alone cannot cancel a held seek every periodic refresh.
+        // Only a replacement that will actually be accepted retires it.
+        if self.st.seek_preview_replaced(source,track.as_ref()){self.cancel_native_seek();}
         let music_ready=self.spotify_visible&&self.spotify_transition.is_none()&&self.spotify_initial_queue.is_none()&&self.spotify_music_composed();
         let st=&mut self.st;
         if !probe && music_ready && track.as_ref().is_none_or(|t|media::spotify_source(&t.app))
@@ -3675,6 +3681,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // when the complete display observation is unchanged.
         self.st.retire_workspace_suggestion_edits();
         self.st.display_profiles.invalidate();
+        self.st.side_layouts.clear();
         let epoch=win::display_epoch();
         self.screens.clear();
         // FULL connected set before the visible-bar filter. A one-screen bar
@@ -3696,6 +3703,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             // construction: leave inputs/data frozen until the next proof.
             self.after(Tick::Display,400);
         }
+        self.prepare_side_layouts();
         let px = if self.screens.iter().any(|s| s.scale > 1.55) { 96 } else { 64 };
         if crate::icons::SIZE.swap(px, Relaxed) != px {
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
@@ -3743,7 +3751,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.grab=crate::input::Grab::None;
         self.st.pin_drag=None;self.shown.held=None;self.shown.cargo=None;
         self.cancel(Tick::SpotifyVolumeDrag);
-        let _=self.st.spotify_volume.take();self.st.settings_scale=None;
+        let _=self.st.spotify_volume.take();self.st.settings_scale=None;self.st.seek_preview=None;
         win::capture(None);
         self.clear_stats_scope();self.sync_notification_demand();
         self.cancel(Tick::ClockSecond);self.cancel(Tick::KeyboardLayout);self.cancel(Tick::Stats);
@@ -4165,8 +4173,32 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         self.reserve();
     }
+    /// Install one proved effective side plan for each monitor before copying
+    /// click/painter bounds or requesting native work-area changes. Failed
+    /// admission retains the supplied Mount but uses the old horizontal bar.
+    fn prepare_side_layouts(&mut self)->bool {
+        let next:std::collections::BTreeMap<_,_>=self.screens.iter().filter_map(|s|
+            crate::layout::next_side_layout(&self.st,&self.gfx.shared,s.ctx).map(|p|(s.m.id,p))).collect();
+        let changed=self.screens.iter().any(|s|{
+            let old=self.st.side_layouts.get(&s.m.id).and_then(|p|p.surface_key());
+            let new=next.get(&s.m.id).and_then(|p|p.surface_key());old!=new
+        });
+        self.st.side_layouts=next;
+        if changed{
+            self.cancel_side_geometry_gesture();
+            self.st.retire_panel_merge();self.st.invalidate_tray_access();
+            self.clear_tray_menu();self.cancel_tray_loan();self.clear_tray_toggle();
+            self.show_focus(None);self.hover=None;self.shown.tip=None;self.cancel(Tick::Tip);
+            for s in &mut self.screens{s.invalidate_profile_inputs();let _=s.style_base(&self.st);}
+            self.after(Tick::Cover,0);
+        }
+        changed
+    }
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
     fn reserve(&mut self) {
+        self.prepare_side_layouts();self.reserve_current();
+    }
+    fn reserve_current(&mut self) {
         let c = &self.st.cfg;
         wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
         wins::WATCH_MOVE_SIZE.store(c.bar.hide!=Hide::Never&&!self.run.hands_off,Relaxed);
@@ -4584,18 +4616,23 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// How far the pointer is from the edge the bar is at, if it is on that screen.
     pub fn depth(&self, s: &Overlay) -> Option<i32> {
         let (x, y) = self.pointer();
-        (util::monitor_at(x, y) == s.m.id).then_some(if self.st.cfg.bar.edge == Edge::Bottom { s.m.y + s.m.h - y } else { y - s.m.y })
+        let side=crate::layout::side(&self.st,s.m.id);
+        (util::monitor_at(x, y) == s.m.id).then_some(if side.vertical(){if side.far(){s.m.x+s.m.w-x}else{x-s.m.x}}else if self.st.cfg.bar.edge == Edge::Bottom { s.m.y + s.m.h - y } else { y - s.m.y })
     }
     /// Where along the bar the pointer is, if it is on that screen.
     fn along(&self, s: &Overlay) -> Option<f32> {
         let (x, y) = self.pointer();
-        (util::monitor_at(x, y) == s.m.id).then(|| s.point(x - s.m.x, 0).0)
+        (util::monitor_at(x, y) == s.m.id).then(|| {
+            crate::layout::side(&self.st,s.m.id).along(s.point(x-s.m.x,y-s.m.y))
+        })
     }
     pub fn at_edge(&self, s: &Overlay) -> bool {
         self.depth(s).is_some_and(|d| (d as f32) <= (6.0 * s.scale).max(4.0))
     }
     fn near(&self, s: &Overlay) -> bool {
-        self.depth(s).is_some_and(|d| (d as f32) < 80.0 * s.scale)
+        let side=crate::layout::side(&self.st,s.m.id);
+        let band=if side.vertical(){crate::layout::depth(&self.st,s.ctx)}else{0.0};
+        self.depth(s).is_some_and(|d|side.reveal_near(d,band,s.scale))
     }
 
     fn power(&mut self) {
@@ -4692,7 +4729,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// A physical panel change always invalidates old library commands and
     /// volume activation keys. Warm player proof may survive only with the
     /// exact current, continuously visible source and actual recent reading.
-    fn cancel_native_seek(&mut self){
+    pub(crate) fn cancel_native_seek(&mut self){
+        if self.st.seek_preview.take().is_some(){self.dirty|=topic::MEDIA;}
         if matches!(&self.grab,crate::input::Grab::Slide(Slide::Seek(_),..)){
             self.grab=crate::input::Grab::None;
             let captured=util::id(unsafe{windows::Win32::UI::Input::KeyboardAndMouse::GetCapture()});
@@ -5262,7 +5300,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if p.what == What::Settings(Page::About) { self.retire_rollback_preview(); }
         if matches!(p.what,What::Settings(_)){self.st.display_profiles.retire_edits();self.st.retire_panel_merge();self.st.retire_workspace_suggestion_edits();}
         if p.what==What::Quick(Quick::Sound){self.st.retire_sound_controls();}
-        if matches!(p.what,What::Home|What::Music){self.clear_media_refresh();}
+        if matches!(p.what,What::Home|What::Music){self.cancel_native_seek();self.clear_media_refresh();}
         self.sync_power_scope(false);
         self.sync_stats_scope(false);
         self.sync_notification_demand();
@@ -6392,6 +6430,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        if was.bar!=self.st.cfg.bar||was.look!=self.st.cfg.look||was.general.clock!=self.st.cfg.general.clock
+            ||was.general.clock_seconds!=self.st.cfg.general.clock_seconds||was.general.status_date!=self.st.cfg.general.status_date
+            ||was.general.regional_clock_digits!=self.st.cfg.general.regional_clock_digits||was.general.language!=self.st.cfg.general.language{
+            self.st.side_layout_revision=self.st.side_layout_revision.wrapping_add(1);
+        }
         if was.bar.edge_glow&&!self.st.cfg.bar.edge_glow {
             for screen in &self.screens{screen.clear_edge_glow();}
         }
@@ -6619,6 +6662,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.refresh_regional_clock_digits();
         }
         let rebuild = was.general.interface_percent() != now.general.interface_percent()
+            || was.bar.mount!=now.bar.mount
+            || self.screens.iter().any(|s|{
+                let mount=|b:&smooth_core::config::Bar|self.st.display_profiles.profile(b,s.m.id).map(|p|p.mount).unwrap_or_default();
+                mount(&was.bar)!=mount(&now.bar)
+            })
             || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens;
         if rebuild {
             // Settings is restored by start_over itself, preserving the

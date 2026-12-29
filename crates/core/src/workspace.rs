@@ -13,6 +13,9 @@ pub struct Workspace {
     #[serde(default,skip_serializing_if="crate::status_order::Order::is_empty")]
     status_order: crate::status_order::Order,
     edge: Edge,
+    /// A shared physical mount, never the individual display overrides. Old saved layouts remain horizontal.
+    #[serde(default,skip_serializing_if="Mount::shared")]
+    mount:Mount,
     offset: u8,
     gap: u8,
     radius: u8,
@@ -33,6 +36,7 @@ pub fn valid_name(name: &str) -> bool {
 impl Workspace {
     /// A preview may describe layout only, never raw saved group/app keys.
     pub fn display_summary(&self)->(Edge,bool,usize){(self.edge,self.screens,self.order.len())}
+    pub fn display_mount(&self)->Mount{self.mount}
     /// Reversible preflight for an explicit suggested profile. Reject old
     /// malformed layouts that would be repaired into another presentation,
     /// or any change outside the existing Workspace allowlist + undo slot.
@@ -55,6 +59,7 @@ impl Workspace {
             hidden: b.hidden_controls.clone(),
             status_order: b.status_order.clone(),
             edge: b.edge,
+            mount:b.mount,
             offset: b.edge_offset,
             gap: b.panel_gap,
             radius: b.panel_radius,
@@ -79,6 +84,7 @@ impl Workspace {
         b.hidden_controls = self.hidden;
         b.status_order = self.status_order;
         b.edge = self.edge;
+        b.mount=self.mount;
         b.edge_offset = self.offset;
         b.panel_gap = self.gap;
         b.panel_radius = self.radius;
@@ -137,6 +143,26 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workspace_mount_is_explicit_and_never_touches_individual_displays_or_pins(){
+        use crate::config::{Config,Mount,DisplayPanels,Island};
+        let mut cfg=Config::default();
+        // Pre-side layout serializes exactly without a new default key.
+        cfg.save_workspace("Old".into());
+        let old=toml::to_string(&cfg.workspaces["Old"]).unwrap();assert!(!old.contains("mount"));
+        let original:super::Workspace=toml::from_str(&old).unwrap();assert_eq!(original.display_mount(),Mount::Shared);
+        cfg.bar.mount=Mount::Left;
+        let mut display=DisplayPanels::apps_and_time();display.mount=Mount::Right;display.hidden.push(Island::Pill);
+        cfg.bar.displays.insert("other".into(),display);
+        cfg.bar.start_pins=Some(vec!["fixture-start".into()]);cfg.bar.pins=Some(vec!["fixture-dock".into()]);
+        let displays=cfg.bar.displays.clone();let pins=cfg.bar.pins.clone();let start=cfg.bar.start_pins.clone();
+        cfg.save_workspace("Side".into());
+        let side=toml::to_string(&cfg.workspaces["Side"]).unwrap();assert!(side.contains("mount = \"left\""));
+        cfg.switch_workspace("Old");assert_eq!(cfg.bar.mount,Mount::Shared);
+        cfg.switch_workspace("Side");assert_eq!(cfg.bar.mount,Mount::Left);
+        assert_eq!(cfg.bar.displays,displays);assert_eq!(cfg.bar.pins,pins);assert_eq!(cfg.bar.start_pins,start);
+        cfg.undo_workspace();assert_eq!(cfg.bar.mount,Mount::Shared);assert_eq!(cfg.bar.displays,displays);
+    }
     use super::*;
     #[test]
     fn layout_roundtrip_preserves_live_pins_and_permissions() {

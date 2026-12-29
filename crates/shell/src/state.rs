@@ -927,6 +927,8 @@ pub struct State {
     pub spotify_action_note: Option<String>,
     pub spotify_volume: crate::spotify_volume::Edit,
     pub track: Option<os::media::Track>,
+    /// A pending native seek is visual only until a valid release.
+    pub(crate) seek_preview: Option<crate::seek_preview::Preview>,
     /// Ephemeral exact selected native media session, never saved.
     pub media_source: u64,
     pub players: Vec<os::media::Player>,
@@ -1032,6 +1034,10 @@ pub struct State {
     /// The main one of the screens with a bar.
     pub main: isize,
     pub(crate) display_profiles: smooth_core::display_profiles::Topology,
+    /// Ephemeral exact side admission per composed monitor. Requested Mount
+    /// stays in config; an unfit side keeps the old horizontal layout.
+    pub(crate) side_layouts:BTreeMap<isize,crate::layout::SideLayout>,
+    pub(crate) side_layout_revision:u64,
     pub claude_ready: bool,
     pub autostart: bool,
 }
@@ -1142,6 +1148,7 @@ impl State {
             spotify_pending:None,spotify_action_note:None,
             spotify_volume: Default::default(),
             track: None,
+            seek_preview: None,
             media_source: 0,
             players: vec![],
             cover: None,
@@ -1226,6 +1233,8 @@ impl State {
             monitor: 0,
             main: 0,
             display_profiles: Default::default(),
+            side_layouts:Default::default(),
+            side_layout_revision:0,
             claude_ready: false,
             autostart: false,
         }
@@ -1880,6 +1889,32 @@ impl State {
         crate::spotify::fresh_observation(seen,now,std::time::Duration::from_secs(20))
             .then_some((value,q.volume_report_stale||q.transient_player||q.web&&!q.fresh_player(now)
                 ||now.saturating_duration_since(seen)>std::time::Duration::from_secs(13)))
+    }
+    fn seek_receipt(source:u64,t:&os::media::Track)->crate::seek_preview::Receipt<'_>{
+        crate::seek_preview::Receipt{source,app:&t.app,title:&t.title,artist:&t.artist,duration:t.duration,
+            observed_at:t.at,playing:t.playing,can_seek:t.can_seek}
+    }
+    pub(crate) fn preview_native_seek(&mut self,expected:u64,fraction:f32){
+        self.seek_preview=self.track.as_ref().filter(|_|expected==self.media_source)
+            .and_then(|t|crate::seek_preview::Preview::new(Self::seek_receipt(expected,t),fraction,Instant::now()));
+    }
+    pub(crate) fn seek_preview_current(&self)->bool{
+        self.seek_preview.as_ref().is_some_and(|p|self.track.as_ref().is_some_and(|t|p.matches(Self::seek_receipt(self.media_source,t))))
+    }
+    pub(crate) fn seek_preview_replaced(&self,source:u64,next:Option<&os::media::Track>)->bool{
+        self.seek_preview.as_ref().is_some_and(|p|
+            // Exactly the same equality used by App::media_event: a newer
+            // sample of unchanged content/timeline keeps the old observation.
+            (source!=self.media_source||self.track.as_ref()!=next)
+            &&next.is_none_or(|t|!p.matches(Self::seek_receipt(source,t))))
+    }
+    pub(crate) fn take_native_seek(&mut self,expected:u64)->Option<f64>{
+        let p=self.seek_preview.take()?;
+        let t=self.track.as_ref().filter(|_|expected==self.media_source)?;
+        p.target(Self::seek_receipt(expected,t))
+    }
+    pub(crate) fn native_seek_position(&self,t:&os::media::Track)->f64{
+        self.seek_preview.as_ref().and_then(|p|p.shown(Self::seek_receipt(self.media_source,t),Instant::now())).unwrap_or_else(||t.now())
     }
     pub fn external_media(&self) -> bool {
         !self.cfg.bar.spotify_only && self.track.as_ref().is_some_and(|t| !os::media::spotify_source(&t.app))

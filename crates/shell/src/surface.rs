@@ -591,14 +591,14 @@ impl Page {
                         l.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
                         holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
                     }
-                    if fresh {
-                        // It stands on the edge of the screen; the mark turns around its middle.
-                        let ground = if s.draw == Drawn::Mark { r.h / 2.0 } else { self.ground(cx, r.h) };
-                        l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: ground, Z: 0.0 })?;
-                    }
-                    if fresh && s.magnify {
-                        holder.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: self.ground(cx, r.h), Z: 0.0 })?;
-                        if cx.st.cfg.bar.magnify && !cx.motion.reduced {
+                    // A reused surface may have just fallen back to a safe
+                    // horizontal mount; refresh the actual edge pivot, even
+                    // when the app icon resource itself did not change.
+                    let (x,y)=if s.draw==Drawn::Mark{(r.w/2.,r.h/2.)}else{self.ground(cx,r.w,r.h)};
+                    l.visual.SetCenterPoint(Vector3{X:x,Y:y,Z:0.})?;
+                    if s.magnify {
+                        let (x,y)=self.ground(cx,r.w,r.h);holder.SetCenterPoint(Vector3{X:x,Y:y,Z:0.})?;
+                        if fresh&&cx.st.cfg.bar.magnify && !cx.motion.reduced {
                             cx.lens.attach(&holder.cast()?, 92.0 * k, GROWTH)?;
                         }
                     }
@@ -632,20 +632,18 @@ impl Page {
         Ok(())
     }
     /// Put a held sprite under the pointer.
-    pub fn carry(&self, key: &str, x: f32, k: f32) -> Result<()> {
-        if let Some((l, s)) = self.sprites.get(key).and_then(|l| Some((l.pic.as_ref()?, &l.sprite))) {
-            glide(&l.0, ((x - s.r.w / 2.0) * k).round(), (s.r.y * k).round(), None)?;
+    pub fn carry_axis(&self,key:&str,at:f32,k:f32,vertical:bool)->Result<()> {
+        if let Some((l,s))=self.sprites.get(key).and_then(|l|Some((l.pic.as_ref()?,&l.sprite))){
+            let (x,y)=if vertical{(s.r.x,at-s.r.h/2.)}else{(at-s.r.w/2.,s.r.y)};
+            glide(&l.0,(x*k).round(),(y*k).round(),None)?;
         }
         Ok(())
     }
 
     /// The side of a picture that is towards the edge of the screen.
-    fn ground(&self, cx: &Cx, h: f32) -> f32 {
-        if cx.st.cfg.bar.edge == Edge::Bottom {
-            h
-        } else {
-            0.0
-        }
+    fn ground(&self,cx:&Cx,w:f32,h:f32)->(f32,f32){
+        let side=crate::layout::side(cx.st,cx.ctx.monitor);
+        if side.vertical(){(if side.far(){w}else{0.},h/2.)}else{(w/2.,if side.far(){h}else{0.})}
     }
     /// Let a picture feel what happened to it.
     pub fn poke(&self, cx: &Cx, key: &str, p: Poke) -> Result<()> {
@@ -664,13 +662,14 @@ impl Page {
     }
     /// The pictures come out one after another, starting at the pointer. `x` is where that is on the page.
     pub fn emerge(&self, cx: &Cx, x: f32, after: Duration) -> Result<()> {
-        let down = if cx.st.cfg.bar.edge == Edge::Bottom { 30.0 } else { -30.0 } * cx.scale;
+        let side=crate::layout::side(cx.st,cx.ctx.monitor);let vertical=side.vertical();
+        let (dx,dy)=side.inward(-30.*cx.scale);let down=if vertical{dx}else{dy};
         for l in self.sprites.values().filter(|l| l.sprite.magnify) {
             let Some((_, p)) = &l.pic else { continue };
-            let far = (l.sprite.r.cx() - x).abs();
+            let far=((if vertical{l.sprite.r.cy()}else{l.sprite.r.cx()})-x).abs();
             let after = after + cx.motion.wave(far * 2.2);
             let on = cx.motion.emerge((1.0 - far / 400.0).max(0.0));
-            go(&p.visual, h!("Offset.Y"), on.map(|_| down), 0.0, on, after)?;
+            go(&p.visual,if vertical{h!("Offset.X")}else{h!("Offset.Y")},on.map(|_|down),0.,on,after)?;
             scale(&p.visual, on.map(|_| 0.3), 1.0, on, after)?;
         }
         Ok(())

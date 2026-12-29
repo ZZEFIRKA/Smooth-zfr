@@ -40,15 +40,26 @@ struct Flow<'u, 'a, 'p> {
     sh: &'u Shared,
     c: Palette,
     x: f32,
+    down: bool,
+    rows: bool,
+    y: f32,
+    widest: f32,
     h: f32,
 }
 impl<'a, 'p> Flow<'_, 'a, 'p> {
     fn add(&mut self, w: f32, f: impl FnOnce(&mut Ui<'a, 'p>, Rect)) {
-        let r = rect(self.x, 0.0, w, self.h);
+        let r = if self.down {rect(0.,self.x,self.h,w)}else{rect(self.x,self.y,w,self.h)};
         if let Some(ui) = &mut self.ui {
             f(ui, r);
         }
         self.x += w;
+    }
+    fn next_row(&mut self){
+        if self.rows && self.x>6. {
+            self.widest=self.widest.max(self.x+6.);
+            self.y+=self.h;
+            self.x=6.;
+        }
     }
     fn gap(&mut self, w: f32) {
         self.x += w;
@@ -66,12 +77,25 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
     }
 }
 
+fn column(side:bool,i:Island)->(bool,bool){
+    // Native tray glyphs and detached status controls share a panel. Stack
+    // complete upright rows, not their inner text/icon pieces, so paint and
+    // the typed hit rectangles are always in the same orientation.
+    (side && i==Island::Apps, side && matches!(i,Island::Status|Island::TrayGroup(_)))
+}
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
-    let h = if i == Island::Pill { pill_height(st) } else { height(st) };
-    let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h };
+    size_for(st,sh,ctx,i,crate::layout::vertical(st,ctx))
+}
+/// Measure the requested orientation before granting side-bar authority.
+/// No configuration or effective monitor orientation is changed here.
+pub(crate) fn size_for(st:&State,sh:&Shared,ctx:Ctx,i:Island,side:bool)->(f32,f32){
+    let h=if i==Island::Pill{pill_height(st)}else{height(st)};
+    // Keep the full existing player/timer/agenda pill; an unfit width declines side admission.
+    let (down,rows)=column(side,i);
+    let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h, down,rows,y:0.,widest:0. };
     island(&mut f, st, ctx, i);
     let width = if i == Island::Pill && !matches!(st.pill(), Pill::Toast|Pill::Resume) { st.cfg.bar.player_width.clamp(224, 320) as f32 } else { f.x.ceil() };
-    (width, h)
+    if down{(h,width)}else if rows{(width.max(f.widest),if width==0.{0.}else{f.y+h})}else{(width,h)}
 }
 pub fn pill_height(st: &State) -> f32 {
     match st.pill() {
@@ -85,7 +109,8 @@ pub fn draw(ui: &mut Ui, i: Island) {
     let sh = ui.p.shared();
     if let Some(whole) = whole(st, i) {
         let a = ui.p.area();
-        let s = ui.spot(a, &whole.0, a.h / 2.0, whole.1);
+        let glow=if crate::layout::vertical(st,ctx){a.h.min(a.w)}else{a.h}/2.;
+        let s = ui.spot(a, &whole.0, glow, whole.1);
         s.alt = Act::Open(What::Menu(match i {
             Island::TrayGroup(id) => Menu::TrayGroup(id),
             _ => Menu::Bar,
@@ -97,7 +122,9 @@ pub fn draw(ui: &mut Ui, i: Island) {
             else if i==Island::Ai&&alternate_ai(&st.cfg.ai){(!s.detail.is_empty()).then(||s.detail.clone())}
             else { (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone()) };
     }
-    island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
+    let (down,rows)=column(crate::layout::vertical(st,ctx),i);
+    let h=if down||rows{height(st)}else{h};
+    island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h,down,rows,y:0.,widest:0. }, st, ctx, i);
 }
 
 /// What an island says, in words.
@@ -705,6 +732,7 @@ fn voice_button(f:&mut Flow,st:&State,v:crate::discord::Voice,ears:bool,draggabl
         (true,Some(true))=>tr("Undeafen"),(true,_)=>tr("Deafen"),
         (false,Some(true))=>tr("Unmute microphone"),(false,_)=>tr("Mute microphone"),
     };
+    f.next_row();
     f.add(30.,|ui,r|{
         let c=ui.c;
         let col=match value{Some(true)=>c.bad,Some(false)=>c.text,None=>c.faint};
@@ -747,8 +775,8 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
         ordered.iter().filter_map(|key|by_key.get(key).map(|&b|(key.clone(),b))).take(shown).collect()
     };
     if control_visible(bar,"control:notes",only){
-        let from=f.x;f.gap(6.);f.icon(g::EDIT,16.,c.text);f.gap(6.);
-        let r=rect(from,4.,f.x-from,f.h-8.);
+        f.next_row();let from=f.x;f.gap(6.);f.icon(g::EDIT,16.,c.text);f.gap(6.);
+        let r=rect(from,f.y+4.,f.x-from,f.h-8.);
         if let Some(ui)=&mut f.ui{let s=ui.spot(r,tr("Notes"),12.,Act::Toggle(What::Notebook));s.drag=Some("control:notes".into());s.tip=Some(tr("Notes").into());}
     }
     let voice=st.discord.filter(|_|bar.discord_enabled);
@@ -760,9 +788,9 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
                 let shown=position.map_or_else(||"–".into(),|p|format!("{}/{}",p.current,p.count));
                 let detail=position.map_or_else(||tr("Desktop number unavailable").into(),|p|
                     tr("Desktop {current} of {count}").replace("{current}",&p.current.to_string()).replace("{count}",&p.count.to_string()));
-                let from=f.x;f.gap(6.);f.icon(g::APPS,14.,c.text);f.gap(3.);
+                f.next_row();let from=f.x;f.gap(6.);f.icon(g::APPS,14.,c.text);f.gap(3.);
                 f.sized(&shown,"888/888",12.5,500,if position.is_some(){c.text}else{c.dim});f.gap(6.);
-                let r=rect(from,4.,f.x-from,f.h-8.);
+                let r=rect(from,f.y+4.,f.x-from,f.h-8.);
                 if let Some(ui)=&mut f.ui{
                     let spot=ui.spot(r,tr("Virtual desktop indicator"),0.,Act::None);
                     spot.status=Some(VirtualDesktop);spot.role=Role::Label;spot.glow=None;
@@ -775,10 +803,11 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
         let key=item.detach_key().unwrap_or("control:headset");
         if !control_visible(bar,key,only){continue;}
         let chunk = |f:&mut Flow,label:&str,detail:String,act:Act,draw:&mut dyn FnMut(&mut Flow)| {
+            f.next_row();
             let from=f.x;
             let pad=if key=="control:headset"{3.0}else{6.0};
             f.gap(pad);draw(f);f.gap(pad);
-            let r=rect(from,4.0,f.x-from,f.h-8.0);
+            let r=rect(from,f.y+4.0,f.x-from,f.h-8.0);
             if let Some(ui)=&mut f.ui{
                 let spot=ui.spot(r,label,16.0,act);
                 spot.alt=Act::Open(What::Menu(Menu::Bar));
@@ -890,7 +919,8 @@ fn background_apps(f: &mut Flow, st: &State, id: u16,ctx:Ctx) {
     let icons = super::quick::tray_group(st, id);
     let Some(group)=st.cfg.bar.tray_group(id) else {return};
     // Wide empty ends give the island a separate drag/menu target from its tray icons.
-    f.gap(10.0);
+    let pad=if f.rows{6.0}else{10.0};
+    f.gap(pad);
     for saved in &group.icons {
         if saved.starts_with("control:") {
             controls(f,st,Some(saved),ctx);
@@ -899,6 +929,7 @@ fn background_apps(f: &mut Flow, st: &State, id: u16,ctx:Ctx) {
         let Some(n)=st.tray_keys.index(st.tray_keys.resolve(saved)).filter(|i|icons.contains(i)) else {continue};
         let icon = &st.tray[n];
         let label = if icon.tip.is_empty() { tr("App in the background").into() } else { icon.tip.replace(['\r', '\n'], " ") };
+        f.next_row();
         f.add(36.0, |ui, r| {
             let q = r.center(34.0, 34.0);
             let s = ui.spot(q, &label, 11.0, Act::Tray(n));
@@ -908,7 +939,7 @@ fn background_apps(f: &mut Flow, st: &State, id: u16,ctx:Ctx) {
             super::quick::tray_art(ui,n,q);
         });
     }
-    if f.x==10.0 {f.x=0.0;} else {f.gap(10.0);}
+    if f.x==pad&&f.y==0. {f.x=0.0;} else {f.gap(pad);}
 }
 
 fn app_icon_size(st: &State) -> f32 {
@@ -1576,6 +1607,58 @@ mod tests {
         assert_eq!(st.bar_clock(),"१३:०५:०७");
         st.cfg.general.regional_clock_digits=false;assert_eq!(st.bar_clock(),"13:05:07");
         smooth_core::i18n::set_language(Lang::En);
+    }
+
+    #[test]
+    #[ignore="Windows synthetic side renderer: actual detached target geometry and safe fallback"]
+    fn admitted_side_keeps_exact_status_detached_hits_and_failed_fit_keeps_old_horizontal()->windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(),"::admitted_side_keeps_exact_status_detached_hits_and_failed_fit_keeps_old_horizontal")){return Ok(());}
+        use smooth_core::config::{Mount,DisplayPanels,Lang};
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        smooth_core::i18n::set_language(Lang::En);
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.cfg.bar.mount=Mount::Left;st.cfg.bar.virtual_desktop_indicator=true;
+        st.cfg.general.clock_seconds=true;
+        st.display_profiles.replace(vec![(1,"side".into()),(2,"other".into())]);st.main=1;
+        st.cfg.bar.displays.insert("other".into(),DisplayPanels{mount:Mount::Horizontal,..Default::default()});
+        let group=st.cfg.bar.place_tray_icon("control:clock".into(),None,None).unwrap();
+        st.cfg.bar.place_tray_icon("control:sound".into(),Some(group),None);
+        st.cfg.bar.place_tray_icon("control:notes".into(),Some(group),None);
+        let saved=st.cfg.clone();let island=Island::TrayGroup(group);
+        let mut ctx=Ctx{apps:0,monitor:1,w:1280.,h:1000.};
+        let plan=crate::layout::next_side_layout(&st,&gfx.shared,ctx).unwrap();st.side_layouts.insert(ctx.monitor,plan);
+        assert!(crate::layout::vertical(&st,ctx));assert!(!crate::layout::vertical(&st,Ctx{monitor:2,..ctx}));
+        let places=crate::layout::islands(&st,&gfx.shared,&mut ctx,None);
+        assert_eq!(size(&st,&gfx.shared,ctx,Island::Pill),size_for(&st,&gfx.shared,ctx,Island::Pill,false));
+        let band=crate::layout::edge_strip(&st,ctx);
+        for (i,r) in &places{assert!(r.x>=band.x&&r.right()<=band.right()+0.01&&r.y>=0.&&r.bottom()<=ctx.h+0.01,"{i:?} {r:?}");}
+        for scope in [Island::Status,island]{
+            let (w,h)=size(&st,&gfx.shared,ctx,scope);
+            for k in [1.0,1.25,1.5,2.0]{gfx.offscreen((w*k).ceil() as u32,(h*k).ceil() as u32,k,|p|{
+                let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,scope);
+                let hits:Vec<_>=ui.out.spots.iter().filter(|s|s.drag.is_some()||s.status.is_some()).collect();
+                assert!(!hits.is_empty());
+                for s in &hits{assert!(s.r.x>=0.&&s.r.y>=0.&&s.r.right()<=w+0.1&&s.r.bottom()<=h+0.1,"{scope:?} {:?} {:?}",s.label,s.r);}
+                if scope==island{
+                    for key in ["control:clock","control:sound","control:notes"]{assert!(hits.iter().any(|s|s.drag.as_deref()==Some(key)));}
+                    let mut rows:Vec<_>=hits.iter().map(|s|s.r).collect();rows.sort_by(|a,b|a.y.total_cmp(&b.y));
+                    assert!(rows.windows(2).all(|p|p[0].bottom()<=p[1].y+0.1));
+                }
+            })?;}
+        }
+        assert_eq!(st.cfg,saved);
+        // A short display cannot contain the same status, tray, dock and pill.
+        // It keeps the original horizontal controls rather than dropping a fixed panel.
+        let mut small=Ctx{h:180.,..ctx};let failed=crate::layout::next_side_layout(&st,&gfx.shared,small).unwrap();
+        st.side_layouts.insert(small.monitor,failed);assert!(!crate::layout::vertical(&st,small));assert!(crate::layout::side_fallback(&st,small.monitor));
+        let fallback=crate::layout::islands(&st,&gfx.shared,&mut small,None);assert_eq!(st.cfg,saved);
+        st.cfg.bar.mount=Mount::Shared;let mut original=small;
+        assert_eq!(crate::layout::islands(&st,&gfx.shared,&mut original,None),fallback);
+        st.cfg=saved;Ok(())
     }
 
     #[test]

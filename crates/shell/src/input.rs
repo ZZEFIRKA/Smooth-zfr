@@ -75,12 +75,14 @@ struct StatusFrame {
     monitor:isize,
     island:Rect,
     scale:f32,
+    vertical:bool,
     rows:Vec<(StatusItem,Rect)>,
 }
 impl StatusFrame {
     fn before(&self,source:&StatusItem,x:f32,y:f32)->Option<Option<&StatusItem>>{
         if !x.is_finite()||!y.is_finite()||!self.island.contains(x,y){return None;}
-        Some(self.rows.iter().find(|(key,r)|key!=source && r.cx()>x).map(|(key,_)|key))
+        let at=if self.vertical{y}else{x};
+        Some(self.rows.iter().find(|(key,r)|key!=source&&axis_center(*r,self.vertical)>at).map(|(key,_)|key))
     }
 }
 
@@ -99,6 +101,7 @@ pub struct StatusDrag {
 #[derive(PartialEq)]
 struct LocalAnchorFrame {
     monitor:util::Monitor, input:isize, show:isize, scale:f32, w:f32, h:f32,
+    side:smooth_core::vertical_geometry::Side,depth:f32,
 }
 pub struct LocalAnchorDrag {
     target:LocalAnchorTarget, frame:LocalAnchorFrame, button_mask:u8, grip:f32,
@@ -106,6 +109,16 @@ pub struct LocalAnchorDrag {
 fn logical_left_mask()->u8{
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics,SM_SWAPBUTTON};
     if unsafe{GetSystemMetrics(SM_SWAPBUTTON)}!=0{2}else{1}
+}
+fn axis_center(r:Rect,vertical:bool)->f32{if vertical{r.cy()}else{r.cx()}}
+fn axis_start(r:Rect,vertical:bool)->f32{if vertical{r.y}else{r.x}}
+fn axis_end(r:Rect,vertical:bool)->f32{if vertical{r.bottom()}else{r.right()}}
+fn nonoverlapping_axis(rows:&[(StatusItem,Rect)],vertical:bool)->bool{
+    rows.windows(2).all(|w|axis_end(w[0].1,vertical)<=axis_start(w[1].1,vertical)+0.01)
+}
+fn local_anchor_drop_zone_axis(strip:Rect,w:f32,h:f32,x:f32,y:f32,vertical:bool)->bool{
+    if vertical{local_anchor_drop_zone(rect(strip.y,strip.x,strip.h,strip.w),w,y,x)}
+    else{local_anchor_drop_zone(strip,h,x,y)}
 }
 fn local_anchor_drop_zone(strip:Rect,height:f32,x:f32,y:f32)->bool{
     if ![strip.x,strip.y,strip.w,strip.h,height,x,y].into_iter().all(f32::is_finite)||strip.w<=0.||strip.h<=0.||height<=0.{return false;}
@@ -296,8 +309,10 @@ impl App {
         if self.native_move_size()||self.screens[n].side==Side::Here || self.waiting(Tick::Reveal) || self.covered.contains(&self.screens[n].m.id) {
             return;
         }
-        let x = self.screens[n].point(self.last.0 - self.screens[n].m.x, 0).0;
-        self.screens[n].touched(&self.st, self.motion, x);
+        let screen=&self.screens[n];
+        let point=screen.point(self.last.0-screen.m.x,self.last.1-screen.m.y);
+        let along=crate::layout::side(&self.st,screen.m.id).along(point);
+        self.screens[n].touched(&self.st, self.motion, along);
         self.after(Tick::Reveal, 30);
     }
     fn moved(&mut self, h: isize, x: i32, y: i32) {
@@ -374,13 +389,13 @@ impl App {
                         self.hide_tip();
                         self.feel(n, Slot::Bar(Island::Apps), place, None);
                         self.grab = Grab::App(key,h,self.st.order.clone(),self.st.effective_pins());
-                        self.drag_app(n, x);
+                        self.drag_app(n, x,y);
                     }
                     (Slot::Bar(i), None) if *win==h&&far > ISLAND_DRAG && (self.shown.panel.is_none() || self.soft) => {
-                        let (i, place, down_x) = (*i, *place, *px);
+                        let (i, place, down) = (*i, *place, (*px,*py));
                         self.squeeze(n, Slot::Bar(i), false);
                         self.feel(n, Slot::Bar(i), place, None);
-                        self.start_island_drag(n, i, down_x, x);
+                        self.start_island_drag(n, i, down, x,y);
                     }
                     (Slot::Pop, None) if far > WINDOW_DRAG && matches!(self.panel(), Some(What::Windows(_))) => {
                         let (place, px, py) = (*place, *px, *py);
@@ -419,6 +434,7 @@ impl App {
             }
             Grab::Slide(s, r, thick) => {
                 let (s, r, thick) = (s.clone(), *r, *thick);
+                if matches!(s,Slide::Seek(_))&&!self.st.seek_preview_current(){self.cancel_native_seek();return;}
                 self.slide(&s, r, thick, x);
             }
             Grab::Text(f,slot,prompt) => {
@@ -440,18 +456,18 @@ impl App {
                 self.st.settings_at = Some((s.m.id, (x - dx) / s.ctx.w, (y - dy) / s.ctx.h));
                 self.dirty |= topic::VIEW;
             }
-            Grab::App(..) => self.drag_app(n, x),
+            Grab::App(..) => self.drag_app(n, x,y),
             Grab::IslandPress { win, island, x: px, y: py } if *win == h && (x - px).hypot(y - py) > ISLAND_DRAG => {
-                let (island, down_x) = (*island, *px);
-                self.start_island_drag(n, island, down_x, x);
+                let (island, down) = (*island, (*px,*py));
+                self.start_island_drag(n, island, down, x,y);
             }
             Grab::Island(i, grip) => {
                 let (i, grip) = (*i, *grip);
-                self.drag_island(n, i, x - grip);
+                self.drag_island(n, i, if crate::layout::vertical(&self.st,self.screens[n].ctx){y-grip}else{x-grip});
             }
             Grab::LocalIsland(drag)=>{
                 let (island,grip)=(drag.target.island(),drag.grip);
-                if drag.frame.input==h&&self.local_anchor_drag_current(drag){self.drag_island(n,island,x-grip);}
+                if drag.frame.input==h&&self.local_anchor_drag_current(drag){self.drag_island(n,island,if crate::layout::vertical(&self.st,self.screens[n].ctx){y-grip}else{x-grip});}
                 else{self.cancel_status_drag();}
             }
             Grab::Status(drag) => {
@@ -666,6 +682,7 @@ impl App {
         if self.cancel_status_drag(){return;}
         self.before_tray_pointer(h,button,x,y,native);
         self.cancel_spotify_volume_drag();
+        self.cancel_native_seek();
         if matches!(self.grab,Grab::Scrollbar{..}) {return;}
         self.clear_bar_popup();
         if matches!(self.grab, Grab::Window) {
@@ -968,7 +985,10 @@ impl App {
                     }
                 }
             }
-            Grab::App(_,_,before,pins_before) => self.drop_app(Some(n),&before,&pins_before),
+            Grab::App(_,win,before,pins_before) => {
+                let cancel=crate::layout::vertical(&self.st,self.screens[n].ctx)&&(win!=h||button!=Button::Left);
+                self.finish_app_drag(Some(n),&before,&pins_before,cancel);
+            },
             Grab::Island(i, grip) => {
                 self.shown.held = None;
                 if button == Button::Left {
@@ -986,6 +1006,7 @@ impl App {
                         }
                     }
                     if !merged {
+                        let x=if crate::layout::vertical(&self.st,self.screens[n].ctx){y}else{x};
                         let anchor = self.snap_anchor(n,x,Some(i));
                         self.place_island(n, i, x - grip, anchor);
                     }
@@ -1041,7 +1062,9 @@ impl App {
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(_,win,before,pins_before) => {
                 let n=self.index(win);
-                self.drop_app(n,&before,&pins_before);
+                let side=n.is_some_and(|n|crate::layout::vertical(&self.st,self.screens[n].ctx));
+                // On an upright dock capture loss is not a proved drop.
+                self.finish_app_drag(n,&before,&pins_before,side);
             }
             Grab::Island(..)|Grab::LocalIsland(_) => {
                 self.shown.held = None;
@@ -1196,12 +1219,13 @@ impl App {
                 }
             }
             Slide::Seek(source) => {
-                if self.panel()==Some(&What::Music) && self.st.spotify.connect_selected(self.st.track.is_some()).is_some(){return;}
-                if !smooth_platform::media::transport_source(*source,self.st.media_source,true){return;}
-                if let Some(t)=self.st.track.as_mut().filter(|t|t.can_seek&&t.duration>0.0){
-                    (t.position, t.at) = (t.duration * v as f64, Instant::now());
-                    self.dirty |= topic::MEDIA;
+                if self.panel()==Some(&What::Music) && self.st.spotify.connect_selected(self.st.track.is_some()).is_some()
+                    || !smooth_platform::media::transport_source(*source,self.st.media_source,true){
+                    if self.st.seek_preview.take().is_some(){self.dirty|=topic::MEDIA;}
+                    return;
                 }
+                self.st.preview_native_seek(*source,v);
+                self.dirty |= topic::MEDIA;
             }
             Slide::Tint => self.set(|c| c.look.tint = 0.3 + 0.65 * v),
             Slide::Setting(k) => {
@@ -1239,10 +1263,12 @@ impl App {
             }
         }
         // A song is moved once, when the finger lifts.
-        if let (Slide::Seek(source), Some(t)) = (s, &self.st.track) {
+        if let Slide::Seek(source)=s {
+            let position=self.st.take_native_seek(*source);
+            self.dirty|=topic::MEDIA;
             if self.panel()==Some(&What::Music) && self.st.spotify.connect_selected(self.st.track.is_some()).is_some(){return;}
-            if t.can_seek&&t.duration>0.0&&smooth_platform::media::transport_source(*source,self.st.media_source,true){
-                let cmd=smooth_platform::media::Cmd::Seek(t.position).bind(*source);
+            if let Some(position)=position.filter(|_|smooth_platform::media::transport_source(*source,self.st.media_source,true)){
+                let cmd=smooth_platform::media::Cmd::Seek(position).bind(*source);
                 let _=self.to.media.send(cmd);
             }
         }
@@ -1261,21 +1287,24 @@ impl App {
         self.st.spotify_volume.sent(id, source, percent, actual);
     }
 
-    fn drag_app(&mut self, n: usize, x: f32) {
+    fn drag_app(&mut self, n: usize, x: f32,y:f32) {
         if self.st.cfg.bar.locked{return;}
-        let Grab::App(id,..) = &self.grab else { return };
+        let Grab::App(id,win,..) = &self.grab else { return };
+        let vertical=crate::layout::vertical(&self.st,self.screens[n].ctx);
+        if vertical&&*win!=self.screens[n].input{return;}
         let id = id.clone();
         if unresolved_window(&id) { return; }
-        let scale = self.screens[n].scale;
+        let axis=if vertical{y}else{x};let scale=self.screens[n].scale;
         let _ = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |_, s| {
             s.page.held = Some(id.clone());
-            s.page.carry(&id, x - s.rect.x, scale)
+            s.page.carry_axis(&id, axis-axis_start(s.rect,vertical), scale,vertical)
         });
-        // The others make room.
+        // The others make room along the actual dock axis.
         let Some(s) = self.screens[n].surface(Slot::Bar(Island::Apps)) else { return };
-        let centres: Vec<(String, f32)> = s.page.out.spots.iter().filter_map(|p| Some((p.drag.clone()?, p.r.cx() + s.rect.x))).collect();
+        let centres: Vec<(String,f32)>=s.page.out.spots.iter().filter_map(|p|Some((p.drag.clone()?,axis_center(p.r,vertical)+axis_start(s.rect,vertical)))).collect();
+        if centres.windows(2).any(|w|!w[0].1.is_finite()||!w[1].1.is_finite()||w[0].1>=w[1].1){return;}
         let Some(from) = centres.iter().position(|c| c.0 == id) else { return };
-        let to = drop_index(&centres.iter().map(|c| c.1).collect::<Vec<_>>(), from, x);
+        let to=drop_index(&centres.iter().map(|c|c.1).collect::<Vec<_>>(),from,axis);
         if to != from {
             let place = |st: &State, k: &str| st.order.iter().position(|o| o == k);
             if let (Some(a), Some(b)) = (place(&self.st, &id), place(&self.st, &centres[to].0)) {
@@ -1284,8 +1313,8 @@ impl App {
             }
         }
     }
-    fn drop_app(&mut self,n:Option<usize>,before:&[String],pins_before:&[String]){
-        if self.st.cfg.bar.locked{
+    fn finish_app_drag(&mut self,n:Option<usize>,before:&[String],pins_before:&[String],cancel:bool){
+        if cancel||self.st.cfg.bar.locked{
             // This drag may already have moved the task projection while the
             // button was held. Restore just its preview, preserving new/live
             // window records and explicit pin settings. No native focus/work.
@@ -1309,9 +1338,11 @@ impl App {
             self.persist_pin_settings();
         }
     }
-    fn start_island_drag(&mut self, n: usize, i: Island, down_x: f32, x: f32) {
+    fn start_island_drag(&mut self, n: usize, i: Island, down:(f32,f32), x: f32,y:f32) {
         if self.st.cfg.bar.locked{self.cancel_locked_layout_drag();return;}
-        let grip = self.screens[n].island(i).map_or(0.0, |r| down_x - r.cx());
+        let vertical=crate::layout::vertical(&self.st,self.screens[n].ctx);
+        let x=if vertical{y}else{x};let down=if vertical{down.1}else{down.0};
+        let grip=self.screens[n].island(i).map_or(0.0,|r|down-axis_center(r,vertical));
         if self.soft {
             self.close(false);
         }
@@ -1344,7 +1375,8 @@ impl App {
             IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()
         };
         if !visible(s.input)||!visible(s.show)||![s.scale,s.ctx.w,s.ctx.h].into_iter().all(|v|v.is_finite()&&v>0.){return None;}
-        Some(LocalAnchorFrame{monitor:s.m.clone(),input:s.input,show:s.show,scale:s.scale,w:s.ctx.w,h:s.ctx.h})
+        Some(LocalAnchorFrame{monitor:s.m.clone(),input:s.input,show:s.show,scale:s.scale,w:s.ctx.w,h:s.ctx.h,
+            side:crate::layout::side(&self.st,s.m.id),depth:crate::layout::depth(&self.st,s.ctx)})
     }
     fn local_anchor_drag_current(&self,drag:&LocalAnchorDrag)->bool{
         !self.st.cfg.bar.locked&&util::id(unsafe{GetCapture()})==drag.frame.input&&self.st.display_profiles.local_anchor_current(&self.st.cfg.bar,&drag.target)&&
@@ -1356,8 +1388,9 @@ impl App {
         if self.st.cfg.bar.locked||!self.st.display_profiles.local_anchor_current(&self.st.cfg.bar,&drag.target)||
             self.local_anchor_frame(n,drag.target.island()).as_ref()!=Some(&drag.frame){return;}
         let ctx=self.screens[n].ctx;
-        if !local_anchor_drop_zone(crate::layout::edge_strip(&self.st,ctx),ctx.h,x,y){return;}
-        let anchor=crate::layout::anchor_at(x,ctx.w);
+        let vertical=crate::layout::vertical(&self.st,ctx);
+        if !local_anchor_drop_zone_axis(crate::layout::edge_strip(&self.st,ctx),ctx.w,ctx.h,x,y,vertical){return;}
+        let anchor=if vertical{crate::layout::anchor_at(y,ctx.h)}else{crate::layout::anchor_at(x,ctx.w)};
         if self.st.display_profiles.island_anchor(&self.st.cfg.bar,drag.target.monitor(),drag.target.island())==anchor{return;}
         let mut applied=false;self.set(|c|{applied=drag.target.apply_proven(&mut c.bar,anchor);});
         if applied{self.persist_pin_settings();}
@@ -1369,13 +1402,14 @@ impl App {
     }
     fn snap_anchor(&self,n:usize,x:f32,skip:Option<Island>)->IslandAnchor {
         let screen=&self.screens[n];
+        let vertical=crate::layout::vertical(&self.st,screen.ctx);
         screen.bar.iter().filter_map(|(i,s)|{
             if Some(*i)==skip{return None;}
             let anchor=self.st.display_profiles.shared_neighbor_anchor(&self.st.cfg.bar,screen.m.id,*i)?;
-            (anchor!=IslandAnchor::Center).then(||((x-s.rect.right()).max(s.rect.x-x).max(0.),anchor))
+            (anchor!=IslandAnchor::Center).then(||((x-axis_end(s.rect,vertical)).max(axis_start(s.rect,vertical)-x).max(0.),anchor))
         })
             .filter(|(d,_)|*d<=72.).min_by(|a,b|a.0.total_cmp(&b.0)).map(|(_,a)|a)
-            .unwrap_or_else(||crate::layout::anchor_at(x,screen.ctx.w))
+            .unwrap_or_else(||crate::layout::anchor_at(x,if vertical{screen.ctx.h}else{screen.ctx.w}))
     }
     fn place_island(&mut self, n: usize, i: Island, x: f32, anchor: IslandAnchor) {
         if self.st.cfg.bar.locked||!win::display_inputs_current()||self.st.display_profiles.pending(){return;}
@@ -1383,9 +1417,10 @@ impl App {
         // gesture may never overwrite a newly explicit built-in local anchor.
         if Island::ALL.contains(&i)&&self.st.panels(self.screens[n].m.id).is_some_and(|p|p.compact||p.anchor_override(i).is_some()){return;}
         let monitor=self.screens[n].m.id;
+        let center=|r:Rect|if crate::layout::vertical(&self.st,self.screens[n].ctx){r.cy()}else{r.cx()};
         let next = self.screens[n].bar.iter()
-            .filter(|b| b.0 != i && self.st.display_profiles.shared_neighbor_anchor(&self.st.cfg.bar,monitor,b.0)==Some(anchor) && b.1.rect.cx() > x)
-            .min_by(|a, b| a.1.rect.x.total_cmp(&b.1.rect.x)).map(|b| b.0);
+            .filter(|b| b.0 != i && self.st.display_profiles.shared_neighbor_anchor(&self.st.cfg.bar,monitor,b.0)==Some(anchor) && center(b.1.rect) > x)
+            .min_by(|a, b| center(a.1.rect).total_cmp(&center(b.1.rect))).map(|b| b.0);
         self.set(|c| {
             c.bar.order.retain(|o| *o != i);
             let at = next.and_then(|k| c.bar.order.iter().position(|o| *o == k)).unwrap_or(c.bar.order.len());
@@ -1416,9 +1451,10 @@ impl App {
             if !seen.insert(key.clone()){return None;}
             rows.push((key.clone(),r));
         }
-        rows.sort_by(|(_,a),(_,b)|a.cx().total_cmp(&b.cx()));
-        if rows.windows(2).any(|w|w[0].1.right()>w[1].1.x+0.01){return None;}
-        Some(StatusFrame{monitor,island:surface.rect,scale:s.scale,rows})
+        let vertical=crate::layout::vertical(&self.st,s.ctx);
+        rows.sort_by(|(_,a),(_,b)|axis_center(*a,vertical).total_cmp(&axis_center(*b,vertical)));
+        if !nonoverlapping_axis(&rows,vertical){return None;}
+        Some(StatusFrame{monitor,island:surface.rect,scale:s.scale,vertical,rows})
     }
     fn start_status_drag(&mut self,n:usize,h:isize,key:StatusItem,place:Place,down:(f32,f32)){
         if self.st.cfg.bar.locked{self.cancel_locked_layout_drag();return;}
@@ -1451,6 +1487,36 @@ impl App {
     pub(crate) fn cancel_locked_layout_drag(&mut self)->bool{
         if !self.st.cfg.bar.locked||!self.grab.layout_active()&&self.grab.layout_press(self.panel()==Some(&What::Quick(Quick::Tray)),self.shown.panel.is_none()||self.soft).is_none(){return false;}
         win::capture(None);self.let_go();true
+    }
+    /// A measured side admission can change the physical axis or band while
+    /// a gesture is held. Cancel the exact old press/drag and roll back only
+    /// an Apps preview; do not turn a retiring coordinate into a pin write.
+    pub(crate) fn cancel_side_geometry_gesture(&mut self){
+        if matches!(self.grab,Grab::None){return;}
+        // Unlike a real release, admission retirement cannot send a pending
+        // seek, apply preview scale, or save note content through the grip.
+        // Already-issued continuous mixer/brightness edits are not undone.
+        if matches!(self.grab,Grab::SpotifyVolume{..}){
+            self.cancel_spotify_volume_drag();self.finish_click_activation();return;
+        }
+        if matches!(self.grab,Grab::Slide(..)|Grab::BookGrip(..)|Grab::App(..)){
+            let retired=std::mem::replace(&mut self.grab,Grab::None);
+            win::capture(None);
+            match retired {
+                Grab::App(_,win,before,pins_before)=>{
+                    let n=self.index(win);self.finish_app_drag(n,&before,&pins_before,true);
+                }
+                Grab::Slide(s,..)=>{
+                    self.dirty|=discard_retiring_slide_preview(&mut self.st,&s);
+                    // Read back a continuously adjusted brightness without
+                    // sending another scalar on the retiring geometry.
+                    if matches!(s,Slide::Brightness(_)){let _=self.to.light.send(smooth_platform::power::Cmd::Refresh);}
+                }
+                Grab::BookGrip(..)=>{} // leave live drafts/preferences unsaved here
+                _=>unreachable!(),
+            }
+            self.finish_click_activation();
+        }else{win::capture(None);self.let_go();}
     }
     /// Retire either of the explicitly scoped layout gestures without any
     /// fallback commit (display retirement, capture loss, new press, Escape).
@@ -1570,10 +1636,11 @@ impl App {
                 }
             });
         } else if matches!(hit, Some((Slot::Bar(_), _))) || s.edge_strip_at(&self.st, x, y)
-            || s.bar.iter().any(|(_,surface)|(surface.rect.cy()-y).abs()<64.) {
+            || s.bar.iter().any(|(_,surface)|if crate::layout::vertical(&self.st,s.ctx){(surface.rect.cx()-x).abs()<64.}else{(surface.rect.cy()-y).abs()<64.}) {
+            let axis=if crate::layout::vertical(&self.st,s.ctx){y}else{x};
             if let Some(id)=from.filter(|id|self.st.cfg.bar.tray_group(*id).is_some_and(|g|g.icons.len()==1)){
                 let island=Island::TrayGroup(id);
-                self.place_island(n,island,x,self.snap_anchor(n,x,Some(island)));
+                self.place_island(n,island,axis,self.snap_anchor(n,axis,Some(island)));
                 return;
             }
             let mut new = None;
@@ -1582,7 +1649,7 @@ impl App {
                 new = c.bar.place_tray_icon(key, None, None);
             });
             if let Some(id) = new {
-                self.place_island(n, Island::TrayGroup(id), x, self.snap_anchor(n,x,None));
+                self.place_island(n, Island::TrayGroup(id), axis, self.snap_anchor(n,axis,None));
             }
         }
         self.dirty |= topic::TRAY;
@@ -2359,6 +2426,7 @@ impl App {
             v=f32::from(self.st.spotify_volume.shown(source,*actual))/100.0;
             if (v+by).clamp(0.0,1.0)==v {return true;}
         }
+        if matches!(s,Slide::Seek(_)){self.cancel_native_seek();}
         self.slide_to(&s,(v+by).clamp(0.0,1.0));
         self.slide_end(&s);
         true
@@ -2861,6 +2929,7 @@ impl App {
                 self.act(s.act,At{monitor:self.screens[n].m.id,slot,from:r,x,y,keyboard:true});
             }
             (Ask::Value(_,v),Act::Slide(x)) if v.is_finite()=>{
+                if matches!(x,Slide::Seek(_)){self.cancel_native_seek();}
                 self.slide_to(x,v);self.slide_end(x);
             }
             (Ask::Text(_,t),act)=>{
@@ -2892,11 +2961,39 @@ impl App {
     }
 }
 
+fn discard_retiring_slide_preview(st:&mut State,s:&Slide)->u32{
+    match s {
+        Slide::Seek(_)=>{let _=st.seek_preview.take();topic::MEDIA},
+        Slide::Setting(SettingSlider::Scale)=>{st.settings_scale=None;topic::VIEW},
+        // The special paced Grab::SpotifyVolume uses its exact cancellation
+        // path above. Never commit even a generic provisional value here.
+        Slide::SpotifyVolume(_)=>{let _=st.spotify_volume.take();topic::MEDIA},
+        _=>0,
+    }
+}
+
 fn local_headset_right(slot:Slot,spot:&crate::ui::Spot,button:Button)->bool {
     button==Button::Right&&matches!(slot,Slot::Bar(Island::Status|Island::TrayGroup(_)))&&
         matches!(spot.act,Act::Tray(_))&&spot.drag.as_deref()==Some("control:headset")&&matches!(spot.alt,Act::Open(What::Menu(Menu::Bar)))
 }
 
+#[cfg(test)]
+#[test]
+fn real_side_axes_keep_status_order_and_dock_reorder_independent_of_cross_axis(){
+    use smooth_core::status_order::Item::{Weather,Sound,Clock};
+    let rows=vec![(Weather,rect(10.,10.,76.,30.)),(Sound,rect(10.,50.,50.,30.)),(Clock,rect(10.,90.,90.,30.))];
+    assert!(nonoverlapping_axis(&rows,true));assert!(!nonoverlapping_axis(&rows,false));
+    let side=StatusFrame{monitor:1,island:rect(0.,0.,110.,150.),scale:1.5,vertical:true,rows:rows.clone()};
+    assert_eq!(side.before(&Clock,20.,11.),Some(Some(&Weather)));
+    assert_eq!(side.before(&Weather,85.,125.),Some(None));
+    assert_eq!(side.before(&Weather,300.,65.),None);
+    let centres:Vec<_>=rows.iter().map(|(_,r)|axis_center(*r,true)).collect();
+    assert_eq!(drop_index(&centres,0,110.),2);assert_eq!(drop_index(&centres,2,15.),0);
+    let r=rect(0.,0.,100.,720.);assert!(local_anchor_drop_zone_axis(r,1024.,720.,109.,350.,true));
+    assert!(!local_anchor_drop_zone_axis(r,1024.,720.,113.,350.,true));assert!(!local_anchor_drop_zone_axis(r,1024.,720.,10.,720.,true));
+    let r=rect(924.,0.,100.,720.);assert!(local_anchor_drop_zone_axis(r,1024.,720.,914.,350.,true));
+    assert!(!local_anchor_drop_zone_axis(r,1024.,720.,911.,350.,true));
+}
 #[cfg(test)]
 #[test]
 fn legacy_headset_local_menu_does_not_require_a_native_callback(){
@@ -2940,6 +3037,42 @@ fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<P
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn side_geometry_retirement_clears_only_pending_native_and_scale_previews(){
+        use smooth_platform::media::Track;
+        let look=smooth_platform::util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En};
+        let mut st=State::new(Default::default(),look);
+        let at=Instant::now();let track=Track{app:"fixture".into(),title:"Synthetic track".into(),artist:"Fixture".into(),cover:None,
+            playing:false,position:23.,duration:200.,at,pill_progress:None,can_next:true,can_prev:true,can_toggle:true,can_seek:true,sources:1};
+        st.media_source=7;st.track=Some(track.clone());st.settings_scale=Some(137);
+        let saved=st.cfg.clone();
+        st.preview_native_seek(7,0.5);
+        assert_eq!(st.native_seek_position(st.track.as_ref().unwrap()),100.);
+        assert_eq!(st.track.as_ref().unwrap().position,23.);
+        assert_eq!(discard_retiring_slide_preview(&mut st,&Slide::Seek(7)),topic::MEDIA);
+        assert_eq!(st.native_seek_position(st.track.as_ref().unwrap()),23.);
+        assert_eq!(st.take_native_seek(7),None); // a queued old release has no target
+        assert_eq!(st.settings_scale,Some(137));
+        assert_eq!(discard_retiring_slide_preview(&mut st,&Slide::Setting(SettingSlider::Scale)),topic::VIEW);
+        assert_eq!(st.settings_scale,None);assert_eq!(st.cfg,saved);
+        st.preview_native_seek(7,0.25);
+        let mut periodic=track.clone();periodic.at+=Duration::from_secs(4);periodic.position+=0.25;
+        assert_eq!(st.track.as_ref(),Some(&periodic)); // existing accepted-equality branch retains the old observation
+        assert!(!st.seek_preview_replaced(7,Some(&periodic)));
+        assert!(st.seek_preview_current());
+        assert_eq!(st.native_seek_position(st.track.as_ref().unwrap()),50.);
+        assert_eq!(st.take_native_seek(7),Some(50.)); // a periodic equal refresh cannot spoil ordinary release
+        st.preview_native_seek(7,0.75);
+        let mut next=track;next.position=8.;next.at+=Duration::from_secs(1);
+        assert!(st.seek_preview_replaced(7,Some(&next)));
+        st.track=Some(next);
+        assert_eq!(st.native_seek_position(st.track.as_ref().unwrap()),8.);
+        assert_eq!(st.take_native_seek(7),None); // late observation never inherits preview
+        st.preview_native_seek(7,0.75);st.media_source=8;
+        assert_eq!(st.take_native_seek(7),None);
+        assert_eq!(discard_retiring_slide_preview(&mut st,&Slide::Volume),0);
+        assert_eq!(discard_retiring_slide_preview(&mut st,&Slide::Mic),0);
+    }
     #[test]
     fn local_anchor_release_stays_on_the_same_taskbar_strip(){
         use super::{local_anchor_drop_zone,rect};
