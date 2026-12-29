@@ -1,10 +1,8 @@
-name: Windows native review gate
-
-# One isolated review-branch creation; no PR, schedule, dispatch, or main trigger.
+name: 1.9 rebuild start-input-targeted native gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9.0-rebuild-start-input-targeted
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -12,40 +10,60 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-review
-  cancel-in-progress: true
+  group: zfr-190-review-native-start-input-targeted
+  cancel-in-progress: false
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9.0-rebuild-start-input-targeted' && github.event.created }}
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
     steps:
-      - name: Checkout exact review commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Checkout only the exact reviewed source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          ref: 93d8f09c56f7d4e2eabb7dab54c5338eb5e01b2c
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Install pinned Rust MSVC toolchain
-        shell: pwsh
+      - name: Verify source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "93d8f09c56f7d4e2eabb7dab54c5338eb5e01b2c"
+          test "$(git rev-parse 'HEAD^{tree}')" = "9cdcf510d345b10b79ec3344a9e418a1fce775ff"
+          git log -1 --format='%H %T %s'
+      - name: Prepare pinned Windows MSVC toolchain
         run: |
           rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc +1.90.0-x86_64-pc-windows-msvc --version
-
-      - name: Check all Windows-native targets
-        shell: pwsh
-        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --jobs 2
-
-      # Default tests only. The opt-in native desktop, account, hardware and
-      # live Spotify probes stay ignored. Fixtures use memory, loopback HTTP,
-      # uniquely named private kernel objects, and disposable child/files.
-      - name: Run default Windows-native tests
-        shell: pwsh
+      - name: Continue exact audio and observation tests after the verified default suite
         run: |
-          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
-          cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-start-input"
+          check() {
+            local expected="$1"
+            shift
+            cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features --jobs 2 "$@" | tee "$RUNNER_TEMP/exact-tenth-result.log"
+            grep -Fq "test result: ok. $expected passed; 0 failed" "$RUNNER_TEMP/exact-tenth-result.log"
+          }
+          cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-platform --lib --locked --no-default-features --jobs 2 audio::visualizer::tests -- --list | tee "$RUNNER_TEMP/exact-visualizer-list.log"
+          grep -Fq 'audio::visualizer::tests::silent_surround_channels_do_not_attenuate_stereo_visuals: test' "$RUNNER_TEMP/exact-visualizer-list.log"
+          check 8 -p smooth-platform --lib audio::visualizer::tests -- --test-threads=1
+          check 1 -p smooth-platform --lib saver_flag_is_independent_of_missing_battery_and_unknown_status -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth tray_wheel_ignores_only_current_resting_master_slot_and_preserves_delta_receipt -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth exact_saver_pause_retires_decorative_generation_and_requires_new_visible_feed -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth exact_all_apps_filter_never_changes_pins_folders_search_or_running_projection -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth selected_app_icon_falls_back_to_exact_original_without_old_pixels_or_repeat_loads -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth everything_has_a_translation -- --test-threads=1
+      - name: Exact offscreen Start, measured network and saver checks
+        run: |
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-start-input-offscreen"
+          for test in optional_start_geometry_keeps_every_old_action_and_safe_local_fallback network_bit_unit_labels_cover_full_short_and_panel_then_restore_legacy saver_pauses_only_media_wave_and_restores_existing_pill_pixels ui_polish_start_categories_hide_independently_without_repinning; do
+            cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --bin smooth --locked --no-default-features --jobs 2 "$test" -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/exact-tenth-offscreen.log"
+            grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/exact-tenth-offscreen.log"
+          done
