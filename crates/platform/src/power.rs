@@ -152,4 +152,4 @@ pub fn set_plan(id: u128) -> bool {
 
 #[path = "power_brightness.rs"]
 mod light;
-pub use light::{brightness, merge_preview, screen_for_monitor, Cmd, Controller, Group, GroupRequest, GroupResult, Screen, Snapshot, Target};
+pub use light::{brightness, merge_preview, screen_for_monitor, Cmd, Controller, Group, GroupRequest, GroupResult, GroupView, Screen, Snapshot, Target};

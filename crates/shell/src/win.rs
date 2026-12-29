@@ -520,6 +520,13 @@ pub const WAKE: u32 = WM_APP + 1;
 pub const STRIP: u32 = WM_APP + 2;
 
 pub fn push(e: Ev) {
+    // UI events can be consumed after a slow brightness worker's next
+    // member SET. Retire only the exact affected batch before enqueueing.
+    match &e{
+        Ev::OverlayVisibility(window)=>smooth_platform::power::GroupView::retire_window(*window),
+        Ev::Visible(..)|Ev::Display|Ev::Resumed|Ev::Ending=>smooth_platform::power::GroupView::retire_all(),
+        _=>{},
+    }
     // Revoke optional physical sound receipts as soon as the real session
     // or display message arrives, before the queued App reconciliation.
     if matches!(&e,Ev::Visible(..)|Ev::Display|Ev::Resumed|Ev::Ending){
@@ -543,6 +550,28 @@ pub fn push(e: Ev) {
             let _ = PostThreadMessageW(GetCurrentThreadId(), WM_NULL, WPARAM(0), LPARAM(0));
         }
     }
+}
+fn hibernate_revocation_waiting(q:&VecDeque<Ev>,input:isize,show:isize)->bool{
+    q.iter().any(|e|match e{
+        Ev::OverlayVisibility(h)=>*h==input||*h==show,
+        Ev::Visible(false)|Ev::Display|Ev::Resumed|Ev::Ending=>true,
+        _=>false,
+    })
+}
+/// WndProc can observe a hide after queuing a shortcut, but before App
+/// drains either event. A re-shown owner cannot inherit the prior offer.
+pub(crate) fn hibernate_invalidation_pending(input:isize,show:isize)->bool{
+    QUEUE.with_borrow(|q|hibernate_revocation_waiting(q,input,show))
+}
+#[test]
+fn queued_hide_cannot_rearm_an_old_hibernate_action_on_reshow(){
+    let queued=VecDeque::from([Ev::Key(13),Ev::OverlayVisibility(4)]);
+    assert!(matches!(queued.front(),Some(Ev::Key(13))));
+    assert!(hibernate_revocation_waiting(&queued,4,8));
+    assert!(hibernate_revocation_waiting(&queued,7,4));
+    assert!(!hibernate_revocation_waiting(&queued,7,8));
+    assert!(hibernate_revocation_waiting(&VecDeque::from([Ev::Display]),7,8));
+    assert!(!hibernate_revocation_waiting(&VecDeque::from([Ev::Visible(true)]),7,8));
 }
 pub fn next() -> Option<Ev> {
     let e = QUEUE.with_borrow_mut(|q| q.pop_front());
@@ -579,6 +608,12 @@ fn call_message() -> u32 {
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let me = id(h);
+        // Some SetWindowPos hides do not produce WM_SHOWWINDOW. Destruction
+        // must also retire the exact HWND before reuse on this UI thread.
+        if matches!(m,WM_DESTROY|WM_NCDESTROY)||matches!(m,WM_WINDOWPOSCHANGING|WM_WINDOWPOSCHANGED)
+            &&(l.0 as *const WINDOWPOS).as_ref().is_some_and(|position|position.flags.contains(SWP_HIDEWINDOW)){
+            smooth_platform::power::GroupView::retire_window(me);
+        }
         let (x, y) = ((l.0 & 0xffff) as i16 as i32, (l.0 >> 16 & 0xffff) as i16 as i32);
         let [shell, explorer, call] = IDS.get();
         match m {

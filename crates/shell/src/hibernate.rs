@@ -61,9 +61,11 @@ fn full_visible_row(app:&App,screen:&Overlay,surface:&Surface,slot:Slot,place:Pl
 }
 
 impl App{
-    pub(crate) fn refresh_hibernate_scope(&mut self,scope:Scope,renew:bool)->bool{
+    pub(crate) fn refresh_hibernate_scope(&mut self,scope:Scope,renew:bool,monitor:isize)->bool{
         // Old profiles do not even read the capability/power policy.
-        let allowed=self.st.cfg.general.hibernate_menu&&self.local_anchor_inputs_current()&&session::can_hibernate();
+        let current=|app:&Self|app.screen(monitor).is_some_and(|s|!crate::win::hibernate_invalidation_pending(s.input,s.show));
+        let allowed=self.st.cfg.general.hibernate_menu&&self.local_anchor_inputs_current()&&current(self)
+            &&session::can_hibernate()&&current(self);
         let changed=self.st.hibernate_offers.refresh(scope,allowed,renew);
         if changed{self.dirty|=topic::VIEW|topic::SEARCH;}changed
     }
@@ -85,22 +87,23 @@ impl App{
     }
     pub(crate) fn refresh_open_hibernate(&mut self){
         if !self.st.cfg.general.hibernate_menu{return;}
-        if self.shown.menu.as_ref().is_some_and(|p|p.what==What::Menu(Menu::Power)){
-            self.refresh_hibernate_scope(Scope::Menu,false);
+        if let Some(monitor)=self.shown.menu.as_ref().filter(|p|p.what==What::Menu(Menu::Power)).map(|p|p.monitor){
+            self.refresh_hibernate_scope(Scope::Menu,false,monitor);
         }
-        if self.panel()==Some(&What::Start)&&self.refresh_hibernate_scope(Scope::Search,false){
-            self.refresh_hibernate_search_results();
+        if let Some(monitor)=self.shown.panel.as_ref().filter(|p|p.what==What::Start).map(|p|p.monitor){
+            if self.refresh_hibernate_scope(Scope::Search,false,monitor){self.refresh_hibernate_search_results();}
         }
     }
     fn hibernate_current(&self,target:Target)->bool{
         self.local_anchor_inputs_current()&&self.st.hibernate_target(target.scope())==Some(target)
     }
     fn hibernate_source(&self,monitor:isize,slot:Slot,screen:&Overlay)->Option<u32>{
+        if crate::win::hibernate_invalidation_pending(screen.input,screen.show){return None;}
         let context=interactive_session()?;
         hibernate::source_permitted(self.local_anchor_inputs_current()&&screen.profile_inputs_ready(),
             screen.side!=Side::Gone,native_visible(screen.show),native_visible(screen.input),
             self.front().is_some_and(|(n,s)|s==slot&&self.screens[n].m.id==monitor&&self.screens[n].input==screen.input),
-            Some(context),true).then_some(context)
+            Some(context),!crate::win::hibernate_invalidation_pending(screen.input,screen.show)).then_some(context)
     }
     pub(crate) fn hibernate_from_menu(&mut self,target:Target,at:At){
         if target.scope()!=Scope::Menu||!self.hibernate_current(target)||at.slot!=Slot::Menu
@@ -141,7 +144,8 @@ impl App{
         if !session::can_hibernate(){
             self.retire_hibernate_offers();return;
         }
-        if !self.st.hibernate_offers.consume(target){return;}
+        if !self.hibernate_current(target)||self.screen(monitor).and_then(|screen|self.hibernate_source(monitor,slot,screen))!=Some(context)
+            ||!self.st.hibernate_offers.consume(target){return;}
         self.close(false);self.save();
         // Native route rechecks permission/capability immediately before the
         // only call. No deferred callback; no restart/shutdown/sleep fallback.

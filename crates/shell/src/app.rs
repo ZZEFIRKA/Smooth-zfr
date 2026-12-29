@@ -2044,6 +2044,19 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Ev::Shell(code, h) => self.shell(code, h),
             Ev::OverlayVisibility(h) => {
                 self.status_overlay_lost(h);
+                // The native event retires its exact view even if the
+                // same physical HWND has already been shown again.
+                let owner=|p:&Panel|self.screen(p.monitor).is_some_and(|s|s.input==h||s.show==h);
+                let quick=self.shown.panel.as_ref().is_some_and(|p|p.what==What::Quick(Quick::Main)&&owner(p));
+                let recent=self.shown.menu.as_ref().is_some_and(|p|matches!(p.what,What::Menu(Menu::AppRecent(_)))&&owner(p));
+                let power_menu=self.st.cfg.general.hibernate_menu&&self.shown.menu.as_ref().is_some_and(|p|p.what==What::Menu(Menu::Power)&&owner(p));
+                let power_search=self.st.cfg.general.hibernate_menu&&self.shown.panel.as_ref().is_some_and(|p|p.what==What::Start&&owner(p));
+                if quick{self.retire_brightness_group_view();}
+                if recent||power_menu{self.close_menu();}
+                if power_search{
+                    self.st.hibernate_offers.retire(smooth_core::hibernate::Scope::Search);
+                    self.refresh_hibernate_search_results();
+                }
                 if self.battery_edit_panel()&&self.shown.panel.as_ref().and_then(|p|self.screen(p.monitor))
                     .is_some_and(|s|s.input==h||s.show==h){self.retire_battery_edits();}
                 // A reported hide retires its exact window lease even if it
@@ -3720,6 +3733,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Observation::new(epoch,all.iter().map(|m|(m.id,Display{name:m.name.clone(),primary:m.primary,x:m.x,y:m.y,w:m.w,h:m.h,scale_bits:m.scale.to_bits()})).collect())
     }
     fn build(&mut self) -> Result<()> {
+        crate::recent_labels::cancel_worker();self.st.recent_label_view.retire();
         self.st.disk_choice.retire();
         self.retire_brightness_group_view();
         self.clear_layout_hint();
@@ -4983,7 +4997,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             if self.st.cfg.general.hibernate_menu{
                 self.retire_hibernate_offers();
                 if what==What::Start{
-                    self.refresh_hibernate_scope(smooth_core::hibernate::Scope::Search,true);
+                    self.refresh_hibernate_scope(smooth_core::hibernate::Scope::Search,true,monitor);
                     self.refresh_hibernate_search_results();
                 }
             }
@@ -5235,7 +5249,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         match w {
             What::Notebook => self.book_open(),
             What::Start => {
-                self.refresh_hibernate_scope(smooth_core::hibernate::Scope::Search,true);
+                self.refresh_hibernate_scope(smooth_core::hibernate::Scope::Search,true,self.st.monitor);
                 crate::search_identity::advance(&mut self.st);
                 self.st.browsing = false;
                 self.st.rank = Rank::Relevant;
@@ -5448,7 +5462,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if let What::Menu(Menu::AppRecent(serial))=&what{
             if self.st.recent_label_view.active(*serial,monitor).is_none(){return;}
         }else{crate::recent_labels::cancel_worker();self.st.recent_label_view.retire();}
-        if what==What::Menu(Menu::Power){self.refresh_hibernate_scope(smooth_core::hibernate::Scope::Menu,true);}
+        if what==What::Menu(Menu::Power){self.refresh_hibernate_scope(smooth_core::hibernate::Scope::Menu,true,monitor);}
         else{self.st.hibernate_offers.retire(smooth_core::hibernate::Scope::Menu);}
         self.retire_battery_edits();
         self.cancel_pending_tray_toggle();

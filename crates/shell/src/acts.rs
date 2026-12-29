@@ -76,7 +76,8 @@ impl App {
             ||at.monitor!=apply.target.monitor||!self.st.group_brightness_apply_current(&apply)
             ||!self.shown.panel.as_ref().is_some_and(|p|p.what==What::Quick(Quick::Main)&&p.monitor==at.monitor){return;}
         let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone)else{return;};
-        let visible=|h|unsafe{windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(util::hwnd(h)).as_bool()};
+        let visible=|h|unsafe{use windows::Win32::UI::WindowsAndMessaging::{IsIconic,IsWindowVisible};
+            IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
         if !visible(screen.show)||!visible(screen.input)||!self.front().is_some_and(|(n,slot)|slot==at.slot&&self.screens[n].m.id==at.monitor){return;}
         let Some(surface)=screen.surface(at.slot).filter(|s|s.what==What::Quick(Quick::Main))else{return;};
         let rendered=surface.page.order().into_iter().any(|place|{
@@ -86,10 +87,16 @@ impl App {
                 &&r.offset(surface.rect.x,surface.rect.y)==at.from
         });
         if !rendered{return;}
+        let (input,show)=(screen.input,screen.show);
         let Some(current)=self.st.group_brightness_target(at.monitor)else{return;};
         let Some(lease)=self.to.light.group_lease()else{return;};
         let Some(request)=self.st.brightness_group.begin(&current,&apply,lease)else{return;};
-        if self.to.light.send(smooth_platform::power::Cmd::SetGroup(request.clone())).is_err(){self.st.brightness_group.failed_send(&request);}
+        let view=smooth_platform::power::GroupView::capture(input,show);
+        // Bind actual native visibility only after one fresh explicit Apply
+        // was admitted. No other group or individual slider is authorized.
+        if !view.is_some_and(|view|self.to.light.send(smooth_platform::power::Cmd::SetGroup(request.clone(),view)).is_ok()){
+            self.st.brightness_group.failed_send(&request);
+        }
         self.dirty|=topic::SOUND;
     }
     fn sound_control(&mut self, edit: SoundEdit, at: At) {

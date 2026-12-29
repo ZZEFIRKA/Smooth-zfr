@@ -1997,7 +1997,7 @@ impl App {
             Field::NoteSearch=>{self.st.book.offsets[1]=0;self.dirty|=topic::EDIT;}
 
             Field::Search => {
-                self.refresh_hibernate_scope(smooth_core::hibernate::Scope::Search,false);
+                self.refresh_hibernate_scope(smooth_core::hibernate::Scope::Search,true,self.st.monitor);
                 crate::search_identity::advance(&mut self.st);
                 self.st.browsing = true;
                 self.reveal = true;

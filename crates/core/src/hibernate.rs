@@ -11,7 +11,9 @@ impl Offers{
     pub fn target(&self,scope:Scope)->Option<Target>{match scope{Scope::Menu=>self.menu,Scope::Search=>self.search}}
     pub fn refresh(&mut self,scope:Scope,allowed:bool,renew:bool)->bool{
         let old=self.target(scope);
-        if allowed&&!renew&&old.is_some(){return false;}
+        // An ambient capability recheck may revoke, never grant or
+        // recreate a receipt after the native view hides.
+        if allowed&&!renew{return false;}
         let new=if allowed{
             self.next.checked_add(1).map(|serial|{self.next=serial;Target{scope,serial}})
         }else{None};
@@ -95,7 +97,9 @@ mod tests{
         assert!(v.refresh(Scope::Menu,true,true));let next=v.target(Scope::Menu).unwrap();
         assert!(!v.consume(menu));assert_eq!(v.target(Scope::Search),Some(search));
         assert!(v.refresh(Scope::Menu,false,false));assert!(!v.consume(next));
-        assert!(v.refresh(Scope::Menu,true,false));let current=v.target(Scope::Menu).unwrap();
+        assert!(!v.refresh(Scope::Menu,true,false)); // same window shown again is not a new user request
+        assert_eq!(v.target(Scope::Menu),None);
+        assert!(v.refresh(Scope::Menu,true,true));let current=v.target(Scope::Menu).unwrap();
         assert!(v.consume(current));assert!(!v.consume(current));assert!(!v.consume(search));
         assert_eq!(v.target(Scope::Search),None);
     }
