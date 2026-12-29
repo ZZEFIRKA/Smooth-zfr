@@ -1,10 +1,8 @@
-name: Windows native review gate
-
-# One isolated review-branch creation; no PR, schedule, dispatch, or main trigger.
+name: 1.9 rebuild astra-combined-experimental native gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9.0-astra-combined-experimental
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -12,40 +10,70 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-review
-  cancel-in-progress: true
+  group: zfr-190-review-native-astra-combined-experimental
+  cancel-in-progress: false
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9.0-astra-combined-experimental' && github.event.created }}
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
     steps:
-      - name: Checkout exact review commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Checkout only the exact reviewed source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          ref: 6a0d7d3200954e108c83b7bf77205220aa84fe57
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Install pinned Rust MSVC toolchain
-        shell: pwsh
+      - name: Verify source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "6a0d7d3200954e108c83b7bf77205220aa84fe57"
+          test "$(git rev-parse 'HEAD^{tree}')" = "853703092f065ba5bee664935ea309fe7602bc5d"
+          git log -1 --format='%H %T %s'
+      - name: Prepare pinned Windows MSVC toolchain
         run: |
           rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc +1.90.0-x86_64-pc-windows-msvc --version
-
-      - name: Check all Windows-native targets
-        shell: pwsh
-        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --jobs 2
-
-      # Default tests only. The opt-in native desktop, account, hardware and
-      # live Spotify probes stay ignored. Fixtures use memory, loopback HTTP,
-      # uniquely named private kernel objects, and disposable child/files.
-      - name: Run default Windows-native tests
-        shell: pwsh
+      - name: Check Windows-native targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --no-default-features --jobs 2
+      - name: Run default tests only
+        run: SMOOTH_HOME="$RUNNER_TEMP/smooth190-tests" cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --no-default-features --jobs 2 -- --test-threads=1
+      - name: Exact combined source and synthetic authority checks
         run: |
-          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
-          cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-combined-experimental"
+          check() {
+            local expected="$1"
+            shift
+            cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features --jobs 2 "$@" | tee "$RUNNER_TEMP/exact-combined-result.log"
+            grep -Fq "test result: ok. $expected passed; 0 failed" "$RUNNER_TEMP/exact-combined-result.log"
+          }
+          check 2 -p smooth-core --test profile_1_8_3 -- --test-threads=1
+          check 9 -p smooth-core --lib touch_route::tests -- --test-threads=1
+          check 1 -p smooth-core --lib a_docked_keyboard_takes_room_and_a_floating_one_does_not -- --test-threads=1
+          check 1 -p smooth-core --lib malformed_mount_never_removes_unrelated_display_or_workspace_settings -- --test-threads=1
+          check 1 -p smooth-core --lib combined_experiments_roundtrip_without_rewriting_stock_or_older_profiles -- --test-threads=1
+          check 1 -p smooth-core --lib exact_gpu_selection_rejects_recycled_names_views_and_ambiguous_live_signatures -- --test-threads=1
+          check 1 -p smooth-platform --lib disabled_or_revoked_lease_never_initializes_native_gpu_queries -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth gpu_adapter_same_label_rows_cannot_inherit_pointer_keyboard_or_uia_choice -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth gpu_lease_needs_the_current_visible_surface -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth native_vertical_edge_keeps_the_exact_upright_app_tray_and_blank_rows -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth side_geometry_retirement_clears_only_pending_native_and_scale_previews -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth obscured_keyboard_suspends_raw_editor_input_but_keeps_native_lifecycle -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth viewport_identity_tracks_real_viewport_and_scale_not_dock_count -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth combined_side_or_docked_keyboard_never_grows_the_bar -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth everything_has_a_translation -- --test-threads=1
+      - name: Offscreen constrained preview, input and side metric parity
+        run: |
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-combined-experimental-offscreen"
+          for test in admitted_side_keeps_exact_status_detached_hits_and_failed_fit_keeps_old_horizontal combined_upright_metrics_retain_full_width_and_gpu_ignores_compact_mode restricted_start_renders_the_measured_compact_body_and_exact_more_actions_after_scroll restricted_viewport_windows_preview_keeps_measured_columns_exact_local_hits_and_thumbnails restricted_viewport_timer_presets_keep_all_sixteen_exact_receipts_inside_actual_menu restricted_viewport_switcher_keeps_all_exact_windows_and_selected_tile extreme_restricted_grids_keep_exact_scroll_rows_and_selected_switch_target spotify_internal_volume_is_read_only_without_live_device_authority; do
+            cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --bin smooth --locked --no-default-features --jobs 2 "$test" -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/exact-combined-offscreen.log"
+            grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/exact-combined-offscreen.log"
+          done
