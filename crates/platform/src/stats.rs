@@ -6,6 +6,7 @@ use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp,NET_LUID_LH};
 #[path="stats_traffic.rs"] mod traffic_model;
 #[path="stats_disk_activity.rs"] mod disk_model;
+pub use disk_model::ActivityVolume;
 #[path="stats_process.rs"] mod process_model;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
@@ -22,6 +23,9 @@ pub struct Disk {
     pub total: u64,
     /// Logical-volume activity, 0–1. None is unmeasured, not idle.
     pub busy: Option<f32>,
+    /// A proved unique current mount only from the same existing Activity
+    /// sample. Capacity-only reads never publish a volume identity.
+    pub activity_identity:Option<ActivityVolume>,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Stats {
@@ -128,6 +132,7 @@ impl Sampler {
         }
         for d in disks {
             d.busy = values.iter().find(|(letter, _)| *letter == d.letter).map(|(_, value)| *value);
+            d.activity_identity=disk_model::activity_volume(&query.mounts,d.letter,d.busy);
         }
     }
 
@@ -246,7 +251,7 @@ fn read_disks(bind_mounts: bool) -> (Vec<Disk>, Vec<disk_model::Mount>) {
         }
         let mut b = [0u16; 64];
         let _ = unsafe { GetVolumeInformationW(&root, Some(&mut b), None, None, None, None) };
-        disks.push(Disk { letter, label: crate::util::text(&b), free, total, busy: None });
+        disks.push(Disk { letter, label: crate::util::text(&b), free, total, busy: None, activity_identity:None });
         if let Some(id) = mount { mounts.push((letter, id)); }
     }
     (disks, mounts)

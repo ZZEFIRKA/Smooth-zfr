@@ -1388,7 +1388,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     fn apply_stats_scope(&mut self, old: crate::stats_scope::Scope, scope: crate::stats_scope::Scope, grant: bool) {
         if old.capacity != scope.capacity { self.st.stats.disks.clear(); }
-        if old.activity != scope.activity { for d in &mut self.st.stats.disks { d.busy = None; } }
+        if old.activity != scope.activity || old.capacity != scope.capacity {
+            for d in &mut self.st.stats.disks {d.busy=None;d.activity_identity=None;}
+            self.st.disk_choice.update_scope(scope.activity);
+            self.st.disk_choice.retire();
+            if self.st.disk_activity_enabled(){self.dirty|=topic::DISK_TARGETS;}
+        }
         if old.top != scope.top { self.st.top.clear(); }
         self.dirty |= topic::STATS;
         let _ = self.to.stats.send(jobs::StatsRequest::Visibility(scope));
@@ -2060,6 +2065,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 // transient read-only Recent labels were shown. Drop the
                 // view, not a background read, and never cache its labels.
                 if self.shown.menu.as_ref().is_some_and(|p|matches!(p.what,What::Menu(Menu::AppRecent(_)))){self.close_menu();}
+                self.refresh_open_hibernate();
                 if self.st.invalidate_status_date() { self.dirty |= topic::VIEW | topic::CLOCK; }
                 // SPI_SETDESKWALLPAPER
                 if what == 0x14 {
@@ -2094,6 +2100,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
             Ev::Visible(on) => {
+                if !on {self.st.disk_choice.retire();}
+                if !on&&self.st.cfg.general.hibernate_menu{self.retire_hibernate_offers();}
                 if !on {self.retire_brightness_group_view();}
                 if !on { self.clear_layout_hint(); self.reset_weather_detail(); self.st.retire_timer_actions(); self.local_calendar_refresh.invalidate(); self.retire_clip_ocr(); }
                 if !on && self.st.clip_qr.take().is_some() { self.dirty |= topic::CLIP_SELECTION; }
@@ -2119,7 +2127,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 self.dirty |= topic::CLOCK;
             }
-            Ev::Power => self.power(),
+            Ev::Power => {self.power();self.refresh_open_hibernate();},
             Ev::Explorer => {
                 // Our own tray also broadcasts TaskbarCreated, once per top-level
                 // window. Do not remove and re-register a healthy appbar each time.
@@ -3266,12 +3274,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Msg::Stats(mut s, top, scope) => {
                 let current = self.stats_scope.current();
+                // Only measured identity/label changes republish the optional
+                // selection rows. Rate/percent ticks create no Settings churn.
+                let catalog=|rows:&[os::stats::Disk]|rows.iter().filter_map(|d|d.activity_identity.map(|id|(id,d.label.clone()))).collect::<Vec<_>>();
+                let previous=st.disk_activity_enabled().then(||catalog(&st.stats.disks));
                 if !current.capacity_accepts(scope) {
                     // A queued capacity result must not replace the currently
                     // accepted mount list, nor make hidden data reappear.
                     s.disks = if current.capacity.is_some() { std::mem::take(&mut st.stats.disks) } else { vec![] };
                 } else if !current.activity_accepts(scope) {
-                    for d in &mut s.disks { d.busy = None; }
+                    for d in &mut s.disks {d.busy=None;d.activity_identity=None;}
                 }
                 st.cpu.push_back(s.cpu);
                 if let (Some(down),Some(up))=(s.down,s.up){
@@ -3282,6 +3294,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 while st.traffic.len() > 60 {
                     st.traffic.pop_front();
+                }
+                if previous.is_some_and(|rows|rows!=catalog(&s.disks)){
+                    st.disk_choice.retire();self.dirty|=topic::DISK_TARGETS;
                 }
                 st.stats = s;
                 if current.top_accepts(scope) {
@@ -3705,6 +3720,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Observation::new(epoch,all.iter().map(|m|(m.id,Display{name:m.name.clone(),primary:m.primary,x:m.x,y:m.y,w:m.w,h:m.h,scale_bits:m.scale.to_bits()})).collect())
     }
     fn build(&mut self) -> Result<()> {
+        self.st.disk_choice.retire();
         self.retire_brightness_group_view();
         self.clear_layout_hint();
         self.revoke_desktop_index();
@@ -3745,6 +3761,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
+        self.st.disk_choice.retire();
+        self.st.hibernate_offers.retire_all();
         self.retire_brightness_group_view();
         crate::recent_labels::cancel_worker();self.st.recent_label_view.retire();
         self.clear_layout_hint();
@@ -3963,6 +3981,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         };
         let Some(input)=self.screen(ready.placement.monitor).map(|s|s.input)else{return;};
         let saved=self.settings_resume.take().unwrap();
+        self.st.disk_choice.retire();
         self.st.display_profiles.retire_edits();
         self.st.retire_workspace_suggestion_edits();
         self.retire_battery_edits();
@@ -4918,6 +4937,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.cancel_pending_tray_toggle();
         self.cancel_tray_loan();
         if matches!(what,What::Settings(_)) || matches!(self.panel(),Some(What::Settings(_))) {
+            self.st.disk_choice.retire();
             self.st.display_profiles.retire_edits();
             self.st.retire_panel_merge();self.st.retire_workspace_suggestion_edits();
         }
@@ -4960,6 +4980,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         });
         if self.panel() == Some(&What::Start) && (what != What::Start || self.st.monitor != monitor) {
             self.cancel_file_search();
+            if self.st.cfg.general.hibernate_menu{
+                self.retire_hibernate_offers();
+                if what==What::Start{
+                    self.refresh_hibernate_scope(smooth_core::hibernate::Scope::Search,true);
+                    self.refresh_hibernate_search_results();
+                }
+            }
         }
         let fresh = self.panel() != Some(&what);
         if fresh || self.shown.panel.as_ref().is_some_and(|p| p.monitor != monitor) {
@@ -5015,6 +5042,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        if self.st.cfg.general.hibernate_menu&&self.panel()==Some(&What::Start){self.retire_hibernate_offers();}
         if self.panel()==Some(&What::Home){self.st.retire_timer_actions();}
         self.reset_weather_detail();
         self.retire_clip_ocr();
@@ -5026,6 +5054,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if self.panel()==Some(&What::Quick(Quick::Main))||what==What::Quick(Quick::Main){self.retire_brightness_group_view();}
         self.cancel_tray_loan();
         if matches!(what,What::Settings(_)) || matches!(self.panel(),Some(What::Settings(_))) {
+            self.st.disk_choice.retire();
             self.st.display_profiles.retire_edits();
             self.st.retire_panel_merge();self.st.retire_workspace_suggestion_edits();
         }
@@ -5206,6 +5235,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         match w {
             What::Notebook => self.book_open(),
             What::Start => {
+                self.refresh_hibernate_scope(smooth_core::hibernate::Scope::Search,true);
                 crate::search_identity::advance(&mut self.st);
                 self.st.browsing = false;
                 self.st.rank = Rank::Relevant;
@@ -5319,6 +5349,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn close(&mut self, back: bool) { self.close_inner(back, true); }
     pub(crate) fn close_after_switch(&mut self) { self.close_inner(false, false); }
     fn close_inner(&mut self, back: bool, cancel_switch: bool) {
+        if self.st.cfg.general.hibernate_menu&&self.panel()==Some(&What::Start){self.retire_hibernate_offers();}
         self.calendar_wheel.reset();
         if self.panel()==Some(&What::Home){self.st.retire_timer_actions();}
         self.st.settings_file.retire_view();
@@ -5345,7 +5376,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             return;
         };
         if p.what == What::Settings(Page::About) { self.retire_rollback_preview(); }
-        if matches!(p.what,What::Settings(_)){self.st.display_profiles.retire_edits();self.st.retire_panel_merge();self.st.retire_workspace_suggestion_edits();}
+        if matches!(p.what,What::Settings(_)){self.st.disk_choice.retire();self.st.display_profiles.retire_edits();self.st.retire_panel_merge();self.st.retire_workspace_suggestion_edits();}
         if p.what==What::Quick(Quick::Sound){self.st.retire_sound_controls();}
         if p.what==What::Quick(Quick::Main){self.retire_brightness_group_view();}
         if matches!(p.what,What::Home|What::Music){self.clear_media_refresh();}
@@ -5389,6 +5420,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     fn clear_menu(&mut self) -> bool {
         crate::recent_labels::cancel_worker();self.st.recent_label_view.retire();
+        self.st.hibernate_offers.retire(smooth_core::hibernate::Scope::Menu);
         self.search_menu_guard = None;
         if let Some(menu)=self.shown.menu.take(){
             if matches!(menu.what,What::Menu(Menu::TimerPresets(_))){self.st.retire_timer_actions();self.dirty|=topic::TIMER;}
@@ -5416,6 +5448,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if let What::Menu(Menu::AppRecent(serial))=&what{
             if self.st.recent_label_view.active(*serial,monitor).is_none(){return;}
         }else{crate::recent_labels::cancel_worker();self.st.recent_label_view.retire();}
+        if what==What::Menu(Menu::Power){self.refresh_hibernate_scope(smooth_core::hibernate::Scope::Menu,true);}
+        else{self.st.hibernate_offers.retire(smooth_core::hibernate::Scope::Menu);}
         self.retire_battery_edits();
         self.cancel_pending_tray_toggle();
         self.cancel_tray_loan();
@@ -6457,6 +6491,26 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if !self.st.display_profiles.matches(&current) {return;}
         self.set(|c|{edit.apply_proven(&mut c.bar);});
     }
+    pub(crate) fn edit_disk_activity(&mut self,edit:crate::disk_activity_choice::Edit,at:crate::acts::At){
+        if self.run.hands_off||self.run.trial||!self.visible||self.quit||!win::display_inputs_current()
+            ||self.shown.menu.is_some()||at.slot!=Slot::Sheet||at.monitor!=edit.monitor{return;}
+        self.sync_stats_scope(false); // revoke only; Settings cannot request a provider sample
+        if !self.st.disk_activity_edit_current(edit)||edit.scope!=self.stats_scope.current().activity.filter(|s|*s!=0&&*s!=u64::MAX){return;}
+        let Some(panel)=self.shown.panel.as_ref().filter(|p|matches!(p.what,What::Settings(_))&&p.monitor==at.monitor)else{return;};
+        let visible=|h|unsafe{IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&s.side!=Side::Gone&&visible(s.show)&&visible(s.input))else{return;};
+        if !self.front().is_some_and(|(n,slot)|slot==at.slot&&self.screens[n].m.id==at.monitor){return;}
+        let Some(surface)=screen.surface(at.slot).filter(|s|s.what==panel.what)else{return;};
+        let rendered=surface.page.order().into_iter().any(|place|{
+            let Some(spot)=surface.page.spot(place)else{return false;};let Some(r)=surface.page.place(place)else{return false;};
+            matches!(&spot.act,Act::DiskActivitySelect(current) if *current==edit)
+                &&(!matches!(place,crate::surface::Place::Body(_))||surface.page.in_view(r))&&r.offset(surface.rect.x,surface.rect.y)==at.from
+        });
+        if !rendered||!self.st.disk_activity_edit_current(edit){return;}
+        let rows=self.st.disk_activity_rows().collect::<Vec<_>>();
+        // A purely local visual choice; no Config save and no native command.
+        if self.st.disk_choice.apply(edit,rows.into_iter()) {self.dirty|=topic::STATS|topic::DISK_TARGETS;}
+    }
     pub(crate) fn edit_battery_pin(&mut self,edit:crate::views::device_battery::Edit,at:crate::acts::At){
         if self.run.hands_off||self.run.trial||!self.visible||self.quit||!win::display_inputs_current()||self.st.display_profiles.pending()
             ||self.shown.menu.is_some()||!edit.current(&self.st){return;}
@@ -6485,6 +6539,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let saver_was=self.st.pause_wave_for_saver();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        if was.bar.disk!=self.st.cfg.bar.disk||was.bar.order.contains(&Island::Disk)!=self.st.cfg.bar.order.contains(&Island::Disk){
+            self.st.disk_choice.clear_selection();self.dirty|=topic::DISK_TARGETS;
+        }
+        if was.general.hibernate_menu!=self.st.cfg.general.hibernate_menu{
+            self.retire_hibernate_offers();
+        }
         self.saver_wave_changed(saver_was);
         if was.home.timer!=self.st.cfg.home.timer||was.home.timer_presets!=self.st.cfg.home.timer_presets{
             self.st.retire_timer_actions();

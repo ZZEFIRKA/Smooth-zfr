@@ -92,6 +92,9 @@ impl Target {
         (raw_pid != 0 && window.pid != 0).then(|| Self::new(ActionKey::Window(window.hwnd), Guard::window(window, raw_pid)))
     }
     fn live(&self, st: &State) -> bool {
+        if let ActionKey::Session(Session::Hibernate(target))=&self.0.primary{
+            if st.hibernate_target(target.scope())!=Some(*target){return false;}
+        }
         match (&self.0.primary, &self.0.guard) {
             (ActionKey::Launch(id), Guard::App { .. }) => st.app_action(id).is_some_and(|app| Guard::app(app) == self.0.guard),
             (ActionKey::Window(hwnd), Guard::Window { raw_pid, .. }) => st.wins.iter().find(|w| w.hwnd == *hwnd).is_some_and(|w| Guard::window(w, *raw_pid) == self.0.guard),
@@ -566,6 +569,7 @@ enum Activation {
     BrightnessGroupApply(crate::brightness_group::Apply),
     SpotifyVolume(crate::spotify_volume::Source,Option<u8>),
     SoundControl(crate::state::SoundEdit),
+    DiskActivitySelect(crate::disk_activity_choice::Edit),
     SpotifyCommand(SpotifyCommandKey),
     MediaPreview(u64, smooth_platform::media::Button),
     MediaTrack(u64, smooth_platform::media::TransportAction),
@@ -590,6 +594,7 @@ enum Activation {
 enum TaskbarCommand {
     Activate(String), Menu(String), DiscordMenu(String,smooth_platform::wins::WindowBirth), Recent(smooth_core::recent_labels::Target),
     Close(String), End(String), Window(isize), CloseWindow(isize),
+    Hibernate(smooth_core::hibernate::Target),
 }
 impl TaskbarCommand {
     fn of(act: &Act) -> Option<Self> {
@@ -602,6 +607,7 @@ impl TaskbarCommand {
             Act::EndTask(id) => Self::End(id.clone()),
             Act::Window(h) => Self::Window(*h),
             Act::CloseWindow(h) => Self::CloseWindow(*h),
+            Act::Session(Session::Hibernate(target))=>Self::Hibernate(*target),
             _ => return None,
         })
     }
@@ -646,6 +652,8 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
     } else if let Act::SpotifyVolume(source,percent)=act {
         Some(ActivationKey(Activation::SpotifyVolume(source.clone(),Some(*percent))))
 
+    } else if let Act::DiskActivitySelect(edit)=act {
+        Some(ActivationKey(Activation::DiskActivitySelect(*edit)))
     } else if let Act::SoundControl(edit)=act {
         Some(ActivationKey(Activation::SoundControl(edit.clone())))
     } else if let Act::BatteryPin(edit)=act {

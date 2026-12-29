@@ -767,6 +767,17 @@ impl Page {
     pub fn in_view(&self, r: Rect) -> bool {
         self.body.as_ref().is_none_or(|b| r.bottom() > b.area.y + 2.0 && r.y < b.area.bottom() - 2.0)
     }
+    /// Consequential explicit commands require the complete actionable row
+    /// inside the real glass, and inside the scrolled body when applicable.
+    pub(crate) fn whole_row_visible(&self,p:Place,glass:Rect)->bool{
+        let Some(r)=self.place(p)else{return false;};
+        let xywh=|r:Rect|[r.x,r.y,r.w,r.h];
+        let contains=|container:Rect|smooth_core::hibernate::full_row(xywh(container),xywh(r));
+        contains(rect(0.,0.,glass.w,glass.h))&&match p{
+            Place::Body(_)=>self.body.as_ref().is_some_and(|b|contains(b.area)),
+            Place::Chrome(_)=>true,
+        }
+    }
     /// All places in reading order: what is above the scrolled part, the part itself, the rest.
     pub fn order(&self) -> Vec<Place> {
         let chrome = (0..self.out.spots.len()).map(Place::Chrome);

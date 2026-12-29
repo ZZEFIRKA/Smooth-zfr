@@ -342,6 +342,7 @@ pub enum Slide {
 pub enum Session {
     Lock,
     Sleep,
+    Hibernate(smooth_core::hibernate::Target),
     SignOut,
     Restart,
     ShutDown,
@@ -503,6 +504,7 @@ pub enum Act {
     Disconnect(u64, String),
     MuteMic,
     SoundControl(SoundEdit),
+    DiskActivitySelect(crate::disk_activity_choice::Edit),
     ApplyBrightnessGroup(crate::brightness_group::Apply),
     ShowAppAudioRouting(bool),
     Mute,
@@ -924,6 +926,7 @@ pub struct State {
     pub attention: HashSet<isize>,
     pub tasks: Vec<Task>,
     pub recent_label_view:smooth_core::recent_labels::Session,
+    pub hibernate_offers:smooth_core::hibernate::Offers,
     pub order: Vec<String>,
     pub taskbar_pins: Vec<String>,
     pub native_pin_status: smooth_core::pins::ReadStatus,
@@ -979,6 +982,7 @@ pub struct State {
     pub in_use: os::privacy::InUse,
 
     pub stats: os::stats::Stats,
+    pub(crate) disk_choice:crate::disk_activity_choice::Session,
     pub cpu: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
@@ -1072,6 +1076,29 @@ fn cached_native_start(bar: &smooth_core::config::Bar) -> Option<smooth_core::pi
 }
 
 impl State {
+    pub(crate) fn disk_activity_enabled(&self)->bool{
+        self.cfg.bar.order.contains(&Island::Disk)&&self.cfg.bar.disk==smooth_core::config::DiskShows::Activity
+    }
+    pub(crate) fn disk_activity_rows(&self)->impl Iterator<Item=os::stats::ActivityVolume>+'_ {
+        self.stats.disks.iter().filter_map(|d|d.activity_identity.filter(|id|id.letter()==d.letter&&d.busy.is_some_and(|v|v.is_finite()&&(0.0..=1.0).contains(&v))))
+    }
+    pub(crate) fn disk_activity_edit(&self,monitor:isize,pick:crate::disk_activity_choice::Pick)->Option<crate::disk_activity_choice::Edit>{
+        if !self.disk_activity_enabled()||self.display_profiles.pending()||self.display_profiles.key(monitor).is_none(){return None;}
+        self.disk_choice.bind(monitor,pick,self.disk_activity_rows())
+    }
+    pub(crate) fn disk_activity_edit_current(&self,edit:crate::disk_activity_choice::Edit)->bool{
+        self.disk_activity_edit(edit.monitor,edit.pick)==Some(edit)
+    }
+    pub(crate) fn disk_activity_selected(&self)->Option<os::stats::ActivityVolume>{
+        if !self.disk_activity_enabled(){return None;}
+        match self.disk_choice.selected(){crate::disk_activity_choice::Pick::First=>None,crate::disk_activity_choice::Pick::Volume(target)=>Some(target)}
+    }
+    pub(crate) fn disk_bar_sample(&self)->Option<&os::stats::Disk>{
+        if self.disk_activity_selected().is_none(){return self.stats.disks.first();}
+        let target=self.disk_choice.visible_volume(self.disk_activity_rows())?;
+        self.stats.disks.iter().find(|d|d.activity_identity==Some(target)&&d.letter==target.letter()
+            &&d.busy.is_some_and(|v|v.is_finite()&&(0.0..=1.0).contains(&v)))
+    }
     pub(crate) fn group_brightness_target(&self,monitor:isize)->Option<crate::brightness_group::Target>{
         if !self.cfg.general.group_brightness||self.display_profiles.pending(){return None;}
         let visible=self.display_profiles.entries().iter().map(|(id,_)|self.display_profiles.key(*id).map(|name|(*id,name.to_owned()))).collect::<Option<Vec<_>>>()?;
@@ -1173,6 +1200,7 @@ impl State {
             agents: None,
             tasks: vec![],
             recent_label_view:Default::default(),
+            hibernate_offers:Default::default(),
             order: vec![],
             taskbar_pins: vec![],
             native_pin_status: Default::default(),
@@ -1213,6 +1241,7 @@ impl State {
             plans: vec![],
             in_use: Default::default(),
             stats: Default::default(),
+            disk_choice: Default::default(),
             cpu: Default::default(),
             traffic: Default::default(),
             top: vec![],
@@ -1535,6 +1564,9 @@ impl State {
         unresolved_window(id) || self.known_browser_profile(id) || self.wins.iter().any(|w|
             self.owner.get(&w.hwnd).is_some_and(|a| a.eq_ignore_ascii_case(id))
                 && self.wins.iter().any(|other| other.pid == w.pid && self.known_browser_profile(&other.aumid)))
+    }
+    pub(crate) fn hibernate_target(&self,scope:smooth_core::hibernate::Scope)->Option<smooth_core::hibernate::Target>{
+        if self.cfg.general.hibernate_menu{self.hibernate_offers.target(scope)}else{None}
     }
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)

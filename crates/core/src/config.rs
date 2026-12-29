@@ -307,6 +307,9 @@ pub struct General {
     /// Optional local system-tools menu; old profiles keep native Win+X.
     #[serde(skip_serializing_if="switch_screen_off")]
     pub system_tools_key: bool,
+    /// Optional explicit Hibernate entry, only with current Windows permission.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub hibernate_menu:bool,
     /// Optional passive lock-key indicator on an already visible existing pill.
     #[serde(skip_serializing_if="switch_screen_off")]
     pub lock_key_hint: bool,
@@ -679,6 +682,7 @@ impl Default for General {
             panel_keys: [0,1,2],
             ctrl_esc_key: false,
             system_tools_key: false,
+            hibernate_menu:false,
             lock_key_hint: false,
             layout_language_hint: false,
             shortcuts:Default::default(),
@@ -1403,7 +1407,7 @@ impl Config {
             if let Some(calendar)=general.remove("secondary_calendar"){
                 if !matches!(calendar.as_str(),Some("off"|"persian"|"islamic"|"hebrew")){return false;}
             }
-            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key", "lock_key_hint", "regional_clock_digits", "layout_language_hint", "pause_wave_on_saver", "volume_feedback", "group_brightness"] {
+            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key", "lock_key_hint", "regional_clock_digits", "layout_language_hint", "pause_wave_on_saver", "volume_feedback", "group_brightness", "hibernate_menu"] {
                 if let Some(extra) = general.remove(reviewed) {
                     if extra.as_bool().is_none() { return false; }
                 }
@@ -2249,6 +2253,18 @@ mod tests {
         assert!(text.contains("switch_this_screen = true"));
         assert_eq!(Config::parse(&text),opted);
         assert_eq!(Config::parse(&text.replace("switch_this_screen = true","switch_this_screen = \"invalid\"")),c);
+    }
+    #[test]
+    fn hibernate_is_opt_in_and_old_profile_preserves_power_and_shortcuts(){
+        let old=Config::parse("[general]\nwin_key=false\nsound_win_g=true\n[bar]\nall_screens=false");
+        assert!(!old.general.hibernate_menu);
+        assert!(!toml::to_string_pretty(&old).unwrap().contains("hibernate_menu"));
+        let mut next=old.clone();next.general.hibernate_menu=true;
+        let raw=toml::to_string_pretty(&next).unwrap();assert_eq!(Config::parse(&raw),next);
+        assert_eq!(Config::parse(&raw.replace("hibernate_menu = true","hibernate_menu = 2")),old);
+        assert!(Config::downgrade_profile(raw.clone().into_bytes()));
+        assert!(!Config::downgrade_profile(raw.replace("hibernate_menu = true","hibernate_menu = 2").into_bytes()));
+        next.general.hibernate_menu=false;assert_eq!(old,next);
     }
     #[test]
     fn system_tools_opt_in_never_rewrites_existing_win_bindings() {

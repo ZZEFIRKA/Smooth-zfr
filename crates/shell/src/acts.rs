@@ -256,6 +256,7 @@ impl App {
         }
         if !matches!(&a,Act::Tray(_)){self.cancel_pending_tray_toggle();}
         if let Act::ReadAppRecent(target)=&a{self.open_app_recent(target.clone(),at);return;}
+        if let Act::Session(Session::Hibernate(target))=&a{self.hibernate_from_menu(*target,at);return;}
         if matches!(&a,Act::OpenTimerPresets(_)|Act::TimerPreset(_)|Act::TimerPresetEdit(_)){
             self.timer_preset_action(a,at);return;
         }
@@ -887,6 +888,9 @@ impl App {
                 // a new query or an intervening selected-card repaint.
                 if self.panel() != Some(&What::Start) { return; }
                 if let Some((index, action)) = crate::search_identity::resolve(&self.st, &invocation) {
+                    if let Act::Session(Session::Hibernate(target))=&action{
+                        self.hibernate_from_search(*target,&invocation,index,at);return;
+                    }
                     if invocation.is_context() {
                         self.st.selected = index;
                         self.dirty |= topic::SEARCH;
@@ -915,6 +919,7 @@ impl App {
                 match s {
                     Session::Lock => util::session::lock(),
                     Session::Sleep => util::session::sleep(),
+                    Session::Hibernate(_) => {}, // handled only by exact menu/search source above
                     Session::SignOut => util::session::sign_out(),
                     Session::Restart => util::session::restart(),
                     Session::ShutDown => util::session::shut_down(),
@@ -961,6 +966,7 @@ impl App {
                 let _ = self.to.audio.send(audio::Cmd::ToggleMic);
             }
             Act::SoundControl(edit) => self.sound_control(edit,at),
+            Act::DiskActivitySelect(edit)=>self.edit_disk_activity(edit,at),
             Act::ApplyBrightnessGroup(apply)=>self.apply_brightness_group(apply,at),
             Act::ShowAppAudioRouting(on) => {
                 if self.st.cfg.general.show_app_audio_routing != on {

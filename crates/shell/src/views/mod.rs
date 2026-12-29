@@ -48,6 +48,8 @@ pub mod topic {
     /// A live wall-clock second, not a minute/calendar or timer refresh.
     pub const CLOCK_SECONDS: u32 = 1 << 25;
     pub const PLAYERS: u32 = 1 << 26;
+    // Bit 27 is reserved by the separately reviewed GPU catalog lane.
+    pub const DISK_TARGETS:u32=1<<28;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -122,6 +124,7 @@ pub fn topics(w: &What) -> u32 {
 /// one of their siblings contains the actual clock.
 pub fn live_topics(st: &State, what: &What, monitor:isize) -> u32 {
     let mut all = topics(what);
+    if matches!(what,What::Settings(Page::Bar))||matches!(what,What::Settings(_))&&!st.draft(Field::SettingsSearch).trim().is_empty(){all|=topic::DISK_TARGETS;}
     if matches!(what,What::Island(smooth_core::config::Island::Pill))&&st.cfg.bar.idle_pill==smooth_core::config::IdlePill::Weather&&st.pill()==Pill::Idle{
         all|=topic::WEATHER;
     }

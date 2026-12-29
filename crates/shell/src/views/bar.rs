@@ -111,7 +111,7 @@ fn detail(st: &State, i: Island) -> String {
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
-        Island::Disk => s.disks.first().map_or_else(|| tr("Awaiting refresh").into(), |d| match st.cfg.bar.disk {
+        Island::Disk => st.disk_bar_sample().map_or_else(|| if st.disk_activity_selected().is_some(){tr("Selected disk unavailable").into()}else{tr("Awaiting refresh").into()}, |d| match st.cfg.bar.disk {
             DiskShows::Free => format!("{}: {} {}", d.letter, bytes(d.free), tr("free")),
             DiskShows::Activity => format!("{}: {}", d.letter, disk_activity(d.busy)),
         }),
@@ -400,7 +400,7 @@ fn compact_reading(st:&State,i:Island)->Option<CompactReading>{
             percent_reading(g::MEMORY,load,detail)
         }
         Island::Disk=>{
-            let disk=s.disks.first();
+            let disk=st.disk_bar_sample();
             match st.cfg.bar.disk{
                 DiskShows::Free=>{
                     let load=disk.and_then(|d|meter::used_from_free(d.free,d.total));
@@ -413,8 +413,15 @@ fn compact_reading(st:&State,i:Island)->Option<CompactReading>{
                 }
                 DiskShows::Activity=>{
                     let load=disk.and_then(|d|meter::observed_fraction(d.busy));
-                    let detail=disk.map(|d|format!("{}: {}",d.letter,disk_activity(load)));
-                    percent_reading(g::DISK,load,detail)
+                    if let Some(target)=st.disk_activity_selected(){
+                        let prefix=format!("{}:",target.letter());
+                        let value=load.map_or_else(||"—".to_owned(),percent);
+                        let detail=disk.map_or_else(||tr("Selected disk unavailable").into(),|d|format!("{}: {}",d.letter,disk_activity(load)));
+                        CompactReading::Gauge{glyph:g::DISK,load,value:format!("{prefix} {value}"),reserve:format!("{prefix} {}",percent(1.0)),detail}
+                    }else{
+                        let detail=disk.map(|d|format!("{}: {}",d.letter,disk_activity(load)));
+                        percent_reading(g::DISK,load,detail)
+                    }
                 }
             }
         }
@@ -573,7 +580,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             });
         }
         Island::Disk => {
-            let d = st.stats.disks.first().cloned().unwrap_or_default();
+            let d = st.disk_bar_sample().cloned().unwrap_or_default();
             match st.cfg.bar.disk {
                 DiskShows::Free => {
                     if d.total > 0 {
@@ -596,6 +603,9 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     }
                     f.gap(8.0);
                     let reading = sample.map_or_else(|| "—".into(), percent);
+                    if let Some(target)=st.disk_activity_selected(){
+                        f.text(&format!("{}:",target.letter()),12.5,400,c.dim);f.gap(4.0);
+                    }
                     f.sized(&reading, "100%", 13.0, 600, c.text);
                 }
             }
@@ -1613,11 +1623,54 @@ mod tests {
         let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
         st.stats.cpu=0.41;st.stats.cpu_observed=Some(0.41);
         st.stats.mem_used=27*1024*1024*1024;st.stats.mem_total=32*1024*1024*1024;
-        st.stats.disks=vec![smooth_platform::stats::Disk{letter:'C',label:"Fixture".into(),free:296*1024*1024*1024,
+        st.stats.disks=vec![smooth_platform::stats::Disk{letter:'C',label:"Fixture".into(),activity_identity:None,free:296*1024*1024*1024,
             total:953*1024*1024*1024,busy:Some(0.72)}];
         st.stats.down=Some(1.4e6);st.stats.up=Some(92_000.0);
         st.cpu.extend([0.3,0.2,0.45,0.41]);
         st
+    }
+
+    #[test]
+    fn activity_selector_is_session_only_and_missing_or_reused_volume_never_falls_back(){
+        use crate::disk_activity_choice::Pick;
+        use crate::search_identity::{pointer_key,keyboard_key};
+        use crate::overlay::Slot;
+        use crate::uia::{Ask,spot_key};
+        use smooth_platform::stats::{ActivityVolume,Disk};
+        let volume=|letter,last|{
+            let name=format!(r"\\?\Volume{{c4fe346d-151a-4daf-a0ec-43229a267b9{last}}}\");
+            ActivityVolume::from_observed_name(letter,&name.encode_utf16().chain([0]).collect::<Vec<_>>()).unwrap()
+        };
+        let (a,b,reused)=(volume('C','1'),volume('D','2'),volume('D','3'));
+        let disk=|id:ActivityVolume,busy:f32|Disk{letter:id.letter(),label:"Same label".into(),free:30,total:100,busy:Some(busy),activity_identity:Some(id)};
+        let mut st=meters_fixture();st.cfg.bar.order.push(Island::Disk);st.cfg.bar.disk=DiskShows::Activity;
+        st.display_profiles.replace(vec![(11,"DISPLAY1".into()),(22,"DISPLAY2".into())]);st.disk_choice.update_scope(Some(8));
+        st.stats.disks=vec![disk(a,0.2),disk(b,0.8)];let original=st.cfg.clone();
+        let reading=|st:&State|match compact_reading(st,Island::Disk).unwrap(){CompactReading::Gauge{load,value,detail,..}=>(load,value,detail),_=>unreachable!()};
+        assert_eq!(st.disk_bar_sample().unwrap().letter,'C');assert_eq!(reading(&st).1,percent(0.2));
+        let edit=st.disk_activity_edit(11,Pick::Volume(b)).unwrap();let rows=st.disk_activity_rows().collect::<Vec<_>>();
+        assert!(st.disk_choice.apply(edit,rows.into_iter()));assert_eq!(st.disk_bar_sample().unwrap().letter,'D');
+        assert_eq!(reading(&st).0,Some(0.8));assert_eq!(reading(&st).1,format!("D: {}",percent(0.8)));assert_eq!(st.cfg,original);
+        assert!(detail(&st,Island::Disk).starts_with("D:"));
+        // A rendered choice for D: must not retarget a replacement D: even
+        // when the label stays the same and all old positions are reused.
+        let reset=st.disk_activity_edit(11,Pick::First).unwrap();let rows=st.disk_activity_rows().collect::<Vec<_>>();st.disk_choice.apply(reset,rows.into_iter());
+        let old=st.disk_activity_edit(11,Pick::Volume(b)).unwrap();let fixture=|edit|Spot{native_tray:None,r:rect(0.,0.,40.,30.),act:Act::DiskActivitySelect(edit),alt:Act::None,
+            label:"D: Same label".into(),detail:String::new(),role:Role::Toggle(false),glow:None,value:0.,tip:None,drag:None,status:None,take:None,pic:None};
+        let lhs=fixture(old);let slot=Slot::Sheet;
+        let pointer=pointer_key(&st,11,slot,&lhs,None).unwrap();let keyboard=keyboard_key(&st,11,slot,&lhs,None).unwrap();
+        let ask=Ask::Press(spot_key(&st,11,slot,&lhs,None),Role::Toggle(false));
+        let rows=st.disk_activity_rows().collect::<Vec<_>>();assert!(st.disk_choice.apply(old,rows.into_iter()));
+        st.stats.disks=vec![disk(a,0.2),disk(reused,0.9)];st.disk_choice.retire();
+        assert!(st.disk_bar_sample().is_none());assert_eq!(reading(&st).0,None);assert_eq!(reading(&st).1,"D: —");
+        assert_eq!(detail(&st,Island::Disk),tr("Selected disk unavailable"));
+        let rhs=fixture(st.disk_activity_edit(11,Pick::Volume(reused)).unwrap());assert_eq!(lhs.label,rhs.label);
+        assert_ne!(Some(pointer),pointer_key(&st,11,slot,&rhs,None));assert_ne!(Some(keyboard),keyboard_key(&st,11,slot,&rhs,None));
+        assert!(!ask.matches(&spot_key(&st,11,slot,&rhs,None),Role::Toggle(false)));
+        assert!(!crate::ui::action_available(&st,&lhs.act));
+        st.cfg.bar.disk=DiskShows::Free;assert!(st.disk_activity_edit(11,Pick::Volume(reused)).is_none());
+        assert_eq!(st.disk_bar_sample().unwrap().letter,'C');assert_eq!(reading(&st).1,bytes(30));
+        st.cfg.bar.disk=DiskShows::Activity;st.disk_choice.clear_selection();assert_eq!(st.disk_bar_sample().unwrap().letter,'C');
     }
 
     #[test]

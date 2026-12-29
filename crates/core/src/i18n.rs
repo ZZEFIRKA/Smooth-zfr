@@ -384,6 +384,10 @@ macro_rules! supplemental_texts {
 }
 
 supplemental_texts! {
+    "Hibernate" => ("Гибернация", "Hibernacja"),
+    "Show Hibernate" => ("Показывать гибернацию", "Pokaż hibernację"),
+    "Only when available in Windows power options" => ("Только если доступна в параметрах питания Windows", "Tylko gdy dostępna w opcjach zasilania Windows"),
+
         "Volume keys sound" => ("Звук клавиш громкости", "Dźwięk klawiszy głośności"),
         "Only when Smooth handles physical system volume keys." => ("Только когда Smooth обрабатывает физические клавиши громкости системы.", "Tylko gdy Smooth obsługuje fizyczne klawisze głośności systemu."),
 
@@ -401,6 +405,10 @@ supplemental_texts! {
         "Recent items are disabled in Windows"=>("Недавние элементы отключены в Windows","Ostatnie elementy są wyłączone w Windows"),
         "No recent items"=>("Нет недавних элементов","Brak ostatnich elementów"),
         "Recent items unavailable"=>("Недавние элементы недоступны","Ostatnie elementy są niedostępne"),
+        "Disk activity volume" => ("Диск для отображения активности", "Dysk do wyświetlania aktywności"),
+        "First disk (default)" => ("Первый диск (по умолчанию)", "Pierwszy dysk (domyślnie)"),
+        "Selected disk unavailable" => ("Выбранный диск недоступен", "Wybrany dysk niedostępny"),
+        "Show the activity island to measure available disks" => ("Покажите панель активности для измерения доступных дисков", "Pokaż panel aktywności, aby zmierzyć dostępne dyski"),
         "Pause music visualization in battery saver" => ("Останавливать визуализацию музыки при энергосбережении", "Wstrzymuj wizualizację muzyki podczas oszczędzania energii"),
         "Playback and controls stay unchanged" => ("Воспроизведение и управление не меняются", "Odtwarzanie i sterowanie bez zmian"),
         "Windows battery saver: decorative waveform paused" => ("Энергосбережение Windows: декоративная аудиоволна приостановлена", "Oszczędzanie energii Windows: dekoracyjna fala dźwiękowa wstrzymana"),

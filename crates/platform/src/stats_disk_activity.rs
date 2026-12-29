@@ -7,6 +7,29 @@ use std::time::{Duration, Instant};
 pub(super) struct VolumeId([u8; 36]);
 pub(super) type Mount = (char, VolumeId);
 
+/// Session-only exact logical volume/mount identity. No serialization or raw
+/// machine GUID in Debug. Parsing a name is not evidence of live measurement.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub struct ActivityVolume {letter:char,id:VolumeId}
+impl std::fmt::Debug for ActivityVolume{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_struct("ActivityVolume").field("letter",&self.letter).finish_non_exhaustive()}
+}
+impl ActivityVolume {
+    pub fn from_observed_name(letter:char,wide:&[u16])->Option<Self>{
+        letter.is_ascii_uppercase().then_some(Self{letter,id:volume_id(wide)?})
+    }
+    pub fn letter(self)->char{self.letter}
+    pub fn same_volume(self,other:Self)->bool{self.id==other.id}
+}
+/// Only a real finite activity measurement and an exact unique mount from
+/// the already-reproved provider sample can publish a selectable identity.
+pub(super) fn activity_volume(mounts:&[Mount],letter:char,measured:Option<f32>)->Option<ActivityVolume>{
+    measured.filter(|v|v.is_finite()&&(0.0..=1.0).contains(v))?;
+    if !letter.is_ascii_uppercase(){return None;}
+    let &(_,id)=mounts.iter().find(|(at,_)|*at==letter)?;
+    (mounts.iter().filter(|(at,other)|*at==letter||*other==id).count()==1).then_some(ActivityVolume{letter,id})
+}
+
 pub(super) fn volume_id(wide: &[u16]) -> Option<VolumeId> {
     // GetVolumeNameForVolumeMountPointW returns a null-terminated
     // \\?\Volume{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}\ path.
@@ -91,6 +114,20 @@ mod tests {
         assert_eq!(query_plan(Some(&[one]), &[one]), QueryPlan::Continue);
         assert_eq!(query_plan(Some(&[one]), &[('C', two.1)]), QueryPlan::Open);
         assert_eq!(query_plan(Some(&[one]), &[]), QueryPlan::Close);
+    }
+
+    #[test]
+    fn only_unique_already_measured_mounts_expose_selection_identity(){
+        let a=identity('1');let b=identity('2');let mounts=[('C',a),('D',b)];
+        let t=activity_volume(&mounts,'C',Some(0.0)).unwrap();assert_eq!(t.letter(),'C');
+        assert_eq!(activity_volume(&mounts,'C',Some(1.0)),Some(t));
+        assert!(activity_volume(&mounts,'C',None).is_none());assert!(activity_volume(&mounts,'C',Some(f32::NAN)).is_none());
+        assert!(activity_volume(&mounts,'E',Some(0.3)).is_none());
+        assert!(activity_volume(&[('C',a),('E',a)],'C',Some(0.1)).is_none());
+        assert!(activity_volume(&[('C',a),('C',b)],'C',Some(0.1)).is_none());
+        assert_ne!(activity_volume(&[('C',b)],'C',Some(0.2)),Some(t));
+        let moved=activity_volume(&[('D',a)],'D',Some(0.2)).unwrap();assert!(t.same_volume(moved));assert_ne!(t,moved);
+        assert!(!format!("{t:?}").contains("c4fe346d"));
     }
 
     #[test]

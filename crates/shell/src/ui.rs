@@ -108,6 +108,7 @@ impl Role {
 pub fn action_available(st: &State, act: &Act) -> bool {
     match act {
         Act::None | Act::SettingsGrip => false,
+        Act::Session(Session::Hibernate(target))=>st.hibernate_target(target.scope())==Some(*target),
         Act::SystemTool(t)=>st.cfg.general.system_tools_key && smooth_platform::system_tools::available(*t),
         Act::MetricTaskManager(i)=>crate::views::widgets::metric_task_manager_available(*i),
         Act::Open(What::Menu(Menu::SystemTools))=>st.cfg.general.system_tools_key,
@@ -145,6 +146,7 @@ pub fn action_available(st: &State, act: &Act) -> bool {
             crate::views::settings::theme_share_action_current(st,act),
         Act::StatusSelect(..)|Act::StatusMove(..)=>crate::views::settings::status_order_action_current(st,act),
         Act::SoundControl(edit) => st.sound_control_current(edit),
+        Act::DiskActivitySelect(edit)=>st.disk_activity_edit_current(*edit),
         Act::Slide(Slide::BrightnessGroup(target))=>st.brightness_group.feedback()!=Some(crate::brightness_group::Feedback::Pending)
             &&st.group_brightness_target(target.monitor).as_ref()==Some(target),
         Act::ApplyBrightnessGroup(apply)=>st.group_brightness_apply_current(apply),

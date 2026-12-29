@@ -299,6 +299,11 @@ fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) ->
             v.push(hit(tr(name), smooth_core::APP, IconRef::Glyph(glyph), tr("Command"), act, s - 30));
         }
     }
+    if let Some(target)=st.hibernate_target(smooth_core::hibernate::Scope::Search){
+        if let Some(s)=search::score(q,tr("Hibernate")).max(search::score(q,"Hibernate")){
+            v.push(hit(tr("Hibernate"),smooth_core::APP,IconRef::Glyph(g::MOON),tr("Command"),Act::Session(Session::Hibernate(target)),s-30));
+        }
+    }
     for (name, url, glyph) in PAGES {
         if let Some(s) = search::score(q, tr(name)).max(search::score(q, name)) {
             v.push(hit(tr(name), tr("Windows settings"), IconRef::Glyph(*glyph), tr("Settings"), Act::Url(url.to_string()), s - 45));
@@ -340,6 +345,22 @@ pub fn refresh(st: &State, query: &str, previous: &[Hit]) -> Vec<Hit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hibernate_search_requires_current_opt_in_and_does_not_change_other_power_commands(){
+        use smooth_core::hibernate::Scope;
+        let mut st=state();
+        let found=|st:&State,q:&str|results(st,q).into_iter().any(|h|matches!(h.act,Act::Session(Session::Hibernate(_))));
+        st.hibernate_offers.refresh(Scope::Search,true,true);assert!(!found(&st,"hibernate"));
+        st.cfg.general.hibernate_menu=true;st.hibernate_offers.retire(Scope::Search);assert!(!found(&st,"hibernate"));
+        st.hibernate_offers.refresh(Scope::Search,true,true);assert!(found(&st,"hibernate"));
+        let menu=st.hibernate_offers.refresh(Scope::Menu,true,true);assert!(menu);
+        let target=st.hibernate_target(Scope::Search).unwrap();
+        assert!(results(&st,"sleep").iter().any(|h|matches!(h.act,Act::Session(Session::Sleep))));
+        st.hibernate_offers.retire(Scope::Search);
+        assert!(!found(&st,"hibernate"));assert!(st.hibernate_target(Scope::Menu).is_some());
+        assert!(!crate::ui::action_available(&st,&Act::Session(Session::Hibernate(target))));
+    }
+
     fn state() -> State {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
         let mut st = State::new(Default::default(), look);

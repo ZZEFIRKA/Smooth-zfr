@@ -472,6 +472,75 @@ pub mod session {
             r
         }
     }
+    /// Distinguish an absent policy from an unreadable or malformed value.
+    fn hibernate_policy_dword(path:&str,name:&str)->Option<Option<u32>>{
+        use windows::Win32::System::Registry::*;
+        let(mut value,mut len)=(0u32,4u32);
+        let status=unsafe{RegGetValueW(HKEY_LOCAL_MACHINE,&HSTRING::from(path),&HSTRING::from(name),
+            RRF_RT_REG_DWORD,None,Some(&mut value as *mut _ as _),Some(&mut len))};
+        if status==ERROR_SUCCESS&&len==4{Some(Some(value))}
+        else if status==ERROR_FILE_NOT_FOUND||status==ERROR_PATH_NOT_FOUND{Some(None)}
+        else{None}
+    }
+    pub fn can_hibernate()->bool{
+        use windows::Win32::{System::SystemServices::HIBERFILE_TYPE_FULL,UI::Shell::{SHRestricted,REST_NOCLOSE}};
+        let mut cap=SYSTEM_POWER_CAPABILITIES::default();
+        let allowed=unsafe{IsPwrHibernateAllowed()};
+        let full=unsafe{GetPwrCapabilities(&mut cap)}&&cap.SystemS4&&cap.HiberFilePresent
+            &&cap.HiberFileType as u32==HIBERFILE_TYPE_FULL;
+        if !allowed||!full||unsafe{SHRestricted(REST_NOCLOSE)}!=0{return false;}
+        smooth_core::hibernate::available(allowed,full,false,
+            hibernate_policy_dword(r"Software\Policies\Microsoft\Windows\Explorer","ShowHibernateOption"),
+            hibernate_policy_dword(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FlyoutMenuSettings","ShowHibernateOption"),
+            // Effective device policy projection, if present, is deny-only.
+            hibernate_policy_dword(r"Software\Microsoft\PolicyManager\current\device\Start","HideHibernate"))
+    }
+    // Same already-assigned shutdown privilege used by Sleep; unlike the
+    // old generic route this is restored on every return. Never ask for
+    // administrator/elevated rights or add a privilege not held by the token.
+    #[cfg(not(test))]
+    struct HibernatePermit{token:HANDLE,previous:TOKEN_PRIVILEGES}
+    #[cfg(not(test))]
+    impl HibernatePermit{
+        fn restore(&mut self)->bool{unsafe{
+            if self.previous.PrivilegeCount==0{return true;}
+            SetLastError(ERROR_SUCCESS);
+            let restored=AdjustTokenPrivileges(self.token,false,Some(&self.previous),0,None,None).is_ok()
+                &&GetLastError()==ERROR_SUCCESS;
+            if restored{self.previous.PrivilegeCount=0;}restored
+        }}
+    }
+    #[cfg(not(test))]
+    impl Drop for HibernatePermit{
+        fn drop(&mut self){let _=self.restore();unsafe{let _=CloseHandle(self.token);}}
+    }
+    #[cfg(not(test))]
+    fn hibernate_permit()->Result<HibernatePermit>{unsafe{
+        let mut token=HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(),TOKEN_ADJUST_PRIVILEGES|TOKEN_QUERY,&mut token)?;
+        let mut scope=HibernatePermit{token,previous:Default::default()};
+        let mut p=TOKEN_PRIVILEGES{PrivilegeCount:1,..Default::default()};
+        LookupPrivilegeValueW(None,SE_SHUTDOWN_NAME,&mut p.Privileges[0].Luid)?;
+        p.Privileges[0].Attributes=SE_PRIVILEGE_ENABLED;
+        let mut len=0u32;
+        SetLastError(ERROR_SUCCESS);
+        AdjustTokenPrivileges(scope.token,false,Some(&p),size_of::<TOKEN_PRIVILEGES>() as u32,
+            Some(&mut scope.previous),Some(&mut len))?;
+        let error=GetLastError();
+        if error!=ERROR_SUCCESS{return Err(Error::from_hresult(error.to_hresult()));}
+        Ok(scope)
+    }}
+    /// One direct user action, no delayed job, no fallback to another power
+    /// operation and never disable wake events. OS policy may deny it.
+    #[cfg(not(test))]
+    pub fn hibernate(interactive:impl Fn()->bool)->bool{
+        if !interactive()||!can_hibernate(){return false;}
+        let Ok(mut permit)=hibernate_permit()else{return false;};
+        let done=can_hibernate()&&interactive()&&unsafe{SetSuspendState(true,false,false)};
+        let restored=permit.restore();done&&restored
+    }
+    #[cfg(test)]
+    pub fn hibernate(_interactive:impl Fn()->bool)->bool{false}
     pub fn sleep() {
         let _ = allow();
         std::thread::spawn(|| unsafe { SetSuspendState(false, false, false) });

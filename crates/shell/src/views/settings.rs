@@ -650,6 +650,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Group brightness slider"),tr("Apply only to supported visible displays; individual sliders remain"),cfg.general.group_brightness,|c|c.general.group_brightness^=true);
             quick_tile_order(l);
             l.section(tr("Windows"));
+            l.toggle(tr("Show Hibernate"),tr("Only when available in Windows power options"),cfg.general.hibernate_menu,|c|c.general.hibernate_menu^=true);
             l.toggle(tr("Offer to reopen apps"),tr("Ask after signing in"),cfg.general.resume_apps,|c|c.general.resume_apps^=true);
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
             l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
@@ -854,6 +855,23 @@ fn page_rows(l: &mut List, p: Page) {
             }
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
+                if cfg.bar.disk==DiskShows::Activity{
+                    use crate::disk_activity_choice::Pick;
+                    let monitor=l.ui.ctx.monitor;let selected=st.disk_choice.selected();
+                    let act=|pick|st.disk_activity_edit(monitor,pick).map_or(Act::None,Act::DiskActivitySelect);
+                    l.section(tr("Disk activity volume"));
+                    l.switch(tr("First disk (default)"),tr("This session only"),selected==Pick::First,act(Pick::First));
+                    for d in &st.stats.disks{
+                        let Some(id)=d.activity_identity else{continue;};let pick=Pick::Volume(id);
+                        if selected==pick&&st.disk_bar_sample().is_none()||selected!=pick&&st.disk_activity_edit(monitor,pick).is_none(){continue;}
+                        if id.letter()!=d.letter||!d.busy.is_some_and(|v|v.is_finite()&&(0.0..=1.0).contains(&v)){continue;}
+                        let label=d.label.chars().filter(|c|!c.is_control()&&!matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).take(36).collect::<String>();
+                        let title=if label.trim().is_empty(){format!("{}:",d.letter)}else{format!("{}: {label}",d.letter)};
+                        l.switch(&title,tr("This session only"),selected==pick,act(pick));
+                    }
+                    if st.disk_activity_selected().is_some()&&st.disk_bar_sample().is_none(){l.note(tr("Selected disk unavailable"));}
+                    else if st.disk_activity_rows().next().is_none(){l.note(tr("Show the activity island to measure available disks"));}
+                }
             }
             l.pick(tr("Metric display"),tr("CPU, memory, disks and network only"),
                 picks!(cfg.bar.meters, bar.meters; tr("Full")=>Meters::Full,tr("Compact")=>Meters::Compact,tr("Number only")=>Meters::Number));

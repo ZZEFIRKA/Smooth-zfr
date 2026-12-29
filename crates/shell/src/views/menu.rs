@@ -211,14 +211,16 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 i(icon,tr(t.label()),Act::SystemTool(t))
             }).collect()
         },
-        Menu::Power => vec![
-            i(g::LOCK, tr("Lock"), Act::Session(Session::Lock)),
-            i(g::MOON, tr("Sleep"), Act::Session(Session::Sleep)),
-            i(g::SIGN_OUT, tr("Sign out"), Act::Session(Session::SignOut)),
-            None,
-            i(g::RESTART, tr("Restart"), Act::Session(Session::Restart)),
-            i(g::POWER, tr("Shut down"), Act::Session(Session::ShutDown)),
-        ],
+        Menu::Power => {
+            let mut rows=vec![i(g::LOCK,tr("Lock"),Act::Session(Session::Lock)),
+                i(g::MOON,tr("Sleep"),Act::Session(Session::Sleep))];
+            if let Some(target)=st.hibernate_target(smooth_core::hibernate::Scope::Menu){
+                rows.push(i(g::MOON,tr("Hibernate"),Act::Session(Session::Hibernate(target))));
+            }
+            rows.extend([i(g::SIGN_OUT,tr("Sign out"),Act::Session(Session::SignOut)),None,
+                i(g::RESTART,tr("Restart"),Act::Session(Session::Restart)),
+                i(g::POWER,tr("Shut down"),Act::Session(Session::ShutDown))]);rows
+        },
         Menu::Tray(pid) => vec![bad(g::STOP, tr("End task"), Act::EndProcess(*pid))],
         Menu::TrayGroup(id) => {
             let Some(group) = st.cfg.bar.tray_group(*id) else { return vec![] };
@@ -348,6 +350,25 @@ fn app_recent_labels_have_no_document_action(){
     assert!(!items(&st,1,&recent).iter().flatten().any(|r|r.label=="example.txt"));
 }
 
+#[test]
+fn hibernate_menu_only_adds_current_opted_in_typed_command(){
+    use smooth_core::{config::{Config,Lang},hibernate::Scope};
+    let mut st=State::new(Config::default(),smooth_platform::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:Lang::En});
+    let commands=|st:&State|items(st,1,&Menu::Power).iter().flatten().filter_map(|row|
+        if let Act::Session(s)=&row.act{Some(*s)}else{None}).collect::<Vec<_>>();
+    let old=vec![Session::Lock,Session::Sleep,Session::SignOut,Session::Restart,Session::ShutDown];
+    st.hibernate_offers.refresh(Scope::Menu,true,true);
+    assert_eq!(commands(&st),old); // native availability alone cannot opt in
+    st.cfg.general.hibernate_menu=true;
+    st.hibernate_offers.retire(Scope::Menu);assert_eq!(commands(&st),old);
+    st.hibernate_offers.refresh(Scope::Menu,true,true);
+    let target=st.hibernate_target(Scope::Menu).unwrap();
+    let mut expected=old.clone();expected.insert(2,Session::Hibernate(target));
+    assert_eq!(commands(&st),expected);assert!(crate::ui::action_available(&st,&Act::Session(Session::Hibernate(target))));
+    st.hibernate_offers.refresh(Scope::Menu,true,true);
+    assert!(!crate::ui::action_available(&st,&Act::Session(Session::Hibernate(target))));
+    st.hibernate_offers.retire(Scope::Menu);assert_eq!(commands(&st),old);
+}
 #[test]
 #[ignore="Windows native offscreen compact timer preset chooser; run alone"]
 fn timer_preset_grid_fits_all_sixteen_and_retires_old_receipts()->windows::core::Result<()>{
