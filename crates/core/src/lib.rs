@@ -15,6 +15,7 @@ pub mod rollback_schema_183;
 pub mod status_order;
 pub mod palette_code;
 pub mod config;
+pub mod gpu_metrics;
 pub mod display_profiles;
 pub mod config_persistence;
 pub mod date;
