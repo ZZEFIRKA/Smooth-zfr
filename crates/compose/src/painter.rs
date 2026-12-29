@@ -39,6 +39,7 @@ type Key = (u32, u16, Align, bool, bool);
 /// Fonts; the same for every device.
 pub struct Shared {
     dwrite: IDWriteFactory,
+    old_icons: bool,
     formats: RefCell<HashMap<Key, IDWriteTextFormat>>,
     family: RefCell<(HSTRING, HSTRING)>,
     /// Locale of ordinary text for DirectWrite system font fallback.
@@ -59,15 +60,18 @@ impl Shared {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let tabular = dwrite.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
-            Ok(Self {
+            let mut shared = Self {
                 dwrite,
+                old_icons: false,
                 tabular,
                 widths: Default::default(),
                 formats: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
                 locale: Default::default(),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
-            })
+            };
+            shared.old_icons = !shared.has_family(ICONS);
+            Ok(shared)
         }
     }
     /// Empty name: the system's own typeface.
@@ -100,7 +104,7 @@ impl Shared {
         unsafe {
             let fam = self.family.borrow();
             let name = if icon {
-                HSTRING::from(if self.has_family(ICONS) { ICONS } else { ICONS_FALLBACK })
+                HSTRING::from(if self.old_icons { ICONS_FALLBACK } else { ICONS })
             } else if size >= 18.0 {
                 fam.1.clone()
             } else {
@@ -402,8 +406,20 @@ impl<'a> Painter<'a> {
         unsafe {
             let Ok(f) = self.gfx.shared.format(size, 400, Align::Center, false, true) else { return };
             let mut buf = [0u16; 2];
-            let grow = a.inset(-size, -size);
-            self.dc.DrawText(glyph.encode_utf16(&mut buf), &f, &r(grow), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            let mut grow = a.inset(-size, -size);
+            let shared = &self.gfx.shared;
+            let glyph = match glyph {
+                '\u{eea0}' if shared.old_icons => '\u{e7f1}',
+                '\u{ed1a}' if shared.old_icons => '\u{e7b3}',
+                other => other,
+            };
+            let text = glyph.encode_utf16(&mut buf);
+            if shared.old_icons {
+                if let Ok(ink) = shared.dwrite.CreateTextLayout(text, &f, grow.w, grow.h).and_then(|l| l.GetOverhangMetrics()) {
+                    grow = grow.offset((ink.left - ink.right) / 2.0, (ink.top - ink.bottom) / 2.0);
+                }
+            }
+            self.dc.DrawText(text, &f, &r(grow), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
     fn upload(&self, b: &Bitmap) -> Option<ID2D1Bitmap1> {

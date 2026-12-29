@@ -55,7 +55,9 @@ fn old(exe: &Path) -> PathBuf {
     exe.with_extension("update-owned-old.exe")
 }
 fn artifacts_file() -> PathBuf { crate::app::file("update-artifacts.json") }
-pub(crate) fn runtime_updates_allowed(trial: bool, hands_off: bool) -> bool { !trial && !hands_off }
+pub(crate) fn runtime_updates_allowed(trial: bool, hands_off: bool) -> bool {
+    !release::FLAVOR.review_only()&&!trial&&!hands_off
+}
 fn normal_runtime(trial: bool) -> bool {
     runtime_updates_allowed(trial, std::env::var_os("SMOOTH_TEST").is_some())
 }
@@ -336,7 +338,7 @@ fn replace_with(exe: &Path, bytes: &[u8], r: &Release, trial: bool, rollback: Op
         None => r.version > own,
         Some(offer) => manual::swap_allowed(exe, offer, r, bytes),
     };
-    if !allowed || !verified_bytes(bytes, r) {
+    if !allowed || !release::native_executable(bytes) || !verified_bytes(bytes, r) {
         return Err(tr("What arrived is not what was published").into());
     }
     // An earlier try may have moved the running image out of its name and
@@ -372,10 +374,15 @@ fn replace_with(exe: &Path, bytes: &[u8], r: &Release, trial: bool, rollback: Op
     };
     let starts = actual == candidate && actual.size == r.size && actual.digest == r.sum
         && says(&new).as_deref() == Some(&format!("{} {}", smooth_core::APP, r.version));
+    // Same-machine PE32+ cannot distinguish a Windows 10 diagnostic
+    // image from the standard x64 build. A forward update must prove its
+    // compiled flavor too; the 1.8.3 rollback has a separate exact, pinned
+    // digest and predates this read-only diagnostic marker.
+    let flavor=starts&&(rollback.is_some()||release::FLAVOR.matches_receipt(says_platform(&new).as_deref()));
     drop(lock);
-    if !starts {
-        let _ = delete_owned(&new, &candidate);
-        return Err(tr("The new version does not start on this computer").into());
+    if !starts||!flavor {
+        let _=delete_owned(&new,&candidate);
+        return Err(tr(if starts{"What arrived is not what was published"}else{"The new version does not start on this computer"}).into());
     }
     let record = UpdateArtifacts { executable: path_key(exe), previous_version: release::Version::own().to_string(),
         candidate_version: r.version.to_string(), parent_pid: std::process::id(), parent_created,
@@ -499,8 +506,10 @@ fn capture_bounded(mut child: Child, limit: usize, timeout: Duration) -> Option<
 
 /// What the verified program answers to `--version`, within a bounded
 /// deadline and byte count. No implicit external command or PATH search.
-fn says(exe: &Path) -> Option<String> {
-    let p = Command::new(exe).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn().ok()?;
+fn says(exe: &Path) -> Option<String> { probe(exe,"--version") }
+fn says_platform(exe:&Path)->Option<String>{probe(exe,"--platform")}
+fn probe(exe:&Path,arg:&str)->Option<String>{
+    let p = Command::new(exe).arg(arg).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0).spawn().ok()?;
     capture_bounded(p, 4096, Duration::from_secs(20))
         .and_then(|out| String::from_utf8(out).ok()).map(|s| s.trim().to_owned())
 }
@@ -724,7 +733,7 @@ mod tests {
     use super::*;
     #[test]
     fn runtime_workers_reject_trial_and_diagnostic_updates_before_any_file_access() {
-        assert!(runtime_updates_allowed(false, false));
+        assert_eq!(runtime_updates_allowed(false,false),!release::FLAVOR.review_only());
         assert!(!runtime_updates_allowed(true, false));
         assert!(!runtime_updates_allowed(false, true));
         assert!(!runtime_updates_allowed(true, true));

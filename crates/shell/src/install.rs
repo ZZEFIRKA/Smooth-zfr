@@ -35,10 +35,16 @@ fn wrong(m: impl std::fmt::Display) -> Error {
 }
 
 pub fn autostart() -> bool {
+    if smooth_core::release::FLAVOR.review_only(){return false;}
     let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
     !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
 }
+fn require_standard()->Done{
+    if smooth_core::release::FLAVOR.review_only(){return Err(wrong("Platform review build: installation and startup are unavailable."));}
+    Ok(())
+}
 pub fn set_autostart(on: bool) -> Done {
+    require_standard()?;
     util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
     if on {
         util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
@@ -56,6 +62,7 @@ fn home() -> PathBuf {
 }
 /// Only an installed, non-elevated copy may offer the optional local development channel.
 fn dev_image() -> Option<PathBuf> {
+    if smooth_core::release::FLAVOR.review_only(){return None;}
     let dir=home();
     if !dir.is_absolute() || exe()!=dir.join("smooth.exe")
         || smooth_platform::wins::confirmed_elevated(std::process::id())!=Some(false) {return None;}
@@ -146,6 +153,7 @@ fn stop(file: &Path) -> Done {
 
 /// Copy this program to the user's programs, with a shortcut and an entry in Installed apps.
 pub fn install() -> Done {
+    require_standard()?;
     // Shortcuts are written by a COM object.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let (from, to) = (exe(), home().join("smooth.exe"));
@@ -187,6 +195,7 @@ pub fn install() -> Done {
 
 /// After an update: *Installed apps* in Windows should show the version that is there now.
 pub fn refresh() {
+    if require_standard().is_err(){return;}
     let to = home().join("smooth.exe");
     if exe() != to || util::reg_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion").is_none() {
         return;
@@ -198,6 +207,7 @@ pub fn refresh() {
 
 /// Undo all of it. Settings and lists are deleted only when the user says so.
 pub fn uninstall() -> Done {
+    require_standard()?;
     let ask = |text: &str, kind| unsafe { MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(APP), kind | MB_SETFOREGROUND) };
     if ask(tr("Remove Smooth from this computer?"), MB_YESNO | MB_ICONQUESTION) != IDYES {
         return Ok(());

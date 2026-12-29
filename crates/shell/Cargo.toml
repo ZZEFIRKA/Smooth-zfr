@@ -11,6 +11,9 @@ license.workspace = true
 name = "smooth"
 path = "src/main.rs"
 
+[features]
+win10-review = ["smooth-core/win10-review"]
+
 [dependencies]
 base64="0.22"
 smooth-core.workspace = true

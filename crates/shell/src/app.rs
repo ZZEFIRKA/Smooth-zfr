@@ -519,7 +519,7 @@ impl Run {
     /// consume the normal update memory, or launch a background update check.
     fn updates_allowed(self) -> bool { crate::update::runtime_updates_allowed(self.trial, self.hands_off) }
     /// Both a trial and a hands-off diagnostic must never install a keyboard hook.
-    fn hook_keys_allowed(self) -> bool { !self.trial && !self.hands_off }
+    fn hook_keys_allowed(self) -> bool { !smooth_core::release::FLAVOR.review_only()&&!self.trial&&!self.hands_off }
 }
 
 #[test]
@@ -527,8 +527,9 @@ fn updater_is_disabled_in_trial_and_hands_off_modes() {
     for (trial, hands_off, allowed) in [(false, false, true), (true, false, false),
         (false, true, false), (true, true, false)] {
         let run = Run { trial, hands_off, screens: 0 };
-        assert_eq!(run.updates_allowed(), allowed);
-        assert_eq!(run.hook_keys_allowed(), allowed);
+        let expected=allowed&&!smooth_core::release::FLAVOR.review_only();
+        assert_eq!(run.updates_allowed(),expected);
+        assert_eq!(run.hook_keys_allowed(),expected);
     }
 }
 

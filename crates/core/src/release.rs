@@ -7,8 +7,10 @@ use std::fmt;
 /// Where releases come from.
 pub const UPSTREAM: &str = "0.6.0";
 pub const REPO: &str = "ZZEFIRKA/Smooth-zfr";
-/// The file of a release that is the program.
-const FILE: &str = "smooth.exe";
+#[path="release_platform.rs"] mod platform;
+pub use platform::{BuildFlavor,FLAVOR};
+/// Only consume updates for the exact compiled flavor.
+pub const ASSET_NAME:&str=FLAVOR.asset();
 /// Nothing this program has a reason to be bigger than.
 pub const LARGEST: u64 = 64 << 20;
 
@@ -52,14 +54,25 @@ pub struct Release {
     pub page: String,
 }
 
+/// Check the PE machine type before handing a downloaded image to Windows.
+pub fn native_executable(bytes: &[u8]) -> bool {
+    FLAVOR.machine().is_some_and(|machine|rollback::pe_for_machine(bytes,machine))
+}
+
 /// The answer of `/repos/…/releases/latest`. A release that lacks anything needed to check the file is none.
 pub fn read(json: &str) -> Option<Release> {
+    (!ASSET_NAME.is_empty()).then(||read_for_asset(json,ASSET_NAME)).flatten()
+}
+
+fn read_for_asset(json: &str, file_name: &str) -> Option<Release> {
     let v: Value = serde_json::from_str(json).ok()?;
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     if ["draft", "prerelease"].iter().any(|k| v.get(k).and_then(Value::as_bool).unwrap_or(false)) {
         return None;
     }
-    let file = v.get("assets")?.as_array()?.iter().find(|a| text(a, "name") == FILE)?;
+    let mut matching = v.get("assets")?.as_array()?.iter().filter(|a| text(a, "name") == file_name);
+    let file = matching.next()?;
+    if matching.next().is_some() { return None; }
     let digest = text(file, "digest").to_lowercase();
     let tag = text(&v, "tag_name");
     let version = Version::parse(&tag)?;
@@ -73,7 +86,7 @@ pub fn read(json: &str) -> Option<Release> {
         sum: digest.strip_prefix("sha256:")?.into(),
         page: text(&v, "html_url"),
     };
-    let ours = r.url == format!("https://github.com/{REPO}/releases/download/{tag}/{FILE}")
+    let ours = r.url == format!("https://github.com/{REPO}/releases/download/{tag}/{file_name}")
         && r.api.strip_prefix(&format!("https://api.github.com/repos/{REPO}/releases/assets/"))
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
         && r.page == format!("https://github.com/{REPO}/releases/tag/{tag}");
@@ -342,9 +355,9 @@ mod tests {
             "tag_name": "v0.3.0", "draft": false, "prerelease": false, "html_url": "https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v0.3.0",
             "body": "## New\r\n\r\n- **Updates** from the [program](https://x.y/z) itself,\r\n  with `notes`\r\n* Second\r\n\r\nThanks!\r\n",
             "assets": [{
-                "name": "smooth.exe", "size": 3000000, "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
+                "name": ASSET_NAME, "size": 3000000, "digest": "sha256:BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD",
                 "url": "https://api.github.com/repos/ZZEFIRKA/Smooth-zfr/releases/assets/1",
-                "browser_download_url": "https://github.com/ZZEFIRKA/Smooth-zfr/releases/download/v0.3.0/smooth.exe",
+                "browser_download_url": format!("https://github.com/{REPO}/releases/download/v0.3.0/{ASSET_NAME}"),
             }],
         });
         change(&mut v);
@@ -369,11 +382,39 @@ mod tests {
         assert!(r.sum.starts_with("ba7816bf"));
         assert_eq!(r.notes, [Note::Head("New".into()), Note::Item("Updates from the program itself, with notes".into()), Note::Item("Second".into()), Note::Text("Thanks!".into())]);
     }
+    #[test]
+    fn each_build_accepts_only_its_own_asset() {
+        let names = ["smooth.exe", "smooth-arm64.exe", "smooth-win10.exe"];
+        let json = fixture(|v| {
+            let item = v["assets"][0].clone();
+            v["assets"] = names.iter().enumerate().map(|(i, name)| {
+                let mut asset = item.clone();
+                asset["name"] = (*name).into();
+                asset["size"] = (i as u64 + 1).into();
+                asset["browser_download_url"] = format!("https://github.com/{REPO}/releases/download/v0.3.0/{name}").into();
+                asset
+            }).collect::<Vec<_>>().into();
+        });
+        for (i, name) in names.into_iter().enumerate() {
+            assert_eq!(read_for_asset(&json, name).unwrap().size, i as u64 + 1);
+            let mut wrong_url: Value = serde_json::from_str(&json).unwrap();
+            wrong_url["assets"][i]["browser_download_url"] = wrong_url["assets"][(i + 1) % names.len()]["browser_download_url"].clone();
+            assert!(read_for_asset(&wrong_url.to_string(), name).is_none());
+            let mut missing: Value = serde_json::from_str(&json).unwrap();
+            missing["assets"].as_array_mut().unwrap().remove(i);
+            assert!(read_for_asset(&missing.to_string(), name).is_none());
+            let mut duplicate: Value = serde_json::from_str(&json).unwrap();
+            let asset = duplicate["assets"][i].clone();
+            duplicate["assets"].as_array_mut().unwrap().push(asset);
+            assert!(read_for_asset(&duplicate.to_string(), name).is_none());
+        }
+    }
+
     /// Whatever cannot be checked, or comes from somewhere else, is not offered.
     #[test]
     fn not_a_release() {
         assert_eq!(answer(|v| v["prerelease"] = true.into()), None);
-        assert_eq!(answer(|v| v["assets"][0]["name"] = "smooth-arm64.exe".into()), None);
+        assert_eq!(answer(|v| v["assets"][0]["name"] = "other-asset.exe".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["digest"] = Value::Null), None);
         assert_eq!(answer(|v| v["assets"][0]["digest"] = "sha256:12".into()), None);
         assert_eq!(answer(|v| v["assets"][0]["size"] = (1u64 << 40).into()), None);

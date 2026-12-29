@@ -29,7 +29,15 @@ use windows::Win32::System::WinRT::*;
 
 /// `what out.png [light] [language-code] [scale=1.5] [wall=picture.jpg] [accent=#rrggbb]`; with an accent the
 /// picture is used as it is, so that several views can be put back into one scene.
-pub fn run(args: &[String]) -> Result<()> {
+pub fn run(args: &[String]) -> Result<()> { run_inner(args,None) }
+
+/// Review mode supplies only the fixed demo, with a retained create-new
+/// output handle. No profile/extra render arguments or path-based WIC writes.
+pub(crate) fn review_start(output:&mut std::fs::File)->Result<()> {
+    run_inner(&["start".into(),String::new()],Some(output))
+}
+
+fn run_inner(args:&[String],mut review:Option<&mut std::fs::File>)->Result<()> {
     unsafe {
         RoInitialize(RO_INIT_SINGLETHREADED)?;
         let _queue = CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })?;
@@ -146,14 +154,24 @@ pub fn run(args: &[String]) -> Result<()> {
         };
         let out = args.get(1).cloned().unwrap_or("out.png".into());
         // The first pass finds out which pictures are needed.
-        for _ in 0..2 {
+        for pass in 0..2 {
             let (w, h, px) = paint(&gfx, &st, &list, scale, viewport)?;
             let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
             for k in wanted {
                 let i = crate::icons::load(&k).map(|p| Bitmap::new(p.w, p.h, p.bgra));
                 st.icons.borrow_mut().insert(k, i);
             }
-            os::image::save_png(std::path::Path::new(&out), &Pixels { w, h, bgra: px })?;
+            let pixels=Pixels{w,h,bgra:px};
+            if let Some(file)=review.as_deref_mut(){
+                if pass==1{
+                    use std::io::Write;
+                    let bytes=os::image::png_bytes(&pixels,16*1024*1024)?;
+                    file.write_all(&bytes).and_then(|_|file.sync_all()).map_err(|_|windows::core::Error::new(
+                        windows::Win32::Foundation::E_FAIL,"Review PNG output could not be written"))?;
+                }
+            }else{
+                os::image::save_png(std::path::Path::new(&out),&pixels)?;
+            }
         }
         Ok(())
     }

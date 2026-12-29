@@ -40,6 +40,7 @@ mod overlay;
 mod pick;
 mod settings_file;
 mod projects;
+mod platform_review;
 mod diagnostics;
 mod render;
 mod search;
@@ -76,7 +77,8 @@ const HELP: &str = "smooth [option]
   --restore     bring the Windows taskbar back
   --install     copy to your programs, with a shortcut
   --uninstall   remove that copy
-  --spotify-login  connect a personal Spotify app\n  --version";
+  --spotify-login  connect a personal Spotify app\n  --version
+  --platform    report the compiled build flavor";
 
 /// How long to wait for Explorer where there is nothing else to do.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -85,6 +87,29 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
+    // Before any profile, shell, helper, installer or autostart operation.
+    // Review images have a deliberately tiny read-only diagnostic CLI.
+    if first=="--platform"&&args.len()==1{
+        let _=unsafe{AttachConsole(ATTACH_PARENT_PROCESS)};
+        println!("{}",smooth_core::release::FLAVOR.receipt());
+        return;
+    }
+    if smooth_core::release::FLAVOR.review_only(){
+        let _=unsafe{AttachConsole(ATTACH_PARENT_PROCESS)};
+        match (first,args.len()){
+            ("--version",1)=>{println!("{} {}",smooth_core::APP,env!("CARGO_PKG_VERSION"));return;}
+            ("--help"|"-h"|"/?",1)=>{println!("Smooth platform review only. Use --version, --platform, or scripts/Test-PlatformBuild.ps1 -Smoke in a matching native test environment.");return;}
+            _=>{
+                let Some(mut output)=platform_review::synthetic_output(&args)else{
+                    eprintln!("Platform review build: normal startup, installation, update and profile actions are unavailable. Use the isolated synthetic smoke script.");
+                    std::process::exit(2);
+                };
+                let _=unsafe{SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)};
+                if let Err(e)=render::review_start(&mut output.file){eprintln!("{e}");std::process::exit(1);}
+                return;
+            }
+        }
+    }
     if first == "--elevated-input-helper" {
         // The elevated side has no GUI, installer, clipboard, feeds, profile or executable launch
         // facilities. It authenticates the parent before installing a narrowly scoped hook.
