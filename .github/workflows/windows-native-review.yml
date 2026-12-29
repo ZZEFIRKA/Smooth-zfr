@@ -1,10 +1,8 @@
-name: Windows native review gate
-
-# One isolated review-branch creation; no PR, schedule, dispatch, or main trigger.
+name: 1.9 rebuild grouped-app-preview-pass14 native gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9.0-rebuild-grouped-app-preview-pass14
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -12,40 +10,60 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-review
-  cancel-in-progress: true
+  group: zfr-190-review-native-grouped-app-preview-pass14
+  cancel-in-progress: false
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9.0-rebuild-grouped-app-preview-pass14' && github.event.created }}
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
     steps:
-      - name: Checkout exact review commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Checkout only the exact reviewed source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          ref: 82e766d00589d532a746286dc1668fec9a392d50
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Install pinned Rust MSVC toolchain
-        shell: pwsh
+      - name: Verify source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "82e766d00589d532a746286dc1668fec9a392d50"
+          test "$(git rev-parse 'HEAD^{tree}')" = "c575adb3f4d96579939b8de543bf5ba8fd999964"
+          git log -1 --format='%H %T %s'
+      - name: Prepare pinned Windows MSVC toolchain
         run: |
           rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc +1.90.0-x86_64-pc-windows-msvc --version
-
-      - name: Check all Windows-native targets
-        shell: pwsh
-        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --jobs 2
-
-      # Default tests only. The opt-in native desktop, account, hardware and
-      # live Spotify probes stay ignored. Fixtures use memory, loopback HTTP,
-      # uniquely named private kernel objects, and disposable child/files.
-      - name: Run default Windows-native tests
-        shell: pwsh
+      - name: Check Windows-native targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --no-default-features --jobs 2
+      - name: Run default tests only
+        run: SMOOTH_HOME="$RUNNER_TEMP/smooth190-tests" cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --no-default-features --jobs 2 -- --test-threads=1
+      - name: Verify the optional chooser, current native receipts and old routes
         run: |
-          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
-          cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-pass14-isolated"
+          checked() {
+            local expected="$1"
+            shift
+            cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features --jobs 2 "$@" | tee "$RUNNER_TEMP/exact-fixture.log"
+            grep -Fq "test result: ok. $expected passed; 0 failed" "$RUNNER_TEMP/exact-fixture.log"
+          }
+          checked 2 -p smooth-core --test profile_1_8_3 -- --test-threads=1
+          checked 5 -p smooth-core --lib window_preview::tests -- --test-threads=1
+          checked 1 -p smooth-core --lib grouped_app_click_mode_is_strict_opt_in_and_does_not_change_pins_or_profiles -- --test-threads=1
+          checked 1 -p smooth-platform --lib native_lifecycle_forgets_same_numeric_pid_and_handle_before_next_scan -- --test-threads=1
+          checked 1 -p smooth-platform --lib group_view_native_hidden_fixture_cannot_authorize_any_write -- --test-threads=1
+          checked 4 -p smooth-shell --bin smooth group_click::tests -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth exact_noncopy_preview_receipt_survives_the_delay_without_rebinding -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth preview_carry_commit_requires_the_original_native_left_capture -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth preview_receipts_cannot_cross_queued_native_hide_or_target_replacement -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth queued_hide_cannot_rearm_an_old_hibernate_action_on_reshow -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth native_hidden_recent_windows_cannot_start_or_resume_a_read -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth grouped_click_is_opt_in_same_pixels_exact_app_groups_and_pointer_keyboard_uia_keys -- --ignored --test-threads=1
+          checked 1 -p smooth-shell --bin smooth preview_tiles_close_buttons_and_middle_click_never_rebind_a_same_label_reused_hwnd -- --ignored --test-threads=1
