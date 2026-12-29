@@ -17,6 +17,10 @@ pub fn migrate(text: &str) -> Config {
     bar.right = defaults.right;
     let Ok(data) = text.parse::<toml::Table>() else { return cfg };
     let Some(old) = data.get("bar").and_then(|b| b.as_table()) else { return cfg };
+    if let Some(all)=old.get("all_apps").and_then(|v|v.as_bool()){
+        cfg.search.all_apps=all;
+        if !all { cfg.search.start_size=crate::config::StartSize::Large; }
+    }
     if old.get("wheel_audio").and_then(|v| v.as_bool()) == Some(true) {
         bar.wheel = Wheel::Volume;
     }
@@ -61,6 +65,7 @@ fn old_folders_and_screens_round_trip() {
         r#"[bar]
 start_pins=["a","c","b"]
 wheel_audio=true
+all_apps=false
 [bar.folders]
 Tools=["a","b"]
 [bar.displays.external]
@@ -73,5 +78,7 @@ hidden=["cpu","clipboard"]
     assert_eq!(pins.0.len(), 2);
     assert_eq!(pins.folders().next().unwrap().apps, ["a", "b"]);
     assert_eq!(restored.bar.order, Config::default().bar.order);
+    assert!(!restored.search.all_apps);
+    assert_eq!(restored.search.start_size,crate::config::StartSize::Large);
     assert_eq!(restored.bar.wheel, Wheel::Volume);
 }

@@ -49,6 +49,15 @@ pub fn run(args: &[String]) -> Result<()> {
         crate::icons::LIGHT.store(has("light"), std::sync::atomic::Ordering::Relaxed);
         let scroll: f32 = val("scroll").and_then(|s| s.parse().ok()).unwrap_or(0.0);
         let mut st = demo(!has("light"), val("wall"), val("accent").and_then(Color::parse));
+        // Only opt into personal pins and local icons for an explicit Start preview.
+        if args.first().is_some_and(|s|s=="start") && has("profile"){
+            let cfg=crate::zfr::load_config();
+            gfx.shared.set_family(&cfg.look.font);
+            st=State::new(cfg,os::util::system_look());
+            st.user=os::util::user_name();
+            st.user_picture=os::util::account_picture();
+            st.apps=os::apps::installed();
+        }
         if has("12h") {
             st.cfg.general.clock = smooth_core::config::Clock::H12;
         }
