@@ -66,7 +66,8 @@ fn valid_file_output(paths: &[String]) -> bool {
 }
 
 /// Generic notice; never include private paths. Keep established locale files
-/// byte-identical while providing this new string in all supported languages.
+/// byte-identical while retaining the established translations; additional
+/// languages use English for this fork-only notice until a translation exists.
 fn file_batch_notice(lang: Lang) -> &'static str {
     match lang {
         Lang::Ru => "Не удалось обработать весь список файлов: проверьте доступность файлов и лимиты.",
@@ -84,7 +85,7 @@ fn file_batch_notice(lang: Lang) -> &'static str {
         Lang::ZhCn => "无法处理完整文件列表。请检查文件是否可用及数量和大小限制。",
         Lang::ZhTw => "無法處理完整檔案清單。請檢查檔案是否可用及數量和大小限制。",
         Lang::Ko => "전체 파일 목록을 처리할 수 없습니다. 파일의 사용 가능 여부와 제한을 확인하세요.",
-        Lang::Auto | Lang::En => "Could not process the whole file list. Check file availability and limits.",
+        _ => "Could not process the whole file list. Check file availability and limits.",
     }
 }
 

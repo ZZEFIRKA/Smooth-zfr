@@ -7,7 +7,7 @@ use std::collections::HashSet;
 pub enum Item {
     Weather, Desktop, DiscordMic, DiscordEars, Discord, Layout, Tray, Power,
     Battery(String), LegacyBattery(String), MoreBatteries, HeadsetFallback,
-    Network, Sound, Clock,
+    Network, Sound, Clock, VirtualDesktop,
 }
 impl Item {
     const FIXED: &'static [(Self, &'static str)] = &[
@@ -15,7 +15,7 @@ impl Item {
         (Self::DiscordEars,"discord-ears"),(Self::Discord,"discord"),(Self::Layout,"layout"),
         (Self::Tray,"tray"),(Self::Power,"power"),(Self::MoreBatteries,"more-batteries"),
         (Self::HeadsetFallback,"headset-fallback"),(Self::Network,"network"),
-        (Self::Sound,"sound"),(Self::Clock,"clock"),
+        (Self::Sound,"sound"),(Self::Clock,"clock"),(Self::VirtualDesktop,"virtual-desktops"),
     ];
     pub fn battery(id: Option<&str>, name: &str) -> Self {
         id.map_or_else(||Self::LegacyBattery(name.to_lowercase()), |id|Self::Battery(id.to_owned()))
@@ -47,7 +47,7 @@ impl Item {
     }
     pub fn defaults(batteries: impl IntoIterator<Item=Self>) -> Vec<Self> {
         Self::FIXED[..8].iter().map(|(i,_)|i.clone()).chain(batteries)
-            .chain(Self::FIXED[8..].iter().map(|(i,_)|i.clone())).collect()
+            .chain(Self::FIXED[8..].iter().map(|(i,_)|i.clone()).filter(|i|*i!=Self::VirtualDesktop)).collect()
     }
 }
 

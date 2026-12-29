@@ -109,6 +109,7 @@ pub fn action_available(st: &State, act: &Act) -> bool {
     match act {
         Act::None | Act::SettingsGrip => false,
         Act::SystemTool(t)=>st.cfg.general.system_tools_key && smooth_platform::system_tools::available(*t),
+        Act::MetricTaskManager(i)=>crate::views::widgets::metric_task_manager_available(*i),
         Act::Open(What::Menu(Menu::SystemTools))=>st.cfg.general.system_tools_key,
         Act::Field(_) | Act::WifiPasswordField(_) => st.field_for_action(act).is_some(),
         Act::StashColourCopy(target)=>st.cfg.feeds.clipboard&&target.current(&st.stash,std::time::Instant::now()),
@@ -119,7 +120,10 @@ pub fn action_available(st: &State, act: &Act) -> bool {
         Act::CopyCode(id)=>st.code.as_ref().is_some_and(|c|c.copyable(*id,std::time::Instant::now()) &&
             st.stash.fresh(*id,std::time::Instant::now()).is_some_and(|i|matches!(&i.kind, smooth_core::stash::StashKind::Code{code,from} if code==&c.digits && from==&c.from))),
         Act::StashClearSnapshot(ids)=>crate::views::clips::clear_snapshot(st,std::time::Instant::now()).as_ref()==Some(ids),
+        Act::OpenStartFolder(_) => crate::views::start::folder_links_visible(st),
+        Act::TimerExtend(target)=>st.timer_extension(std::time::Instant::now())==Some(*target),
         Act::ForecastDay(day) => st.weather.as_ref().is_some_and(|w| st.weather_detail.current(w, *day)),
+        Act::ForecastWeek(view) => st.weather.as_ref().is_some_and(|w| st.weather_detail.week_current(w,*view)),
         Act::StashQr(target, show) => target.available(st, *show),
         Act::DisplayProfile(edit) => st.display_profiles.valid(&st.cfg.bar,edit),
         Act::WorkspaceSuggestion(_)=>crate::views::settings::workspace_suggestion_action_current(st,act),
@@ -215,6 +219,15 @@ impl PartialEq for Drawn {
     }
 }
 
+/// The date grid that was actually composed in Home. It excludes reminder,
+/// agenda, and editable rows and carries the displayed date/mode.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct CalendarWheelArea {
+    pub rect: Rect,
+    pub day: smooth_core::date::Date,
+    pub month: bool,
+}
+
 /// Everything a view declares besides what it paints.
 #[derive(Default, Clone)]
 pub struct Out {
@@ -223,6 +236,7 @@ pub struct Out {
     pub body: Option<(Rect, f32)>,
     /// Explicit visible Stash list, even when empty; other controls do not accept drops.
     pub stash_drop: Option<Rect>,
+    pub calendar_wheel: Option<CalendarWheelArea>,
     pub note_top:usize,
     pub note_lines: Vec<(Rect,usize,usize)>,
     pub caret: Option<Rect>,

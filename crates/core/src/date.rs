@@ -108,7 +108,7 @@ pub fn clock(minutes: i64, h24: bool) -> String {
     if h24 {
         format!("{h}:{m:02}")
     } else {
-        format!("{}:{m:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
+        crate::i18n::half_day(h>=12).replace("{}",&format!("{}:{m:02}",if h%12==0{12}else{h%12}))
     }
 }
 
@@ -121,7 +121,7 @@ pub fn wall_clock(secs: i64, h24: bool, show_seconds: bool) -> String {
     if h24 {
         format!("{h:02}:{m:02}:{s:02}")
     } else {
-        format!("{}:{m:02}:{s:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" })
+        crate::i18n::half_day(h>=12).replace("{}",&format!("{}:{m:02}:{s:02}",if h%12==0{12}else{h%12}))
     }
 }
 

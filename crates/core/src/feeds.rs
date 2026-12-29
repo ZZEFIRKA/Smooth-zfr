@@ -64,6 +64,16 @@ pub struct Weather {
     pub days: Vec<(Date, f32, f32, Sky)>,
     /// Already-fetched provider-local future hours, sampled at 03:00–21:00.
     pub drilldown: Vec<(Date, HourReading)>,
+    /// Optional provider-local daily observations from the same forecast.
+    pub daily_details: Vec<DailyDetail>,
+}
+#[derive(Clone,Debug,PartialEq)]
+pub struct DailyDetail {
+    pub date:Date,
+    pub rain:Option<f32>,
+    pub uv:Option<f32>,
+    pub sunrise:Option<u16>,
+    pub sunset:Option<u16>,
 }
 
 pub type HourReading = (u8, f32, Sky, f32);
@@ -74,6 +84,13 @@ impl Weather {
         self.drilldown.iter().filter(move |(d, _)| *d == date).map(|(_, reading)| reading)
     }
 
+    pub fn week_days(&self)->impl Iterator<Item=&(Date,f32,f32,Sky)>{
+        self.days.iter().filter(|d|d.0>=self.today&&d.0<=self.today.add(6)
+            &&self.days.iter().filter(|other|other.0==d.0).count()==1)
+    }
+    pub fn daily_detail(&self,date:Date)->Option<&DailyDetail>{
+        self.week_days().any(|d|d.0==date).then(||self.daily_details.iter().find(|extra|extra.date==date)).flatten()
+    }
     fn detail_available(&self, date: Date) -> bool {
         self.days.iter().take(WEATHER_SHOWN_DAYS).any(|d| d.0 == date)
             && self.detail_hours(date).next().is_some()
@@ -88,17 +105,34 @@ pub struct ForecastDay {
     selected: bool,
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ForecastWeek {
+    epoch:u64,
+    expanded:bool,
+}
 #[derive(Default)]
 pub struct ForecastDetail {
     epoch: u64,
     selected: Option<Date>,
+    expanded:bool,
 }
 
 impl ForecastDetail {
     pub fn selected(&self) -> Option<Date> { self.selected }
-
+    pub fn expanded(&self)->bool{self.expanded}
+    pub fn week_target(&self,forecast:&Weather)->Option<ForecastWeek>{
+        (self.expanded||forecast.week_days().next().is_some()).then_some(ForecastWeek{epoch:self.epoch,expanded:self.expanded})
+    }
+    pub fn week_current(&self,forecast:&Weather,target:ForecastWeek)->bool{self.week_target(forecast)==Some(target)}
+    pub fn toggle_week(&mut self,forecast:&Weather,target:ForecastWeek)->bool{
+        if !self.week_current(forecast,target){return false;}
+        self.expanded=!self.expanded;
+        self.selected=if self.expanded{forecast.week_days().next().map(|d|d.0)}else{None};
+        self.epoch=self.epoch.wrapping_add(1);
+        true
+    }
     pub fn target(&self, forecast: &Weather, date: Date) -> Option<ForecastDay> {
-        forecast.detail_available(date).then_some(ForecastDay {
+        (if self.expanded {forecast.week_days().any(|d|d.0==date)}else{forecast.detail_available(date)}).then_some(ForecastDay {
             date, epoch: self.epoch, selected: self.selected == Some(date),
         })
     }
@@ -109,14 +143,22 @@ impl ForecastDetail {
 
     pub fn toggle(&mut self, forecast: &Weather, target: ForecastDay) -> bool {
         if !self.current(forecast, target) { return false; }
-        self.selected = (!target.selected).then_some(target.date);
+        if self.expanded&&target.selected{return false;}
+        self.selected = (self.expanded||!target.selected).then_some(target.date);
         self.epoch = self.epoch.wrapping_add(1);
         true
     }
 
     pub fn refresh(&mut self, forecast: Option<&Weather>) {
         self.epoch = self.epoch.wrapping_add(1);
-        self.selected = self.selected.filter(|d| forecast.is_some_and(|w| w.detail_available(*d)));
+        let Some(forecast)=forecast else{self.selected=None;self.expanded=false;return;};
+        if self.expanded{
+            let first=forecast.week_days().next().map(|d|d.0);
+            self.selected=self.selected.filter(|d|forecast.week_days().any(|row|row.0==*d)).or(first);
+            self.expanded=self.selected.is_some();
+        }else{
+            self.selected=self.selected.filter(|d|forecast.detail_available(*d));
+        }
     }
 }
 
@@ -130,13 +172,16 @@ fn forecast_date(s: &str) -> Option<Date> {
     Date::parse(s)
 }
 
-fn forecast_hour(value: &Value) -> Option<(Date, u8)> {
+fn forecast_minute(value: &Value) -> Option<(Date, u16)> {
     let (date, time) = value.as_str()?.split_once('T')?;
     let b = time.as_bytes();
     if b.len() != 5 || b[2] != b':' || ![0, 1, 3, 4].iter().all(|&i| b[i].is_ascii_digit()) { return None; }
     let h = time[..2].parse::<u8>().ok()?;
     let m = time[3..].parse::<u8>().ok()?;
-    (h < 24 && m < 60).then_some((forecast_date(date)?, h))
+    (h < 24 && m < 60).then_some((forecast_date(date)?, u16::from(h)*60+u16::from(m)))
+}
+fn forecast_hour(value:&Value)->Option<(Date,u8)>{
+    forecast_minute(value).map(|(d,m)|(d,(m/60) as u8))
 }
 
 fn reading(value: &Value) -> Option<f32> {
@@ -190,7 +235,7 @@ pub fn weather(json: &str) -> Option<Weather> {
     }
     let drilldown = drilldown.into_iter().map(|((date, _), reading)| (date, reading)).collect();
     let d = &v["daily"];
-    let days = d["time"]
+    let days:Vec<_> = d["time"]
         .as_array()?
         .iter()
         .enumerate()
@@ -202,6 +247,22 @@ pub fn weather(json: &str) -> Option<Weather> {
         })
         .take(7)
         .collect();
+    let times=d["time"].as_array()?;
+    let times=if times.len()<=31{times.as_slice()}else{&[]}; // one small bounded forecast window
+    // One row per exact source date; optional measurements do not invalidate
+    // a usable forecast. Missing, malformed or conflicting data stays absent.
+    let mut daily_details=Vec::new();
+    for (i,t) in times.iter().enumerate(){
+        let Some(date)=t.as_str().and_then(forecast_date)else{continue;};
+        if date<now.0||date>last||!days.iter().any(|row|row.0==date)
+            ||times.iter().filter(|other|other.as_str().and_then(forecast_date)==Some(date)).count()!=1{continue;}
+        let sun=|key:&str|forecast_minute(&d[key][i]).filter(|v|v.0==date).map(|v|v.1);
+        let (mut sunrise,mut sunset)=(sun("sunrise"),sun("sunset"));
+        if sunrise.zip(sunset).is_some_and(|(rise,set)|rise>=set){sunrise=None;sunset=None;}
+        daily_details.push(DailyDetail{date,rain:percent(&d["precipitation_probability_max"][i]),
+            uv:reading(&d["uv_index_max"][i]).filter(|v|(0.0..=50.0).contains(v)),sunrise,sunset});
+        if daily_details.len()==7{break;}
+    }
     Some(Weather {
         today: now.0,
         temp, feels, wind, humidity,
@@ -210,6 +271,7 @@ pub fn weather(json: &str) -> Option<Weather> {
         hours,
         days,
         drilldown,
+        daily_details,
     })
 }
 
@@ -366,6 +428,58 @@ mod tests {
         detail.refresh(None);
         assert!(!detail.toggle(&w, previous_place));
         assert_eq!(detail.selected(), None);
+    }
+
+    #[test]
+    fn optional_daily_metrics_preserve_real_zero_and_reject_wrong_date_or_invalid_values(){
+        let mut j=freezing_forecast();
+        let today=Date::new(2026,12,24);
+        j["daily"]=serde_json::json!({
+            "time":["2026-12-24","2026-12-25","2026-12-26","2026-12-27","2026-12-31","2026-12-27"],
+            "temperature_2m_min":[0,1,2,3,4,0],"temperature_2m_max":[2,3,4,5,6,9],"weather_code":[0,1,2,3,0,9],
+            "precipitation_probability_max":[0,101,null,40,30,3],
+            "uv_index_max":[0,1e100,-1,2,2,2],
+            "sunrise":["2026-12-24T05:30","2026-12-26T06:00","2026-12-26T18:00","2026-12-27T06:00","2026-12-31T06:00","2026-12-27T05:00"],
+            "sunset":["2026-12-24T19:45","2026-12-25T18:00","2026-12-26T06:00","2026-12-27T18:00","2026-12-31T18:00","2026-12-27T14:00"]
+        });
+        let w=weather(&j.to_string()).unwrap();
+        let d=w.daily_detail(today).unwrap();
+        assert_eq!((d.rain,d.uv,d.sunrise,d.sunset),(Some(0.0),Some(0.0),Some(330),Some(1185)));
+        let d=w.daily_detail(today.add(1)).unwrap();
+        assert_eq!((d.rain,d.uv,d.sunrise,d.sunset),(None,None,None,Some(1080)));
+        let d=w.daily_detail(today.add(2)).unwrap();
+        assert_eq!((d.rain,d.uv,d.sunrise,d.sunset),(None,None,None,None));
+        assert!(w.daily_detail(today.add(3)).is_none());
+        assert!(w.daily_detail(today.add(7)).is_none());
+        assert_eq!(w.week_days().count(),3);
+    }
+    #[test]
+    fn weekly_mode_is_explicit_and_never_reuses_previous_panel_or_forecast_actions(){
+        let mut j=freezing_forecast();
+        let today=Date::new(2026,12,24);
+        let time:Vec<_>=(0..7).map(|i|today.add(i).key()).collect();
+        j["daily"]=serde_json::json!({"time":time,"temperature_2m_min":[0,1,2,3,4,5,6],
+            "temperature_2m_max":[1,2,3,4,5,6,7],"weather_code":[0,1,2,3,0,1,2]});
+        let w=weather(&j.to_string()).unwrap();
+        let mut detail=ForecastDetail::default();
+        assert_eq!(w.week_days().count(),7);
+        let open=detail.week_target(&w).unwrap();
+        assert!(!detail.expanded()&&detail.target(&w,today.add(6)).is_none());
+        assert!(detail.toggle_week(&w,open));
+        assert!(detail.expanded()&&detail.selected()==Some(today));
+        assert!(!detail.toggle_week(&w,open));
+        let last=detail.target(&w,today.add(6)).unwrap();
+        assert!(detail.toggle(&w,last));
+        assert_eq!(detail.selected(),Some(today.add(6)));
+        let prior=detail.week_target(&w).unwrap();
+        detail.refresh(Some(&w));
+        assert!(!detail.toggle_week(&w,prior));
+        assert!(detail.expanded());
+        let close=detail.week_target(&w).unwrap();
+        assert!(detail.toggle_week(&w,close)&&!detail.expanded()&&detail.selected().is_none());
+        let pending=detail.week_target(&w).unwrap();
+        detail.refresh(None);
+        assert!(!detail.toggle_week(&w,pending));
     }
 
     #[test]

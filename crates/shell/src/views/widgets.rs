@@ -81,6 +81,60 @@ fn title(ui: &mut Ui, a: &mut Rect, s: &str, right: &str) {
     ui.text(s, h, 15.0, 600, ui.c.text);
 }
 
+pub(crate) fn metric_task_manager_kind(i:Island)->bool {
+    matches!(i, Island::Cpu|Island::Memory|Island::Network|Island::Disk)
+}
+pub(crate) fn metric_task_manager_available(i:Island)->bool {
+    // UI-process integrity is stable over its lifetime. The native action
+    // independently rechecks it, as well as the actual fixed system path.
+    static MEDIUM:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+    metric_task_manager_kind(i) && *MEDIUM.get_or_init(smooth_platform::elevated_input::medium_process)
+        && smooth_platform::system_tools::available(smooth_platform::system_tools::Tool::Tasks)
+}
+const METER_BUTTON:f32=28.0;
+const METER_GAP:f32=8.0;
+fn meter_header(a:Rect,left:f32,right:f32,available:bool)->Option<(Rect,Rect)> {
+    if !available || !left.is_finite() || !right.is_finite() || left<0.0 || right<0.0
+        || a.h<30.0 || a.w<left+right+10.0+METER_BUTTON+METER_GAP {return None;}
+    let mut text=a;
+    let b=text.cut_right(METER_BUTTON);
+    text.cut_right(METER_GAP);
+    Some((text,rect(b.x,b.y,METER_BUTTON,METER_BUTTON)))
+}
+/// Keep the existing metric text and body geometry. Only expose the fixed
+/// local tool when it fits without shrinking or colliding with existing data.
+fn meter_title(ui:&mut Ui,a:&mut Rect,i:Island,s:&str,right:&str) {
+    let left=ui.p.measure(s,15.0,600);
+    let value=ui.p.measure(right,12.5,400);
+    if let Some((mut text,b))=meter_header(*a,left,value,metric_task_manager_available(i)) {
+        let button=ui.icon_button(b,g::SPEED,tr("Task Manager"),Act::MetricTaskManager(i));
+        button.tip=Some(tr("Task Manager").into());
+        title(ui,&mut text,s,right);
+        a.y=text.y;a.h=text.h;
+    }else{title(ui,a,s,right);}
+}
+
+#[test]
+fn metric_task_manager_header_preserves_body_and_never_steals_reading_space(){
+    let area=rect(18.0,18.0,304.0,400.0);
+    let (mut text,button)=meter_header(area,90.0,130.0,true).unwrap();
+    assert!(text.right()+METER_GAP<=button.x&&button.right()<=area.right());
+    assert!(button.bottom()<=area.y+30.0);
+    text.cut_top(24.0);text.cut_top(6.0);
+    assert_eq!((text.y,text.h),(area.y+30.0,area.h-30.0));
+    for (left,right) in [(180.0,130.0),(90.0,190.0),(f32::NAN,1.0)] {
+        assert!(meter_header(area,left,right,true).is_none());
+    }
+    assert!(meter_header(area,30.0,20.0,false).is_none());
+    for i in [Island::Cpu,Island::Memory,Island::Network,Island::Disk] {assert!(metric_task_manager_kind(i));}
+    assert!(!metric_task_manager_kind(Island::Apps));
+    assert!(!metric_task_manager_kind(Island::Ai));
+    assert_ne!(crate::search_identity::activation_key(&Act::MetricTaskManager(Island::Memory),None),
+        crate::search_identity::activation_key(&Act::MetricTaskManager(Island::Cpu),None));
+    assert_ne!(crate::search_identity::activation_key(&Act::MetricTaskManager(Island::Cpu),None),
+        crate::search_identity::activation_key(&Act::SystemTool(smooth_platform::system_tools::Tool::Tasks),None));
+}
+
 pub fn draw(ui: &mut Ui, w: &What) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
@@ -100,7 +154,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         Island::Memory => {
             let s = &st.stats;
             let v = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 } else { 0.0 };
-            title(ui, &mut a, tr("Memory"), &format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total)));
+            meter_title(ui, &mut a, i, tr("Memory"), &format!("{} / {}", bytes(s.mem_used), bytes(s.mem_total)));
             big(ui, &mut a, v, tr("in use"));
             top(ui, a, true);
         }
@@ -110,7 +164,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             }).unwrap_or_default();
             let space = ui.p.measure(tr("Processor"), 15.0, 600) + ui.p.measure(&running, 12.5, 400) + 10.0;
             let label = if space <= a.w { &running } else { "" };
-            title(ui, &mut a, tr("Processor"), label);
+            meter_title(ui, &mut a, i, tr("Processor"), label);
             let mut r = a.cut_top(80.0);
             a.cut_top(12.0);
             ui.card(r);
@@ -124,7 +178,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             top(ui, a, false);
         }
         Island::Network => {
-            title(ui, &mut a, tr("Network"), if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name });
+            meter_title(ui, &mut a, i, tr("Network"), if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name });
             let r = a.cut_top(138.0);
             a.cut_top(12.0);
             ui.card(r);
@@ -145,7 +199,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             }
         }
         Island::Disk => {
-            title(ui, &mut a, tr("Disks"), "");
+            meter_title(ui, &mut a, i, tr("Disks"), "");
             a.cut_top(4.0);
             if st.stats.disks.is_empty() {
                 let r = a.cut_top(72.0).inset(0.0, 4.0);
@@ -248,6 +302,13 @@ fn weather(ui: &mut Ui, mut a: Rect) {
     ui.text(&degrees(st, w.temp), h.cut_left(84.0), 38.0, 600, c.text);
     ui.right(town, rect(h.x, h.y + 10.0, h.w, 22.0), 15.0, 600, c.text);
     ui.right(sky_name(w.sky), rect(h.x, h.y + 32.0, h.w, 18.0), 12.5, 400, c.dim);
+    if let Some(target)=st.weather_detail.week_target(w){
+        let label=tr(if st.weather_detail.expanded(){"Weather overview"}else{"7-day forecast"});
+        let width=(ui.p.measure(label,11.0,500)+10.0).min(h.w);
+        let hit=rect(h.right()-width,h.y+49.0,width,15.0);
+        ui.right(label,rect(h.x,h.y+50.0,h.w,14.0),11.0,500,c.accent);
+        ui.spot(hit,label,7.0,Act::ForecastWeek(target)).tip=Some(label.into());
+    }
     a.cut_top(8.0);
     let row = a.cut_top(24.0).columns(3, 4.0);
     for (r, (l, v)) in row.into_iter().zip([(tr("Feels like"), degrees(st, w.feels)), (tr("Wind"), tr("{} km/h").replace("{}", &format!("{:.0}", w.wind))), (tr("Humidity"), format!("{:.0}%", w.humidity))]) {
@@ -256,6 +317,7 @@ fn weather(ui: &mut Ui, mut a: Rect) {
         ui.text(&v, rect(r.x + lw, r.y, r.w - lw, r.h), 12.0, 600, c.dim);
     }
     a.cut_top(10.0);
+    if st.weather_detail.expanded(){return weather_week(ui,a,w);}
     let hours = a.cut_top(92.0);
     ui.card(hours);
     let selected = st.weather_detail.selected();
@@ -299,6 +361,54 @@ fn weather(ui: &mut Ui, mut a: Rect) {
         ui.p.fill_gradient(rect(b.x + b.w * (l - lo) / k, b.y, (b.w * (h - l) / k).max(5.0), 5.0), 2.5, &[(0.0, c.accent), (1.0, c.warn)], true);
     }
 }
+fn weather_week(ui:&mut Ui,mut a:Rect,w:&smooth_core::feeds::Weather){
+    let (st,c)=(ui.st,ui.c);
+    let selected=st.weather_detail.selected();
+    fn chance(rain:Option<f32>)->String{rain.map_or_else(||"—".into(),|v|format!("{v:.0}%"))}
+    fn uv(index:Option<f32>)->String{
+        index.map_or_else(||"—".into(),|v|{
+            let s=format!("{v:.1}");
+            if smooth_core::i18n::decimal_comma(){s.replace('.',",")}else{s}
+        })
+    }
+    for (date,low,high,sky) in w.week_days().take(7){
+        let mut row=a.cut_top(26.0);
+        let label=if *date==w.today{tr("Today").into()}else{capital(weekday(date.weekday()))};
+        if let Some(target)=st.weather_detail.target(w,*date){
+            let on=selected==Some(*date);
+            let hit=rect(row.x-5.0,row.y+1.0,row.w+10.0,row.h-2.0);
+            if on{ui.p.fill(hit,8.0,c.card);}
+            let spot=ui.spot(hit,&label,8.0,Act::ForecastDay(target));
+            spot.role=Role::Radio(on);
+            if let Some(d)=w.daily_detail(*date){
+                spot.tip=Some(format!("{} {} · {} {}",tr("Rain chance"),chance(d.rain),tr("Max UV index"),uv(d.uv)));
+            }
+        }
+        let d=w.daily_detail(*date);
+        ui.text(&label,row.cut_left(105.0),12.5,400,c.text);
+        ui.p.text(sky_glyph(*sky,true),row.cut_left(30.0),Ui::style(15.0,400,c.text,smooth_compose::Align::Center));
+        ui.right(&chance(d.and_then(|d|d.rain)),row.cut_right(54.0),12.0,500,c.accent);
+        ui.center(&format!("UV {}",uv(d.and_then(|d|d.uv))),row.cut_right(63.0),11.5,400,c.dim);
+        ui.center(&format!("{} / {}",degrees(st,*low),degrees(st,*high)),row,12.0,500,c.text);
+    }
+    a.cut_top(5.0);
+    let extra=selected.and_then(|d|w.daily_detail(d));
+    let detail=a.cut_top(46.0);
+    ui.card(detail);
+    let clock=|m:Option<u16>|m.map_or_else(||"—".into(),|m|st.clock(i64::from(m)));
+    for (r,(label,value)) in detail.inset(4.0,3.0).columns(4,2.0).into_iter().zip([
+        (tr("Rain chance"),chance(extra.and_then(|d|d.rain))),
+        (tr("Max UV index"),uv(extra.and_then(|d|d.uv))),
+        (tr("Sunrise"),clock(extra.and_then(|d|d.sunrise))),
+        (tr("Sunset"),clock(extra.and_then(|d|d.sunset))),
+    ]){
+        let label_size=10.5*(r.w/(ui.p.measure(label,10.5,400)+2.0)).min(1.0);
+        let value_size=13.0*(r.w/(ui.p.measure(&value,13.0,600)+2.0)).min(1.0);
+        ui.center(label,rect(r.x,r.y,r.w,16.0),label_size,400,c.faint);
+        ui.center(&value,rect(r.x,r.y+16.0,r.w,19.0),value_size,600,c.text);
+    }
+}
+
 fn sky_name(s: smooth_core::feeds::Sky) -> &'static str {
     use smooth_core::feeds::Sky::*;
     match s {

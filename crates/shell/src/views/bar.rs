@@ -620,6 +620,24 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
     let voice=st.discord.filter(|_|bar.discord_enabled);
     let network_visible=control_visible(bar,"control:network",None);
     for item in &ordered {
+        if *item==VirtualDesktop {
+            if only.is_none()&&bar.virtual_desktop_indicator {
+                let position=st.desktop_index.and_then(|r|r.position());
+                let shown=position.map_or_else(||"–".into(),|p|format!("{}/{}",p.current,p.count));
+                let detail=position.map_or_else(||tr("Desktop number unavailable").into(),|p|
+                    tr("Desktop {current} of {count}").replace("{current}",&p.current.to_string()).replace("{count}",&p.count.to_string()));
+                let from=f.x;f.gap(6.);f.icon(g::APPS,14.,c.text);f.gap(3.);
+                f.sized(&shown,"888/888",12.5,500,if position.is_some(){c.text}else{c.dim});f.gap(6.);
+                let r=rect(from,4.,f.x-from,f.h-8.);
+                if let Some(ui)=&mut f.ui{
+                    let spot=ui.spot(r,tr("Virtual desktop indicator"),0.,Act::None);
+                    spot.status=Some(VirtualDesktop);spot.role=Role::Label;spot.glow=None;
+                    spot.detail=detail.clone();spot.tip=Some(format!("{detail} · {}",tr("Win + Tab: Task View")));
+                    spot.alt=Act::Open(What::Menu(Menu::Bar));
+                }
+            }
+            continue;
+        }
         let key=item.detach_key().unwrap_or("control:headset");
         if !control_visible(bar,key,only){continue;}
         let chunk = |f:&mut Flow,label:&str,detail:String,act:Act,draw:&mut dyn FnMut(&mut Flow)| {
@@ -638,6 +656,7 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
             }
         };
         match item {
+            VirtualDesktop=>{}, // separate read-only typed status marker above
             Weather=>if let Some(w)=&st.weather{
                 chunk(f,tr("Weather"),degrees(st,w.temp),Act::Toggle(What::Weather),&mut |f|{
                     if !st.cfg.weather.temperature_only {
@@ -1377,6 +1396,57 @@ mod tests {
     }
 
     #[test]
+    #[ignore="Windows offscreen optional desktop position placeholder; no live desktop observation"]
+    fn desktop_indicator_off_is_exact_and_opt_in_is_a_read_only_reorderable_status_slot()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::desktop_indicator_off_is_exact_and_opt_in_is_a_read_only_reorderable_status_slot")){return Ok(());}
+        use smooth_core::config::Lang;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);
+            let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:lang});
+            for scale in [1.0f32,1.5,2.0]{
+                let ctx=Ctx{apps:0,monitor:1,w:860.,h:740.};
+                let render=|st:&State|->windows::core::Result<_>{
+                    let (w,h)=size(st,&gfx.shared,ctx,Island::Status);let mut hits=Vec::new();
+                    let pixels=gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                        let mut ui=Ui::new(p,st,ctx);draw(&mut ui,Island::Status);
+                        hits=ui.out.spots.iter().filter_map(|s|s.status.clone().map(|key|{
+                            if key==StatusItem::VirtualDesktop{
+                                assert!(matches!(s.act,Act::None));assert_eq!(s.role,Role::Label);
+                                assert!(s.drag.is_none());assert_eq!(s.detail,tr("Desktop number unavailable"));
+                                assert!(s.tip.as_deref().is_some_and(|t|t.contains(tr("Win + Tab: Task View"))));
+                            }
+                            (key,s.r,s.label.clone(),s.detail.clone())
+                        })).collect();
+                    })?;
+                    Ok((w,h,hits,pixels))
+                };
+                let before=render(&st)?;assert!(before.2.iter().all(|(item,..)|*item!=StatusItem::VirtualDesktop));
+                st.cfg.bar.virtual_desktop_indicator=true;
+                let on=render(&st)?;assert!(on.0>before.0);assert_eq!(on.1,before.1);
+                assert_eq!(on.2.iter().filter(|(item,..)|*item==StatusItem::VirtualDesktop).count(),1);
+                assert!(on.2.iter().filter(|(item,..)|*item!=StatusItem::VirtualDesktop).map(|(key,_,label,detail)|(key,label,detail))
+                    .eq(before.2.iter().map(|(key,_,label,detail)|(key,label,detail))));
+                let visible=on.2.iter().map(|(key,..)|key.clone()).collect::<Vec<_>>();
+                let defaults=st.cfg.bar.default_status_order();
+                assert!(st.cfg.bar.status_order.move_before(&defaults,&visible,&StatusItem::VirtualDesktop,visible.first()));
+                let moved=render(&st)?;assert_eq!(moved.2.first().map(|(item,..)|item),Some(&StatusItem::VirtualDesktop));
+                st.cfg.bar.virtual_desktop_indicator=false;
+                let after=render(&st)?;assert_eq!(after.0,before.0);assert_eq!(after.1,before.1);assert_eq!(after.2,before.2);
+                assert!(after.3==before.3,"disabled optional desktop slot must not change rendered pixels");
+                // Learned hidden slot may remain across scales, but never
+                // influence old controls; reset fixture's learned placement.
+                st.cfg.bar.status_order=Default::default();
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
+    }
+
+    #[test]
     #[ignore="Windows native offscreen rendering; synthetic wireless batteries only"]
     fn multiple_device_battery_badges_render_and_overflow_on_small_displays()->windows::core::Result<()>{
         if crate::isolated_graphics_test(concat!(module_path!(),"::multiple_device_battery_badges_render_and_overflow_on_small_displays")){return Ok(());}
@@ -1424,7 +1494,7 @@ mod tests {
             threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
         let gfx=smooth_compose::Gfx::new()?;
         let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
-        st.weather=Some(Weather{today:smooth_core::date::Date::new(2026,12,24),temp:1.,feels:1.,wind:0.,humidity:0.,sky:Sky::Clear,day:true,hours:vec![],days:vec![],drilldown:vec![]});
+        st.weather=Some(Weather{today:smooth_core::date::Date::new(2026,12,24),temp:1.,feels:1.,wind:0.,humidity:0.,sky:Sky::Clear,day:true,hours:vec![],days:vec![],drilldown:vec![],daily_details:vec![]});
         st.radio_devices=Some(vec![("receiver:a",Kind::Mouse),("receiver:b",Kind::Headset)].into_iter().map(|(id,kind)|Device{
             id:id.into(),name:"Same name".into(),kind,battery:Some(75),charging:Some(true),source:Source::Hidpp,container:None,estimated:false,
         }).collect());

@@ -522,6 +522,20 @@ fn launcher_identity(item: &IShellItem2, id: &str) -> NativePin {
     }
 }
 
+/// Only these explicit Start-library shortcuts can resolve a known folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartFolder { Documents, Downloads, Pictures }
+impl StartFolder {
+    pub fn path(self) -> Option<String> {
+        let id = match self {
+            Self::Documents => FOLDERID_Documents,
+            Self::Downloads => FOLDERID_Downloads,
+            Self::Pictures => FOLDERID_Pictures,
+        };
+        known_folder(&id).filter(|path| !path.is_empty())
+    }
+}
+
 fn known_folder(id: &GUID) -> Option<String> {
     unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok().map(take) }
 }

@@ -87,8 +87,8 @@ pub(crate) fn clear_snapshot(st:&State,now:Instant)->Option<Vec<u64>> {
     }
     st.stash.clear_snapshot()
 }
-/// Fork-only, explicit label with the same meaning in each supported locale.
-/// Keep the original/upstream catalogs byte-identical.
+/// Fork-only, explicit label. Keep the original/upstream catalogs and each
+/// established translation exact; use English for new locales where absent.
 fn clear_label(lang:Lang)->&'static str {
     match lang {
         Lang::Auto|Lang::En=>"Clear unpinned history",
@@ -107,6 +107,7 @@ fn clear_label(lang:Lang)->&'static str {
         Lang::Ko=>"고정하지 않은 기록 지우기",
         Lang::ZhCn=>"清除未固定的历史记录",
         Lang::ZhTw=>"清除未釘選的歷程記錄",
+        _=>"Clear unpinned history",
     }
 }
 

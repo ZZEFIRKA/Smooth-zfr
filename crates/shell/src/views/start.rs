@@ -90,6 +90,9 @@ fn tiles(st: &State) -> Vec<(String, bool)> {
 fn searching(st: &State) -> bool {
     st.browsing || !st.draft(Field::Search).trim().is_empty()
 }
+pub(crate) fn folder_links_visible(st:&State)->bool {
+    st.cfg.search.start_folder_links && st.folder.is_none() && st.naming.is_none() && !searching(st)
+}
 
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     let pending=if st.config_save_pending{22.0}else{0.0};
@@ -139,9 +142,12 @@ pub fn draw(ui: &mut Ui) {
     let list = extra + 30.0 + tiles(st).len().div_ceil(columns).max(1) as f32 * TILE + if recent(st) > 0 { 34.0 + recent(st).div_ceil(recent_columns(a.w)) as f32 * 48.0 } else { 0.0 };
     ui.out.body = Some((a, list));
 
-    // Make room for all three system actions before allotting space to the name.
-    let action_width = 40.0_f32.min((foot.w - 34.0).max(0.0) / 3.0);
-    let me = foot.cut_left(260.0_f32.min((foot.w - 3.0 * action_width).max(0.0)));
+    // Keep the three original system actions exactly where they were in
+    // old profiles. Only explicitly enabling places reserves more room.
+    let places=folder_links_visible(st);
+    let actions=if places {6.0}else{3.0};
+    let action_width = 40.0_f32.min((foot.w - 34.0).max(0.0) / actions);
+    let me = foot.cut_left(260.0_f32.min((foot.w - actions * action_width).max(0.0)));
     let pic = rect(me.x, me.cy() - 15.0, 30.0_f32.min(me.w), 30.0);
     ui.p.fill(pic, 15.0, c.accent);
     let name = if st.cfg.general.name.trim().is_empty() { &st.user } else { &st.cfg.general.name };
@@ -164,6 +170,14 @@ pub fn draw(ui: &mut Ui) {
     ] {
         let b = foot.cut_right(action_width);
         ui.icon_button(b.center(36.0_f32.min(b.w), 36.0), gl, l, act).tip = Some(l.into());
+    }
+    if places {
+        use smooth_platform::apps::StartFolder;
+        for (glyph,label,folder) in [(g::PICTURE,tr("Pictures"),StartFolder::Pictures),
+            (g::DOWNLOAD,tr("Downloads"),StartFolder::Downloads),(g::FILE,tr("Documents"),StartFolder::Documents)]{
+            let r=foot.cut_right(action_width);
+            ui.icon_button(r.center(36.0_f32.min(r.w),36.0),glyph,label,Act::OpenStartFolder(folder)).tip=Some(label.into());
+        }
     }
 }
 fn recent(st: &State) -> usize {
@@ -1348,4 +1362,54 @@ fn hidden_pending_uninstall_and_real_group_delete_commit_migration_intent() {
     assert_eq!(restarted.effective_pins(), ["dock"]);
     assert!(restarted.cfg.bar.start_restore_v2_once.is_none());
     assert!(restarted.cfg.bar.start_restore_v2_edits.is_empty());
+}
+
+#[test]
+#[ignore = "requires isolated Windows offscreen Start rendering; never opens a folder"]
+fn start_folder_shortcuts_are_explicit_and_keep_pin_geometry_and_power_controls() -> windows::core::Result<()> {
+    if crate::isolated_graphics_test(concat!(module_path!(), "::start_folder_shortcuts_are_explicit_and_keep_pin_geometry_and_power_controls")) { return Ok(()); }
+    use smooth_core::config::{Config,Lang};
+    use smooth_platform::{apps::StartFolder,util::SystemLook};
+    use windows::Win32::System::WinRT::*;
+    unsafe {RoInitialize(RO_INIT_SINGLETHREADED)?;}
+    let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{
+        dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA,
+    })?};
+    let gfx=smooth_compose::Gfx::new()?;
+    let mut cfg=Config::default();
+    cfg.bar.native_start_pins=false;cfg.bar.start_pins=Some(vec!["fixture".into()]);
+    let mut st=State::new(cfg,SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+    let pins=pinned(&st);
+    for (w,scale) in [(692u32,1.0f32),(320,1.5),(220,2.0)]{
+        let ctx=Ctx{apps:1,monitor:1,w:w as f32+24.0,h:650.0};
+        let h=420u32;
+        let mut old=None;
+        let mut old_power=None;
+        for enabled in [false,true]{
+            st.cfg.search.start_folder_links=enabled;
+            gfx.offscreen((w as f32*scale).ceil() as u32,(h as f32*scale).ceil() as u32,scale,|p|{
+                let mut ui=Ui::new(p,&st,ctx);draw(&mut ui);
+                let body=ui.out.body.expect("ordinary pinned Start geometry");
+                let power=ui.out.spots.iter().find(|s|matches!(&s.act,Act::Open(What::Menu(Menu::Power)))).expect("power stays available").r;
+                if !enabled{old=Some(body);old_power=Some(power);}
+                assert_eq!(Some(body),old);
+                if w>=400{assert_eq!(Some(power),old_power);}
+                let mut found=Vec::new();
+                for s in &ui.out.spots{
+                    if let Act::OpenStartFolder(folder)=&s.act{
+                        assert!(crate::ui::action_available(&st,&s.act));
+                        assert!(s.r.w>0.0&&s.r.x>=0.0&&s.r.right()<=w as f32+1.0);
+                        assert_eq!(s.role,Role::Button);
+                        found.push(*folder);
+                    }
+                }
+                let expected=if enabled{vec![StartFolder::Pictures,StartFolder::Downloads,StartFolder::Documents]}else{vec![]};
+                assert_eq!(found,expected);
+            })?;
+        }
+    }
+    assert_eq!(pinned(&st),pins);
+    st.browsing=true;assert!(!folder_links_visible(&st));st.browsing=false;
+    st.folder=Some("Fixture folder".into());assert!(!folder_links_visible(&st));
+    Ok(())
 }

@@ -173,6 +173,71 @@ impl Grab {
     }
 }
 
+#[derive(Clone,Copy,Debug,PartialEq)]
+struct CalendarWheelScope {
+    input:isize,
+    show:isize,
+    monitor:isize,
+    attached:bool,
+    area:crate::ui::CalendarWheelArea,
+}
+
+#[derive(Default)]
+pub(crate) struct CalendarWheel {
+    scope:Option<CalendarWheelScope>,
+    remainder:i32,
+    last:Option<Instant>,
+}
+impl CalendarWheel {
+    pub(crate) fn reset(&mut self){*self=Self::default();}
+    fn step(&mut self,scope:CalendarWheelScope,delta:i32,now:Instant)->Option<smooth_core::date::Date>{
+        if self.scope!=Some(scope)||self.last.and_then(|t|now.checked_duration_since(t)).is_none_or(|age|age>Duration::from_millis(500)){
+            self.reset();
+        }
+        self.scope=Some(scope);self.last=Some(now);
+        // Honor fine wheel steps, but never let a malformed giant delta or
+        // a volume/other-panel remainder become a calendar date jump.
+        let total=self.remainder+delta.clamp(-1440,1440);
+        let steps=-(total/120);
+        self.remainder=total%120;
+        let day=scope.area.day;
+        if steps==0||!(1..=9999).contains(&day.y)||!(1..=12).contains(&day.m)||!(1..=day.month_len()).contains(&day.d){return None;}
+        let next=if scope.area.month{day.add_months(steps)}else{day.add(i64::from(steps)*7)};
+        if next==day||!(1..=9999).contains(&next.y){return None;}
+        // A newly composed grid with the expected next date may retain the
+        // unused fraction. A different rect, mode, owner or stale frame
+        // still retires it; no other interaction inherits the remainder.
+        self.scope=Some(CalendarWheelScope{area:crate::ui::CalendarWheelArea{day:next,..scope.area},..scope});
+        Some(next)
+    }
+}
+
+#[test]
+fn home_calendar_wheel_keeps_fine_steps_local_and_bounded(){
+    use smooth_core::date::Date;
+    let now=Instant::now();let day=Date::new(2026,12,25);
+    let scope=CalendarWheelScope{input:1,show:2,monitor:3,attached:false,area:crate::ui::CalendarWheelArea{rect:rect(0.,0.,100.,96.),day,month:false}};
+    let mut wheel=CalendarWheel::default();
+    for i in 0..3{assert_eq!(wheel.step(scope,30,now+Duration::from_millis(i)),None);}
+    assert_eq!(wheel.step(scope,30,now+Duration::from_millis(4)),Some(day.add(-7)));
+    assert_eq!(wheel.step(scope,-60,now+Duration::from_millis(5)),None);
+    let other=CalendarWheelScope{monitor:4,..scope};
+    assert_eq!(wheel.step(other,-60,now+Duration::from_millis(6)),None);
+    assert_eq!(wheel.step(other,-60,now+Duration::from_millis(507)),None); // expired remainder
+    assert_eq!(wheel.step(other,-60,now+Duration::from_millis(510)),Some(day.add(7)));
+    assert_eq!(wheel.step(scope,60,now+Duration::from_millis(511)),None);
+    let attached=CalendarWheelScope{attached:true,..scope};
+    assert_eq!(wheel.step(attached,60,now+Duration::from_millis(512)),None);
+    let month=CalendarWheelScope{area:crate::ui::CalendarWheelArea{day:Date::new(2024,1,31),month:true,..scope.area},..scope};
+    assert_eq!(wheel.step(month,-120,now+Duration::from_millis(520)),Some(Date::new(2024,2,29)));
+    let limit=CalendarWheelScope{area:crate::ui::CalendarWheelArea{day:Date::new(9999,12,31),..scope.area},..scope};
+    assert!(wheel.step(limit,i32::MIN,now+Duration::from_millis(525)).is_none());
+    wheel.reset();assert_eq!(wheel.step(scope,60,now+Duration::from_millis(530)),None);
+    wheel.reset();assert_eq!(wheel.step(scope,150,now+Duration::from_millis(531)),Some(day.add(-7)));
+    let next=CalendarWheelScope{area:crate::ui::CalendarWheelArea{day:day.add(-7),..scope.area},..scope};
+    assert_eq!(wheel.step(next,90,now+Duration::from_millis(532)),Some(day.add(-14)));
+}
+
 impl App {
     fn index(&self, win: isize) -> Option<usize> {
         self.screens.iter().position(|s| s.input == win)
@@ -1493,10 +1558,33 @@ impl App {
     }
 
     fn wheel(&mut self, h: isize, delta: i32, x: i32, y: i32) {
-        if matches!(self.grab,Grab::Scrollbar{..}) {return;}
-        let Some(n) = self.index(h) else { return };
+        if matches!(self.grab,Grab::Scrollbar{..}) {self.calendar_wheel.reset();return;}
+        let Some(n) = self.index(h) else {self.calendar_wheel.reset();return};
         let (x, y) = self.screens[n].point(x, y);
-        let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else { return };
+        let Some((slot, place)) = self.screens[n].hit(&self.st, x, y) else {self.calendar_wheel.reset();return};
+        let calendar=if matches!(slot,Slot::Pop|Slot::Bar(Island::Pill))&&matches!(self.grab,Grab::None)&&self.local_anchor_inputs_current()
+            &&self.st.cfg.home.calendar&&self.shown.menu.is_none()
+            &&self.shown.panel.as_ref().is_some_and(|p|p.what==What::Home&&p.monitor==self.screens[n].m.id){
+            let screen=&self.screens[n];
+            screen.surface(slot).filter(|s|s.what==What::Home).and_then(|s|{
+                let (lx,ly)=s.local(x,y)?;
+                let area=s.page.out.calendar_wheel.filter(|a|a.rect.contains(lx,ly))?;
+                Some(CalendarWheelScope{input:h,show:screen.show,monitor:screen.m.id,attached:matches!(slot,Slot::Bar(_)),area})
+            })
+        }else{None};
+        if let Some(scope)=calendar{
+            // A queued wheel cannot borrow an old grid after a date or mode
+            // change. Preserve the existing standalone Calendar scrolling.
+            if scope.area.day!=self.st.day||scope.area.month!=self.st.month{self.calendar_wheel.reset();return;}
+            if let Some(day)=self.calendar_wheel.step(scope,delta,Instant::now()){
+                // Match the existing Earlier/Later date-selection actions.
+                // No config, reminders, events, subscription or file writes.
+                self.st.day=day;self.st.agenda_page=0;self.st.center_page=0;
+                self.dirty|=topic::VIEW;
+            }
+            return;
+        }
+        self.calendar_wheel.reset();
         if self.panel()==Some(&What::Notebook) && self.screens[n].surface(slot).is_some_and(|s|s.what==What::Notebook){
             if win::held(VK_CONTROL) && delta!=0{
                 self.st.book.zoom(if delta>0{1.}else{-1.});

@@ -66,7 +66,10 @@ impl DateShows {
     fn is_default(&self) -> bool { *self == Self::Day }
 }
 choice!(Units { Celsius, Fahrenheit });
-choice!(Lang { Auto, En, Pl, Ru, Cs, De, Es, Fr, It, Hu, Pt, Vi, Tr, Ja, ZhCn, ZhTw, Ko });
+// Existing enum order and disk codes are frozen. Additional reviewed LTR
+// languages are appended so no previous preference or numeric index moves.
+choice!(Lang { Auto, En, Pl, Ru, Cs, De, Es, Fr, It, Hu, Pt, Vi, Tr, Ja, ZhCn, ZhTw, Ko,
+    Bg, Bn, Ca, Da, El, Et, Fi, Hi, Hr, Id, Kk, Lt, Lv, Nb, Nl, Ro, Sk, Sl, Sr, Sv, Th, Uk });
 impl Lang {
     /// Stable stored language code, independent of the order of the menu.
     pub const fn code(self) -> &'static str {
@@ -76,12 +79,18 @@ impl Lang {
             Self::It => "it", Self::Hu => "hu", Self::Pt => "pt", Self::Vi => "vi",
             Self::Tr => "tr", Self::Ja => "ja", Self::ZhCn => "zh-cn",
             Self::ZhTw => "zh-tw", Self::Ko => "ko",
+            Self::Bg=>"bg", Self::Bn=>"bn", Self::Ca=>"ca", Self::Da=>"da", Self::El=>"el", Self::Et=>"et",
+            Self::Fi=>"fi", Self::Hi=>"hi", Self::Hr=>"hr", Self::Id=>"id", Self::Kk=>"kk", Self::Lt=>"lt",
+            Self::Lv=>"lv", Self::Nb=>"nb", Self::Nl=>"nl", Self::Ro=>"ro", Self::Sk=>"sk", Self::Sl=>"sl",
+            Self::Sr=>"sr", Self::Sv=>"sv", Self::Th=>"th", Self::Uk=>"uk",
         }
     }
     pub fn from_code(code: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|lang| lang.code().eq_ignore_ascii_case(code))
     }
     /// Explicit Smooth preferences take precedence over Windows' chosen language.
+    /// A profile that already chose Auto may now resolve a newly supported system
+    /// language; its stored setting remains Auto, not the detected language.
     pub fn resolve(self, system: Self) -> Self {
         match (self, system) {
             (Self::Auto, Self::Auto) => Self::En,
@@ -418,6 +427,9 @@ pub struct Bar {
     pub tray_order: Vec<String>,
     #[serde(skip_serializing_if="crate::status_order::Order::is_empty")]
     pub status_order: crate::status_order::Order,
+    /// Conditional, read-only virtual desktop position; old layouts omit it.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub virtual_desktop_indicator: bool,
     pub tray_groups: Vec<TrayGroup>,
     /// Missing entries keep the old centred layout.
     pub positions: Vec<IslandPosition>,
@@ -469,6 +481,8 @@ pub struct SearchCfg {
     pub engine: Engine,
     pub files: bool,
     pub recent: bool,
+    #[serde(skip_serializing_if="start_folder_links_off")]
+    pub start_folder_links: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -777,6 +791,7 @@ impl Default for Bar {
             panel_radius: 24,
             tray_order: vec![],
             status_order: Default::default(),
+            virtual_desktop_indicator: false,
             tray_groups: vec![],
             positions: vec![IslandPosition{island:Status,anchor:IslandAnchor::Right}],
             wheel_audio:true,discord_enabled:true, discord_mode:0,discord_placed:false,discord_mic:false,discord_ears:true,
@@ -797,7 +812,12 @@ impl Default for Bar {
 impl Bar {
     pub fn default_status_order(&self)->Vec<crate::status_order::Item>{
         use crate::status_order::Item;
-        Item::defaults(self.battery_pins.iter().map(|pin|Item::battery(pin.id.as_deref(),&pin.name)))
+        let mut order=Item::defaults(self.battery_pins.iter().map(|pin|Item::battery(pin.id.as_deref(),&pin.name)));
+        if self.virtual_desktop_indicator {
+            let at=order.iter().position(|item|*item==Item::Clock).unwrap_or(order.len());
+            order.insert(at,Item::VirtualDesktop);
+        }
+        order
     }
     fn repair_battery_pins(&mut self) {
         let name=self.headset_battery.take();
@@ -946,9 +966,10 @@ impl Default for WeatherCfg {
         Self { town: None, units: Units::Celsius, temperature_only:false }
     }
 }
+fn start_folder_links_off(value: &bool) -> bool { !*value }
 impl Default for SearchCfg {
     fn default() -> Self {
-        Self { project_folders: vec![], disabled_shortcuts: vec![], engine: Engine::Google, files: true, recent: false }
+        Self { project_folders: vec![], disabled_shortcuts: vec![], engine: Engine::Google, files: true, recent: false, start_folder_links: false }
     }
 }
 impl Default for Alerts {
@@ -1194,6 +1215,26 @@ impl Config {
                 _ => old == again,
             }
         }
+        fn remove_desktop_slot(table:&mut toml::Table)->bool{
+            let Some(value)=table.get_mut("status_order")else{return true;};
+            let Some(rows)=value.as_array_mut()else{return false;};
+            if !rows.iter().all(|v|v.as_str().is_some())||rows.iter().filter(|v|v.as_str()==Some("virtual-desktops")).count()>1{return false;}
+            rows.retain(|v|v.as_str()!=Some("virtual-desktops"));true
+        }
+        fn projected_desktop_slots(root:&mut toml::Table)->bool{
+            if let Some(Table(bar))=root.get_mut("bar"){
+                if let Some(extra)=bar.remove("virtual_desktop_indicator"){if extra.as_bool().is_none(){return false;}}
+                if !remove_desktop_slot(bar){return false;}
+                if let Some(Table(displays))=bar.get_mut("displays"){
+                    for (_,profile) in displays.iter_mut(){if let Table(p)=profile{if !remove_desktop_slot(p){return false;}}}
+                }
+            }
+            if let Some(Table(workspaces))=root.get_mut("workspaces"){
+                for (_,workspace) in workspaces.iter_mut(){if let Table(w)=workspace{if !remove_desktop_slot(w){return false;}}}
+            }
+            if let Some(Table(previous))=root.get_mut("previous_workspace"){if !remove_desktop_slot(previous){return false;}}
+            true
+        }
         let read = crate::store::decode_text(raw);
         if read.bad_encoding { return false; }
         let Ok(mut original) = read.text.parse::<toml::Table>() else { return false; };
@@ -1218,10 +1259,18 @@ impl Config {
                 if locked.as_bool().is_none(){return false;}
             }
         }
+        if let Some(Table(search))=original.get_mut("search"){
+            if let Some(places)=search.remove("start_folder_links"){
+                if places.as_bool().is_none(){return false;}
+            }
+        }
         // This is the actual disk encoder; Value::try_from promotes f32
         // to f64 and spuriously changes legacy values such as tint=0.62.
         let Ok(saved) = toml::to_string(&Self::parse(&read.text)) else { return false; };
-        let Ok(saved) = saved.parse::<toml::Table>() else { return false; };
+        let Ok(mut saved) = saved.parse::<toml::Table>() else { return false; };
+        // Exact additive slot has no meaning in 1.8.3. Never change any
+        // other status item, array ordering, unknown key or raw backup.
+        if !projected_desktop_slots(&mut original)||!projected_desktop_slots(&mut saved){return false;}
         let saved = Table(saved);
         let original = Table(original);
         crate::rollback_schema_183::config(&original) && preserved(&original, &saved)
@@ -1428,6 +1477,18 @@ mod tests {
         assert_eq!(invalid.general.shortcuts.text(Action::Tray),"");
         assert_eq!(invalid.general.shortcuts.text(Action::Sound),"Ctrl+Shift+F5");
         assert!(!invalid.general.win_key);
+    }
+    #[test]
+    fn start_folder_links_are_opt_in_and_keep_the_existing_start_layout() {
+        let old=Config::parse("[search]\nrecent=false\n[bar]\nall_apps=false\nstart_local_hidden=[\"example\"]\n");
+        assert!(!old.search.start_folder_links);
+        assert!(!toml::to_string(&old).unwrap().contains("start_folder_links"));
+        let mut next=old.clone();next.search.start_folder_links=true;
+        let raw=toml::to_string(&next).unwrap();
+        assert_eq!(Config::parse(&raw),next);
+        assert!(Config::downgrade_profile(raw.into_bytes()));
+        assert!(!Config::downgrade_profile(b"[search]\nstart_folder_links=7\n".to_vec()));
+        assert_eq!(next.bar,old.bar);
     }
     #[test]
     fn quick_tile_order_is_additive_only_and_exact_for_a_stable_profile() {
@@ -1721,7 +1782,10 @@ mod tests {
     fn every_locale_serializes_and_preserves_old_config_codes() {
         use std::collections::BTreeSet;
         let mut seen = BTreeSet::new();
-        assert_eq!(Lang::ALL.len(), 17); // Auto, plus sixteen languages.
+        assert_eq!(Lang::ALL.len(),39); // Auto, 16 established + 22 LTR additions.
+        let old=["auto","en","pl","ru","cs","de","es","fr","it","hu","pt","vi","tr","ja","zh-cn","zh-tw","ko"];
+        assert_eq!(Lang::ALL[..old.len()].iter().map(|l|l.code()).collect::<Vec<_>>(),old);
+        assert_eq!(Lang::from_code("ar"),None);assert_eq!(Lang::from_code("fa"),None);
         for &lang in Lang::ALL {
             assert!(seen.insert(lang.code()));
             assert_eq!(Lang::from_code(lang.code()), Some(lang));
@@ -1736,6 +1800,23 @@ mod tests {
         }
         assert_eq!(Lang::from_code("ZH-TW"), Some(Lang::ZhTw));
         assert_eq!(Lang::from_code("unsupported"), None);
+    }
+    #[test]
+    fn newly_supported_windows_locale_only_affects_auto_and_cannot_silently_downgrade(){
+        let explicit=Config::parse("[general]\nlanguage=\"ru\"\n");
+        let automatic=Config::parse("[general]\nlanguage=\"auto\"\n");
+        for &lang in &Lang::ALL[17..]{
+            assert_eq!(explicit.general.language.resolve(lang),Lang::Ru);
+            assert_eq!(automatic.general.language.resolve(lang),lang);
+            // Old 1.8.3 cannot decode a newly chosen enum value. Keep its
+            // frozen profile guard fail-closed rather than rewriting language.
+            let raw=format!("[general]\nlanguage=\"{}\"\n",lang.code());
+            assert!(!Config::downgrade_profile(raw.into_bytes()));
+        }
+        assert_eq!(Config::parse(&toml::to_string(&explicit).unwrap()).general.language,Lang::Ru);
+        assert_eq!(Config::parse(&toml::to_string(&automatic).unwrap()).general.language,Lang::Auto);
+        assert!(Config::downgrade_profile(b"[general]\nlanguage=\"ru\"\n".to_vec()));
+        assert!(Config::downgrade_profile(b"[general]\nlanguage=\"auto\"\n".to_vec()));
     }
     #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {
@@ -1824,6 +1905,31 @@ mod tests {
         assert!(Config::downgrade_profile(text.as_bytes().to_vec()));
         assert!(!Config::downgrade_profile(text.replace("lock_key_hint = true","lock_key_hint = 5").into_bytes()));
         assert_eq!(Config::parse(&text.replace("lock_key_hint = true","lock_key_hint = 5")),c);
+    }
+    #[test]
+    fn virtual_desktop_is_opt_in_ordered_and_old_layout_is_unchanged(){
+        use crate::status_order::Item::*;
+        let mut c=Config::parse("[bar]\nstatus_order=[\"clock\",\"weather\"]\nall_screens=false\n");
+        let old=c.clone();let before=c.bar.default_status_order();
+        assert!(!before.contains(&VirtualDesktop));
+        assert!(!toml::to_string_pretty(&old).unwrap().contains("virtual_desktop_indicator"));
+        c.bar.virtual_desktop_indicator=true;
+        let default=c.bar.default_status_order();
+        assert!(default.contains(&VirtualDesktop));
+        let visible=c.bar.status_order.complete(&default);
+        assert!(c.bar.status_order.move_before(&default,&visible,&VirtualDesktop,Some(&Weather)));
+        let moved=c.bar.status_order.clone();
+        c.save_workspace("desktops fixture".into());
+        let mut display=DisplayPanels::default();display.status_order=Some(moved.clone());c.bar.displays.insert("fixture".into(),display);
+        let text=toml::to_string_pretty(&c).unwrap();assert_eq!(Config::parse(&text),c);
+        assert!(Config::downgrade_profile(text.as_bytes().to_vec()));
+        assert!(!Config::downgrade_profile(text.replace("virtual_desktop_indicator = true","virtual_desktop_indicator = 1").into_bytes()));
+        c.bar.virtual_desktop_indicator=false;
+        assert!(!c.bar.default_status_order().contains(&VirtualDesktop));
+        assert_eq!(c.bar.status_order,moved); // preserve an explicitly learned slot on re-enable
+        assert!(!Config::downgrade_profile(b"[bar]\nstatus_order=[\"virtual-desktops\",\"virtual-desktops\"]\n".to_vec()));
+        assert!(!Config::downgrade_profile(b"[bar]\nstatus_order=[\"virtual-desktops\",\"unknown\"]\n".to_vec()));
+        assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nvirtual_desktop_indicator=true\n".to_vec()));
     }
     #[test]
     fn one_bad_value_costs_one_value() {

@@ -6,6 +6,7 @@ pub mod agents;
 pub mod apps;
 pub mod audio;
 pub mod clipboard;
+pub mod desktop_index;
 pub mod elevated_input;
 pub mod files;
 pub mod image;

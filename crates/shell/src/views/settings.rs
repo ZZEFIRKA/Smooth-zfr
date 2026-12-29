@@ -782,6 +782,7 @@ fn page_rows(l: &mut List, p: Page) {
                 l.toggle(tr("Headphones button"),"",cfg.bar.discord_ears,|c|c.bar.discord_ears^=true);
             }
             l.section(tr("Clock and status"));
+            l.toggle(tr("Virtual desktop indicator"),tr("Show confirmed desktop number and count; Win + Tab opens Task View"),cfg.bar.virtual_desktop_indicator,|c|c.bar.virtual_desktop_indicator^=true);
             l.note(tr("Drag status controls to reorder them. Drag an ordinary control to another panel to group it."));
             status_order(l);
             for (key,title) in [
@@ -911,6 +912,8 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Find files"), tr("Uses the index Windows already keeps"), cfg.search.files, |c| c.search.files ^= true);
             l.section(tr("Start"));
             l.toggle(tr("Show recent files"), "", cfg.search.recent, |c| c.search.recent ^= true);
+            l.toggle(tr("Start folder shortcuts"), tr("Documents, Downloads and Pictures beside the power buttons"),
+                cfg.search.start_folder_links, |c| c.search.start_folder_links ^= true);
             let expanded = st.settings_choice == Some(SettingsChoice::Integrations);
             l.button(tr("Search shortcuts"), tr("Open a service only when you choose its result"),
                 if expanded { tr("Hide") } else { tr("Choose") }, Act::SettingsChoice(SettingsChoice::Integrations));
@@ -1214,6 +1217,7 @@ fn page_rows(l: &mut List, p: Page) {
                             let label = format!("Smooth-zfr {} → {}", Version::own(), offer.version());
                             l.button(&label, tr("Smooth will restart and back up your settings. New options may be unavailable."), tr("Confirm rollback"), Act::ConfirmRollback(*ticket));
                             if cfg.bar.locked{l.note(tr("The earlier version does not support the layout lock."));}
+                            if cfg.search.start_folder_links{l.note(tr("The earlier version does not show the Start folder shortcuts."));}
                             if !cfg.general.quick_tile_order.is_default(){l.note(tr("The earlier version uses the original Quick tile order."));}
                             l.button(title, "", tr("Cancel"), Act::CancelRollback(*ticket));
                         }
@@ -1251,6 +1255,7 @@ pub(crate) fn status_order_items(st:&State,monitor:isize)->Vec<smooth_core::stat
     let default=b.default_status_order();
     st.display_profiles.status_order(b,monitor).complete(&default).into_iter().filter(|item|{
         if !default.contains(item){return false;}
+        if *item==VirtualDesktop{return b.virtual_desktop_indicator;}
         let control=item.detach_key().unwrap_or("control:headset");
         if !together(control){return false;}
         match item {
@@ -1279,7 +1284,7 @@ fn status_order_name(st:&State,key:&smooth_core::status_order::Item)->String {
             }else {tr("Device battery").into()}
         },
         _=>match key {
-            Weather=>tr("Weather"),Desktop=>tr("Show desktop"),DiscordMic=>tr("Discord microphone"),
+            Weather=>tr("Weather"),Desktop=>tr("Show desktop"),VirtualDesktop=>tr("Virtual desktop indicator"),DiscordMic=>tr("Discord microphone"),
             DiscordEars=>tr("Headphones button"),Discord=>tr("Discord status dot"),Layout=>tr("Keyboard layout"),
             Tray=>tr("Tray"),Power=>tr("Power"),MoreBatteries=>tr("More device batteries"),HeadsetFallback=>tr("Headset battery"),
             Network=>if st.cfg.bar.split_controls {tr("Network")}else{tr("Quick settings")},Sound=>tr("Sound"),Clock=>tr("Date and time"),
@@ -2616,12 +2621,14 @@ mod tests {
         // Locale changes apply without rebuilding the Gfx object.
         smooth_core::i18n::set_language(Lang::Ru);
         let ctx = Ctx { apps: 0, monitor: 0, w: 1350.0, h: 900.0 };
-        let pixels = gfx.offscreen(612, 1500, 1.0, |p| {
+        let pixels = gfx.offscreen(612, 1900, 1.0, |p| {
             let mut ui = Ui::new(p, &st, ctx);
             body(&mut ui, Page::General);
             let options: Vec<_> = ui.out.spots.iter().filter(|s| matches!(s.act, Act::SettingsLanguage(_))).collect();
             assert_eq!(options.len(), Lang::ALL.len());
             assert_eq!(options.iter().filter(|s| s.role == Role::Radio(true)).count(), 1);
+            assert!(options.iter().all(|s|s.r.w>0.0&&s.r.h>0.0&&s.r.bottom()<=1900.1));
+            for (lang,name) in language_choices(){assert!(options.iter().any(|s|matches!(s.act,Act::SettingsLanguage(k) if k==lang)&&s.label==name));}
             assert!(options.iter().any(|s|matches!(s.act,Act::SettingsLanguage(Lang::Ru)) && s.label=="Русский" && s.role==Role::Radio(true)));
             let (w,h)=p.shared().measure("Настройки • Русский", 14.0, 600, None);
             assert!(w > 90.0 && h > 10.0);
@@ -2629,6 +2636,41 @@ mod tests {
         assert!(pixels.chunks_exact(4).any(|p|p[3]>32));
         smooth_core::i18n::set_language(Lang::En);
         Ok(())
+    }
+
+    #[test]
+    #[ignore="Windows synthetic offscreen expanded language dropdown and script rendering"]
+    fn expanded_languages_are_reachable_in_the_scrollable_settings_search()->windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(),"::expanded_languages_are_reachable_in_the_scrollable_settings_search")){return Ok(());}
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;
+        for lang in [Lang::Bn,Lang::Hi,Lang::Th,Lang::El,Lang::Uk,Lang::Bg]{
+            smooth_core::i18n::set_language(lang);
+            let mut cfg=Config::default();cfg.general.language=lang;
+            let mut st=State::new(cfg,SystemLook{dark:true,transparency:true,animations:false,h24:true,language:lang});
+            st.settings_choice=Some(SettingsChoice::Language);st.field=Some(Field::SettingsSearch);
+            st.drafts.insert(Field::SettingsSearch,smooth_core::edit::TextBox::new("language"));
+            let ctx=Ctx{apps:0,monitor:1,w:416.,h:330.};
+            let pixels=gfx.offscreen(416,330,1.0,|p|{
+                let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Page::General);
+                let (area,total)=ui.out.body.expect("scrollable language choices");
+                assert!(total>area.h);
+                p.inner(rect(0.,0.,area.w,total),|p|{
+                    let mut ui=Ui::new(p,&st,ctx);body(&mut ui,Page::General);
+                    let options:Vec<_>=ui.out.spots.iter().filter(|s|matches!(s.act,Act::SettingsLanguage(_))).collect();
+                    assert_eq!(options.len(),39,"{lang:?}");
+                    assert_eq!(options.iter().filter(|s|s.role==Role::Radio(true)).count(),1);
+                    assert!(options.iter().any(|s|matches!(s.act,Act::SettingsLanguage(k) if k==lang)&&s.role==Role::Radio(true)));
+                    for row in &options{assert!(row.r.w>0.&&row.r.h>0.&&row.r.y>=0.&&row.r.bottom()<=total+0.1,"{lang:?} {:?}",row.r);}
+                    assert!(options.last().unwrap().r.bottom()>area.h,"last language reachable through scrolling");
+                    let (w,h)=p.shared().measure(tr("Settings"),14.0,600,None);assert!(w>10.&&h>8.);
+                });
+            })?;
+            assert!(pixels.chunks_exact(4).any(|p|p[3]>32));
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
     }
 }
 
@@ -2645,7 +2687,8 @@ fn language_dropdown_has_all_supported_choices_and_no_duplicates() {
         assert!(!matching[0].1.is_empty());
     }
     for (lang, native) in [(Lang::Ru,"Русский"),(Lang::Pl,"Polski"),(Lang::Ja,"日本語"),
-        (Lang::ZhCn,"简体中文"),(Lang::ZhTw,"繁體中文"),(Lang::Ko,"한국어")] {
+        (Lang::ZhCn,"简体中文"),(Lang::ZhTw,"繁體中文"),(Lang::Ko,"한국어"),
+        (Lang::Bn,"বাংলা"),(Lang::Hi,"हिन्दी"),(Lang::Th,"ไทย"),(Lang::Uk,"Українська"),(Lang::Nl,"Nederlands")] {
         assert!(choices.contains(&(lang,native)));
     }
 }

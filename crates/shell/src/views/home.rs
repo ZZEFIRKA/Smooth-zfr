@@ -150,8 +150,40 @@ pub fn draw(ui: &mut Ui) {
     }
     if h.calendar {
         home_calendar_notices(ui,&mut a);
+        // Register only the actual complete date grid, not the notice list,
+        // event agenda, or input field. No extra visible or accessible control.
+        ui.out.calendar_wheel=calendar_wheel_area(st.day,st.month,weeks(st),a,ui.p.area());
         calendar(ui, a);
     }
+}
+
+fn calendar_wheel_area(day:smooth_core::date::Date,month:bool,weeks:usize,available:Rect,pane:Rect)->Option<CalendarWheelArea>{
+    if !(1..=6).contains(&weeks){return None;}
+    let h=34.0+22.0+weeks as f32*40.0;
+    let grid=rect(available.x,available.y,available.w,h);
+    // Crowded Home panels keep their existing scroll behavior until the
+    // renderer can present the whole calendar grid.
+    let fits=available.w>0.0&&available.h>=h&&grid.x>=pane.x&&grid.y>=pane.y
+        &&grid.right()<=pane.right()&&grid.bottom()<=pane.bottom();
+    fits.then_some(CalendarWheelArea{rect:grid,day,month})
+}
+
+#[test]
+fn home_calendar_wheel_area_never_includes_notice_agenda_or_clipped_grid(){
+    let day=smooth_core::date::Date::new(2026,12,25);
+    let pane=rect(0.,0.,456.,600.);
+    let available=rect(18.,200.,420.,360.);
+    let week=calendar_wheel_area(day,false,1,available,pane).unwrap();
+    assert_eq!(week.rect,rect(18.,200.,420.,96.));
+    assert_eq!(week.day,day);assert!(!week.month);
+    assert!(!week.rect.contains(40.,199.)); // reminder center
+    assert!(week.rect.contains(40.,295.));
+    assert!(!week.rect.contains(40.,296.)); // below the grid
+    let month=calendar_wheel_area(day,true,5,available,pane).unwrap();
+    assert_eq!(month.rect.h,256.);assert!(month.month);
+    assert!(!month.rect.contains(40.,456.)); // event agenda starts later
+    assert!(calendar_wheel_area(day,true,5,rect(18.,200.,420.,200.),pane).is_none());
+    assert!(calendar_wheel_area(day,false,1,available,rect(0.,0.,456.,250.)).is_none());
 }
 
 fn player_target(st: &State, source: &str) -> Option<Act> {
@@ -256,8 +288,17 @@ fn timer(ui: &mut Ui, r: Rect) {
         a.cut_right(4.0);
         let (gl, l) = if t.paused.is_some() { (g::PLAY, tr("Resume")) } else { (g::PAUSE, tr("Pause")) };
         ui.icon_button(a.cut_right(34.0), gl, l, Act::TimerPause);
-        let label = if t.focus { tr("Focus: alerts are quiet") } else if t.counts_up() { tr("Stopwatch") } else { tr("Timer") };
-        ui.text(label, a, 12.5, 400, c.dim);
+        let extension=st.timer_extension(std::time::Instant::now()).filter(|_|a.w>=90.0);
+        if let Some(target)=extension{
+            a.cut_right(4.0);
+            let short=format!("+5 {}",tr("min"));
+            let button=ui.button(a.cut_right(57.0),None,&short,Kind::Normal,Act::TimerExtend(target));
+            button.label=tr("Add 5 minutes").into();
+            button.tip=Some(tr("Add 5 minutes").into());
+        }
+        let full_label=if t.focus{tr("Focus: alerts are quiet")}else if t.counts_up(){tr("Stopwatch")}else{tr("Timer")};
+        let label=if extension.is_some()&&t.focus&&ui.p.measure(full_label,12.5,400)>a.w{tr("Focus")}else{full_label};
+        ui.text(label,a,12.5,400,c.dim);
         return;
     }
     let focus = a.cut_right(118.0);
@@ -274,6 +315,47 @@ fn timer(ui: &mut Ui, r: Rect) {
     a.cut_left(6.0);
     ui.spot(a, tr("Set a timer"), 10.0, Act::Field(Field::Timer)).role = Role::Field;
     ui.edit(a, Field::Timer, tr("Timer: 1h 30…"), 13.0);
+}
+
+#[test]
+#[ignore="Windows native offscreen timer control; run alone"]
+fn timer_extension_is_only_rendered_for_the_exact_live_countdown()->windows::core::Result<()>{
+    if crate::isolated_graphics_test(concat!(module_path!(),"::timer_extension_is_only_rendered_for_the_exact_live_countdown")){return Ok(());}
+    use smooth_core::config::{Config,Lang};
+    use smooth_platform::util::SystemLook;
+    use std::time::{Duration,Instant};
+    use windows::Win32::System::WinRT::*;
+    unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+    let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{
+        dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA,
+    })?};
+    let gfx=smooth_compose::Gfx::new()?;
+    let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+    let now=Instant::now();
+    for (active,expected) in [
+        (None,false),
+        (Some(Timer::stopwatch(now)),false),
+        (Some(Timer{total:900,ends:now+Duration::from_secs(900),paused:None,focus:true}),true),
+        (Some(Timer{total:900,ends:now+Duration::from_secs(900),paused:Some(Duration::from_secs(400)),focus:false}),true),
+        (Some(Timer{total:60,ends:now,paused:None,focus:false}),false),
+    ]{
+        st.retire_timer_actions();st.timer=active;
+        gfx.offscreen(420,52,1.0,|p|{
+            let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:0,w:800.0,h:700.0});
+            timer(&mut ui,rect(0.0,0.0,420.0,52.0));
+            let spots:Vec<_>=ui.out.spots.iter().filter(|s|matches!(&s.act,Act::TimerExtend(_))).collect();
+            assert_eq!(spots.len(),usize::from(expected));
+            if let Some(spot)=spots.first(){
+                assert!(crate::ui::action_available(&st,&spot.act));
+                assert!(crate::search_identity::activation_key(&spot.act,None).is_some());
+                for other in ui.out.spots.iter().filter(|s|matches!(&s.act,Act::TimerPause|Act::TimerStop)){
+                    let a=spot.r;let b=other.r;
+                    assert!(a.right()<=b.x||b.right()<=a.x||a.bottom()<=b.y||b.bottom()<=a.y);
+                }
+            }
+        })?;
+    }
+    Ok(())
 }
 
 fn rows(st: &State, t: Tab) -> usize {

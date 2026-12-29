@@ -99,6 +99,23 @@ mod tests {
     }
 
     #[test]
+    fn all_added_ltr_catalogues_find_local_labels_and_original_english_settings_terms(){
+        for locale in &crate::i18n::locales()[16..]{
+            set_language(locale.lang);
+            for key in ["Language","Settings"]{
+                let shown=tr(key);
+                assert!(matches(&query(shown),[shown,"",""]),"{} {key}",locale.code);
+                assert!(matches(&query(key),[shown,"",""]),"{} original {key}",locale.code);
+                assert!(!matches(&query("no_such_settings_term_42"),[shown,"",""]));
+            }
+            // No invented translations for fork-only controls.
+            let key="__unknown_fork_only_label__";assert_eq!(tr(key),key);
+            assert!(matches(&query(key),[tr(key),"",""]));
+        }
+        set_language(Lang::En);
+    }
+
+    #[test]
     fn reverse_aliases_do_not_override_actual_translation_or_fall_across_languages() {
         set_language(Lang::Ru);
         let value = tr("Show per-app audio routing");

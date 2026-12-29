@@ -31,7 +31,7 @@ A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.8.2**, 
 - Running-app taskbar, standard pin/unpin and reversible Show Desktop.
 - Spotify, Windows media, per-app audio routing and optional Bluetooth/compatible USB wireless battery.
 - Calendar, clipboard, screenshot editing and adjustable live window previews.
-- Independent updates, local settings, and 16 languages for the base interface. Some fork-specific controls fall back to English.
+- Independent updates, local settings, and 38 left-to-right languages for the base interface. Explicit language choices are preserved; untranslated fork-specific controls fall back to English.
 
 ## Getting started
 

@@ -44,6 +44,7 @@ pub enum Tick {BookSave, DragRestore,
     Minute,
     /// Live wall-clock seconds, separate from timer/music and minute workers.
     ClockSecond,
+    DesktopIndex,
     Spotify,
     SpotifyVolumeExpiry,
     SpotifyVolumeDrag,
@@ -565,8 +566,10 @@ pub struct App {
     pub pointer: Option<(isize, f32, f32)>,
     /// Where the last event had it, on the desktop.
     pub last: (i32, i32),
-    /// Parts of a wheel step not used yet.
+    /// Parts of a volume wheel step not used yet.
     pub turned: i32,
+    /// A separate short-lived wheel accumulator for Home's exact date grid.
+    pub(crate) calendar_wheel: crate::input::CalendarWheel,
     pub grab: crate::input::Grab,
     pub focus_tray: bool,
     pub(crate) status_focus_next: Option<crate::input::StatusFocus>,
@@ -612,6 +615,7 @@ pub struct App {
     visible: bool,
     stats_scope: crate::stats_scope::Visibility,
     power_scope: crate::power_scope::Visibility,
+    desktop_index_scope: os::desktop_index::Demand,
     level_feed: crate::level_feed::LevelFeed,
     used: (String, i64),
     /// The last notification shown, and when.
@@ -977,6 +981,7 @@ impl App {
             pointer: None,
             last: (0, 0),
             turned: 0,
+            calendar_wheel: Default::default(),
             grab: crate::input::Grab::None,
             focus_tray: false,
             status_focus_next: None,
@@ -1016,6 +1021,7 @@ impl App {
             visible: true,
             stats_scope: crate::stats_scope::Visibility::default(),
             power_scope: Default::default(),
+            desktop_index_scope: Default::default(),
             level_feed: Default::default(),
             used: (String::new(), util::now()),
             said: (String::new(), Instant::now()),
@@ -1467,8 +1473,35 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.after(Tick::MediaRefresh,4000);
     }
 
+    fn desktop_index_consumer(&self)->bool{
+        self.st.cfg.bar.virtual_desktop_indicator&&self.visible&&!self.run.hands_off&&!self.run.trial&&!self.quit&&!self.game
+            &&self.display_focus_current()&&self.screens.iter().any(|s|s.side==Side::Here&&s.profile_inputs_ready()
+                &&!self.covered.contains(&s.m.id)&&self.st.bar_shows(s.m.id,Island::Status)&&!self.st.time_only(s.m.id)
+                &&s.surface(Slot::Bar(Island::Status)).is_some_and(|p|p.what==What::Island(Island::Status)
+                    &&p.page.out.spots.iter().any(|spot|spot.status==Some(smooth_core::status_order::Item::VirtualDesktop))))
+    }
+    fn revoke_desktop_index(&mut self){
+        self.desktop_index_scope.revise(false);self.cancel(Tick::DesktopIndex);
+        if self.st.desktop_index.take().is_some(){self.dirty|=topic::CLOCK;}
+    }
+    fn sync_desktop_index(&mut self,composed:bool){
+        if !composed||!self.desktop_index_consumer(){self.revoke_desktop_index();return;}
+        self.desktop_index_scope.revise(true);
+        if !self.waiting(Tick::DesktopIndex){self.after(Tick::DesktopIndex,0);}
+    }
+    fn refresh_desktop_index(&mut self){
+        if !self.desktop_index_consumer(){self.revoke_desktop_index();return;}
+        if self.st.desktop_index.is_some_and(|r|r.position().is_none()){
+            self.st.desktop_index=None;self.dirty|=topic::CLOCK;
+        }
+        if let Some(lease)=self.desktop_index_scope.request(){
+            if !os::desktop_index::request(lease,self.desktop_index_scope.guard(lease),self.link.post(Msg::DesktopIndex)){self.desktop_index_scope.finish(lease);}
+        }
+        self.after(Tick::DesktopIndex,1200);
+    }
     /// Start and stop whatever costs something, depending on what is on show.
     fn demand(&mut self, composed: bool) {
+        self.sync_desktop_index(composed);
         self.sync_notification_demand();
         if composed { self.sync_stats_scope(true); self.sync_power_scope(true); self.sync_media_refresh(true); }
         else { self.clear_stats_scope(); self.clear_power_scope(); self.clear_media_refresh(); self.revoke_spotify_demand(); self.reset_spotify_control(); }
@@ -1722,6 +1755,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.try_focus_request(false);
             }
             Tick::Haul => self.haul(),
+            Tick::DesktopIndex=>self.refresh_desktop_index(),
             Tick::Look => {
                 self.look_around();
                 if self.failed < GIVE_BACK && keys::needs_start() {
@@ -1989,13 +2023,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
             Ev::Visible(on) => {
-                if !on { self.reset_weather_detail(); }
+                if !on { self.reset_weather_detail(); self.st.retire_timer_actions(); }
                 if !on && self.st.clip_qr.take().is_some() { self.dirty |= topic::CLIP_SELECTION; }
                 if !on {self.cancel_status_drag();self.retire_rollback_preview();}
                 if self.visible!=on{self.retire_battery_edits();}
                 self.screen_time();
                 self.visible = on;
-                if !on {self.clear_calendar_toast();}
+                if !on {self.clear_calendar_toast();self.revoke_desktop_index();}
                 self.sync_media_refresh(false);
                 self.sync_power_scope(false);
                 self.sync_discrete_shortcuts();
@@ -2732,6 +2766,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let music_open = self.panel() == Some(&What::Music);
         let st = &mut self.st;
         match m {
+            Msg::DesktopIndex((lease,value))=>{
+                let current=self.desktop_index_scope.finish(lease);
+                if current&&self.desktop_index_consumer(){
+                    let had=self.st.desktop_index.is_some();
+                    let old=self.st.desktop_index.and_then(|r|r.position());
+                    self.st.desktop_index=value.filter(|r|r.verified());
+                    if old!=self.st.desktop_index.and_then(|r|r.position())||had&&self.st.desktop_index.is_none(){self.dirty|=topic::CLOCK;}
+                }
+            }
             Msg::Key(keys::Key::LockHint(event)) => {
                 if self.lock_key_hint_allowed()&&keys::lock_hint_current(event)
                     &&self.screens.iter().any(|s|s.side==Side::Here&&!self.covered.contains(&s.m.id)
@@ -3090,6 +3133,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Msg::Windows(wins::Change::List) => {
                 self.after(Tick::Windows, 40);
+                if self.st.desktop_index.is_some_and(|r|r.position().is_none()){
+                    self.st.desktop_index=None;self.dirty|=topic::CLOCK;
+                    if self.desktop_index_consumer(){self.after(Tick::DesktopIndex,80);}
+                }
                 if self.tray_menu.is_some() { self.tray_foreground(false); }
             }
             // Keep the existing foreground List event because it drives Win+D and per-monitor coverage.
@@ -3501,6 +3548,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Observation::new(epoch,all.iter().map(|m|(m.id,Display{name:m.name.clone(),primary:m.primary,x:m.x,y:m.y,w:m.w,h:m.h,scale_bits:m.scale.to_bits()})).collect())
     }
     fn build(&mut self) -> Result<()> {
+        self.revoke_desktop_index();
         keys::configure_system_tools(false,&[]);
         keys::configure_lock_hint(false);
         self.retire_battery_edits();
@@ -3538,6 +3586,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
+        self.calendar_wheel.reset();
+        self.revoke_desktop_index();
+        self.st.retire_timer_actions();
         self.reset_weather_detail();
         keys::configure_system_tools(false,&[]);
         keys::configure_lock_hint(false);
@@ -4604,7 +4655,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.visible && self.panel() == Some(&What::Clips)
     }
     fn reset_weather_detail(&mut self) {
-        if self.panel() == Some(&What::Weather) || self.st.weather_detail.selected().is_some() {
+        if self.panel() == Some(&What::Weather) || self.st.weather_detail.selected().is_some()||self.st.weather_detail.expanded() {
             self.st.weather_detail.refresh(None);
             self.dirty |= topic::WEATHER;
         }
@@ -4649,6 +4700,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// keyboard later; this avoids wallpaper engines seeing our monitor-sized input HWND as
     /// a foreground fullscreen application just because a volume slider or a menu opened.
     pub fn open_with_keyboard(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, keyboard: bool) {
+        if self.panel()==Some(&What::Home){self.st.retire_timer_actions();}
         self.reset_weather_detail();
         self.st.clip_qr = None;
         if self.panel()==Some(&What::Notebook){self.book_save();}
@@ -4751,6 +4803,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        if self.panel()==Some(&What::Home){self.st.retire_timer_actions();}
         self.reset_weather_detail();
         self.st.clip_qr = None;
         self.retire_rollback_preview();
@@ -5052,6 +5105,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn close(&mut self, back: bool) { self.close_inner(back, true); }
     pub(crate) fn close_after_switch(&mut self) { self.close_inner(false, false); }
     fn close_inner(&mut self, back: bool, cancel_switch: bool) {
+        self.calendar_wheel.reset();
+        if self.panel()==Some(&What::Home){self.st.retire_timer_actions();}
         self.reset_weather_detail();
         self.st.clip_qr = None;
         self.status_focus_next=None;
@@ -5571,7 +5626,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
             };
             match restored.and_then(|timer| kept.finish().map(|_|timer)) {
-                Ok(timer) => self.st.timer=timer,
+                Ok(timer) => { self.st.retire_timer_actions(); self.st.timer=timer; },
                 Err(_) => {
                     // Leave the previous timer untouched; an eventual update
                     // must not replace it with one from this running copy.
@@ -5794,6 +5849,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     fn timer_done(&mut self) {
         let Some(t) = self.st.timer.take() else { return };
+        self.st.retire_timer_actions();
         unsafe {
             let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
         }
@@ -6117,6 +6173,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         self.st.theme_share_changed(&was);
         let date_changed = was.general.status_date != self.st.cfg.general.status_date;
+        let desktop_index_changed=was.bar.virtual_desktop_indicator!=self.st.cfg.bar.virtual_desktop_indicator;
+        if desktop_index_changed{self.revoke_desktop_index();}
         if date_changed { self.st.invalidate_status_date(); }
         if was.workspace_suggestions!=self.st.cfg.workspace_suggestions||
             ((was.workspace_suggestions.enabled||self.st.cfg.workspace_suggestions.enabled)&&
@@ -6124,7 +6182,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
               smooth_core::workspace::Workspace::capture(&was)!=smooth_core::workspace::Workspace::capture(&self.st.cfg))){
             self.st.retire_workspace_suggestion_edits();
         }
-        if smooth_core::panel_merge::layout_changed(&was.bar,&self.st.cfg.bar)
+        if desktop_index_changed||smooth_core::panel_merge::layout_changed(&was.bar,&self.st.cfg.bar)
             ||was.general.interface_percent()!=self.st.cfg.general.interface_percent()
             ||was.general.clock_seconds!=self.st.cfg.general.clock_seconds||date_changed||was.look.compact!=self.st.cfg.look.compact
             ||was.look.font!=self.st.cfg.look.font||was.previous_workspace!=self.st.cfg.previous_workspace {
@@ -6133,12 +6191,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if was.bar!=self.st.cfg.bar||was.general.interface_percent()!=self.st.cfg.general.interface_percent()||date_changed{
             self.cancel_status_drag();
         }
-        if was.bar.status_order!=self.st.cfg.bar.status_order||was.bar.displays!=self.st.cfg.bar.displays||was.bar.all_screens!=self.st.cfg.bar.all_screens{
+        if desktop_index_changed||was.bar.status_order!=self.st.cfg.bar.status_order||was.bar.displays!=self.st.cfg.bar.displays||was.bar.all_screens!=self.st.cfg.bar.all_screens{
             // Retire old display/scope actions even if an explicit off/on
             // sequence later returns to an identical value.
             self.st.display_profiles.retire_edits();
         }
-        if was.bar.status_order!=self.st.cfg.bar.status_order||date_changed{
+        if desktop_index_changed||was.bar.status_order!=self.st.cfg.bar.status_order||date_changed{
             // The same positional hit slot may now describe another widget.
             for screen in &mut self.screens{screen.invalidate_profile_inputs();}
             let status=Slot::Bar(Island::Status);
@@ -6492,6 +6550,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.st.cfg.ai.claude && !self.run.hands_off && !self.quit && self.claude_access.enabled()
     }
     pub fn quit(&mut self) {
+        self.revoke_desktop_index();
         self.claude_access.set_enabled(false);
         self.codex_access.set_enabled(false);
         self.quit = true;
@@ -6499,6 +6558,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.clear_power_scope();
     }
     fn leave(&mut self) {
+        self.revoke_desktop_index();
         self.book_save();
         self.clear_media_refresh();self.revoke_spotify_demand();
         self.clear_power_scope();

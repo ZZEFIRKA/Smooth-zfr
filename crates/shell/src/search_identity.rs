@@ -1,6 +1,6 @@
 //! Exact search and Stash action binding. A rendered row or detail button is a promise
 //! about one exact target and one allowed command, not about a mutable index.
-use crate::state::{Act, Field, Hit, IconRef, Menu, Rank, Session, State, What, WifiPrompt, Slide};
+use crate::state::{Act, Field, Hit, IconRef, Menu, Rank, Session, State, What, WifiPrompt, Slide, TimerExtension};
 use smooth_core::{pins::NativePin, removal::Remove, result_binding::{self, Binding}};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -471,6 +471,8 @@ enum TypedControl {
     CalendarReminderEnabled(bool),
     CalendarReminderLead(u16,bool),
     ForecastDay(smooth_core::feeds::ForecastDay),
+    ForecastWeek(smooth_core::feeds::ForecastWeek),
+    TimerExtend(TimerExtension),
 }
 impl TypedControl{
     fn of(act:&Act)->Option<Self>{
@@ -504,6 +506,8 @@ impl TypedControl{
             Act::CalendarReminderEnabled(on)=>Self::CalendarReminderEnabled(*on),
             Act::CalendarReminderLead(minutes,on)=>Self::CalendarReminderLead(*minutes,*on),
             Act::ForecastDay(day)=>Self::ForecastDay(*day),
+            Act::ForecastWeek(view)=>Self::ForecastWeek(*view),
+            Act::TimerExtend(target)=>Self::TimerExtend(*target),
             _=>return None,
         })
     }
@@ -525,6 +529,8 @@ enum Activation {
     Taskbar(TaskbarCommand),
     Discord(crate::discord::Voice,bool),
     SystemTool(smooth_platform::system_tools::Tool),
+    StartFolder(smooth_platform::apps::StartFolder),
+    MetricTaskManager(smooth_core::config::Island),
     Calendar(smooth_core::calendar_sync::CalendarTarget),
     CalendarEventLink(smooth_core::calendar_links::Target),
     CalendarNotice(smooth_core::calendar_reminders::NoticeKey,bool),
@@ -569,6 +575,10 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::Taskbar(command)))
     } else if let Act::SystemTool(tool)=act {
         Some(ActivationKey(Activation::SystemTool(*tool)))
+    } else if let Act::OpenStartFolder(folder)=act {
+        Some(ActivationKey(Activation::StartFolder(*folder)))
+    } else if let Act::MetricTaskManager(i)=act {
+        Some(ActivationKey(Activation::MetricTaskManager(*i)))
     } else if let Act::Discord(voice,ears)=act {
         Some(ActivationKey(Activation::Discord(*voice,*ears)))
     } else if let Some(command)=NoteCommand::of(act) {

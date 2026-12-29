@@ -57,3 +57,36 @@ this branch.
 Local calendar file preview, OCR, settings file transfer, virtual desktops,
 new language catalogs, GPU and vertical bars are separate lanes. Do not
 count their prototypes as returned end-user features until their own gates.
+
+## Sixth cumulative checkpoint
+
+- Add 22 upstream left-to-right languages without replacing any existing
+  catalog. The menu offers Auto and 38 languages. An explicit old language
+  keeps the same stored value and formatting; Auto may now recognize more
+  Windows display languages. RTL and wider locale-aware numeric formatting
+  are separate. A profile explicitly using a new language is not passed to
+  the older rollback target.
+- The displayed Home calendar can move one week/month per wheel detent
+  only inside its date grid. Timers get an explicit **+5 min** action for
+  the same active countdown, including a paused countdown; no timer starts
+  automatically or replaces Stopwatch. Existing reminders stay unchanged.
+- A small weather header link opens the seven-day outlook inside the
+  existing pane, retaining the current next-hours and daily drilldown.
+  Add measured rain chance, UV and sunrise/sunset for the selected city
+  to the existing forecast request; no additional location access.
+- Add optional Windows Documents, Downloads and Pictures links beside the
+  current Start power controls. Existing pin geometry, native exclusions,
+  folder order and the three original footer actions remain unchanged by
+  default. New links launch only from the current visible exact action.
+- Add an optional read-only virtual desktop status indicator, off by
+  default. It enters the existing typed status order only when explicitly
+  enabled. Show an index only after the registry and public Windows desktop
+  API agree; do not rename, move or switch desktops.
+- Offer Task Manager inside the existing metric popup when its heading
+  fits. Use the fixed system executable on an exact current action, not an
+  arbitrary command, and do not require enabling Win+X or elevating Smooth.
+
+Clipboard OCR, local calendar previews and privacy-limited settings files
+are still isolated candidates. Hardware/UI acceptance still includes real
+multiple virtual desktops, actual signed Spotify and Connect devices,
+Arknights/other fullscreen apps, and Explorer restart on two displays.

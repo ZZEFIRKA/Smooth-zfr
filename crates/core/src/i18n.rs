@@ -32,6 +32,14 @@ enum Rule {
     Polish,
     /// 1 and 21, 2-4 and 22-24, the rest, with the teens as the rest.
     EastSlavic,
+    /// 1, then 0 and what ends in 01-19, the rest.
+    Romanian,
+    /// What ends in 01, in 02, in 03 and 04, the rest.
+    Slovenian,
+    /// 1 and 21, 2-9 and 22-29, the rest, with the teens as the rest.
+    Lithuanian,
+    /// 1 and 21 against the rest, with 11 as the rest.
+    Latvian,
 }
 impl Rule {
     fn form(self, n: u64) -> usize {
@@ -48,14 +56,24 @@ impl Rule {
             (Rule::EastSlavic, 1, t) if t != 11 => 0,
             (Rule::Polish | Rule::EastSlavic, 2..=4, t) if !(12..=14).contains(&t) => 1,
             (Rule::Polish | Rule::EastSlavic, ..) => 2,
+            (Rule::Romanian, ..) if n==1=>0,
+            (Rule::Romanian, _, t)=>2-(n==0||(1..=19).contains(&t)) as usize,
+            (Rule::Slovenian, _, t @ 1..=4)=>(t as usize-1).min(2),
+            (Rule::Slovenian, ..)=>3,
+            (Rule::Lithuanian, _, 11..=19)|(Rule::Lithuanian,0,_)=>2,
+            (Rule::Lithuanian,1,_)=>0,
+            (Rule::Lithuanian,..)=>1,
+            (Rule::Latvian,1,t)=>(t==11) as usize,
+            (Rule::Latvian,..)=>1,
         }
     }
     #[cfg(test)]
     fn forms(self) -> usize {
         match self {
             Rule::One => 1,
-            Rule::OneOther | Rule::French => 2,
-            Rule::Czech | Rule::Polish | Rule::EastSlavic => 3,
+            Rule::OneOther | Rule::French | Rule::Latvian => 2,
+            Rule::Czech | Rule::Polish | Rule::EastSlavic | Rule::Romanian | Rule::Lithuanian => 3,
+            Rule::Slovenian=>4,
         }
     }
 }
@@ -123,6 +141,9 @@ struct Head {
     decimal_comma: bool,
     /// `{}%`, unless the sign stands elsewhere.
     percent: &'static str,
+    /// Optional 0.7.1 catalogue templates for new LTR locales. The old
+    /// catalogues omit this key and retain exact AM/PM formatting.
+    half_days:[&'static str;2],
     /// How a date is written, with `{weekday}`, `{day}` and `{month}`.
     long_date: &'static str,
     /// The same with `{month}` and `{year}`.
@@ -159,6 +180,7 @@ impl Head {
             rule: Rule::OneOther,
             decimal_comma: false,
             percent: "{}%",
+            half_days:["{} AM","{} PM"],
             long_date: "{weekday}, {month} {day}",
             month_year: "{month} {year}",
             months: vec![],
@@ -179,11 +201,19 @@ impl Head {
                         "czech" => Rule::Czech,
                         "polish" => Rule::Polish,
                         "east-slavic" => Rule::EastSlavic,
+                        "romanian"=>Rule::Romanian,
+                        "slovenian"=>Rule::Slovenian,
+                        "lithuanian"=>Rule::Lithuanian,
+                        "latvian"=>Rule::Latvian,
                         _ => Rule::OneOther,
                     }
                 }
                 "decimal" => c.decimal_comma = value == ",",
                 "percent" => c.percent = value,
+                "half_days"=>{
+                    let forms=list(value);
+                    if let [am,pm]=forms.as_slice(){if [am,pm].iter().all(|f|f.matches("{}").count()==1){c.half_days=[*am,*pm];}}
+                }
                 "long_date" => c.long_date = value,
                 "month_year" => c.month_year = value,
                 "months" => c.months = list(value),
@@ -241,10 +271,14 @@ macro_rules! languages {
         static LOCALES: [Locale; [$($code),*].len()] = [$(Locale::new(Lang::$lang, include_str!(concat!("lang/", $code, ".txt")))),*];
     };
 }
-// Exact upstream 0.6.0 catalogs; existing pl.txt and ru.txt remain overlays.
+// First 16 are the exact established upstream 0.6.0 catalogues and indices;
+// existing pl.txt and ru.txt remain overlays. Append the 22 new LTR catalogues
+// directly from upstream 0.7.1 (Arabic/Persian require separate RTL work).
 languages!(En => "en", Cs => "cs", De => "de", Es => "es", Fr => "fr", It => "it",
     Hu => "hu", Pl => "pl", Pt => "pt", Vi => "vi", Tr => "tr", Ru => "ru",
-    Ja => "ja", ZhCn => "zh-cn", ZhTw => "zh-tw", Ko => "ko");
+    Ja => "ja", ZhCn => "zh-cn", ZhTw => "zh-tw", Ko => "ko",
+    Bg=>"bg",Bn=>"bn",Ca=>"ca",Da=>"da",El=>"el",Et=>"et",Fi=>"fi",Hi=>"hi",Hr=>"hr",Id=>"id",Kk=>"kk",
+    Lt=>"lt",Lv=>"lv",Nb=>"nb",Nl=>"nl",Ro=>"ro",Sk=>"sk",Sl=>"sl",Sr=>"sr",Sv=>"sv",Th=>"th",Uk=>"uk");
 
 pub fn locales() -> &'static [Locale] {
     &LOCALES
@@ -350,6 +384,17 @@ macro_rules! supplemental_texts {
 }
 
 supplemental_texts! {
+        "Start folder shortcuts" => ("Ярлыки папок в меню «Пуск»", "Skróty folderów w menu Start"),
+        "Documents, Downloads and Pictures beside the power buttons" => ("Документы, загрузки и изображения рядом с кнопками питания", "Dokumenty, Pobrane i Obrazy obok przycisków zasilania"),
+        "Documents" => ("Документы", "Dokumenty"),
+        "Downloads" => ("Загрузки", "Pobrane"),
+        "Pictures" => ("Изображения", "Obrazy"),
+        "The earlier version does not show the Start folder shortcuts." => ("В предыдущей версии нет ярлыков папок в меню «Пуск».", "Wcześniejsza wersja nie pokazuje skrótów folderów w menu Start."),
+        "Virtual desktop indicator"=>("Индикатор виртуальных рабочих столов","Wskaźnik pulpitów wirtualnych"),
+        "Show confirmed desktop number and count; Win + Tab opens Task View"=>("Показывать подтверждённый номер и число рабочих столов; Win + Tab открывает представление задач","Pokazuj potwierdzony numer i liczbę pulpitów; Win + Tab otwiera widok zadań"),
+        "Desktop number unavailable"=>("Номер рабочего стола недоступен","Numer pulpitu niedostępny"),
+        "Desktop {current} of {count}"=>("Рабочий стол {current} из {count}","Pulpit {current} z {count}"),
+        "Win + Tab: Task View"=>("Win + Tab: представление задач","Win + Tab: widok zadań"),
         "Last known value" => ("Последнее значение", "Ostatni odczyt"),
         "Last known" => ("Последнее", "Ostatnie znane"),
         "Last known track" => ("Последний известный трек", "Ostatni znany utwór"),
@@ -570,6 +615,12 @@ supplemental_texts! {
         "Up for {}"=>("В работе {}","Uruchomiony od {}"),
         "Show upcoming hours"=>("Показать ближайшие часы","Pokaż najbliższe godziny"),
         "Show hourly forecast"=>("Показать почасовой прогноз","Pokaż prognozę godzinową"),
+        "7-day forecast"=>("Прогноз на 7 дней","Prognoza na 7 dni"),
+        "Weather overview"=>("Обзор погоды","Przegląd pogody"),
+        "Rain chance"=>("Вероятность осадков","Szansa opadów"),
+        "Max UV index"=>("Макс. УФ-индекс","Maks. indeks UV"),
+        "Sunrise"=>("Восход","Wschód słońca"),
+        "Sunset"=>("Закат","Zachód słońca"),
         "Spotify playback authorization failed (HTTP 401)"=>("Не удалось подтвердить доступ к плееру Spotify (HTTP 401)","Błąd autoryzacji odtwarzacza Spotify (HTTP 401)"),
         "Spotify playback access denied (HTTP 403)"=>("Spotify не разрешил доступ к плееру (HTTP 403)","Brak dostępu do odtwarzacza Spotify (HTTP 403)"),
         "Spotify Desktop queue unavailable"=>("Очередь Spotify Desktop недоступна","Kolejka Spotify Desktop jest niedostępna"),
@@ -582,6 +633,7 @@ supplemental_texts! {
         "Spotify queue authorization failed (HTTP 401)"=>("Не удалось подтвердить доступ к очереди Spotify (HTTP 401)","Błąd autoryzacji kolejki Spotify (HTTP 401)"),
         "Spotify queue or history access denied (HTTP 403)"=>("Spotify не разрешил доступ к очереди или истории (HTTP 403)","Brak dostępu do kolejki lub historii Spotify (HTTP 403)"),
         "Stopwatch"=>("Секундомер","Stoper"),
+        "Add 5 minutes"=>("Добавить 5 минут","Dodaj 5 minut"),
         "System palette"=>("Палитра системы","Barwy systemu"),
         "Ink and blue"=>("Ночной синий","Atrament i błękit"),
         "Warm white"=>("Тёплый белый","Ciepła biel"),
@@ -712,6 +764,9 @@ pub fn plural(n: u64, one: &str, many: &str, pl: [&str; 3], ru: [&str; 3]) -> St
 pub fn percent(n: impl std::fmt::Display) -> String {
     current().head().percent.replace("{}", &n.to_string())
 }
+/// A locale may place its half-day text before or after a clock. Established
+/// locales use the same default template they had before this import.
+pub(crate) fn half_day(after_noon:bool)->&'static str{current().head().half_days[usize::from(after_noon)]}
 
 /// A name from the list of the language, or from English where it has none.
 fn name(c: &Locale, of: fn(&Head) -> &Vec<&'static str>, i: usize) -> &'static str {
@@ -812,7 +867,10 @@ mod tests {
 
     #[test]
     fn all_locale_codes_display_and_detect() {
-        assert_eq!(locales().len(), 16);
+        assert_eq!(locales().len(),38);
+        let old=["en","cs","de","es","fr","it","hu","pl","pt","vi","tr","ru","ja","zh-cn","zh-tw","ko"];
+        assert_eq!(locales()[..old.len()].iter().map(|l|l.code).collect::<Vec<_>>(),old);
+        assert!(find("ar").is_none()&&find("fa").is_none());
         let mut seen = std::collections::HashSet::new();
         for locale in locales() {
             assert_ne!(locale.lang, Lang::Auto);
@@ -832,7 +890,8 @@ mod tests {
         for (name, lang) in [("zh-CN", Lang::ZhCn), ("zh-Hans-SG", Lang::ZhCn),
             ("zh-TW", Lang::ZhTw), ("zh-HK", Lang::ZhTw), ("zh-Hant-MO", Lang::ZhTw),
             ("pt-BR", Lang::Pt), ("de-AT", Lang::De), ("PL_pl", Lang::Pl),
-            ("ru-RU", Lang::Ru), ("sv-SE", Lang::En), ("deceptive", Lang::En), ("", Lang::En)] {
+            ("ru-RU", Lang::Ru), ("sv-SE", Lang::Sv), ("uk-UA",Lang::Uk), ("bn-BD",Lang::Bn), ("nb-NO",Lang::Nb),
+            ("nn-NO",Lang::Nb), ("sr-Latn-RS",Lang::Sr), ("ar-SA",Lang::En), ("fa-IR",Lang::En), ("deceptive", Lang::En), ("", Lang::En)] {
             assert_eq!(detect(name), lang, "display language {name}");
         }
         set_language(Lang::Auto);
@@ -959,6 +1018,81 @@ mod tests {
     }
 
     #[test]
+    fn expanded_ltr_locale_numeric_and_date_outputs_match_upstream_catalogues(){
+        let d=crate::date::Date::new(2026,12,24);
+        for (lang,day,month,windows) in [
+            (Lang::Bg, "четвъртък, 24 декември", "Декември 2026 г.", "5 прозореца"),
+            (Lang::Bn, "বৃহস্পতিবার, 24 ডিসেম্বর", "ডিসেম্বর 2026", "5 উইন্ডো"),
+            (Lang::Ca, "dijous, 24 de desembre", "Desembre de 2026", "5 finestres"),
+            (Lang::Da, "torsdag den 24. december", "December 2026", "5 vinduer"),
+            (Lang::El, "Πέμπτη 24 Δεκεμβρίου", "Δεκέμβριος 2026", "5 παράθυρα"),
+            (Lang::Et, "neljapäev, 24. detsember", "Detsember 2026", "5 akent"),
+            (Lang::Fi, "torstai 24. joulukuuta", "Joulukuu 2026", "5 ikkunaa"),
+            (Lang::Hi, "गुरुवार, 24 दिसंबर", "दिसंबर 2026", "5 विंडो"),
+            (Lang::Hr, "četvrtak, 24. prosinca", "Prosinac 2026.", "5 prozora"),
+            (Lang::Id, "Kamis, 24 Desember", "Desember 2026", "5 jendela"),
+            (Lang::Kk, "бейсенбі, 24 желтоқсан", "Желтоқсан 2026", "5 терезе"),
+            (Lang::Lt, "ketvirtadienis, gruodžio 24 d.", "2026 m. gruodis", "5 langai"),
+            (Lang::Lv, "ceturtdiena, 24. decembris", "2026. gada decembris", "5 logi"),
+            (Lang::Nb, "torsdag 24. desember", "Desember 2026", "5 vinduer"),
+            (Lang::Nl, "donderdag 24 december", "December 2026", "5 vensters"),
+            (Lang::Ro, "joi, 24 decembrie", "Decembrie 2026", "5 ferestre"),
+            (Lang::Sk, "štvrtok, 24. decembra", "December 2026", "5 okien"),
+            (Lang::Sl, "četrtek, 24. december", "December 2026", "5 oken"),
+            (Lang::Sr, "četvrtak, 24. decembar", "Decembar 2026.", "5 prozora"),
+            (Lang::Sv, "torsdag 24 december", "December 2026", "5 fönster"),
+            (Lang::Th, "วันพฤหัสบดีที่ 24 ธันวาคม", "ธันวาคม 2026", "5 หน้าต่าง"),
+            (Lang::Uk, "четвер, 24 грудня", "Грудень 2026", "5 вікон"),
+        ]{
+            set_language(lang);
+            assert_eq!(long_date(d),day,"{lang:?}");assert_eq!(month_year(d),month,"{lang:?}");
+            assert_eq!(plural(5,"window","windows",["invalid";3],["invalid";3]),windows,"{lang:?}");
+        }
+        let windows=|n|plural(n,"window","windows",["invalid";3],["invalid";3]);
+        set_language(Lang::Ro);
+        assert_eq!([0,1,2,20,101].map(windows),["0 ferestre","1 fereastră","2 ferestre","20 de ferestre","101 ferestre"].map(String::from));
+        set_language(Lang::Sl);
+        assert_eq!([1,2,3,5,101,102,104].map(windows),["1 okno","2 okni","3 okna","5 oken","101 okno","102 okni","104 okna"].map(String::from));
+        set_language(Lang::Lt);
+        assert_eq!([0,1,2,11,21,22].map(windows),["0 langų","1 langas","2 langai","11 langų","21 langas","22 langai"].map(String::from));
+        assert_eq!(percent(50),"50\u{a0}%");
+        set_language(Lang::Lv);
+        assert_eq!([0,1,11,21,22].map(windows),["0 logi","1 logs","11 logi","21 logs","22 logi"].map(String::from));
+        set_language(Lang::Uk);
+        assert_eq!([1,2,11,21,22].map(windows),["1 вікно","2 вікна","11 вікон","21 вікно","22 вікна"].map(String::from));
+        // The previous sixteen never had the upstream 0.7.1 half-day key:
+        // preserve their exact hour/second strings while using the new data.
+        for l in &locales()[..16]{set_language(l.lang);assert_eq!(crate::date::clock(13*60+5,false),"1:05 PM");
+            assert_eq!(crate::date::wall_clock(13*3600+5*60+7,false,true),"1:05:07 PM");}
+        for (lang,pm) in [(Lang::Bg,"сл.об."),(Lang::El,"μ.μ."),(Lang::Ca,"p. m."),(Lang::Bn,"PM")]{
+            set_language(lang);assert_eq!(crate::date::clock(13*60+5,false),format!("1:05 {pm}"));
+            assert_eq!(crate::date::wall_clock(13*3600+5*60+7,false,true),format!("1:05:07 {pm}"));
+            assert_eq!(crate::date::wall_clock(13*3600+5*60+7,true,true),"13:05:07");
+        }
+        set_language(Lang::En);
+    }
+
+    #[test]
+    fn new_ltr_words_are_opt_in_by_selected_or_typed_language(){
+        let today=crate::date::Date::new(2026,12,24);set_typed(&[]);
+        for l in &locales()[16..]{
+            set_language(l.lang);
+            let tomorrow=l.words().tomorrow.first().expect("catalogue tomorrow");
+            let text=format!("Fixture {tomorrow} 15:30");
+            let parsed=crate::quickadd::parse(&text,today).unwrap_or_else(||panic!("{}: {text}",l.code));
+            assert_eq!(parsed.day,today.add(1),"{}: {text}",l.code);
+            assert_eq!(parsed.minutes,Some(15*60+30),"{}: {text}",l.code);
+            assert_eq!(parsed.title,"Fixture","{}: {text}",l.code);
+        }
+        set_language(Lang::Ru);set_typed(&["uk-UA".into(),"bn-BD".into(),"sr-Latn-RS".into()]);
+        let active=words();let exact=|code|active.iter().any(|w|std::ptr::eq(*w,find(code).unwrap().words()));
+        for code in ["en","pl","ru","uk","bn","sr"]{assert!(exact(code),"{code}");}
+        assert!(!exact("th"));assert_eq!(language(),Lang::Ru);
+        set_typed(&[]);assert!(!words().iter().any(|w|std::ptr::eq(*w,find("uk").unwrap().words())));
+        set_language(Lang::En);
+    }
+
+    #[test]
     fn catalogs_are_whole() {
         assert_eq!(LOCALES[SOURCE].code, "en");
         assert!(LOCALES[SOURCE].texts().one.is_empty());
@@ -974,15 +1108,18 @@ mod tests {
                 assert!(v.iter().all(|x| !x.is_empty()), "{}: {what} has an empty one", l.code);
             }
             assert_eq!(c.percent.matches("{}").count(), 1, "{}: percent", l.code);
+            assert!(c.half_days.iter().all(|f|f.matches("{}").count()==1),"{}: half day",l.code);
             assert!(["{weekday}", "{day}", "{month}"].iter().all(|p| c.long_date.contains(p)), "{}: long_date", l.code);
             assert!(["{month}", "{year}"].iter().all(|p| c.month_year.contains(p)), "{}: month_year", l.code);
             let w = &c.words;
             assert!(w.days.len() == 7 && w.days.iter().chain([&w.today, &w.tomorrow, &w.hours, &w.minutes, &w.seconds, &w.timer]).all(|p| !p.is_empty()), "{}: @add_", l.code);
             assert!(w.short.iter().all(|s| w.days.iter().any(|d| d.contains(s))) && w.at.iter().all(|a| w.joiners.contains(a)), "{}: @add_short or @add_at", l.code);
         }
-        let first = find("pl").unwrap().texts();
-        assert_eq!((first.one.len(),first.forms.len()), (525,8));
-        for l in LOCALES.iter().skip(1) {
+        let established=find("pl").unwrap().texts();let added=find("bg").unwrap().texts();
+        assert_eq!((established.one.len(),established.forms.len()),(525,8));
+        assert_eq!((added.one.len(),added.forms.len()),(918,8));
+        for (index,l) in LOCALES.iter().enumerate().skip(1) {
+            let first=if index<16{established}else{added};
             let c = l.texts();
             let mut lines = HashSet::new();
             for line in l.source.lines().filter(|l| !l.starts_with('@')) {
@@ -997,9 +1134,9 @@ mod tests {
                 }
             }
             let (a, b): (HashSet<_>, HashSet<_>) = (c.one.keys().collect(), first.one.keys().collect());
-            assert_eq!(a, b, "{}: not the same texts as {}", l.code, "pl");
+            assert_eq!(a, b, "{}: not the same texts as its retained edition", l.code);
             let (a, b): (HashSet<_>, HashSet<_>) = (c.forms.keys().collect(), first.forms.keys().collect());
-            assert_eq!(a, b, "{}: not the same forms as {}", l.code, "pl");
+            assert_eq!(a, b, "{}: not the same forms as its retained edition", l.code);
         }
     }
 }

@@ -380,6 +380,8 @@ impl std::fmt::Debug for SoundEdit {
 pub enum Act {
     ShowDesktop,
     SystemTool(os::system_tools::Tool),
+    /// A fixed Task Manager affordance in one exact metrics popup.
+    MetricTaskManager(Island),
     Discord(crate::discord::Voice,bool),
     SwitchLayout,
     None,
@@ -425,8 +427,10 @@ pub enum Act {
     Timer(i64),
     Stopwatch,
     ForecastDay(smooth_core::feeds::ForecastDay),
+    ForecastWeek(smooth_core::feeds::ForecastWeek),
     Focus,
     TimerPause,
+    TimerExtend(TimerExtension),
     TimerStop,
     Tab(Tab),
     /// Copy it and put it where the user was writing.
@@ -515,6 +519,7 @@ pub enum Act {
     Wallpaper(String),
     ScreenDay(i64),
     Url(String),
+    OpenStartFolder(os::apps::StartFolder),
     Reveal(String),
     Copy(String),
     CopySetting(String),
@@ -571,6 +576,10 @@ pub struct Hit {
     pub score: i32,
 }
 
+#[path="timer_extension.rs"]
+mod timer_extension;
+pub use timer_extension::Extension as TimerExtension;
+
 #[derive(Clone, Debug)]
 pub struct Timer {
     /// Countdown duration; zero only for an explicitly started stopwatch.
@@ -586,6 +595,17 @@ impl Timer {
         Self { total: 0, ends: now, paused: None, focus: false }
     }
     pub fn counts_up(&self) -> bool { self.total == 0 }
+    fn countdown(&self)->timer_extension::Countdown{
+        timer_extension::Countdown{total:self.total,ends:self.ends,paused:self.paused,focus:self.focus}
+    }
+    pub fn extension(&self,revision:u64,now:Instant)->Option<TimerExtension>{
+        self.countdown().target(revision,now)
+    }
+    pub fn extend(&mut self,revision:u64,target:TimerExtension,now:Instant)->bool{
+        let Some(next)=self.countdown().extended(revision,target,now)else{return false;};
+        self.total=next.total;self.ends=next.ends;self.paused=next.paused;
+        true
+    }
     fn value_at(&self, now: Instant) -> Duration {
         self.paused.unwrap_or_else(|| if self.counts_up() {
             now.saturating_duration_since(self.ends)
@@ -852,6 +872,7 @@ pub struct State {
     /// Cache only the explicitly requested regional date, not the clock.
     /// The bounded refresh also picks up changes to Windows' regional format.
     status_short_date: RefCell<Option<(Date, i64, Option<String>)>>,
+    pub desktop_index: Option<os::desktop_index::Reading>,
     pub user: String,
     /// Only enabled by the real interactive shell, never by demo/off-screen rendering.
     pub current_user_picture: bool,
@@ -967,6 +988,8 @@ pub struct State {
     pub wallpapers: Vec<String>,
     pub recent: Vec<(String, String)>,
     pub timer: Option<Timer>,
+    /// Process-local only, never persisted to the old timer JSON.
+    pub timer_revision:u64,
 
     // The interface itself.
     pub tab: Tab,
@@ -1013,6 +1036,10 @@ fn cached_native_start(bar: &smooth_core::config::Bar) -> Option<smooth_core::pi
 }
 
 impl State {
+    pub fn retire_timer_actions(&mut self){self.timer_revision=self.timer_revision.wrapping_add(1);}
+    pub fn timer_extension(&self,now:Instant)->Option<TimerExtension>{
+        self.timer.as_ref()?.extension(self.timer_revision,now)
+    }
     pub(crate) fn retire_battery_edits(&mut self){
         self.battery_edit_generation=self.battery_edit_generation.saturating_add(1);
     }
@@ -1068,6 +1095,7 @@ impl State {
             now,
             now_utc,
             status_short_date: Default::default(),
+            desktop_index: None,
             user: String::new(),
             current_user_picture: false,
             pin_drag: None,
@@ -1157,6 +1185,7 @@ impl State {
             wallpapers: vec![],
             recent: vec![],
             timer: None,
+            timer_revision:0,
             tab: Tab::Stash,
             day: Date::of(now),
             month: false,

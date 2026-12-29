@@ -186,6 +186,18 @@ fn windows_language(ui: u16, ui_locale: &str) -> smooth_core::config::Lang {
         0x0c => Lang::Fr, 0x0e => Lang::Hu, 0x10 => Lang::It,
         0x11 => Lang::Ja, 0x12 => Lang::Ko, 0x15 => Lang::Pl,
         0x16 => Lang::Pt, 0x19 => Lang::Ru, 0x1f => Lang::Tr, 0x2a => Lang::Vi,
+        0x02=>Lang::Bg,0x45=>Lang::Bn,0x03=>Lang::Ca,0x06=>Lang::Da,0x08=>Lang::El,
+        0x25=>Lang::Et,0x0b=>Lang::Fi,0x39=>Lang::Hi,0x21=>Lang::Id,0x3f=>Lang::Kk,
+        0x27=>Lang::Lt,0x26=>Lang::Lv,0x14=>Lang::Nb,0x13=>Lang::Nl,0x18=>Lang::Ro,
+        0x1b=>Lang::Sk,0x24=>Lang::Sl,0x1d=>Lang::Sv,0x1e=>Lang::Th,0x22=>Lang::Uk,
+        // Croatian, Serbian and Bosnian share the primary LANGID 0x1a.
+        // Match the actual SDK SUBLANG variants; Bosnian is not in this port.
+        0x1a=>match ui>>10{
+            1|4=>Lang::Hr,
+            2|3|6|7|9|10|11|12=>Lang::Sr,
+            5|8=>Lang::En,
+            _=>smooth_core::i18n::detect(ui_locale),
+        },
         _ => smooth_core::i18n::detect(ui_locale),
     }
 }
@@ -484,7 +496,18 @@ fn windows_display_language_is_independent_of_region() {
     assert_eq!(windows_language(0x0415, "ru-RU"), Lang::Pl);
     assert_eq!(windows_language(0x0409, "en-US"), Lang::En);
     assert_eq!(windows_language(0x0409, "de-DE"), Lang::En);
-    assert_eq!(windows_language(0x041d, "sv-SE"), Lang::En);
+    assert_eq!(windows_language(0x041d,"sv-SE"),Lang::Sv);
+    // The true UI LANGID remains authoritative when regional/format tags differ.
+    for (id,lang) in [(0x0402,Lang::Bg),(0x0445,Lang::Bn),(0x0403,Lang::Ca),(0x0406,Lang::Da),(0x0408,Lang::El),
+        (0x0425,Lang::Et),(0x040b,Lang::Fi),(0x0439,Lang::Hi),(0x041a,Lang::Hr),(0x101a,Lang::Hr),(0x0421,Lang::Id),
+        (0x043f,Lang::Kk),(0x0427,Lang::Lt),(0x0426,Lang::Lv),(0x0414,Lang::Nb),(0x0814,Lang::Nb),
+        (0x0413,Lang::Nl),(0x0418,Lang::Ro),(0x041b,Lang::Sk),(0x0424,Lang::Sl),(0x081a,Lang::Sr),(0x241a,Lang::Sr),
+        (0x041d,Lang::Sv),(0x041e,Lang::Th),(0x0422,Lang::Uk)]{
+        assert_eq!(windows_language(id,"en-US"),lang,"{id:04X}");
+    }
+    assert_eq!(windows_language(0x141a,"bs-Latn-BA"),Lang::En);
+    assert_eq!(windows_language(0x0401,"ar-SA"),Lang::En);
+    assert_eq!(windows_language(0x0429,"fa-IR"),Lang::En);
     assert_eq!(windows_language(0, ""), Lang::En);
     assert_eq!(windows_language(0x0407, "de-DE"), Lang::De);
     assert_eq!(windows_language(0x0407, "ru-RU"), Lang::De);

@@ -140,7 +140,7 @@ impl App {
         self.expect();self.close(false);
         util::thread("event website",move||{util::open_calendar_https(&url);});
     }
-    fn weather_forecast_day(&mut self, day: smooth_core::feeds::ForecastDay, at: At) {
+    fn weather_forecast(&mut self, action: Act, at: At) {
         if self.run.hands_off || self.run.trial || !self.weather_detail_visible()
             || self.shown.menu.is_some()
             || !self.shown.panel.as_ref().is_some_and(|p| p.what == What::Weather && p.monitor == at.monitor)
@@ -150,12 +150,21 @@ impl App {
         else { return; };
         if !surface.page.order().into_iter().any(|place| {
             let (Some(spot), Some(r)) = (surface.page.spot(place), surface.page.place(place)) else { return false; };
-            matches!(&spot.act, Act::ForecastDay(target) if *target == day)
+            (match (&spot.act,&action){
+                (Act::ForecastDay(a),Act::ForecastDay(b))=>a==b,
+                (Act::ForecastWeek(a),Act::ForecastWeek(b))=>a==b,
+                _=>false,
+            })
                 && (!matches!(place, crate::surface::Place::Body(_)) || surface.page.in_view(r))
                 && r.offset(surface.rect.x, surface.rect.y) == at.from
         }) { return; }
         let Some(w) = &self.st.weather else { return; };
-        if self.st.weather_detail.toggle(w, day) { self.dirty |= topic::WEATHER; }
+        let changed=match action{
+            Act::ForecastDay(day)=>self.st.weather_detail.toggle(w,day),
+            Act::ForecastWeek(view)=>self.st.weather_detail.toggle_week(w,view),
+            _=>false,
+        };
+        if changed{self.dirty|=topic::WEATHER;}
     }
 
     pub fn act(&mut self, a: Act, at: At) {
@@ -196,6 +205,20 @@ impl App {
                     self.close_menu();return;
                 }
             }
+        }
+        // This is a separate fixed metric action, not an exemption from the
+        // Win+X menu guard. Require the exact currently rendered popup and
+        // typed action on the same display for pointer/keyboard/UIA activation.
+        if let Act::MetricTaskManager(i)=&a {
+            let what=What::Widget(*i);
+            if !self.local_anchor_inputs_current() || at.slot!=Slot::Pop || menu.is_some()
+                || !crate::views::widgets::metric_task_manager_available(*i)
+                || !smooth_platform::elevated_input::medium_process()
+                || !self.shown.panel.as_ref().is_some_and(|p|p.what==what&&p.monitor==at.monitor)
+                || !self.screen(at.monitor).is_some_and(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone
+                    &&s.surface(Slot::Pop).is_some_and(|surface|surface.what==what&&surface.page.order().into_iter().any(|place|
+                        surface.page.spot(place).is_some_and(|spot|matches!(spot.act,Act::MetricTaskManager(old) if old==*i))
+                        &&surface.page.place(place).is_some_and(|r|r.offset(surface.rect.x,surface.rect.y)==at.from)))) { return; }
         }
         // Colour conversion is offered only by an exact still-rendered
         // current stash context item, never a generic Copy(String) callback.
@@ -527,12 +550,15 @@ impl App {
             Act::TimerPause => {
                 if let Some(t) = &mut self.st.timer {
                     t.toggle_pause(Instant::now());
+                    self.st.retire_timer_actions();
                 }
                 self.cancel(Tick::Second);
                 self.dirty |= topic::TIMER;
             }
+            Act::TimerExtend(target)=>self.timer_extend(target,at),
             Act::TimerStop => {
                 self.st.timer = None;
+                self.st.retire_timer_actions();
                 self.cancel(Tick::Second);
                 self.dirty |= topic::TIMER;
             }
@@ -698,14 +724,16 @@ impl App {
                     self.set(|c|{c.alerts.calendar_reminders.set(minutes,on);});
                 }
             }
-            Act::ForecastDay(day) => self.weather_forecast_day(day, at),
+            action @ (Act::ForecastDay(_)|Act::ForecastWeek(_))=>self.weather_forecast(action,at),
             Act::Day(d) => {
+                self.calendar_wheel.reset();
                 self.st.center_page=0;
                 self.st.day = d;
                 self.st.agenda_page = 0;
                 self.dirty |= topic::VIEW;
             }
             Act::Month => {
+                self.calendar_wheel.reset();
                 self.st.month ^= true;
                 self.dirty |= topic::VIEW;
             }
@@ -1010,12 +1038,35 @@ impl App {
                 self.expect();self.close(false);
                 util::thread("system tool",move||{smooth_platform::system_tools::open(tool);});
             }
+            Act::MetricTaskManager(_) => {
+                self.expect(); self.close(false);
+                util::thread("metric task manager", move || {
+                    smooth_platform::system_tools::open(smooth_platform::system_tools::Tool::Tasks);
+                });
+            }
             Act::Wallpaper(p) => util::thread("set wallpaper", move || {
                 wallpaper::set(&p);
             }),
             Act::ScreenDay(d) => {
                 self.st.screen_day = d.clamp(-59, 0);
                 self.dirty |= topic::VIEW | topic::SCREEN;
+            }
+            Act::OpenStartFolder(folder) => {
+                if !self.local_anchor_inputs_current() || self.soft || at.slot!=Slot::Pop || self.shown.menu.is_some()
+                    || !crate::views::start::folder_links_visible(&self.st)
+                    || !self.shown.panel.as_ref().is_some_and(|p|p.what==What::Start&&p.monitor==at.monitor)
+                    || !self.screen(at.monitor).is_some_and(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone
+                        &&s.surface(at.slot).is_some_and(|surface|surface.what==What::Start
+                            &&surface.page.order().into_iter().any(|place|{
+                                let (Some(spot),Some(r))=(surface.page.spot(place),surface.page.place(place))else{return false;};
+                                matches!(&spot.act,Act::OpenStartFolder(current) if *current==folder)
+                                    &&(!matches!(place,crate::surface::Place::Body(_))||surface.page.in_view(r))
+                                    &&r.w>0.0&&r.h>0.0&&r.offset(surface.rect.x,surface.rect.y)==at.from
+                            }))) {return;}
+                self.expect();self.close(false);
+                util::thread("open Start folder", move || {
+                    if let Some(path)=folder.path(){util::open(&path);}
+                });
             }
             Act::Url(u) => {
 if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(false);}
@@ -1173,7 +1224,27 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         let secs = secs.max(1);
         self.start_timer(Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs as u64), paused: None, focus });
     }
+    fn timer_extend(&mut self,target:TimerExtension,at:At){
+        if !self.local_anchor_inputs_current()||self.shown.menu.is_some()
+            ||!self.shown.panel.as_ref().is_some_and(|p|p.what==What::Home&&p.monitor==at.monitor)
+        {return;}
+        let Some(surface)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready())
+            .and_then(|s|s.surface(at.slot)).filter(|surface|surface.what==What::Home)else{return;};
+        if !surface.page.order().into_iter().any(|place|{
+            let (Some(spot),Some(r))=(surface.page.spot(place),surface.page.place(place))else{return false;};
+            matches!(&spot.act,Act::TimerExtend(receipt) if *receipt==target)
+                &&(!matches!(place,crate::surface::Place::Body(_))||surface.page.in_view(r))
+                &&r.offset(surface.rect.x,surface.rect.y)==at.from
+        }){return;}
+        let revision=self.st.timer_revision;
+        if self.st.timer.as_mut().is_some_and(|t|t.extend(revision,target,Instant::now())){
+            self.st.retire_timer_actions();
+            self.cancel(Tick::Second);
+            self.dirty|=topic::TIMER;
+        }
+    }
     fn start_timer(&mut self, timer: Timer) {
+        self.st.retire_timer_actions();
         self.st.timer = Some(timer);
         self.cancel(Tick::Second);
         self.dirty |= topic::TIMER;

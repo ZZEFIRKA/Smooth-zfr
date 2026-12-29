@@ -626,6 +626,23 @@ fn weather_detail_keeps_the_existing_pane_and_targets_the_selected_local_day() -
             if let Some(old) = before { assert_eq!(position, old); } else { before = Some(position); }
         })?;
     }
+    let open=st.weather_detail.week_target(st.weather.as_ref().unwrap()).unwrap();
+    assert!(st.weather_detail.toggle_week(st.weather.as_ref().unwrap(),open));
+    for language in [smooth_core::config::Lang::En,smooth_core::config::Lang::Ru,smooth_core::config::Lang::Pl]{
+        smooth_core::i18n::set_language(language);
+        gfx.shared.set_locale(smooth_core::i18n::tag());
+        st.cfg.general.language=language;
+        assert_eq!(views::size(&st,&gfx.shared,ctx,&What::Weather),(400.0,376.0));
+        gfx.offscreen(400,376,1.0,|p|{
+            let mut ui=Ui::new(p,&st,ctx);
+            views::widgets::draw(&mut ui,&What::Weather);
+            let rows:Vec<_>=ui.out.spots.iter().filter(|s|matches!(&s.act,Act::ForecastDay(_))).collect();
+            assert_eq!(rows.len(),7);
+            assert!(rows.iter().all(|s|s.r.x>=0.0&&s.r.y>=0.0&&s.r.right()<=400.0&&s.r.bottom()<=376.0));
+            let toggle=ui.out.spots.iter().find(|s|matches!(&s.act,Act::ForecastWeek(_))).unwrap();
+            assert!(crate::search_identity::activation_key(&toggle.act,None).is_some());
+        })?;
+    }
     Ok(())
 }
 
@@ -807,6 +824,8 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.own = vec![OwnEvent::on_day("Call the bank".into(),day,Some(17*60+30))];
     st.weather = Some(Weather {
         today: day,
+        daily_details:(0..7).map(|i|smooth_core::feeds::DailyDetail{date:day.add(i),
+            rain:Some(i as f32 * 8.0),uv:(i!=3).then_some(2.0),sunrise:Some(360),sunset:Some(1080)}).collect(),
         drilldown: (1..=6).flat_map(|d| (1..=7).map(move |h| (day.add(d), (h * 3, 12.0, Sky::Partly, 0.0)))).collect(),
         temp: 17.0,
         feels: 15.4,
