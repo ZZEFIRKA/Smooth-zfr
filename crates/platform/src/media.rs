@@ -4,6 +4,7 @@ use crate::Post;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Instant;
+use windows_future::{AsyncStatus, IAsyncOperation};
 use windows::core::*;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::*;
@@ -16,6 +17,9 @@ type Manager = GlobalSystemMediaTransportControlsSessionManager;
 mod refresh;
 #[path="media_progress.rs"]
 mod progress;
+#[path = "media_deadline.rs"]
+mod deadline;
+use deadline::{ART_RESERVE, COMMAND_BUDGET, COVER_LIMIT, Chunks, Phase, SampleProof, WaitError};
 pub use progress::ProgressObservation;
 pub use refresh::{Consumer, RefreshGate, RefreshLease, RefreshTarget, transient_previous, transport_source, visible_consumer};
 use refresh::{ArtworkRetry, SongEvidence, ToggleMode, retry_explicit, toggle_mode};
@@ -37,6 +41,9 @@ impl Update {
 pub enum MediaEvent {
     Observed(Update),
     Refreshed(RefreshLease, Update),
+    // Native proof expired/replaced. Not a song-change signal for an
+    // unrelated provider/library worker and never a transport fallback.
+    Invalidated { source:u64, lease:Option<RefreshLease> },
 }
 
 #[derive(Clone, Debug)]
@@ -167,25 +174,26 @@ impl Transport {
         })
     }
 
-    fn press(&self, button: Button) -> Result<()> {
+    fn press(&self, button: Button, live: impl Fn()->bool) -> Result<()> {
+        if !live(){return Ok(());}
         let s = &self.session;
         let info = s.GetPlaybackInfo()?;
         let c = info.Controls()?;
         let playing = info.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
         match button {
-            Button::Previous if c.IsPreviousEnabled()? => {
+            Button::Previous if c.IsPreviousEnabled()? && live() => {
                 s.TrySkipPreviousAsync()?;
             }
-            Button::Next if c.IsNextEnabled()? => {
+            Button::Next if c.IsNextEnabled()? && live() => {
                 s.TrySkipNextAsync()?;
             }
-            Button::Pause if playing && c.IsPauseEnabled()? => {
+            Button::Pause if playing && c.IsPauseEnabled()? && live() => {
                 s.TryPauseAsync()?;
             }
-            Button::Play if !playing && c.IsPlayEnabled()? => {
+            Button::Play if !playing && c.IsPlayEnabled()? && live() => {
                 s.TryPlayAsync()?;
             }
-            Button::Play | Button::Pause if playing == (button == Button::Pause) && c.IsPlayPauseToggleEnabled()? => {
+            Button::Play | Button::Pause if playing == (button == Button::Pause) && c.IsPlayPauseToggleEnabled()? && live() => {
                 s.TryTogglePlayPauseAsync()?;
             }
             _ => {}
@@ -201,22 +209,69 @@ impl Drop for Transport {
 
 const TICKS: f64 = 1e7;
 
-fn cover(r: &IRandomAccessStreamReference, live: impl Fn()->bool) -> Option<Pixels> {
-    if !live(){return None;}
-    let s = r.OpenReadAsync().ok()?.join().ok()?;
-    if !live(){return None;}
-    let n = s.Size().ok()?;
-    if n == 0 || n > 20_000_000 {
-        return None;
+// Keep one monotonic budget for the command, not a fresh timeout for each
+// thumbnail chunk or fallback. WinRT Cancel is best-effort; neither a late
+// result nor a timed-out mutation is evidence to retry. Synchronous COM
+// methods cannot be preempted here: reject late results on their return.
+fn within(until: Instant, live: &impl Fn()->bool) -> bool {
+    live() && Instant::now() < until
+}
+fn answer<T: RuntimeType + 'static>(
+    ask: impl FnOnce()->Result<IAsyncOperation<T>>, until: Instant, live: &impl Fn()->bool,
+) -> Result<T> {
+    use windows::Win32::Foundation::{E_ABORT, E_FAIL};
+    if !within(until, live) {return Err(Error::from_hresult(E_ABORT));}
+    let operation=ask()?;
+    deadline::wait(
+        || operation.Status().map(|status| match status {
+            AsyncStatus::Started => Phase::Pending,
+            AsyncStatus::Completed => Phase::Completed,
+            _ => Phase::Failed,
+        }),
+        || operation.GetResults(),
+        || {let _=operation.Cancel();},
+        || live().then(||until.checked_duration_since(Instant::now())).flatten().filter(|d|!d.is_zero()),
+        std::thread::sleep,
+    ).map_err(|why| match why {
+        WaitError::Stopped => Error::from_hresult(E_ABORT),
+        WaitError::Failed => Error::from_hresult(E_FAIL),
+        WaitError::Provider(e) => e,
+    })
+}
+
+fn cover(r: &IRandomAccessStreamReference, until: Instant, live: &impl Fn()->bool) -> Option<Pixels> {
+    let stream = answer(||r.OpenReadAsync(),until,live).ok()?;
+    if !within(until,live){return None;}
+    let mut chunks=Chunks::new(stream.Size().ok(),COVER_LIMIT)?;
+    if !within(until,live){return None;}
+    let input=stream.GetInputStreamAt(0).ok()?;
+    if !within(until,live){return None;}
+    let rd=DataReader::CreateDataReader(&input).ok()?;
+    if !within(until,live){return None;}
+    // Partial reads are legal; only an actual zero-byte EOF completes the
+    // image. Some providers report Size=0 or cannot determine it up front.
+    rd.SetInputStreamOptions(InputStreamOptions::Partial).ok()?;
+    let mut bytes=Vec::new();
+    while let Some(want)=chunks.next() {
+        let got=answer(||rd.LoadAsync(want),until,live).ok()?;
+        chunks.accept(got)?;
+        if !within(until,live)||rd.UnconsumedBufferLength().ok()?!=got{return None;}
+        if got==0 {break;}
+        let start=bytes.len();
+        let count=got as usize;
+        let next=start.checked_add(count)?;
+        if next>bytes.capacity() {
+            let reserve=bytes.capacity().saturating_mul(2).max(next).min(COVER_LIMIT);
+            bytes.try_reserve_exact(reserve.checked_sub(start)?).ok()?;
+        }
+        bytes.resize(next,0);
+        if !within(until,live){return None;}
+        rd.ReadBytes(&mut bytes[start..]).ok()?;
+        if !within(until,live){return None;}
     }
-    let rd = DataReader::CreateDataReader(&s.GetInputStreamAt(0).ok()?).ok()?;
-    if !live(){return None;}
-    rd.LoadAsync(n as u32).ok()?.join().ok()?;
-    if !live(){return None;}
-    let mut b = vec![0u8; n as usize];
-    rd.ReadBytes(&mut b).ok()?;
-    if !live(){return None;}
-    image::decode_bounded_scaled(&b, 400, 8_000_000).ok()
+    if !chunks.done()||!within(until,live){return None;}
+    let art=image::decode_bounded_scaled(&bytes,400,8_000_000).ok()?;
+    within(until,live).then_some(art)
 }
 
 struct Watch {
@@ -309,12 +364,28 @@ impl Song {
     }
 }
 
+fn retire_sample(source:&mut u64,song:&mut Song,last:&mut Option<Track>,watch:&mut Option<Watch>,replaced:bool)->Update {
+    let (next,drop_watch)=deadline::retired_source(*source,replaced);
+    *source=next;
+    *song=Default::default();
+    *last=None;
+    if drop_watch{*watch=None;}
+    Update::missing(next,false)
+}
+
+fn invalidate_event(post:&Post<MediaEvent>,current:&impl Fn()->bool,source:&mut u64,song:&mut Song,
+    last:&mut Option<Track>,watch:&mut Option<Watch>,replaced:bool)
+{
+    if !current()||watch.is_none(){return;}
+    let update=retire_sample(source,song,last,watch,replaced);
+    if current(){post(MediaEvent::Invalidated{source:update.source,lease:None});}
+}
+
 // Build the read on a local copy. A missing thumbnail must not suppress
 // metadata, nor erase a known image for this exact still-live track.
-fn sample_song(s: &Session, song: &mut Song, event: bool, lease: Option<RefreshLease>, live: impl Fn() -> bool) -> bool {
-    if !live() { return false; }
-    let Ok(p)=s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) else { song.present=false; return false; };
-    if !live() { return false; }
+fn sample_song(s: &Session, song: &mut Song, event: bool, lease: Option<RefreshLease>, until: Instant, live: &impl Fn() -> bool) -> bool {
+    let Ok(p)=answer(||s.TryGetMediaPropertiesAsync(),until,live) else { song.present=false; return false; };
+    if !within(until,live) { return false; }
     let key=SongKey {
         title: p.Title().map(|t|t.to_string()).unwrap_or_default(),
         artist: p.Artist().map(|t|t.to_string()).unwrap_or_default(),
@@ -322,22 +393,27 @@ fn sample_song(s: &Session, song: &mut Song, event: bool, lease: Option<RefreshL
         album_artist: p.AlbumArtist().map(|t|t.to_string()).unwrap_or_default(),
         number: p.TrackNumber().unwrap_or_default(),
     };
-    if key.title.trim().is_empty() || !live() { song.present=false; return false; }
+    if key.title.trim().is_empty() || !within(until,live) { song.present=false; return false; }
     let changed = song.key != key;
     if changed { *song = Song { key, ..Default::default() }; }
     song.present = true;
     song.evidence.metadata(lease, changed);
-    if song.artwork.due(Instant::now(), song.cover.is_some(), event) {
-        let art=p.Thumbnail().ok().and_then(|t| if live() { cover(&t,&live) } else { None });
-        if !live() { return false; }
-        song.artwork.complete(Instant::now(), art.is_some());
-        if let Some(art)=art {
-            let changed=song.cover.as_deref()!=Some(&art);
-            if changed { song.cover=Some(Arc::new(art)); }
-            song.evidence.artwork(lease, changed);
+    if let Some(art_until)=until.checked_sub(ART_RESERVE) {
+        if within(art_until,live) && song.artwork.due(Instant::now(), song.cover.is_some(), event) {
+            let art=p.Thumbnail().ok().and_then(|t| cover(&t,art_until,live));
+            if !within(until,live) { return false; }
+            // Leave time for the title/control result and exact session
+            // reproof. Artwork timeout alone never erases proved metadata.
+            let art=art.filter(|_|within(art_until,live));
+            song.artwork.complete(Instant::now(),art.is_some());
+            if let Some(art)=art {
+                let changed=song.cover.as_deref()!=Some(&art);
+                if changed { song.cover=Some(Arc::new(art)); }
+                song.evidence.artwork(lease,changed);
+            }
         }
     }
-    true
+    within(until,live)
 }
 
 fn subscribe_manager(m:&Manager, tokens:&mut [Option<i64>;2], own:&Sender<Cmd>, live:impl Fn()->bool) {
@@ -400,7 +476,7 @@ fn read(s: &Session, song: &Song, sources: usize, live:impl Fn()->bool) -> Resul
     })().ok();
     let (position,duration,pill_progress)=timeline.unwrap_or((0.0,0.0,None));
     require()?;
-    Ok(Track {
+    let track=Track {
         app,
         title: song.key.title.clone(),
         artist: song.key.artist.clone(),
@@ -414,7 +490,9 @@ fn read(s: &Session, song: &Song, sources: usize, live:impl Fn()->bool) -> Resul
         can_toggle:c.as_ref().is_some_and(|c|toggle_mode(playing,c.IsPlayPauseToggleEnabled().unwrap_or(false),c.IsPlayEnabled().unwrap_or(false),c.IsPauseEnabled().unwrap_or(false)).is_some()),
         can_seek: timeline.is_some() && duration > 0.0 && c.as_ref().is_some_and(|c|c.IsPlaybackPositionEnabled().unwrap_or(false)),
         sources,
-    })
+    };
+    require()?;
+    Ok(track)
 }
 
 pub static SPOTIFY_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -435,6 +513,8 @@ pub fn start(post: Post<Option<Track>>, post_players: Post<Vec<Player>>) -> Send
     start_with_refresh(Arc::new(move |e| match e {
         MediaEvent::Observed(update) => post(update.track),
         MediaEvent::Refreshed(..) => {},
+        MediaEvent::Invalidated {lease:None,..} => post(None),
+        MediaEvent::Invalidated {lease:Some(_),..} => {},
     }), post_players, RefreshGate::default())
 }
 
@@ -460,22 +540,25 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
             while cmd==Cmd::Changed {
                 match rx.try_recv() { Ok(c)=>cmd=c, Err(_)=>break }
             }
+            let until=Instant::now()+COMMAND_BUDGET;
+            let spotify_only=SPOTIFY_ONLY.load(Ordering::Relaxed);
             let valid=|l:RefreshLease| gate.current(l) && SPOTIFY_ONLY.load(Ordering::Relaxed)==l.spotify_only();
             if song.retire(&valid) { last=None; }
             let lease=match cmd {Cmd::Refresh(l)=>Some(l),_=>None};
-            let current=|| lease.is_none_or(&valid);
-            if !current() {
+            let current=|| lease.is_none_or(&valid) && SPOTIFY_ONLY.load(Ordering::Relaxed)==spotify_only;
+            let work=||within(until,&current);
+            if !work() {
                 if let Some(l)=lease {gate.finish(l);}
                 continue;
             }
             // Initial failure used to kill the worker forever. An actual
             // composed consumer may retry; no new retry timer runs hidden.
-            if manager.is_none() && (!attempted || lease.is_some()) && current() {
+            if manager.is_none() && (!attempted || lease.is_some()) && work() {
                 attempted=true;
-                manager=Manager::RequestAsync().and_then(|a|a.join()).ok();
+                manager=answer(Manager::RequestAsync,until,&current).ok();
                 if let Some(m)=&manager {
-                    if lease.is_none(){subscribe_manager(m,&mut manager_tokens,&own,&current);}
-                    else if current(){
+                    if lease.is_none(){subscribe_manager(m,&mut manager_tokens,&own,&work);}
+                    else if work(){
                         // Restore the original preview/session event baseline
                         // once after the previously failed manager recovers.
                         let _=own.send(Cmd::Sessions);
@@ -483,31 +566,31 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                 }
             }
             let Some(m)=&manager else {
-                if let Some(l)=lease {if current(){post(MediaEvent::Refreshed(l,Update::missing(source,false)));} gate.finish(l);}
+                if let Some(l)=lease {if current(){post(MediaEvent::Invalidated{source,lease:Some(l)});} gate.finish(l);}
                 continue;
             };
             // Supplemental reads have a distinct, read-only path. Never
             // enter preview/transport handling or schedule a Web/provider read.
             if let Some(l)=lease {
                 let mut manager_failed=false;
-                if current() {
-                    subscribe_manager(m,&mut manager_tokens,&own,&current);
+                let mut invalidated=false;
+                if work() {
+                    subscribe_manager(m,&mut manager_tokens,&own,&work);
                     let result=(|| {
-                        if !current(){return None;}
+                        if !work(){return None;}
                         let live:Vec<Session>=match m.GetSessions() {
                             Ok(v)=>v.into_iter().collect(),
                             Err(_)=>{
-                                if !current(){return None;}
-                                manager_failed=true;
-                                song=Default::default(); last=None;
-                                return Some(Update::missing(source,false));
+                                if !work(){return None;}
+                                manager_failed=true;invalidated=true;
+                                return Some(retire_sample(&mut source,&mut song,&mut last,&mut watch,true));
                             }
                         };
-                        if !current(){return None;}
+                        if !work(){return None;}
                         let all=eligible(live,l.spotify_only());
-                        if !current(){return None;}
+                        if !work(){return None;}
                         let chosen=selected(m,&all,picked.as_deref(),l.spotify_only());
-                        if !current(){return None;}
+                        if !work(){return None;}
                         let replaced=!same_session(&watch,&chosen);
                         if replaced {
                             source=source.checked_add(1)?;
@@ -515,36 +598,36 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                             watch=chosen.map(Watch::new);
                             // Retire the earlier selection before an expensive
                             // metadata call, even if the new one has no title.
-                            if current(){post(MediaEvent::Refreshed(l,Update::missing(source,false)));}
+                            if work(){post(MediaEvent::Invalidated{source,lease:Some(l)});}
                         }
                         let Some(w)=&mut watch else {return Some(Update::missing(source,false));};
-                        w.subscribe(&own,&current);
-                        if !current(){return None;}
+                        w.subscribe(&own,&work);
+                        if !work(){return None;}
                         // Prepare locally. Do not write a revoked/unproved
                         // read into the ordinary event worker's metadata cache.
                         let mut sampled_song=song.clone();
-                        let sampled=sample_song(&w.session,&mut sampled_song,false,Some(l),&current);
-                        if !current(){return None;}
-                        let track=if sampled {read(&w.session,&sampled_song,all.len(),&current).ok()} else {None};
-                        if !current(){return None;}
+                        let sampled=sample_song(&w.session,&mut sampled_song,false,Some(l),until,&current);
+                        if !work(){return None;}
+                        let track=if sampled {read(&w.session,&sampled_song,all.len(),&work).ok()} else {None};
+                        if !work(){return None;}
                         // Re-prove exact selected object (not merely the app
                         // name) after blocking reads. Disappearance/another
                         // current session cannot retain the previous title.
                         let again:Vec<Session>=match m.GetSessions() {
                             Ok(v)=>v.into_iter().collect(),
                             Err(_)=>{
-                                if !current(){return None;}
-                                manager_failed=true;song=Default::default(); last=None;
-                                return Some(Update::missing(source,false));
+                                if !work(){return None;}
+                                manager_failed=true;invalidated=true;
+                                return Some(retire_sample(&mut source,&mut song,&mut last,&mut watch,true));
                             }
                         };
-                        if !current(){return None;}
+                        if !work(){return None;}
                         let all=eligible(again,l.spotify_only());
                         let exact=selected(m,&all,picked.as_deref(),l.spotify_only());
-                        if !current(){return None;}
+                        if !work(){return None;}
                         if exact.as_ref()!=Some(&w.session) {
-                            song=Default::default(); last=None;
-                            return Some(Update::missing(source,false));
+                            invalidated=true;
+                            return Some(retire_sample(&mut source,&mut song,&mut last,&mut watch,true));
                         }
                         let track=track.filter(|t|!t.title.trim().is_empty() && (!l.spotify_only()||spotify_source(&t.app)));
                         let transient=track.is_none() && !replaced;
@@ -554,7 +637,19 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                         if track.is_none() { last=None; }
                         Some(Update{source,track,transient})
                     })();
-                    if let Some(update)=result.filter(|_|current()){post(MediaEvent::Refreshed(l,update));}
+                    if let Some(update)=result.filter(|_|work()){
+                        if invalidated{post(MediaEvent::Invalidated{source:update.source,lease:Some(l)});}
+                        else{post(MediaEvent::Refreshed(l,update));}
+                    } else if current()&&!work() {
+                        // No post-read source proof, so this is not the
+                        // same-session grace. Clear unproved cache/control
+                        // evidence through the read-only refresh event.
+                        let update=retire_sample(&mut source,&mut song,&mut last,&mut watch,false);
+                        if current(){post(MediaEvent::Invalidated{source:update.source,lease:Some(l)});}
+                    }
+                } else if current() {
+                    let update=retire_sample(&mut source,&mut song,&mut last,&mut watch,false);
+                    if current(){post(MediaEvent::Invalidated{source:update.source,lease:Some(l)});}
                 }
                 if manager_failed&&current(){
                     // A previously successful manager can disconnect after
@@ -578,40 +673,58 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
             }
             // Preserve event-based playback and previews. Query on user
             // commands too: a session may retire before its notification.
-            let live: Vec<Session> = m.GetSessions().map(|v| v.into_iter().collect()).unwrap_or_default();
+            // If ordinary source proof runs out of budget, retire the old
+            // render serial without inventing a disappearance/song change.
+            macro_rules! require_budget {()=>{if !work(){
+                invalidate_event(&post,&current,&mut source,&mut song,&mut last,&mut watch,false);
+                continue;
+            }}}
+            require_budget!();
+            let live:Vec<Session>=match m.GetSessions(){
+                Ok(v)=>v.into_iter().collect(),
+                Err(_)=>{
+                    invalidate_event(&post,&current,&mut source,&mut song,&mut last,&mut watch,false);
+                    continue;
+                }
+            };
+            require_budget!();
             if cmd == Cmd::Sessions {
-                transports = live
+                let prepared:Vec<_> = live
                     .iter()
                     .filter_map(|s| {
-                        if SPOTIFY_ONLY.load(Ordering::Relaxed) && !s.SourceAppUserModelId().is_ok_and(|id| spotify_source(&id.to_string())) {
+                        if !work() || spotify_only && !s.SourceAppUserModelId().is_ok_and(|id| spotify_source(&id.to_string())) {
                             return None;
                         }
                         sequence += 1;
                         Transport::new(sequence, s.clone(), &own).ok()
                     })
                     .collect();
+                require_budget!();
+                transports=prepared;
             }
+            require_budget!();
             if let Cmd::Preview(key, button) = cmd {
-                let allowed = !SPOTIFY_ONLY.load(Ordering::Relaxed);
+                let allowed = !spotify_only;
                 if let Some(p) = transports.iter().find(|p| p.key == key && (allowed || spotify_source(&p.app))) {
                     // Same exact WinRT object, not just another player's source name.
                     // Ambiguous source IDs never authorize a cached click.
                     if live.iter().any(|s| s == &p.session)
-                        && live.iter().filter(|s| s.SourceAppUserModelId().is_ok_and(|id| p.app.eq_ignore_ascii_case(&id.to_string()))).count() == 1
+                        && live.iter().filter(|s| s.SourceAppUserModelId().is_ok_and(|id| p.app.eq_ignore_ascii_case(&id.to_string()))).count() == 1 && work()
                     {
-                        let _ = p.press(button);
+                        let _ = p.press(button,&work);
                     }
                 }
             }
             if matches!(cmd, Cmd::Sessions | Cmd::Players | Cmd::Preview(_, _)) {
-                let next: Vec<_> = transports.iter().filter(|p| live.iter().any(|s| s == &p.session)).filter_map(|p| p.state().ok()).collect();
+                let next: Vec<_> = transports.iter().filter(|p| work()&&live.iter().any(|s| s == &p.session)).filter_map(|p| p.state().ok()).collect();
+                require_budget!();
                 if players != next {
                     players = next;
                     post_players(players.clone());
                 }
             }
-            let spotify_only=SPOTIFY_ONLY.load(Ordering::Relaxed);
             let all=eligible(live,spotify_only);
+            require_budget!();
             if cmd == Cmd::Other && all.len() > 1 {
                 let at = watch.as_ref().and_then(|w| all.iter().position(|s| name(s) == name(&w.session))).unwrap_or(0);
                 picked = Some(name(&all[(at + 1) % all.len()]));
@@ -621,18 +734,23 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                     picked = None;
                 }
                 let chosen=selected(m,&all,picked.as_deref(),spotify_only);
+                require_budget!();
                 if !same_session(&watch,&chosen) {
                     let Some(next)=source.checked_add(1) else {break;};
                     source=next;
                     song=Default::default(); last=None;
                     watch=chosen.map(Watch::new);
-                    post(MediaEvent::Observed(Update::missing(source,false)));
-                    if let Some(w)=&mut watch {w.subscribe(&own,||true);}
+                    post(MediaEvent::Invalidated{source,lease:None});
+                    if let Some(w)=&mut watch {w.subscribe(&own,&work);}
                     // Never redirect a queued transport action to a newly
                     // selected replacement merely because the old one retired.
                     cmd=Cmd::Song;
                 }
             }
+            // Preserve the last accepted ordinary event until another
+            // exact source proof. Never adopt a late or revoked sample.
+            let mut sampled_song=song.clone();
+            let mut sampled=false;
             if let Some(w) = &watch {
                 let s = &w.session;
                 // Bound controls may have waited behind a native refresh.
@@ -649,22 +767,27 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                 // (the preview path already handles these). Check the same
                 // selected session's current capabilities; never inject an
                 // OS key or route to a different player on refusal.
+                let unproved=std::cell::Cell::new(None);
                 let _=(||->Result<()> {
-                    if !matches!(cmd,Cmd::Toggle|Cmd::Next|Cmd::Prev|Cmd::Seek(_)){return Ok(());}
+                    if !work()||!matches!(cmd,Cmd::Toggle|Cmd::Next|Cmd::Prev|Cmd::Seek(_)){return Ok(());}
                     let info=s.GetPlaybackInfo()?;let c=info.Controls()?;
                     let phase=info.PlaybackStatus()?;
                     let playing=phase==GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
                     let action_current=||{
-                        if SPOTIFY_ONLY.load(Ordering::Relaxed)!=spotify_only{return false;}
-                        let Ok(sessions)=m.GetSessions()else{return false;};
+                        if !work(){return false;}
+                        let Ok(sessions)=m.GetSessions()else{unproved.set(Some(false));return false;};
+                        if !work(){return false;}
                         let all=eligible(sessions.into_iter().collect(),spotify_only);
+                        if !work(){return false;}
                         let exact=selected(m,&all,picked.as_deref(),spotify_only).as_ref()==Some(s);
-                        exact&&expected.is_none_or(|id|transport_source(id,source,true))&&SPOTIFY_ONLY.load(Ordering::Relaxed)==spotify_only
+                        let proof=deadline::sample_proof(work(),Some(exact));
+                        if proof!=SampleProof::Exact{unproved.set(Some(proof==SampleProof::Replaced));return false;}
+                        expected.is_none_or(|id|transport_source(id,source,true))
                     };
                     match cmd{
                         Cmd::Toggle=>match toggle_mode(playing,c.IsPlayPauseToggleEnabled().unwrap_or(false),c.IsPlayEnabled().unwrap_or(false),c.IsPauseEnabled().unwrap_or(false)){
                             Some(ToggleMode::Toggle) if action_current()=>{
-                                let accepted=s.TryTogglePlayPauseAsync()?.join()?;
+                                let accepted=answer(||s.TryTogglePlayPauseAsync(),until,&current)?;
                                 if !accepted && spotify_source(&name(s)) && action_current() {
                                     let observed=s.GetPlaybackInfo()?;
                                     if observed.PlaybackStatus()? != phase { return Ok(()); }
@@ -672,37 +795,70 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                                     let play=capabilities.IsPlayEnabled().unwrap_or(false);
                                     let pause=capabilities.IsPauseEnabled().unwrap_or(false);
                                     match retry_explicit(true,action_current(),playing,playing,play,pause) {
-                                        Some(ToggleMode::Play)=>{s.TryPlayAsync()?.join()?;},
-                                        Some(ToggleMode::Pause)=>{s.TryPauseAsync()?.join()?;},
+                                        Some(ToggleMode::Play)=>{answer(||s.TryPlayAsync(),until,&current)?;},
+                                        Some(ToggleMode::Pause)=>{answer(||s.TryPauseAsync(),until,&current)?;},
                                         _=>{},
                                     }
                                 }
                                 Ok(())
                             },
-                            Some(ToggleMode::Play) if action_current()=>s.TryPlayAsync()?.join().map(|_|()),
-                            Some(ToggleMode::Pause) if action_current()=>s.TryPauseAsync()?.join().map(|_|()),
+                            Some(ToggleMode::Play) if action_current()=>answer(||s.TryPlayAsync(),until,&current).map(|_|()),
+                            Some(ToggleMode::Pause) if action_current()=>answer(||s.TryPauseAsync(),until,&current).map(|_|()),
                             _=>Ok(()),
                         },
-                        Cmd::Next if c.IsNextEnabled()?&&action_current()=>s.TrySkipNextAsync()?.join().map(|_|()),
-                        Cmd::Prev if c.IsPreviousEnabled()?&&action_current()=>s.TrySkipPreviousAsync()?.join().map(|_|()),
+                        Cmd::Next if c.IsNextEnabled()?&&action_current()=>answer(||s.TrySkipNextAsync(),until,&current).map(|_|()),
+                        Cmd::Prev if c.IsPreviousEnabled()?&&action_current()=>answer(||s.TrySkipPreviousAsync(),until,&current).map(|_|()),
                         Cmd::Seek(t) if t.is_finite()&&t>=0.0&&c.IsPlaybackPositionEnabled()?=>{
                             let time=s.GetTimelineProperties()?;
                             let duration=(time.EndTime()?.Duration as f64-time.StartTime()?.Duration as f64)/TICKS;
-                            if duration>0.0&&t<=duration&&action_current(){s.TryChangePlaybackPositionAsync((t*TICKS) as i64)?.join().map(|_|())}else{Ok(())}
+                            if duration>0.0&&t<=duration&&action_current(){answer(||s.TryChangePlaybackPositionAsync((t*TICKS) as i64),until,&current).map(|_|())}else{Ok(())}
                         }
                         _=>Ok(()),
                     }
                 })();
-                if matches!(cmd,Cmd::Song|Cmd::Sessions){
+                if let Some(replaced)=unproved.get(){
+                    invalidate_event(&post,&current,&mut source,&mut song,&mut last,&mut watch,replaced);
+                    continue;
+                }
+                if matches!(cmd,Cmd::Song|Cmd::Sessions) || cmd==Cmd::Changed&&!song.present{
                     // A SessionsChanged event can be the only signal from an
-                    // existing background session. Re-read its actual title,
-                    // without decoding unchanged art on each manager event.
-                    let _=sample_song(s,&mut song,cmd==Cmd::Song,None,||true);
+                    // existing background session. A later actual Changed
+                    // event can also recover an interrupted title read.
+                    // No new retry timer or decode of unchanged cover.
+                    let _=sample_song(s,&mut sampled_song,cmd==Cmd::Song,None,until,&current);
+                    sampled=true;
                 }
             } else {
-                song=Default::default();
+                sampled_song=Default::default();
             }
-            let now=watch.as_ref().and_then(|w|read(&w.session,&song,all.len(),||true).ok()).filter(|t|!t.title.trim().is_empty());
+            // Nothing sampled with an expired budget can extend the old
+            // action serial. This includes an awaited transport whose
+            // result became ambiguous; the next real event can recover
+            // native state, but there is no automatic command replay.
+            require_budget!();
+            let now=watch.as_ref().and_then(|w|read(&w.session,&sampled_song,all.len(),&work).ok()).filter(|t|!t.title.trim().is_empty());
+            require_budget!();
+            if sampled {
+                // A background media event can be queued before another
+                // source replaces it. Bind the read to the exact selected
+                // WinRT object again before adopting any new text or image.
+                let exact=(|| {
+                    let sessions=m.GetSessions().ok()?;
+                    if !work(){return None;}
+                    let live=eligible(sessions.into_iter().collect(),spotify_only);
+                    if !work(){return None;}
+                    Some(selected(m,&live,picked.as_deref(),spotify_only))
+                })();
+                let proof=deadline::sample_proof(work(),exact.as_ref().map(|s|same_session(&watch,s)));
+                if proof!=SampleProof::Exact {
+                    // There is no fresh proof. Retire the old action ID even
+                    // if A later becomes current again. Drop the watcher on
+                    // a real replacement, keep only its callbacks if unknown.
+                    invalidate_event(&post,&current,&mut source,&mut song,&mut last,&mut watch,proof==SampleProof::Replaced);
+                    continue;
+                }
+            }
+            song=sampled_song;
             if now!=last||now.as_ref().and_then(|t|t.pill_progress).is_some()!=last.as_ref().and_then(|t|t.pill_progress).is_some() {
                 last=now.clone();
                 let update=Update {source,transient:now.is_none() && watch.is_some(),track:now};
@@ -715,4 +871,48 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
         }
     });
     tx
+}
+
+#[test]
+fn old_rendered_command_is_rejected_after_unknown_and_aba() {
+    use deadline::retired_source;
+    let a=7;
+    let (retired,drop_callbacks)=retired_source(a,false);
+    assert!(!drop_callbacks);
+    assert!(!transport_source(a,retired,true));
+    let (replacement,drop_callbacks)=retired_source(retired,true);
+    assert!(drop_callbacks);
+    assert!(!transport_source(retired,replacement,false));
+    let (returned_a,drop_callbacks)=retired_source(replacement,true);
+    assert!(drop_callbacks);
+    assert!(!transport_source(a,returned_a,true));
+    assert!(transport_source(returned_a,returned_a,true));
+}
+
+#[test]
+#[ignore = "native WinRT/WIC synthetic stream, no installed provider or account"]
+fn native_media_complete_stream_and_revocation() {
+    use windows::Win32::System::Com::{CoInitializeEx,CoUninitialize,COINIT_MULTITHREADED};
+    unsafe{CoInitializeEx(None,COINIT_MULTITHREADED).ok().unwrap();}
+    struct Com;
+    impl Drop for Com {fn drop(&mut self){unsafe{CoUninitialize();}}}
+    let _com=Com;
+    let original=Pixels{w:2,h:1,bgra:vec![0,20,255,255,255,64,0,255]};
+    let png=image::png_bytes(&original,64*1024).unwrap();
+    let stream=InMemoryRandomAccessStream::new().unwrap();
+    let writer=DataWriter::CreateDataWriter(&stream.GetOutputStreamAt(0).unwrap()).unwrap();
+    writer.WriteBytes(&png).unwrap();
+    let until=Instant::now()+COMMAND_BUDGET;
+    assert_eq!(answer(||writer.StoreAsync(),until,&||true).unwrap() as usize,png.len());
+    assert!(answer(||writer.FlushAsync(),until,&||true).unwrap());
+    let _=writer.DetachStream().unwrap();
+    stream.Seek(0).unwrap();
+    let reference:IRandomAccessStreamReference=RandomAccessStreamReference::CreateFromStream(&stream).unwrap().cast().unwrap();
+    assert!(cover(&reference,Instant::now()+COMMAND_BUDGET,&||false).is_none());
+    let art=cover(&reference,Instant::now()+COMMAND_BUDGET,&||true).unwrap();
+    assert_eq!(art,original);
+    // No operation may be issued after revocation/already expired budget.
+    let never=||->Result<IAsyncOperation<bool>>{panic!("no provider request")};
+    assert!(answer(never,Instant::now(),&||true).is_err());
+    assert!(answer(never,Instant::now()+COMMAND_BUDGET,&||false).is_err());
 }

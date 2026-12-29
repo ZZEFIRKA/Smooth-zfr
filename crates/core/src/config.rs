@@ -9,6 +9,7 @@ use std::path::Path;
 pub const PROFILE_FILE: &str = "config.toml";
 
 pub use crate::start_geometry::{StartAt,StartSize};
+pub use crate::secondary_calendar::SecondaryCalendar;
 
 macro_rules! choice {
     ($(#[$m:meta])* $n:ident { $($v:ident),+ }) => {
@@ -333,6 +334,8 @@ pub struct General {
     #[serde(skip_serializing_if="crate::quick_tile_order::Order::is_default")]
     pub quick_tile_order: crate::quick_tile_order::Order,
     pub week_starts_monday: bool,
+    #[serde(skip_serializing_if="SecondaryCalendar::is_default")]
+    pub secondary_calendar: SecondaryCalendar,
     pub welcomed: bool,
     /// Ask GitHub for new versions.
     pub resume_apps:bool,
@@ -681,6 +684,7 @@ impl Default for General {
             pause_wave_on_saver:false,
             quick_tile_order: Default::default(),
             week_starts_monday: true,
+            secondary_calendar:SecondaryCalendar::Off,
             welcomed: false,
             resume_apps:true,
             update_tips:true,
@@ -1384,6 +1388,12 @@ impl Config {
             }
             if let Some(status_date) = general.remove("status_date") {
                 if !matches!(status_date.as_str(), Some("day" | "windows" | "full" | "off")) { return false; }
+            }
+            // The earlier Gregorian-only reader cannot display these
+            // reviewed secondary labels. Keep everything else in the exact
+            // raw backup and reject unsupported/ill-typed calendar choices.
+            if let Some(calendar)=general.remove("secondary_calendar"){
+                if !matches!(calendar.as_str(),Some("off"|"persian"|"islamic"|"hebrew")){return false;}
             }
             for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key", "lock_key_hint", "regional_clock_digits", "layout_language_hint", "pause_wave_on_saver"] {
                 if let Some(extra) = general.remove(reviewed) {
@@ -2403,4 +2413,19 @@ fn start_new_geometry_is_omitted_by_default_and_rolls_back_only_reviewed_choices
     for invalid in ["[search]\nstart_size=5\n","[search]\nstart_at=\"unknown\"\n","[search]\nstart_at=true\n","[bar.displays.fixture]\nstart_size=\"large\"\n"]{
         assert!(!Config::downgrade_profile(invalid.as_bytes().to_vec()));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn secondary_calendar_is_omitted_and_never_changes_existing_gregorian_settings(){
+    let old=Config::parse("[general]\nweek_starts_monday=false\n[alerts.calendar_reminders]\nenabled=true\n");
+    assert_eq!(old.general.secondary_calendar,SecondaryCalendar::Off);
+    assert!(!toml::to_string(&old).unwrap().contains("secondary_calendar"));
+    for calendar in [SecondaryCalendar::Off,SecondaryCalendar::Persian,SecondaryCalendar::Islamic,SecondaryCalendar::Hebrew]{
+        let mut next=old.clone();next.general.secondary_calendar=calendar;
+        let text=toml::to_string(&next).unwrap();assert_eq!(Config::parse(&text),next);
+        assert!(Config::downgrade_profile(text.into_bytes()));
+        next.general.secondary_calendar=SecondaryCalendar::Off;assert_eq!(next,old);
+    }
+    for raw in ["[general]\nsecondary_calendar=5\n","[general]\nsecondary_calendar=\"chinese\"\n","[home]\nsecondary_calendar=\"persian\"\n"]{assert!(!Config::downgrade_profile(raw.as_bytes().to_vec()));}
 }

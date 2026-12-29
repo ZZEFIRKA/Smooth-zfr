@@ -1210,7 +1210,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 self.dirty|=topic::NOTES;
             }
             Act::RefreshTray=>{if !self.run.trial && !self.run.hands_off && self.st.cfg.general.replace_taskbar{smooth_platform::tray::refresh();}},
-            Act::RestoreApps(yes)=>self.answer_session(yes),
+            Act::RestoreApps(yes,revision)=>self.answer_session(yes,revision,at),
             Act::ReleaseTour(show)=>{
                 if !self.st.toast.as_ref().is_some_and(|t|t.to==To::Tour && t.until>std::time::Instant::now()){return;}
                 self.st.toast=None;

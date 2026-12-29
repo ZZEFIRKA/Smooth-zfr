@@ -508,6 +508,7 @@ enum TypedControl {
     OpenTimerPresets(u64),
     TimerPreset(smooth_core::timer_presets::Start),
     TimerPresetEdit(smooth_core::timer_presets::Edit),
+    RestoreApps(bool,u64),
 }
 impl TypedControl{
     fn of(act:&Act)->Option<Self>{
@@ -548,6 +549,7 @@ impl TypedControl{
             Act::OpenTimerPresets(revision)=>Self::OpenTimerPresets(*revision),
             Act::TimerPreset(target)=>Self::TimerPreset(*target),
             Act::TimerPresetEdit(edit)=>Self::TimerPresetEdit(edit.clone()),
+            Act::RestoreApps(yes,revision)=>Self::RestoreApps(*yes,*revision),
             _=>return None,
         })
     }

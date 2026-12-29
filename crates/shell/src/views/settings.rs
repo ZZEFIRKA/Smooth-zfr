@@ -640,6 +640,7 @@ fn page_rows(l: &mut List, p: Page) {
             date_format(l);
             l.toggle(tr("Native numerals on bar clock"),tr("Uses native Windows digits for Bengali, Hindi and Thai when enabled in Windows."),cfg.general.regional_clock_digits,|c|c.general.regional_clock_digits^=true);
             l.toggle(tr("Week starts on Monday"), "", cfg.general.week_starts_monday, |c| c.general.week_starts_monday ^= true);
+            secondary_calendar(l);
             l.section(tr("Sound"));
             l.switch(tr("Show per-app audio routing"),tr("Existing Windows output assignments are kept."),cfg.general.show_app_audio_routing,
                 Act::ShowAppAudioRouting(!cfg.general.show_app_audio_routing));
@@ -1263,6 +1264,7 @@ fn page_rows(l: &mut List, p: Page) {
                             l.button(&label, tr("Smooth will restart and back up your settings. New options may be unavailable."), tr("Confirm rollback"), Act::ConfirmRollback(*ticket));
                             if cfg.bar.locked{l.note(tr("The earlier version does not support the layout lock."));}
                             if cfg.search.start_folder_links{l.note(tr("The earlier version does not show the Start folder shortcuts."));}
+                            if !cfg.general.secondary_calendar.is_default(){l.note(tr("The earlier version shows only the Gregorian calendar."));}
                             if !cfg.search.start_size.is_default()||!cfg.search.start_at.is_default(){l.note(tr("The earlier version uses the original Start size and position."));}
                             if !cfg.general.quick_tile_order.is_default(){l.note(tr("The earlier version uses the original Quick tile order."));}
                             l.button(title, "", tr("Cancel"), Act::CancelRollback(*ticket));
@@ -2027,6 +2029,26 @@ fn idle_pill(l:&mut List){
     if mode==IdlePill::Words{l.field(tr("Custom idle text"),tr("Up to 64 characters; empty uses greeting"),Field::IdlePillText,tr("Enter a short line"));}
 }
 
+fn secondary_calendar(l:&mut List){
+    let mode=l.ui.st.cfg.general.secondary_calendar;
+    let choice=SettingsChoice::SecondaryCalendar;let open=l.ui.st.settings_choice==Some(choice);
+    let title=tr("Secondary calendar");let help=tr("Civil day labels, 1950–2050; events stay Gregorian");
+    let label=super::home::secondary_calendar_name;
+    // Full-width expanded choices avoid truncating long translated names
+    // (particularly the exact Umm al-Qura variant) on compact displays.
+    l.button(title,help,&format!("{}  {}",label(mode),if open{"⌃"}else{"⌄"}),Act::SettingsChoice(choice));
+    if open&&l.matches(title,help){
+        for candidate in [SecondaryCalendar::Off,SecondaryCalendar::Persian,SecondaryCalendar::Islamic,SecondaryCalendar::Hebrew]{
+            let r=l.a.cut_top(34.0).inset(16.0,2.0);
+            if !l.dry{
+                let selected=candidate==mode;
+                let s=l.ui.button(r,None,label(candidate),if selected{Kind::Primary}else{Kind::Normal},Act::Set(Rc::new(move|c|c.general.secondary_calendar=candidate)));
+                s.role=Role::Radio(selected);s.detail=title.into();
+            }
+        }
+    }
+}
+
 fn date_format(l: &mut List) {
     let label = |mode: DateShows| match mode {
         DateShows::Day => tr("Weekday + day"),
@@ -2582,6 +2604,7 @@ mod tests {
                     ("show recent files", Some("Show recent files")),
                     ("size of start", Some("Size of Start")),
                     ("where start opens", Some("Where Start opens")),
+                    ("secondary calendar", Some("Secondary calendar")),
                     ("lock bar layout", Some("Lock bar layout")),
                     ("qzxy_no_result_774", None),
                 ] {

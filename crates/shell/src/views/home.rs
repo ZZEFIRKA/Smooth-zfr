@@ -525,10 +525,27 @@ fn notice(ui:&mut Ui,mut r:Rect,index:usize){
     let body = if n.body.is_empty() { label.to_owned() } else { n.body.replace('\n', " ") };
     ui.p.text(&body, rect(r.x, r.y + 24.0, r.w, (h-27.).min(32.)), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: h>54. });
 }
+pub(super) fn secondary_calendar_name(mode:smooth_core::config::SecondaryCalendar)->&'static str{
+    use smooth_core::config::SecondaryCalendar::*;
+    match mode{Off=>tr("Off"),Persian=>tr("Persian calendar"),Islamic=>tr("Islamic calendar (Umm al-Qura)"),Hebrew=>tr("Hebrew calendar")}
+}
+/// Keep the entire old Gregorian grid and its dots/spot bounds. On a narrow
+/// or clipped grid use the old renderer, without consulting the alternate
+/// calendar provider at all.
+fn secondary_grid_fits(day:smooth_core::date::Date,month:bool,weeks:usize,available:Rect,pane:Rect)->bool{
+    available.w>=7.0*36.0+6.0*4.0&&calendar_wheel_area(day,month,weeks,available,pane).is_some()
+}
 fn calendar(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let monday = st.cfg.general.week_starts_monday;
     let today = st.today();
+    let first = if st.month { smooth_core::date::Date::new(st.day.y, st.day.m, 1) } else { st.day }.week_start(monday);
+    let rows=weeks(st);
+    let alternate=st.cfg.general.secondary_calendar;
+    let secondary=if !alternate.is_default()&&secondary_grid_fits(st.day,st.month,rows,a,ui.p.area()){
+        smooth_platform::secondary_calendar::labels(alternate,smooth_core::i18n::tag(),first,rows*7)
+            .filter(|labels|labels.len()==rows*7&&labels.iter().all(|d|ui.p.measure(&d.number,9.0,400)<=32.0))
+    }else{None};
     let mut head = a.cut_top(34.0);
     let step = |n: i64| Act::Day(if st.month { st.day.add_months(n as i32) } else { st.day.add(n * 7) });
     ui.icon_button(head.cut_right(30.0).center(28.0, 28.0), g::RIGHT, tr("Later"), step(1));
@@ -542,15 +559,21 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
     ui.spot(t.inset(-4.0, 3.0), if st.month{tr("Week view")}else{tr("Whole month")}, 9.0, Act::Month).role = Role::Toggle(st.month);
     ui.p.icon(if st.month{'\u{E70E}'}else{g::DOWN}, t.cut_right(20.0), 10.0, c.dim);
     ui.text(&title, t, 14.0, 600, c.text);
-
-    let first = if st.month { smooth_core::date::Date::new(st.day.y, st.day.m, 1) } else { st.day }.week_start(monday);
+    // Use surplus header width only. Navigation and the original month
+    // title retain their exact rectangles; every cell has its full detail.
+    if let Some(selected)=secondary.as_ref().and_then(|labels|usize::try_from(st.day.days()-first.days()).ok().and_then(|i|labels.get(i))){
+        if head.w>12.0&&ui.p.measure(&selected.full,12.0,400)<=head.w-12.0{
+            ui.text(&selected.full,head.inset(6.0,0.0),12.0,400,c.dim);
+        }
+    }
     let names = a.cut_top(22.0).columns(7, 4.0);
     for (i, r) in names.into_iter().enumerate() {
         ui.center(weekday_short(first.add(i as i64).weekday()).trim_end_matches('.'), r, 11.5, 400, c.faint);
     }
-    for week in 0..weeks(st) {
+    for week in 0..rows {
         for (i, r) in a.cut_top(40.0).inset(0.0, 1.0).columns(7, 4.0).into_iter().enumerate() {
             let d = first.add((week * 7 + i) as i64);
+            let second=secondary.as_ref().and_then(|labels|labels.get(week*7+i));
             let on = d == st.day;
             let q = r.center(36.0, 36.0);
             if on {
@@ -565,12 +588,22 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
             } else {
                 c.text
             };
-            ui.center(&d.d.to_string(), rect(q.x, q.y - 1.0, q.w, q.h - 4.0), 13.5, 600, col);
+            let primary=rect(q.x,q.y-1.0-if second.is_some(){4.5}else{0.0},q.w,q.h-4.0);
+            ui.center(&d.d.to_string(),primary,13.5,600,col);
+            if let Some(s)=second{
+                let color=if on||col==c.faint{col}else if s.number=="1"{c.accent}else{c.dim};
+                ui.center(&s.number,rect(q.x,q.y+18.0,q.w,12.0),9.0,400,color);
+            }
             for k in 0..st.agenda(d).len().min(3) {
                 let n = st.agenda(d).len().min(3) as f32;
-                ui.p.circle(q.cx() + (k as f32 - (n - 1.0) / 2.0) * 5.0, q.bottom() - 6.5, 1.7, if on { c.on_accent } else { c.accent });
+                let dots=q.bottom()-6.5+if second.is_some(){3.0}else{0.0};
+                ui.p.circle(q.cx() + (k as f32 - (n - 1.0) / 2.0) * 5.0, dots, 1.7, if on { c.on_accent } else { c.accent });
             }
-            ui.spot(q, &long_date(d), 12.0, Act::Day(d)).role = Role::Radio(on);
+            let spot=ui.spot(q,&long_date(d),12.0,Act::Day(d));spot.role=Role::Radio(on);
+            if let Some(s)=second{
+                let detail=format!("{} · {}",secondary_calendar_name(alternate),s.full);
+                spot.detail=detail.clone();spot.tip=Some(detail);
+            }
         }
     }
     a.cut_top(8.0);
@@ -1288,4 +1321,68 @@ fn calendar_center_only_counts_selected_day_and_stays_bounded(){
     assert_eq!(center_rows(&st,base+94.).1,1);
     st.day=day.add(1);
     assert_eq!(center_rows(&st,1200.).1,0);
+}
+
+#[test]
+fn secondary_labels_require_the_whole_original_grid_and_each_day_cell(){
+    let day=smooth_core::date::Date::new(2026,5,14);
+    let pane=rect(0.,0.,396.,500.);
+    assert!(secondary_grid_fits(day,true,5,rect(18.,18.,360.,464.),pane));
+    assert!(!secondary_grid_fits(day,true,5,rect(18.,18.,270.,464.),pane));
+    assert!(!secondary_grid_fits(day,true,5,rect(18.,18.,360.,250.),pane));
+    assert!(!secondary_grid_fits(day,true,5,rect(18.,300.,360.,464.),pane));
+    assert!(!secondary_grid_fits(day,true,7,rect(18.,18.,360.,464.),pane));
+}
+
+#[test]
+#[ignore = "Windows native offscreen rendering; run alone"]
+fn secondary_calendar_labels_keep_exact_gregorian_actions_and_fallback_layout()->windows::core::Result<()> {
+    if crate::isolated_graphics_test(concat!(module_path!(), "::secondary_calendar_labels_keep_exact_gregorian_actions_and_fallback_layout")){return Ok(());}
+    use smooth_core::{config::{Config,Lang,SecondaryCalendar},date::Date,store::OwnEvent};
+    use smooth_platform::util::SystemLook;
+    use windows::Win32::System::WinRT::*;
+    unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+    let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+        threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+    let gfx=smooth_compose::Gfx::new()?;
+    let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+    let day=Date::new(2026,5,14);st.day=day;st.now=day.at(12*60);st.now_utc=st.now;st.month=true;
+    // Existing Gregorian agenda and dot count use these same event keys and
+    // dates in both the ordinary week/month and optional labelled grid.
+    st.own=vec![OwnEvent::on_day("Fixture event".into(),day,Some(12*60)),OwnEvent::on_day("Fixture all-day".into(),day,None)];
+    let expected=st.agenda(day).iter().map(|e|(e.start,e.end,e.all_day,e.own,e.title.to_owned())).collect::<Vec<_>>();
+    let saved_own=serde_json::to_string(&st.own).unwrap();let reminders=st.calendar_notices.clone();
+    for (language,w,h,scale,labels_fit) in [(Lang::En,396u32,600u32,1.25f32,true),(Lang::Ru,280,600,1.5,false),(Lang::Pl,396,230,2.0,false)]{
+        smooth_core::i18n::set_language(language);
+        let ctx=Ctx{apps:1,monitor:9,w:w as f32,h:h as f32};
+        let mut old_signature=None;let mut old_pixels=None;
+        let old_size=date_size(&st,ctx);let old_height=calendar_height(&st);
+        for mode in [SecondaryCalendar::Off,SecondaryCalendar::Persian,SecondaryCalendar::Hebrew,SecondaryCalendar::Islamic]{
+            st.cfg.general.secondary_calendar=mode;
+            assert_eq!(date_size(&st,ctx),old_size);assert_eq!(calendar_height(&st),old_height);
+            let pixels=gfx.offscreen((w as f32*scale).round() as u32,(h as f32*scale).round() as u32,scale,|p|{
+                let mut ui=Ui::new(p,&st,ctx);
+                let area=ui.p.area().inset(PAD,PAD);calendar(&mut ui,area);
+                let mut signature=Vec::new();let mut n_days=0;
+                for spot in &ui.out.spots{
+                    let key=match &spot.act{Act::Day(d)=>format!("day:{}",d.key()),Act::Month=>"month".into(),Act::EventDelete(k)=>format!("delete:{k}"),
+                        Act::Field(Field::Agenda)=>"agenda".into(),_=>spot.label.clone()};
+                    if matches!((&spot.act,spot.role),(Act::Day(_),Role::Radio(_))){
+                        n_days+=1;
+                        if mode.is_default()||!labels_fit{assert!(spot.detail.is_empty()&&spot.tip.is_none());}
+                        else{assert!(spot.detail.starts_with(secondary_calendar_name(mode)));assert!(spot.tip.as_ref().is_some_and(|s|s==&spot.detail));}
+                    }
+                    signature.push((key,spot.r,spot.label.clone(),spot.role));
+                }
+                assert_eq!(n_days,weeks(&st)*7);
+                if let Some(old)=&old_signature{assert_eq!(&signature,old);}else{old_signature=Some(signature);}
+            })?;
+            if mode.is_default(){old_pixels=Some(pixels);}else if !labels_fit{assert!(old_pixels.as_ref().is_some_and(|old|old==&pixels),"legacy fallback pixels changed");}
+            let actual=st.agenda(day).iter().map(|e|(e.start,e.end,e.all_day,e.own,e.title.to_owned())).collect::<Vec<_>>();
+            assert_eq!(actual,expected);assert_eq!(serde_json::to_string(&st.own).unwrap(),saved_own);
+            assert_eq!(st.day,day);assert_eq!(st.calendar_notices,reminders);
+        }
+    }
+    smooth_core::i18n::set_language(Lang::En);
+    Ok(())
 }

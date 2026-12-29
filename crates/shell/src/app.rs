@@ -1737,6 +1737,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.dirty |= topic::CLOCK | topic::AGENDA;
                 self.power();
                 self.screen_time();
+                self.retry_session();
                 if !self.st.cfg.bar.battery_pins.is_empty()&&self.battery_control_visible(){
                     let _=self.to.net.send(net::Cmd::BluetoothDevices);
                 }
@@ -2740,12 +2741,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     fn media_event(&mut self, event:media::MediaEvent) {
         self.sync_media_refresh(false);
-        let (probe,update)=match event {
-            media::MediaEvent::Observed(update)=>(false,update),
+        let (probe,invalidated,update)=match event {
+            media::MediaEvent::Observed(update)=>(false,false,update),
+            // Missing native proof retires native controls only. It cannot
+            // retire, renew, or ask the independent Spotify Connect provider.
+            media::MediaEvent::Invalidated{source,lease}=>{
+                if lease.is_some_and(|l|!self.to.media_refresh.current(l)||l.spotify_only()!=self.st.cfg.bar.spotify_only){return;}
+                (true,true,media::Update{source,track:None,transient:false})
+            }
             media::MediaEvent::Refreshed(lease,update)=>{
                 // A composition can retire while a native read is in flight.
                 if !self.to.media_refresh.current(lease) || lease.spotify_only()!=self.st.cfg.bar.spotify_only {return;}
-                (true,update)
+                (true,false,update)
             }
         };
         let media::Update{source,track,transient}=update;
@@ -2814,6 +2821,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             st.levels=[0.;audio::BANDS];
         }
         st.track=track;
+        if invalidated {
+            // Keep the separate provider's exact readback, freshness,
+            // pending action and auth/view untouched. Old native seek and
+            // artwork were retired above; a regular future media event may
+            // reconcile the panel, not an artificial timeout/song change.
+            self.dirty|=topic::MEDIA;
+            return;
+        }
         let switched_connect=was_connect!=st.spotify.connect_selected(st.track.is_some()).is_some();
         if was_external!=st.external_media() || self.spotify_visible && switched_connect{
             self.reset_spotify_control();

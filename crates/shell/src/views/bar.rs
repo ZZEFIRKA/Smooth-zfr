@@ -1199,7 +1199,7 @@ fn pill(f: &mut Flow, st: &State) {
                 f.text(tr("Pick up where you left off?"),13.,600,c.text);
                 f.gap(12.);
                 for (title,yes) in [(tr("Yes"),true),(tr("No"),false)]{
-                    f.add(54.,|ui,r|{ui.button(r.center(50.,30.),None,title,if yes{Kind::Primary}else{Kind::Normal},Act::RestoreApps(yes)).tip=Some(names.clone());});
+                    f.add(54.,|ui,r|{ui.button(r.center(50.,30.),None,title,if yes{Kind::Primary}else{Kind::Normal},Act::RestoreApps(yes,st.resume.revision())).tip=Some(names.clone());});
                 }
             f.gap(12.);
         }

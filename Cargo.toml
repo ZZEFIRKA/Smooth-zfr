@@ -21,6 +21,7 @@ toml = "0.9"
 windows-numerics = "0.3"
 windows-collections = "0.3"
 windows-core = "=0.62.2"
+windows-future = "=0.3.2"
 
 # Pinned: 0.100+ reorganised the whole Win32 surface. Migrate in one go, not by accident.
 [workspace.dependencies.windows]

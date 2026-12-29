@@ -20,6 +20,7 @@ pub mod radio_battery;
 pub mod privacy;
 pub mod sqlite;
 pub mod shell_trace;
+pub mod secondary_calendar;
 pub mod stats;
 pub mod system_tools;
 pub mod taskbar;

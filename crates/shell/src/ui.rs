@@ -126,6 +126,7 @@ pub fn action_available(st: &State, act: &Act) -> bool {
         Act::OpenTimerPresets(revision)=>st.timer_preset_menu_current(*revision),
         Act::TimerPreset(target)=>st.timer_preset_current(*target),
         Act::TimerPresetEdit(edit)=>edit.apply(&st.cfg.home.timer_presets).is_some(),
+        Act::RestoreApps(_,revision)=>crate::resume::available(st,*revision),
         Act::LocalCalendar(action) => st.local_calendar.current(*action),
         Act::ForecastDay(day) => st.weather.as_ref().is_some_and(|w| st.weather_detail.current(w, *day)),
         Act::ForecastWeek(view) => st.weather.as_ref().is_some_and(|w| st.weather_detail.week_current(w,*view)),

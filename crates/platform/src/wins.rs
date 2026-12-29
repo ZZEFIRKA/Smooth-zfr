@@ -69,7 +69,13 @@ fn click_through(ex: WINDOW_EX_STYLE) -> bool {
     ex.contains(WS_EX_TRANSPARENT | WS_EX_LAYERED)
 }
 fn overlay_style(ex: WINDOW_EX_STYLE) -> bool {
-    click_through(ex) || ex.contains(WS_EX_NOACTIVATE)
+    // A clickable, layered tool can be foreground and cover the whole
+    // monitor without being a task. Do not hide Smooth or yield its keys
+    // for that overlay. A genuine application explicitly opting in via
+    // APPWINDOW retains the old fullscreen geometry test; the existing
+    // click-through and no-activate exclusions still apply.
+    let non_task_tool=ex.contains(WS_EX_TOOLWINDOW | WS_EX_LAYERED) && !ex.contains(WS_EX_APPWINDOW);
+    click_through(ex) || ex.contains(WS_EX_NOACTIVATE) || non_task_tool
 }
 
 /// Would the taskbar show it?
@@ -694,6 +700,53 @@ fn fullscreen_and_taskbar_ignore_click_through_overlays() {
     assert!(!click_through(WS_EX_TRANSPARENT));
     assert!(overlay_style(WS_EX_NOACTIVATE));
     assert!(!overlay_style(WS_EX_TOPMOST | WS_EX_APPWINDOW));
+}
+
+#[cfg(test)]
+#[test]
+fn fullscreen_layered_tools_are_not_tasks_but_explicit_layered_apps_still_count() {
+    let tool=WS_EX_LAYERED|WS_EX_TOOLWINDOW;
+    assert!(!click_through(tool)); // clickable foreground overlay
+    assert!(overlay_style(tool));
+    assert!(overlay_style(tool|WS_EX_TOPMOST));
+    assert!(!overlay_style(tool|WS_EX_APPWINDOW));
+    assert!(!overlay_style(WS_EX_LAYERED|WS_EX_APPWINDOW));
+    // Neither layered rendering nor tool style alone proves an overlay.
+    assert!(!overlay_style(WS_EX_LAYERED));
+    assert!(!overlay_style(WS_EX_TOOLWINDOW));
+    assert!(!overlay_style(WINDOW_EX_STYLE(0)));
+    // The preexisting transparent/no-activate policy is not weakened.
+    assert!(overlay_style(tool|WS_EX_APPWINDOW|WS_EX_TRANSPARENT));
+    assert!(overlay_style(tool|WS_EX_APPWINDOW|WS_EX_NOACTIVATE));
+    let area=RECT{left:-1920,top:0,right:0,bottom:1080};
+    assert!(covers_monitor(area,area,false));
+    assert!(!is_framed_or_maximized(WS_POPUP,false));
+    // Ordinary and explicit layered borderless apps still reach the
+    // preexisting exact monitor geometry check; no blanket game exemption.
+    for ex in [WINDOW_EX_STYLE(0),WS_EX_APPWINDOW,WS_EX_LAYERED|WS_EX_APPWINDOW,tool|WS_EX_APPWINDOW]{
+        assert!(!overlay_style(ex)&&covers_monitor(area,area,false));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn native_hidden_layered_tool_and_explicit_app_have_distinct_fullscreen_intent() {
+    // Synthetic HWNDs only, never shown/activated or placed on a real
+    // monitor. Exercise the exact Win32 style read without touching user
+    // windows, Explorer, taskbar ownership, or keyboard hooks.
+    struct Fixture(HWND);
+    impl Drop for Fixture {
+        fn drop(&mut self){unsafe{let _=DestroyWindow(self.0);}}
+    }
+    let tool=WS_EX_LAYERED|WS_EX_TOOLWINDOW;
+    for (style,expected) in [(tool,true),(tool|WS_EX_APPWINDOW,false),(WS_EX_LAYERED|WS_EX_APPWINDOW,false)] {
+        let fixture=Fixture(unsafe{CreateWindowExW(style,w!("Static"),w!("Smooth fullscreen style fixture"),
+            WS_POPUP,0,0,1,1,None,None,None,None).unwrap()});
+        let observed=WINDOW_EX_STYLE(unsafe{GetWindowLongW(fixture.0,GWL_EXSTYLE)} as u32);
+        assert!(observed.contains(style));
+        assert!(!unsafe{IsWindowVisible(fixture.0)}.as_bool());
+        assert_eq!(overlay_style(observed),expected);
+    }
 }
 
 #[cfg(test)]

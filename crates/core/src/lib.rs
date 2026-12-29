@@ -7,6 +7,7 @@ pub mod calendar_file;
 pub mod calendar_entries;
 pub mod calendar_links;
 pub mod calendar_reminders;
+pub mod secondary_calendar;
 pub mod codes;
 pub mod codex_usage;
 pub mod custom_shortcuts;
