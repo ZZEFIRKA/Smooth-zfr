@@ -24,6 +24,18 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 #[path = "taskbar_strip_model.rs"]
 mod strip_model;
 
+#[path="taskbar_opacity.rs"]
+mod opacity;
+fn clear_owned(epoch:u64){
+    for h in explorer_bars(){
+        if !ownership().current(epoch)||!hidden(){return}
+        opacity::clear(h);
+        if !ownership().current(epoch)||!hidden(){opacity::solid(h);return}
+        if opacity::is_clear(h)&&!unsafe{IsWindowVisible(h)}.as_bool(){
+            let _=unsafe{ShowWindowAsync(h,SW_SHOWNA)};
+        }
+    }
+}
 fn note() -> PathBuf {
     data_dir().join("taskbar.txt")
 }
@@ -172,7 +184,8 @@ pub fn hide() {
         if !ownership().ready(epoch) { return; }
         // Out of sight first: that needs no answer.
         cover();
-        if state.is_some() && ownership().current(epoch) {
+        clear_owned(epoch);
+        if state.is_some_and(|s|s & ABS_AUTOHIDE==0) && ownership().current(epoch) {
             set_state(ABS_AUTOHIDE);
             cover();
         }
@@ -199,7 +212,13 @@ fn bar_class(h: HWND) -> bool {
 }
 
 fn cover_verified(h: HWND) {
+    if opacity::is_clear(h){return}
     cover_with(&OWNERSHIP, &note(), h, bar_class);
+    static QUEUED:AtomicBool=AtomicBool::new(false);
+    if !QUEUED.swap(true,SeqCst){
+        let epoch=ownership().epoch;
+        ask(move||{QUEUED.store(false,SeqCst);clear_owned(epoch);});
+    }
 }
 
 fn cover_with(owner: &Mutex<Ownership>, marker: &Path, h: HWND, target: impl FnOnce(HWND) -> bool) {
@@ -227,7 +246,8 @@ pub fn cover_again() {
     cover();
     ask(move || {
         if ownership().current(epoch) && hidden() {
-            set_state(ABS_AUTOHIDE);
+            clear_owned(epoch);
+            if unsafe{SHAppBarMessage(ABM_GETSTATE,&mut data(HWND::default()))} as u32 & ABS_AUTOHIDE==0 && ownership().current(epoch) && hidden(){set_state(ABS_AUTOHIDE);}
             cover();
         }
     });
@@ -257,6 +277,7 @@ fn restore_saved() {
     }
     let show = || {
         for h in &bars {
+            opacity::solid(*h);
             unsafe {
                 let _ = ShowWindowAsync(*h, SW_SHOWNA);
             }

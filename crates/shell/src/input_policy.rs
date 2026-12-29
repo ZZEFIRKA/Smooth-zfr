@@ -25,7 +25,7 @@ impl HookPolicy {
                 sound: on && g.win_key && g.sound_key && (panels || g.replace_taskbar && g.sound_win_g),
                 sound_g: g.sound_win_g && g.sound_key,
             },
-            alt_tab: normal && g.alt_tab,
+            alt_tab: on && g.alt_tab,
             volume: normal && g.media_keys,
             ctrl_escape: normal && g.win_key && g.ctrl_esc_key,
             // The mapping itself is a separate explicit opt-in; its
@@ -144,7 +144,7 @@ mod tests {
         assert!(game.allows_elevated(Key::Win, true, true));
         assert!(game.allows_local(Key::Win, false));
         assert!(game.allows_local(Key::WinBlocked(12), false));
-        for key in MENUS.into_iter().skip(1).chain([Key::Clips, Key::VolumeUp, Key::Switch(1, false)]) {
+        for key in MENUS.into_iter().skip(1).chain([Key::Clips, Key::VolumeUp]) {
             assert!(!game.allows_elevated(key, true, true), "{key:?}");
             assert!(!game.allows_local(key, false), "{key:?}");
         }
@@ -195,7 +195,7 @@ mod tests {
         assert!(!HookPolicy::current(&cfg,true,false).allows_local(Key::Sound,false));
     }
     #[test]
-    fn fullscreen_panels_keep_one_owner_without_capturing_alt_tab(){
+    fn fullscreen_panels_keep_one_owner_and_switch_locally(){
         let mut cfg=enabled();
         cfg.games.panel_shortcuts=true;
         cfg.general.notifications_key=true;
@@ -207,7 +207,13 @@ mod tests {
             assert!(!p.allows_local(k,true));
             assert!(p.allows_elevated(k,true,true));
         }
-        assert!(!p.alt_tab && !p.volume);
+        assert!(p.alt_tab && !p.volume);
+        for k in [Key::Switch(1,false),Key::Switch(1,true),Key::SwitchKey(1,0x25),Key::SwitchDone(1)]{
+            assert!(p.allows_local(k,false)&&p.allows_local(k,true));
+            assert!(!p.allows_elevated(k,true,true));
+        }
+        cfg.general.alt_tab=false;
+        assert!(!HookPolicy::current(&cfg,true,true).alt_tab);
     }
     #[test]
     fn win_g_has_one_owner_even_in_a_game(){
