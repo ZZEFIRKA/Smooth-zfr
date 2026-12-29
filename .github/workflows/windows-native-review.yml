@@ -1,10 +1,8 @@
-name: Windows native review gate
-
-# One isolated review-branch creation; no PR, schedule, dispatch, or main trigger.
+name: 1.9 rebuild media-and-calendar native gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9.0-rebuild-media-and-calendar
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -12,40 +10,73 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-review
-  cancel-in-progress: true
+  group: zfr-190-review-native-media-and-calendar
+  cancel-in-progress: false
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9.0-rebuild-media-and-calendar' && github.event.created }}
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
     steps:
-      - name: Checkout exact review commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Checkout only the exact reviewed source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          ref: b37bc79ce909fdba0d8182d064f298099a9685d3
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Install pinned Rust MSVC toolchain
-        shell: pwsh
+      - name: Verify source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "b37bc79ce909fdba0d8182d064f298099a9685d3"
+          test "$(git rev-parse 'HEAD^{tree}')" = "4f98850df7b82d4a4ef5550d138c0c45aaf11fd2"
+          git log -1 --format='%H %T %s'
+      - name: Prepare pinned Windows MSVC toolchain
         run: |
           rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc +1.90.0-x86_64-pc-windows-msvc --version
-
-      - name: Check all Windows-native targets
-        shell: pwsh
-        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --jobs 2
-
-      # Default tests only. The opt-in native desktop, account, hardware and
-      # live Spotify probes stay ignored. Fixtures use memory, loopback HTTP,
-      # uniquely named private kernel objects, and disposable child/files.
-      - name: Run default Windows-native tests
-        shell: pwsh
+      - name: Check Windows-native targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --no-default-features --jobs 2
+      - name: Run default tests only
+        run: SMOOTH_HOME="$RUNNER_TEMP/smooth190-tests" cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --no-default-features --jobs 2 -- --test-threads=1
+      - name: Exact stock-profile, media, calendar and restore checks
         run: |
-          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
-          cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-media-calendar"
+          check() {
+            local expected="$1"
+            shift
+            cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features --jobs 2 "$@" | tee "$RUNNER_TEMP/exact-eleventh-result.log"
+            grep -Fq "test result: ok. $expected passed; 0 failed" "$RUNNER_TEMP/exact-eleventh-result.log"
+          }
+          check 2 -p smooth-core --test profile_1_8_3 -- --test-threads=1
+          check 3 -p smooth-core --lib secondary_calendar::tests -- --test-threads=1
+          cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-platform --lib --locked --no-default-features --jobs 2 media::deadline::tests -- --list | tee "$RUNNER_TEMP/exact-media-deadline-list.log"
+          grep -Fq 'media::deadline::tests::pending_budget_cancels_once_without_result: test' "$RUNNER_TEMP/exact-media-deadline-list.log"
+          check 8 -p smooth-platform --lib media::deadline::tests -- --test-threads=1
+          check 1 -p smooth-platform --lib system_icu_exact_calendar_types_and_known_civil_dates -- --test-threads=1
+          check 1 -p smooth-platform --lib fullscreen_layered_tools_are_not_tasks_but_explicit_layered_apps_still_count -- --test-threads=1
+          check 1 -p smooth-platform --lib native_hidden_layered_tool_and_explicit_app_have_distinct_fullscreen_intent -- --test-threads=1
+          check 3 -p smooth-shell --bin smooth resume::tests -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth resume_decode_rejects_partial_and_retired_receipts -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth resume_yes_no_receipts_bind_pointer_keyboard_and_uia_to_the_original_offer -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth everything_has_a_translation -- --test-threads=1
+          if git grep -n -E 'SpotifySessionMixer|SpotifySessionError|SpotifyLocalVolumeChoice|Msg::SpotifyLocalVolume|Source::Windows|Mode::Windows|ISimpleAudioVolume|SetMasterVolume' -- crates/shell/src/spotify.rs crates/shell/src/spotify_volume.rs crates/shell/src/spotify_web.rs crates/shell/src/views/home.rs; then
+            echo "Spotify must never expose or route Windows mixer volume."
+            exit 1
+          fi
+      - name: Exact native synthetic media stream and calendar rendering
+        run: |
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-media-calendar-offscreen"
+          cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-platform --lib --locked --no-default-features --jobs 2 native_media_complete_stream_and_revocation -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/exact-media-stream.log"
+          grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/exact-media-stream.log"
+          for test in secondary_calendar_labels_keep_exact_gregorian_actions_and_fallback_layout spotify_internal_volume_is_read_only_without_live_device_authority; do
+            cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --bin smooth --locked --no-default-features --jobs 2 "$test" -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/exact-eleventh-offscreen.log"
+            grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/exact-eleventh-offscreen.log"
+          done
