@@ -174,11 +174,11 @@ pub fn planned_row(frame: Frame, widgets: &[Measured], pill_rest: f32, edge_offs
 /// and reuse the exact same rectangle for future mask/reveal/reservation paths.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PixelStrip {
-    monitor: isize,
-    name: String,
-    screen: [i32; 4],
-    side: Side,
-    thickness: i32,
+    pub monitor: isize,
+    pub name: String,
+    pub screen: [i32; 4],
+    pub side: Side,
+    pub thickness: i32,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Observation {
@@ -187,6 +187,11 @@ pub enum Observation {
     Covered,
 }
 impl PixelStrip {
+    pub fn same_monitor(&self,name:&str,screen:[i32;4])->bool {name==self.name && screen==self.screen}
+    pub fn geometry(&self)->(i32,i32,i32,i32,i32){
+        let [l,t,r,b]=self.screen;
+        (l,t,r-l,b-t,self.thickness)
+    }
     pub fn new(monitor: isize, name: &str, x: i32, y: i32, w: i32, h: i32, side: Side, thickness: i32) -> Option<Self> {
         let cross = if side.vertical() { w } else { h };
         if monitor == 0 || name.trim().is_empty() || name.chars().any(char::is_control) || w <= 0 || h <= 0 || thickness <= 0 || thickness >= cross {
