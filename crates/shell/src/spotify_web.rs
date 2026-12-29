@@ -1,5 +1,6 @@
 //! Optional personal Spotify Web API session. No client secret or shared backend.
 use smooth_core::i18n::tr;
+use crate::spotify_reads::{Denial, LikedRead, PlayerIssue, ReadAccess};
 use crate::app::file;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use serde_json::{json, Value};
@@ -16,6 +17,8 @@ use windows::Win32::{
 };
 #[path="spotify_auth_lifecycle.rs"] mod lifecycle;
 pub use lifecycle::Ticket;
+#[cfg(test)]
+pub(crate) fn fixture_ticket()->Ticket{lifecycle::State::new().ready().unwrap()}
 #[path="spotify_collection_cache.rs"] mod collection_cache;
 use collection_cache::CollectionFreshness;
 use std::sync::{Mutex,MutexGuard};
@@ -32,6 +35,12 @@ fn marker_absent()->bool{lifecycle::marker_absent(file(REVOKED).try_exists().ok(
 pub fn connection()->Option<Ticket>{
     let a=authority();a.ready_saved(marker_absent(),file(SESSION).is_file())
 }
+/// Record process-local evidence only for the presently authorized account.
+pub fn with_current_connection(ticket:Ticket,record:impl FnOnce()){
+    let a=authority();
+    if a.ready_saved(marker_absent(),file(SESSION).is_file())==Some(ticket){record();}
+}
+
 pub fn saved_or_pending()->bool{
     let a=authority();
     // If storage inspection itself failed, keep Disconnect available for retry.
@@ -262,10 +271,35 @@ impl Api {
         // An already-started HTTP request cannot be undone on disconnect.
         if connection()!=Some(self.1){return Err(changed());}
         let bytes = web::request(&format!("https://api.spotify.com/v1/{path}"), 8 << 20, |_| {}, method, &format!("Authorization: Bearer {}\r\nContent-Type: application/json\r\n", self.0), body)
-            .map_err(|e| if e.code().0 as u32 == 0x8019_0000 | 429 { "Spotify: 429".into() }
-                else { format!("Spotify: {}", e.message()) });
+            .map_err(|e| match e.code().0 as u32 {
+                code if code == (0x8019_0000 | 401) => "Spotify: HTTP 401".into(),
+                code if code == (0x8019_0000 | 403) => "Spotify: HTTP 403".into(),
+                code if code == (0x8019_0000 | 429) => "Spotify: 429".into(),
+                _ => format!("Spotify: {}", e.message()),
+            });
         if connection()!=Some(self.1){return Err(changed());}
         decode_success(method,&bytes?)
+    }
+    /// Classify only a rejection of the exact volume PUT as device denial.
+    /// The same transport preserves Retry-After on both pre- and post-write
+    /// GET. An HTTP success is not a fabricated measured level.
+    fn volume_exchange(&self,path:&str,method:&str,allowed:&impl Fn()->bool)
+        ->std::result::Result<Value,VolumeError>{
+        if connection()!=Some(self.1)||!allowed(){return Err(changed().into());}
+        let result=web::response_method(&format!("https://api.spotify.com/v1/{path}"),
+            if method=="PUT"{8192}else{8<<20},method,
+            &format!("Authorization: Bearer {}\r\nContent-Type: application/json\r\n",self.0));
+        if connection()!=Some(self.1){return Err(changed().into());}
+        let response=result.map_err(|e|VolumeError::Other(format!("Spotify: {}",e.message())))?;
+        let code=response.meta.code;
+        if crate::spotify_volume::denied_put(method,code){return Err(VolumeError::Denied);}
+        if code==429{
+            let seconds=crate::spotify_volume::retry_delay(response.meta.retry_after_seconds(util::now()));
+            return Err(VolumeError::RateLimited{seconds,accepted:false});
+        }
+        if !allowed(){return Err(changed().into());}
+        if !(200..300).contains(&code){return Err(format!("Spotify: HTTP {code}").into());}
+        decode_success(method,&response.body).map_err(Into::into)
     }
     fn get(&self, path: &str) -> Result<Value> {
         self.send(path, "GET", "")
@@ -317,9 +351,10 @@ pub struct Library {
     collection_freshness: CollectionFreshness,
     player: Value,
     player_seen:Option<Instant>,
-    liked: Option<bool>,
+    liked_read: LikedRead,
     backoff: i64,
     transport_stale: bool,
+    reads: ReadAccess,
 }
 // Only library rows cross the worker boundary. No bearer, device or queue is cached here.
 #[derive(Default)]
@@ -328,6 +363,7 @@ struct Preload {
     pending: Option<Ticket>,
     next: i64,
     selected: Option<(Ticket,String)>,
+    denied: Option<Ticket>,
 }
 fn preload() -> MutexGuard<'static,Preload> {
     static CACHE: std::sync::OnceLock<Mutex<Preload>> = std::sync::OnceLock::new();
@@ -337,7 +373,7 @@ pub fn maintain_library() {
     let Some(ticket)=connection() else { *preload()=Preload::default(); return };
     let selected={
         let mut c=preload();
-        if c.pending==Some(ticket) || c.next>util::now() {return;}
+        if c.pending==Some(ticket) || c.denied==Some(ticket) || c.next>util::now() {return;}
         c.pending=Some(ticket);
         c.selected.as_ref().filter(|(owner,_)|*owner==ticket)
             .map(|(_,uri)|uri.clone()).unwrap_or_default()
@@ -355,6 +391,7 @@ pub fn maintain_library() {
         let mut c=preload();
         if c.pending!=Some(ticket){return;}
         c.pending=None;
+        if current && result.as_ref().is_err_and(|e| Denial::from_error(e).is_some()) { c.denied=Some(ticket); }
         if !current {return;}
         c.next=util::now()+if result.is_ok(){1800}else{180};
         if result.is_ok(){c.ready=Some((ticket,fresh));}
@@ -378,6 +415,17 @@ fn transport(control: &smooth_platform::media::Cmd, playing: Option<bool>) -> Re
         _ => Err(tr("Unsupported command").into()),
     }
 }
+fn bound_transport(control:&smooth_platform::media::Cmd,player:&Value,uri:&str,playing:bool)->Result<(&'static str,String)>{
+    // "Toggle" is the displayed intent, not an instruction to invert a
+    // later state on another track. A double-click must not undo playback
+    // that changed while a queue request was outstanding.
+    let live=player["is_playing"].as_bool();
+    if uri.is_empty()||player["item"]["uri"].as_str()!=Some(uri)||
+        matches!(control,smooth_platform::media::Cmd::Toggle)&&live!=Some(playing){
+        return Err(tr("Playback changed. Try again.").into());
+    }
+    transport(control,live)
+}
 // Use only the fresh active, unrestricted device that was displayed. Device
 // names are labels, not identities, and a Computer can be on another PC.
 fn active_id(device:&Value)->Option<&str>{
@@ -385,19 +433,70 @@ fn active_id(device:&Value)->Option<&str>{
         || device["name"].as_str()?.trim().is_empty(){return None;}
     device["id"].as_str().filter(|s|!s.trim().is_empty())
 }
+fn is_computer(device:&Value)->bool{
+    device["type"].as_str().is_some_and(|kind|kind.eq_ignore_ascii_case("computer"))
+}
+fn current_artwork(item: &Value) -> Option<String> {
+    let uri=item["uri"].as_str()?;
+    let id=uri.strip_prefix("spotify:track:").or_else(||uri.strip_prefix("spotify:episode:"))?;
+    if id.is_empty() || id.len()>64 || !id.bytes().all(|b|b.is_ascii_alphanumeric()) {return None;}
+    // The item contains album images for songs and direct images for episodes.
+    // Prefer a small actual asset without reading any library or queue endpoint.
+    [item["album"]["images"].as_array(), item["images"].as_array()].into_iter().flatten()
+        .flat_map(|images| images.iter().take(6).rev())
+        .filter_map(|row| row["url"].as_str())
+        .find_map(crate::icons::spotify_art_key)
+}
 fn connect_player(player:&Value)->Option<ConnectPlayer>{
     let d=&player["device"];
     let item=&player["item"];
     Some(ConnectPlayer{
-        id:active_id(d)?.into(),name:d["name"].as_str()?.into(),computer:d["type"]=="Computer",
+        id:active_id(d)?.into(),name:d["name"].as_str()?.into(),computer:is_computer(d),
         title:item["name"].as_str().unwrap_or_default().into(),
         artist:item["artists"].as_array().map(|a|a.iter().filter_map(|x|x["name"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
         uri:item["uri"].as_str().filter(|s|!s.is_empty()).map(str::to_owned),
+        artwork:current_artwork(item),
         playing:player["is_playing"].as_bool()?,
         liked:None,
         progress:player["progress_ms"].as_u64().zip(item["duration_ms"].as_u64()).filter(|(pos,len)|*len>0&&pos<=len),
     })
 }
+#[test]
+fn current_artwork_comes_from_the_observed_item_not_library_rows() {
+    let image = "https://i.scdn.co/image/currentCover";
+    let p = json!({"device":{"name":"Desktop","type":"Computer","is_active":true,"is_restricted":false,"id":"pc"},
+        "is_playing":true,"item":{"name":"Current track","uri":"spotify:track:42","album":{"images":[
+            {"url":image},{"url":"https://example.test/not-a-provider-image"}]}}});
+    let exact = connect_player(&p).unwrap();
+    assert_eq!(exact.uri.as_deref(), Some("spotify:track:42"));
+    assert_eq!(exact.artwork, crate::icons::spotify_art_key(image));
+    assert!(current_artwork(&Value::Null).is_none());
+    let mut item=p["item"].clone();
+    for uri in ["", "spotify:track:", "spotify:artist:42", "spotify:track:42?query=none"] {
+        item["uri"]=json!(uri);
+        assert!(current_artwork(&item).is_none(),"{uri}");
+    }
+}
+
+#[test]
+fn connect_computer_category_is_case_insensitive_but_not_local_device_proof(){
+    let mut p=json!({"device":{"name":"Another PC","type":"computer","is_active":true,
+        "is_restricted":false,"id":"another"},"is_playing":true});
+    for kind in ["Computer","computer","COMPUTER"]{
+        p["device"]["type"]=json!(kind);
+        assert!(known_computer(&p));
+        assert!(connect_player(&p).is_some_and(|device|device.computer));
+    }
+    for kind in ["smartphone","speaker","unknown"]{
+        p["device"]["type"]=json!(kind);
+        assert!(!known_computer(&p));
+        assert!(connect_player(&p).is_some_and(|device|!device.computer));
+    }
+    // The category never replaces the exact device in a Web command.
+    p["device"]["type"]=json!("computer");
+    assert!(device_endpoint("play",&p,"this-pc",true).is_err());
+}
+
 fn device_endpoint(path:&str,player:&Value,expected:&str,allowed:bool)->Result<String>{
     if !allowed || active_id(&player["device"])!=Some(expected){
         return Err(tr("Playback moved to another device. Try again.").into());
@@ -423,34 +522,12 @@ fn transport_binding_requires_exact_live_device_and_view(){
     let mut remote=player.clone();remote["device"]["type"]=json!("Smartphone");
     assert!(!connect_player(&remote).unwrap().computer); // existing Web fallback
 }
+#[cfg(test)]
 fn known_computer(player:&Value)->bool{
     let d=&player["device"];
-    d["is_active"]==true&&d["type"]=="Computer"
+    d["is_active"]==true&&is_computer(d)
         &&d["id"].as_str().is_some_and(|s|!s.trim().is_empty())
         &&d["name"].as_str().is_some_and(|s|!s.trim().is_empty())
-}
-fn local_volume_policy(player:Option<&Value>,has_web_volume:bool,read_only:bool,failed:bool)->(bool,bool){
-    if let Some(p)=player{
-        let local_candidate=p.is_null()||known_computer(p);
-        // Even a known PC may be another machine. This merely permits the
-        // explicitly labelled local session worker to seek separate proof.
-        (local_candidate&&!has_web_volume&&(read_only||!failed),!local_candidate)
-    }else{
-        (crate::spotify_volume::read_failed_fallback(read_only,failed,false),false)
-    }
-}
-#[test]
-fn local_volume_fallback_requires_real_player_evidence_and_no_write_failure(){
-    let pc=json!({"device":{"id":"pc","type":"Computer","name":"PC","is_active":true,"is_restricted":false}});
-    assert_eq!(local_volume_policy(Some(&pc),false,true,false),(true,false));
-    assert_eq!(local_volume_policy(Some(&pc),true,true,false),(false,false));
-    assert_eq!(local_volume_policy(Some(&pc),false,false,true),(false,false));
-    let remote=json!({"device":{"id":"phone","type":"Smartphone","name":"Phone","is_active":true}});
-    assert_eq!(local_volume_policy(Some(&remote),false,true,false),(false,true));
-    assert_eq!(local_volume_policy(Some(&json!({"device":{}})),false,true,true),(false,true));
-    assert_eq!(local_volume_policy(Some(&Value::Null),false,true,false),(true,false));
-    assert_eq!(local_volume_policy(None,false,true,true),(true,false));
-    assert_eq!(local_volume_policy(None,false,false,true),(false,false));
 }
 fn reported_volume(device: &Value) -> Option<u8> {
     device["volume_percent"].as_u64().filter(|value| *value <= 100).map(|value| value as u8)
@@ -466,9 +543,29 @@ fn verified_volume(device: &Value, expected_device: &str) -> Result<u8> {
     }
     Ok(actual)
 }
+#[derive(Debug,PartialEq,Eq)]
+pub enum VolumeError {Denied,RateLimited{seconds:i64,accepted:bool},Other(String)}
+impl From<String> for VolumeError {
+    fn from(error:String)->Self {Self::Other(error)}
+}
+impl From<&str> for VolumeError {
+    fn from(error:&str)->Self {Self::Other(error.to_owned())}
+}
+impl VolumeError {
+    pub fn message(self)->String {
+        match self {
+            Self::Denied=>tr("Spotify Connect refused volume changes (HTTP 403).").into(),
+            Self::RateLimited{accepted:false,..}=>tr("Spotify rate limit. Retry later.").into(),
+            Self::RateLimited{accepted:true,..}=>tr("Spotify accepted the volume request but readback was rate limited.").into(),
+            Self::Other(error)=>error,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum RunOutcome {
     Fresh,
+    QueueDenied(Denial),
     TransportAcceptedStale(String),
 }
 
@@ -502,26 +599,33 @@ impl Library {
         };
         playback(rows,index,uri,context)
     }
-    pub fn set_volume(&mut self,ticket:Ticket,expected_device:&str,percent:u8,allowed:impl Fn()->bool)->Result<(u8,Instant)> {
+    pub fn set_volume(&mut self,ticket:Ticket,expected_device:&str,percent:u8,allowed:impl Fn()->bool)->std::result::Result<(u8,Instant),VolumeError> {
         if self.backoff > util::now() {
             return Err(tr("Spotify rate limit. Retry later.").into());
         }
-        let result: Result<(u8,Instant)> = (|| {
+        let result: std::result::Result<(u8,Instant),VolumeError> = (|| {
             let api=Api::new(ticket)?;
-            let player = api.get("me/player")?;
+            let player=api.volume_exchange("me/player","GET",&allowed)?;
             let (device, _) = volume_device(&player["device"]).ok_or(tr("Start playback on a Spotify device that supports remote volume."))?;
             if device != expected_device {
                 return Err(tr("Spotify playback moved to another device. Refresh and try again.").into());
             }
             if !allowed(){return Err(tr("Playback moved to another device. Try again.").into());}
             let percent = percent.min(100);
-            api.send(&format!("me/player/volume?volume_percent={percent}&device_id={}", encode(device)), "PUT", "")?;
+            api.volume_exchange(&format!("me/player/volume?volume_percent={percent}&device_id={}", encode(device)),"PUT",&allowed)?;
             // Never turn the successful HTTP acknowledgement into a fabricated percent.
             // Query the same device. A device may quantize or apply the command asynchronously.
             let mut actual = None;
-            for _ in 0..2 {
-                std::thread::sleep(Duration::from_millis(240));
-                let observed = api.get("me/player").map_err(|error| format!("{} {error}", tr("Spotify accepted the volume request but readback failed:")))?;
+            for sample in 0..2 {
+                if sample>0 {
+                    if !allowed(){return Err(changed().into());}
+                    std::thread::sleep(Duration::from_millis(180));
+                }
+                let observed=api.volume_exchange("me/player","GET",&allowed).map_err(|error|
+                    match error{
+                        VolumeError::RateLimited{seconds,..}=>VolumeError::RateLimited{seconds,accepted:true},
+                        other=>VolumeError::Other(format!("{} {}",tr("Spotify accepted the volume request but readback failed:"),other.message())),
+                    })?;
                 let seen=Instant::now();
                 let observed_volume = verified_volume(&observed["device"], expected_device)?;
                 self.player["device"] = observed["device"].clone();
@@ -530,15 +634,17 @@ impl Library {
                     break;
                 }
             }
-            actual.ok_or(tr("Spotify accepted the volume request but did not confirm a value.").into())
+            actual.ok_or_else(|| tr("Spotify accepted the volume request but did not confirm a value.").into())
         })();
-        if result.as_ref().is_err_and(|error| error.contains("429")) {
-            self.backoff = util::now() + 120;
+        if let Err(VolumeError::RateLimited{seconds,..})=&result {
+            // The wall clock is reported in whole seconds; don't permit
+            // another request just before the real server wait elapses.
+            self.backoff=util::now().saturating_add(*seconds).saturating_add(1);
         }
         result
     }
 
-    fn run(&mut self,ticket:Ticket,cmd:&Command,player_proof:&mut Option<(Value,Instant)>,allowed:impl Fn()->bool,mut early:impl FnMut(Snapshot))->Result<RunOutcome> {
+    fn run(&mut self,ticket:Ticket,cmd:&Command,manual_refresh:bool,player_proof:&mut Option<(Value,Instant)>,allowed:impl Fn()->bool,mut early:impl FnMut(Snapshot))->Result<RunOutcome> {
         let api=scoped_read(&allowed,||Api::new(ticket))?;
         // Obtain the player/device before unrelated playlist/queue reads. An
         // error in a library endpoint cannot erase an authoritative remote
@@ -546,6 +652,7 @@ impl Library {
         let prefetched=if matches!(cmd,Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..)) {
             let player=api.get_scoped("me/player",&allowed)?;
             let proof=(player,Instant::now());
+            self.liked_read.keep_player(proof.0["item"]["uri"].as_str());
             *player_proof=Some(proof.clone());
             // The very same actual GET can make volume available while
             // unrelated library pages load. No extra network request.
@@ -559,22 +666,22 @@ impl Library {
                     let player=api.get_scoped("me/player",&allowed)?;
                     *player_proof=Some((player.clone(),Instant::now()));
                     let (verb,path,body,device_write)=match action {
-                        ConnectAction::Transport(control)=>{
-                            let (verb,path)=transport(control,player["is_playing"].as_bool())?;
+                        ConnectAction::Transport(control,uri,playing)=>{
+                            let (verb,path)=bound_transport(control,&player,uri,*playing)?;
                             (verb,format!("me/player/{path}"),String::new(),true)
                         }
                         ConnectAction::Select(rows,index,uri)=>{
                             ("PUT","me/player/play".into(),lib.selected_playback(rows,*index,uri)?.to_string(),true)
                         }
-                        ConnectAction::Shuffle=>{
+                        ConnectAction::Shuffle(uri,expected)=>{
                             let on=player["shuffle_state"].as_bool().ok_or(tr("This control is unavailable for this track"))?;
+                            if uri.is_empty()||player["item"]["uri"].as_str()!=Some(uri.as_str())||on!=*expected{return Err(tr("Playback changed. Try again.").into());}
                             ("PUT",format!("me/player/shuffle?state={}",!on),String::new(),true)
                         }
-                        ConnectAction::Repeat=>{
-                            let mode=match player["repeat_state"].as_str(){
-                                Some("context")=>"track",Some("track")=>"off",Some("off")=>"context",
-                                _=>return Err(tr("This control is unavailable for this track").into()),
-                            };
+                        ConnectAction::Repeat(uri,expected)=>{
+                            let shown=player["repeat_state"].as_str().and_then(crate::spotify::RepeatMode::from_web);
+                            if uri.is_empty()||player["item"]["uri"].as_str()!=Some(uri.as_str())||shown!=Some(*expected){return Err(tr("Playback changed. Try again.").into());}
+                            let mode=expected.next_web();
                             ("PUT",format!("me/player/repeat?state={mode}"),String::new(),true)
                         }
                         ConnectAction::Like(uri,liked)=>{
@@ -599,12 +706,9 @@ impl Library {
                     }
                     written?;
                     match action{
-                        ConnectAction::Transport(smooth_platform::media::Cmd::Toggle)=>{
-                            if let Some(playing)=player["is_playing"].as_bool(){lib.player["is_playing"]=json!(!playing);}
-                        }
                         ConnectAction::Select(..)=>lib.history=false,
-                        ConnectAction::Like(_,liked)=>{
-                            lib.liked=Some(!*liked);
+                        ConnectAction::Like(uri,liked)=>{
+                            lib.liked_read.accepted_write(uri,!*liked);
                             if lib.lists.get(lib.selected).is_some_and(|r|r.uri.is_empty()){lib.tracks.clear();}
                         }
                         _=>{}
@@ -613,7 +717,14 @@ impl Library {
                 },
                 |copy| {
                     std::thread::sleep(Duration::from_millis(220));
-                    copy.refresh_snapshot(&api,&Command::Read,None,&allowed)
+                    // A transport click must not wait behind dozens of
+                    // playlist or collection pages before the current player
+                    // reports back. The normal read can refresh the library
+                    // separately and yield to the next rendered mutation.
+                    let player=api.get_scoped("me/player",&allowed)?;
+                    copy.liked_read.keep_player(player["item"]["uri"].as_str());
+                    copy.player=player;copy.player_seen=Some(Instant::now());
+                    Ok(())
                 },
             );
         }
@@ -624,20 +735,25 @@ impl Library {
         // sequence just like a periodic Read. Do not retain partial rows or
         // a new collection selection from that retired view.
         let mut copy=self.clone();
-        copy.refresh_snapshot(&api,cmd,prefetched,&allowed)?;
+        copy.load_collection(&api,cmd,&allowed)?;
+        let queue_denial=match copy.load_queue(&api,prefetched,manual_refresh,&allowed,&mut self.liked_read) {
+            Ok(())=>None,
+            Err(error)=>{
+                let Some(denied)=Denial::from_error(&error) else {return Err(error);};
+                // Collection rows were already proved independently. Never
+                // represent a denied history read with cached queue rows.
+                if copy.history!=self.history {copy.queue.clear();}
+                Some(denied)
+            }
+        };
         if !allowed(){return Err(changed());}
+        copy.liked_read=self.liked_read.clone();
         *self=copy;
         if let Some(row)=self.lists.get(self.selected) {
             let mut c=preload();
             c.selected=Some((ticket,row.uri.clone()));
         }
-        Ok(RunOutcome::Fresh)
-    }
-
-    fn refresh_snapshot(&mut self, api: &Api, cmd: &Command, prefetched:Option<(Value,Instant)>,allowed:&impl Fn()->bool) -> Result<()> {
-        if !allowed(){return Err(changed());}
-        self.load_collection(api, cmd, allowed)?;
-        self.load_queue(api, prefetched, allowed)
+        Ok(queue_denial.map_or(RunOutcome::Fresh,RunOutcome::QueueDenied))
     }
     pub fn adopt_preload(&mut self, ticket: Ticket) {
         let cache=preload();
@@ -697,7 +813,7 @@ impl Library {
         }
         Ok(())
     }
-    fn load_queue(&mut self, api: &Api, prefetched: Option<(Value,Instant)>, allowed: &impl Fn()->bool) -> Result<()> {
+    fn load_queue(&mut self, api: &Api, prefetched: Option<(Value,Instant)>,manual_refresh:bool, allowed: &impl Fn()->bool, liked:&mut LikedRead) -> Result<()> {
         let (player,seen)=match prefetched{Some(proof)=>proof,None=>(api.get_scoped("me/player",allowed)?,Instant::now())};
         // History is independent of the queue. Do not incur an extra request or
         // discard history on devices that do not expose a Connect queue.
@@ -706,14 +822,29 @@ impl Library {
                 // A device without a Connect queue can still browse and play the library.
                 let queue=match api.get_scoped("me/player/queue",allowed) {
                     Ok(value)=>value,
-                    Err(error) if !allowed() || error.contains("429") || error==changed()=>return Err(error),
+                    Err(error) if !allowed() || error.contains("429") || error==changed()
+                        || Denial::from_error(&error).is_some()=>return Err(error),
                     Err(_)=>Value::Null,
                 };
                 (queue,"queue")
             };
         // Never splice a later queue item into this device's earlier player proof.
-        if self.player["item"]["uri"] != player["item"]["uri"] || self.liked.is_none() {
-            self.liked = player["item"]["uri"].as_str().and_then(|uri|api.get_scoped(&format!("me/library/contains?uris={}",encode(uri)),allowed).ok()?.get(0)?.as_bool());
+        if !allowed(){return Err(changed());}
+        let uri=player["item"]["uri"].as_str();
+        liked.keep_player(uri);
+        if let Some(uri)=uri.filter(|uri|liked.should_read(uri,manual_refresh)){
+            // No mutation and no retry. A late genuine denial may still
+            // retire this account's permission even if the UI just moved.
+            let result=api.get(&format!("me/library/contains?uris={}",encode(uri)));
+            if let Some(denied)=result.as_ref().err().and_then(|e|Denial::from_error(e)){
+                with_current_connection(api.1,||liked.refusal(denied));
+            }
+            if !allowed(){return Err(changed());}
+            if let Ok(value)=result {
+                if let Some(rows)=value.as_array().filter(|rows|rows.len()==1) {
+                    if let Some(actual)=rows[0].as_bool(){liked.measured(uri,actual);}
+                }
+            }
         }
         self.player = player;self.player_seen=Some(seen);
 
@@ -725,6 +856,13 @@ impl Library {
             Ok(RunOutcome::Fresh) => {
                 self.transport_stale = false;
                 String::new()
+            }
+            Ok(RunOutcome::QueueDenied(denial)) => {
+                self.transport_stale = false;
+                tr(match denial {
+                    Denial::Unauthorized=>"Spotify queue authorization failed (HTTP 401)",
+                    Denial::Forbidden=>"Spotify queue or history access denied (HTTP 403)",
+                }).into()
             }
             Ok(RunOutcome::TransportAcceptedStale(error)) => {
                 self.transport_stale = true;
@@ -748,49 +886,97 @@ impl Library {
         }
     }
 
-    fn player_snapshot(&self,observed:Option<(&Value,Instant)>,read_only:bool,failed:bool)->Snapshot{
+    fn player_snapshot(&self,observed:Option<(&Value,Instant)>,_read_only:bool,_failed:bool)->Snapshot{
         let player=observed.map(|(p,_)|p);
         let player_observed_at=observed.map(|(_,seen)|seen);
         let device=player.map(|p|&p["device"]);
         let mut proof=player.and_then(connect_player);
         if let Some(d)=&mut proof{
-            if d.uri.as_deref().is_some_and(|uri|self.player["item"]["uri"].as_str()==Some(uri)){d.liked=self.liked;}
+            d.liked=d.uri.as_deref().and_then(|uri|self.liked_read.value(uri));
         }
         let liked=proof.as_ref().and_then(|d|d.liked)==Some(true);
         let volume=proof.as_ref().and_then(|_|device.and_then(volume_device)).map(|(device,percent)|(crate::spotify_volume::Source::Web(device.into(),0),percent));
         let volume_observed_at=volume.as_ref().and(player_observed_at);
-        let (local_volume_allowed,blocks_local)=local_volume_policy(player,volume.is_some(),read_only,failed);
-        Snapshot{web:true,connect:proof,player_observed_at,volume_observed_at,blocks_local,playing:player.is_some_and(|p|p["is_playing"]==true),
+        // A read-only scalar needs its own exact Spotify device proof too.
+        let reported=proof.as_ref().and_then(|_|device.and_then(reported_volume));
+        Snapshot{web:true,connect:proof,player_observed_at,volume_observed_at,playing:player.is_some_and(|p|p["is_playing"]==true),
             liked,library_label:tr(if liked{"Remove from Liked Songs"}else{"Save to Liked Songs"}).into(),
-            local_volume_allowed,volume,read_only_volume:device.and_then(reported_volume),
+            volume,read_only_volume:reported,read_only_volume_at:reported.and(player_observed_at),
             shuffle:player.is_some_and(|p|p["shuffle_state"]==true),
             repeat:player.is_some_and(|p|matches!(p["repeat_state"].as_str(),Some("context"|"track"))),
+            repeat_mode:player.and_then(|p|p["repeat_state"].as_str()).and_then(crate::spotify::RepeatMode::from_web),
             ..Default::default()
         }
     }
     /// One actual configured-player GET, without any playlist, collection,
     /// queue, history or native-window accessibility reads. Share the same
     /// provider worker and existing backoff/device proof, not another account.
+    pub fn automatic_full_read(&self) -> bool { self.reads.automatic_full() }
     pub fn player_only(&mut self,ticket:Ticket,allowed:impl Fn()->bool)->Snapshot{
+        if let Some(denied)=self.reads.player {
+            let mut q=self.player_snapshot(None,true,true);
+            q.player_issue=Some(PlayerIssue::Denied(denied));
+            return q;
+        }
         let result=if self.backoff>util::now(){Err(tr("Spotify rate limit. Retry later.").into())}
             else if !allowed(){Err(changed())}
             else{scoped_read(&allowed,||Api::new(ticket)).and_then(|api|api.get_scoped("me/player",&allowed).map(|p|(p,Instant::now())))};
         if result.as_ref().is_err_and(|e|e.contains("429")){self.backoff=util::now()+120;}
+        if allowed(){
+            if let Ok((player,_))=&result{self.liked_read.keep_player(player["item"]["uri"].as_str());}
+        }
         let mut q=self.player_snapshot(result.as_ref().ok().map(|(p,seen)|(p,*seen)),true,result.is_err());
-        if let Err(e)=result{q.status=e;}
+        if allowed() {
+            q.player_issue=result.as_ref().err().map(|e|PlayerIssue::failed(e));
+            self.reads.observed_player(q.player_issue);
+        }
         q
     }
-    pub fn snapshot(&mut self,ticket:Ticket,cmd:&Command,allowed:impl Fn()->bool,early:impl FnMut(Snapshot))->Snapshot {
+    pub fn snapshot(&mut self,ticket:Ticket,cmd:&Command,manual_refresh:bool,allowed:impl Fn()->bool,early:impl FnMut(Snapshot))->Snapshot {
         let mut player_proof=None;
-        let outcome=if self.backoff>util::now(){Err(tr("Spotify rate limit. Retry later.").into())}else{self.run(ticket,cmd,&mut player_proof,allowed,early)};
+        let outcome=if self.backoff>util::now(){Err(tr("Spotify rate limit. Retry later.").into())}else{self.run(ticket,cmd,manual_refresh,&mut player_proof,&allowed,early)};
         let fresh=matches!(&outcome,Ok(RunOutcome::Fresh));
         let failed=outcome.is_err();
+        // A failed/uncertain write cannot reuse the pre-write player proof.
+        // A new successful GET, however, can keep genuinely current controls
+        // and volume visible despite a forbidden mutation (e.g. 403). Never
+        // retry the write here or bridge a rate-limited/revoked view.
+        if matches!(cmd,Command::Device(..))&&player_proof.is_none()&&allowed()
+            &&outcome.as_ref().is_err_and(|e|!e.contains("429")){
+            player_proof=scoped_read(&allowed,||Api::new(ticket)).and_then(|api|api.get_scoped("me/player",&allowed)).ok().map(|p|(p,Instant::now()));
+        }
         let read_only=matches!(cmd,Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..));
+        let error=outcome.as_ref().err();
+        // Keep a player failure separate from the library/queue failure
+        // after a valid GET. There is no permanent account assumption
+        // based on an empty (204) but valid player response.
+        let player_issue=if read_only&&player_proof.is_none() { error.map(|e|PlayerIssue::failed(e)) } else { None };
+        let collection_denial=error.filter(|_|read_only&&player_proof.is_some()).and_then(|e|Denial::from_error(e));
+        let queue_denial=if let Ok(RunOutcome::QueueDenied(denied))=&outcome {Some(*denied)} else {None};
+        if allowed()&&(read_only||fresh) {
+            self.reads.observed_player(player_issue);
+        }
+        if read_only&&allowed() {
+            self.reads.observed_collection(collection_denial.or(queue_denial),fresh);
+            if fresh || collection_denial.is_some() || queue_denial.is_some() {
+                let mut c=preload();
+                if collection_denial.is_some() { c.denied=Some(ticket); }
+                else if c.denied==Some(ticket) { c.denied=None; }
+            }
+        }
         let status=self.outcome_status(cmd,outcome,util::now());
         let proof=if fresh{self.player_seen.map(|seen|(&self.player,seen))}else{player_proof.as_ref().map(|(p,seen)|(p,*seen))};
         let mut q=self.player_snapshot(proof,read_only,failed);
         self.rows(&mut q, true);
-        q.status=status;
+        q.player_issue=player_issue.or_else(||(!fresh&&!read_only).then(||self.reads.player.map(PlayerIssue::Denied)).flatten());
+        let status=if status.is_empty(){self.liked_read.denied.map_or(status,|denial|tr(match denial{
+            Denial::Unauthorized=>"Spotify liked status authorization failed (HTTP 401)",
+            Denial::Forbidden=>"Spotify liked status access denied (HTTP 403)",
+        }).into())}else{status};
+        q.status=collection_denial.map_or(status, |denial| tr(match denial {
+            Denial::Unauthorized=>"Spotify library authorization failed (HTTP 401)",
+            Denial::Forbidden=>"Spotify library access denied (HTTP 403)",
+        }).into());
         q
     }
     pub fn cached_library(&self,ticket:Ticket)->Option<Snapshot>{
@@ -942,7 +1128,7 @@ let d=&state["device"];
 println!("Desktop eligible {}",active_id(d).is_some() && d["type"]=="Computer");
 println!("Spotify session present {} restricted {} playing {} active {} shuffle {} repeat {}",!state.is_null(),state["device"]["is_restricted"],state["is_playing"],state["device"]["is_active"],state["shuffle_state"],state["repeat_state"]);
 let mut lib = Library::default();
-    let q = lib.snapshot(ticket,&Command::Read,||true,|_|{});
+    let q = lib.snapshot(ticket,&Command::Read,true,||true,|_|{});
     println!("Library {} Tracks {} Queue {} Covers {} Status {}", q.library.len(), q.tracks.len(), q.items.len(), q.art.len(), q.status);
     assert!(!q.tracks.is_empty() && !q.art.is_empty());
     unsafe {
@@ -950,7 +1136,7 @@ let mut lib = Library::default();
     }
     assert!(crate::icons::load(&q.art[&(1, 0)]).is_some());
     let list = q.library[1].0.clone();
-    let q = lib.snapshot(ticket,&Command::Browse(list),||true,|_|{});
+    let q = lib.snapshot(ticket,&Command::Browse(list),false,||true,|_|{});
     println!("Playlist tracks {} status {}", q.tracks.len(), q.status);
     assert!(!q.tracks.is_empty());
 }
@@ -994,4 +1180,17 @@ fn retired_library_view_stops_before_next_page_even_when_first_call_finished(){
     assert!(second.is_err());assert_eq!(calls.get(),1);
     live.set(true);
     assert_eq!(scoped_read(&allowed,||Ok(19)).unwrap(),19);
+}
+
+#[test]
+fn displayed_transport_is_reproved_after_the_http_read(){
+    use smooth_platform::media::Cmd;
+    let a=json!({"item":{"uri":"spotify:track:a"},"is_playing":true});
+    assert_eq!(bound_transport(&Cmd::Toggle,&a,"spotify:track:a",true).unwrap(),("PUT","pause".into()));
+    assert!(bound_transport(&Cmd::Toggle,&a,"spotify:track:a",false).is_err());
+    assert!(bound_transport(&Cmd::Next,&a,"spotify:track:b",true).is_err());
+    assert!(bound_transport(&Cmd::Prev,&a,"",true).is_err());
+    assert!(bound_transport(&Cmd::Next,&a,"spotify:track:a",false).is_ok());
+    let b=json!({"item":{"uri":"spotify:track:a"}});
+    assert!(bound_transport(&Cmd::Toggle,&b,"spotify:track:a",true).is_err());
 }

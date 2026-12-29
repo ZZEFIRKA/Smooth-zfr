@@ -15,7 +15,7 @@ type Manager = GlobalSystemMediaTransportControlsSessionManager;
 #[path = "media_refresh.rs"]
 mod refresh;
 pub use refresh::{Consumer, RefreshGate, RefreshLease, RefreshTarget, transient_previous, transport_source, visible_consumer};
-use refresh::{ToggleMode,toggle_mode};
+use refresh::{ArtworkRetry, SongEvidence, ToggleMode, retry_explicit, toggle_mode};
 
 /// The selected session serial is independent from the display demand lease.
 /// It allows the UI to distinguish a same-session transient from replacement.
@@ -211,7 +211,7 @@ fn cover(r: &IRandomAccessStreamReference, live: impl Fn()->bool) -> Option<Pixe
     let mut b = vec![0u8; n as usize];
     rd.ReadBytes(&mut b).ok()?;
     if !live(){return None;}
-    image::decode(&b, 400).ok()
+    image::decode_bounded_scaled(&b, 400, 8_000_000).ok()
 }
 
 struct Watch {
@@ -273,23 +273,64 @@ fn same_session(watch: &Option<Watch>, chosen: &Option<Session>) -> bool {
         _ => false,
     }
 }
-type Song = (String, String, Option<Arc<Pixels>>);
+#[derive(Clone, Default, PartialEq, Eq)]
+struct SongKey {
+    title: String,
+    artist: String,
+    album: String,
+    album_artist: String,
+    number: i32,
+}
+#[derive(Clone, Default)]
+struct Song {
+    key: SongKey,
+    cover: Option<Arc<Pixels>>,
+    artwork: ArtworkRetry,
+    evidence: SongEvidence,
+    present: bool,
+}
 
-// Ordinary Song events still recheck artwork. Supplemental polling reads it
-// only after a title/artist change, so stable tracks don't repeatedly decode.
-fn sample_song(s: &Session, song: &mut Song, artwork: bool, live: impl Fn() -> bool) -> bool {
+impl Song {
+    fn retire(&mut self, live: impl Fn(RefreshLease) -> bool) -> bool {
+        let (metadata, artwork) = self.evidence.retired(live);
+        if metadata {
+            *self = Self::default();
+        } else if artwork {
+            self.cover = None;
+            self.evidence.clear_artwork();
+            self.artwork = ArtworkRetry::default();
+        }
+        metadata || artwork
+    }
+}
+
+// Build the read on a local copy. A missing thumbnail must not suppress
+// metadata, nor erase a known image for this exact still-live track.
+fn sample_song(s: &Session, song: &mut Song, event: bool, lease: Option<RefreshLease>, live: impl Fn() -> bool) -> bool {
     if !live() { return false; }
-    let Ok(p)=s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) else { return false; };
+    let Ok(p)=s.TryGetMediaPropertiesAsync().and_then(|a| a.join()) else { song.present=false; return false; };
     if !live() { return false; }
-    let title=p.Title().map(|t|t.to_string()).unwrap_or_default();
-    let artist=p.Artist().map(|t|t.to_string()).unwrap_or_default();
-    if title.trim().is_empty() || !live() { return false; }
-    let same=song.0==title && song.1==artist;
-    if same && !artwork { return true; }
-    let new=p.Thumbnail().ok().and_then(|t| if live() { cover(&t,&live) } else { None });
-    if !live() { return false; }
-    if !same || song.2.as_deref()!=new.as_ref() {
-        *song=(title,artist,new.map(Arc::new));
+    let key=SongKey {
+        title: p.Title().map(|t|t.to_string()).unwrap_or_default(),
+        artist: p.Artist().map(|t|t.to_string()).unwrap_or_default(),
+        album: p.AlbumTitle().map(|t|t.to_string()).unwrap_or_default(),
+        album_artist: p.AlbumArtist().map(|t|t.to_string()).unwrap_or_default(),
+        number: p.TrackNumber().unwrap_or_default(),
+    };
+    if key.title.trim().is_empty() || !live() { song.present=false; return false; }
+    let changed = song.key != key;
+    if changed { *song = Song { key, ..Default::default() }; }
+    song.present = true;
+    song.evidence.metadata(lease, changed);
+    if song.artwork.due(Instant::now(), song.cover.is_some(), event) {
+        let art=p.Thumbnail().ok().and_then(|t| if live() { cover(&t,&live) } else { None });
+        if !live() { return false; }
+        song.artwork.complete(Instant::now(), art.is_some());
+        if let Some(art)=art {
+            let changed=song.cover.as_deref()!=Some(&art);
+            if changed { song.cover=Some(Arc::new(art)); }
+            song.evidence.artwork(lease, changed);
+        }
     }
     true
 }
@@ -309,14 +350,24 @@ fn subscribe_manager(m:&Manager, tokens:&mut [Option<i64>;2], own:&Sender<Cmd>, 
     }
 }
 
-fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usize, live:impl Fn()->bool) -> Result<Track> {
+fn read(s: &Session, song: &Song, sources: usize, live:impl Fn()->bool) -> Result<Track> {
     let require=||if live(){Ok(())}else{Err(Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED))};
     require()?;
-    let i = s.GetPlaybackInfo()?;
+    if !song.present { return Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL)); }
+    let app=s.SourceAppUserModelId()?.to_string();
     require()?;
-    let c = i.Controls()?;
+    let i = s.GetPlaybackInfo().ok();
     require()?;
-    let playing = i.PlaybackStatus()? == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+    let c = i.as_ref().and_then(|i|i.Controls().ok());
+    let phase = i.as_ref().and_then(|i|i.PlaybackStatus().ok());
+    // Spotify can expose exact background metadata before the player
+    // publishes controls; show it now but never manufacture transport.
+    if !spotify_source(&app) && (c.is_none() || phase.is_none()) {
+        return Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+    }
+    let c = c.filter(|_| phase.is_some());
+    require()?;
+    let playing = phase == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
     // Some desktop providers expose metadata/transport before publishing a
     // timeline (especially when minimized). Missing optional timing must not
     // suppress the actual title and controls; no timeline means no seek bar.
@@ -330,20 +381,18 @@ fn read(s: &Session, song: &(String, String, Option<Arc<Pixels>>), sources: usiz
     })().ok();
     let (position,duration)=timeline.unwrap_or((0.0,0.0));
     require()?;
-    let app=s.SourceAppUserModelId()?.to_string();
-    require()?;
     Ok(Track {
         app,
-        title: song.0.clone(),
-        artist: song.1.clone(),
-        cover: song.2.clone(),
+        title: song.key.title.clone(),
+        artist: song.key.artist.clone(),
+        cover: song.cover.clone(),
         playing,
         position,duration,
         at: Instant::now(),
-        can_next: c.IsNextEnabled().unwrap_or(false),
-        can_prev: c.IsPreviousEnabled().unwrap_or(false),
-        can_toggle:toggle_mode(playing,c.IsPlayPauseToggleEnabled().unwrap_or(false),c.IsPlayEnabled().unwrap_or(false),c.IsPauseEnabled().unwrap_or(false)).is_some(),
-        can_seek: timeline.is_some() && duration > 0.0 && c.IsPlaybackPositionEnabled().unwrap_or(false),
+        can_next: c.as_ref().is_some_and(|c|c.IsNextEnabled().unwrap_or(false)),
+        can_prev: c.as_ref().is_some_and(|c|c.IsPreviousEnabled().unwrap_or(false)),
+        can_toggle:c.as_ref().is_some_and(|c|toggle_mode(playing,c.IsPlayPauseToggleEnabled().unwrap_or(false),c.IsPlayEnabled().unwrap_or(false),c.IsPauseEnabled().unwrap_or(false)).is_some()),
+        can_seek: timeline.is_some() && duration > 0.0 && c.as_ref().is_some_and(|c|c.IsPlaybackPositionEnabled().unwrap_or(false)),
         sources,
     })
 }
@@ -376,9 +425,6 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
         let mut watch: Option<Watch> = None;
         let mut picked: Option<String> = None;
         let mut song:Song=Default::default();
-        // A metadata cache filled only by a supplemental read retains its
-        // lease. An ordinary Changed event cannot launder a revoked sample.
-        let mut song_lease:Option<RefreshLease>=None;
         let mut last: Option<Track> = None;
         let mut source=0u64;
         let mut first=Some(Cmd::Sessions);
@@ -392,9 +438,7 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                 match rx.try_recv() { Ok(c)=>cmd=c, Err(_)=>break }
             }
             let valid=|l:RefreshLease| gate.current(l) && SPOTIFY_ONLY.load(Ordering::Relaxed)==l.spotify_only();
-            if song_lease.is_some_and(|l|!valid(l)) {
-                song=Default::default(); song_lease=None; last=None;
-            }
+            if song.retire(&valid) { last=None; }
             let lease=match cmd {Cmd::Refresh(l)=>Some(l),_=>None};
             let current=|| lease.is_none_or(&valid);
             if !current() {
@@ -432,7 +476,7 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                             Err(_)=>{
                                 if !current(){return None;}
                                 manager_failed=true;
-                                song=Default::default(); song_lease=None; last=None;
+                                song=Default::default(); last=None;
                                 return Some(Update::missing(source,false));
                             }
                         };
@@ -444,7 +488,7 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                         let replaced=!same_session(&watch,&chosen);
                         if replaced {
                             source=source.checked_add(1)?;
-                            song=Default::default(); song_lease=None; last=None;
+                            song=Default::default(); last=None;
                             watch=chosen.map(Watch::new);
                             // Retire the earlier selection before an expensive
                             // metadata call, even if the new one has no title.
@@ -456,7 +500,7 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                         // Prepare locally. Do not write a revoked/unproved
                         // read into the ordinary event worker's metadata cache.
                         let mut sampled_song=song.clone();
-                        let sampled=sample_song(&w.session,&mut sampled_song,false,&current);
+                        let sampled=sample_song(&w.session,&mut sampled_song,false,Some(l),&current);
                         if !current(){return None;}
                         let track=if sampled {read(&w.session,&sampled_song,all.len(),&current).ok()} else {None};
                         if !current(){return None;}
@@ -467,7 +511,7 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                             Ok(v)=>v.into_iter().collect(),
                             Err(_)=>{
                                 if !current(){return None;}
-                                manager_failed=true;song=Default::default(); song_lease=None; last=None;
+                                manager_failed=true;song=Default::default(); last=None;
                                 return Some(Update::missing(source,false));
                             }
                         };
@@ -476,17 +520,15 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                         let exact=selected(m,&all,picked.as_deref(),l.spotify_only());
                         if !current(){return None;}
                         if exact.as_ref()!=Some(&w.session) {
-                            song=Default::default(); song_lease=None; last=None;
+                            song=Default::default(); last=None;
                             return Some(Update::missing(source,false));
                         }
                         let track=track.filter(|t|!t.title.trim().is_empty() && (!l.spotify_only()||spotify_source(&t.app)));
                         let transient=track.is_none() && !replaced;
-                        if track.is_some() {
-                            song=sampled_song;
-                            song_lease=Some(l);
-                        } else {
-                            song=Default::default(); song_lease=None; last=None;
-                        }
+                        // Only the still-exact session may retain a sample,
+                        // even if its native player controls are temporarily absent.
+                        song=sampled_song;
+                        if track.is_none() { last=None; }
                         Some(Update{source,track,transient})
                     })();
                     if let Some(update)=result.filter(|_|current()){post(MediaEvent::Refreshed(l,update));}
@@ -559,7 +601,7 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                 if !same_session(&watch,&chosen) {
                     let Some(next)=source.checked_add(1) else {break;};
                     source=next;
-                    song=Default::default(); song_lease=None; last=None;
+                    song=Default::default(); last=None;
                     watch=chosen.map(Watch::new);
                     post(MediaEvent::Observed(Update::missing(source,false)));
                     if let Some(w)=&mut watch {w.subscribe(&own,||true);}
@@ -587,7 +629,8 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                 let _=(||->Result<()> {
                     if !matches!(cmd,Cmd::Toggle|Cmd::Next|Cmd::Prev|Cmd::Seek(_)){return Ok(());}
                     let info=s.GetPlaybackInfo()?;let c=info.Controls()?;
-                    let playing=info.PlaybackStatus()?==GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+                    let phase=info.PlaybackStatus()?;
+                    let playing=phase==GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
                     let action_current=||{
                         if SPOTIFY_ONLY.load(Ordering::Relaxed)!=spotify_only{return false;}
                         let Ok(sessions)=m.GetSessions()else{return false;};
@@ -597,7 +640,22 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                     };
                     match cmd{
                         Cmd::Toggle=>match toggle_mode(playing,c.IsPlayPauseToggleEnabled().unwrap_or(false),c.IsPlayEnabled().unwrap_or(false),c.IsPauseEnabled().unwrap_or(false)){
-                            Some(ToggleMode::Toggle) if action_current()=>s.TryTogglePlayPauseAsync()?.join().map(|_|()),
+                            Some(ToggleMode::Toggle) if action_current()=>{
+                                let accepted=s.TryTogglePlayPauseAsync()?.join()?;
+                                if !accepted && spotify_source(&name(s)) && action_current() {
+                                    let observed=s.GetPlaybackInfo()?;
+                                    if observed.PlaybackStatus()? != phase { return Ok(()); }
+                                    let capabilities=observed.Controls()?;
+                                    let play=capabilities.IsPlayEnabled().unwrap_or(false);
+                                    let pause=capabilities.IsPauseEnabled().unwrap_or(false);
+                                    match retry_explicit(true,action_current(),playing,playing,play,pause) {
+                                        Some(ToggleMode::Play)=>{s.TryPlayAsync()?.join()?;},
+                                        Some(ToggleMode::Pause)=>{s.TryPauseAsync()?.join()?;},
+                                        _=>{},
+                                    }
+                                }
+                                Ok(())
+                            },
                             Some(ToggleMode::Play) if action_current()=>s.TryPlayAsync()?.join().map(|_|()),
                             Some(ToggleMode::Pause) if action_current()=>s.TryPauseAsync()?.join().map(|_|()),
                             _=>Ok(()),
@@ -616,17 +674,16 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                     // A SessionsChanged event can be the only signal from an
                     // existing background session. Re-read its actual title,
                     // without decoding unchanged art on each manager event.
-                    song_lease=None;
-                    if !sample_song(s,&mut song,cmd==Cmd::Song,||true){song=Default::default();}
+                    let _=sample_song(s,&mut song,cmd==Cmd::Song,None,||true);
                 }
             } else {
-                song=Default::default(); song_lease=None;
+                song=Default::default();
             }
             let now=watch.as_ref().and_then(|w|read(&w.session,&song,all.len(),||true).ok()).filter(|t|!t.title.trim().is_empty());
             if now!=last {
                 last=now.clone();
                 let update=Update {source,transient:now.is_none() && watch.is_some(),track:now};
-                if let Some(l)=song_lease {
+                if let Some(l)=song.evidence.publish() {
                     if valid(l){post(MediaEvent::Refreshed(l,update));}
                 } else {
                     post(MediaEvent::Observed(update));

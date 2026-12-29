@@ -140,6 +140,10 @@ pub fn load(path: &str, max: u32) -> Result<Pixels> {
 }
 pub fn decode(bytes: &[u8], max: u32) -> Result<Pixels> { decode_checked(bytes, max, None) }
 pub fn decode_bounded(bytes: &[u8], max_pixels: u64) -> Result<Pixels> { decode_checked(bytes, 0, Some(max_pixels)) }
+/// Check the source size before WIC conversion and bound the rendered pixels as well.
+pub fn decode_bounded_scaled(bytes: &[u8], max_side: u32, max_pixels: u64) -> Result<Pixels> {
+    decode_checked(bytes, max_side, Some(max_pixels))
+}
 fn decode_checked(bytes: &[u8], max: u32, max_pixels: Option<u64>) -> Result<Pixels> {
     unsafe {
         let f = wic()?;
@@ -304,6 +308,9 @@ mod tests {
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(decode_bounded(&bytes, 2).unwrap(), p);
         assert!(decode_bounded(&bytes, 1).is_err());
+        assert!(decode_bounded_scaled(&bytes, 1, 1).is_err());
+        let thumbnail=decode_bounded_scaled(&bytes,1,2).unwrap();
+        assert_eq!((thumbnail.w,thumbnail.h),(1,1));
         assert!(png_bytes(&p, 1).is_err());
         unsafe { CoUninitialize() };
     }

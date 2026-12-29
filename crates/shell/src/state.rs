@@ -889,10 +889,10 @@ pub struct State {
 
     pub music_offset: [usize; 3],
     pub spotify: crate::spotify::Snapshot,
+    pub spotify_pending: Option<crate::spotify::ActionTicket>,
+    /// A mutation's result belongs to the shown view, not a periodic read.
+    pub spotify_action_note: Option<String>,
     pub spotify_volume: crate::spotify_volume::Edit,
-    pub spotify_local_volume:Option<(crate::spotify_volume::Source,u8)>,
-    pub spotify_local_observed_at:Option<Instant>,
-    pub spotify_local_muted:bool,
     pub track: Option<os::media::Track>,
     /// Ephemeral exact selected native media session, never saved.
     pub media_source: u64,
@@ -1093,8 +1093,8 @@ impl State {
             wanted: Default::default(),
             music_offset: [0; 3],
             spotify: Default::default(),
+            spotify_pending:None,spotify_action_note:None,
             spotify_volume: Default::default(),
-            spotify_local_volume:None,spotify_local_observed_at:None,spotify_local_muted:false,
             track: None,
             media_source: 0,
             players: vec![],
@@ -1713,13 +1713,6 @@ impl State {
         };
         self.taskbar_pins = source.resolved(&apps).into_iter().map(|(id, _)| id).collect();
     }
-    /// A Web result may only permit looking for a distinctly local Windows
-    /// session. With a configured account, require a current native Spotify
-    /// player as well; the session worker still proves audible exact identity.
-    pub fn spotify_local_fallback(&self)->bool{
-        !self.external_media()&&self.spotify.local_volume_allowed&&crate::spotify::current_volume_proof(&self.spotify)&&
-            (self.spotify.auth.is_none()||self.track.as_ref().is_some_and(|t|os::media::spotify_source(&t.app)))
-    }
     pub fn app_audio_routing(&self) -> bool {
         self.cfg.general.show_app_audio_routing && self.sound.routing
     }
@@ -1768,8 +1761,8 @@ impl State {
                      .eq(next.sessions.iter().map(|s|(&s.exe,&s.output))))
     }
 
-    pub fn fresh_spotify_local(&self,now:Instant)->bool{
-        self.spotify_local_observed_at.is_some_and(|seen|crate::spotify::fresh_observation(seen,now,std::time::Duration::from_secs(4)))
+    pub fn spotify_action_pending(&self)->bool{
+        self.spotify_pending.is_some_and(|t|t.view==crate::spotify::view_epoch())
     }
     /// A closed pill may show actual configured Connect metadata when GSMTC
     /// is absent. This is not a fabricated native track or seek target.
@@ -1780,11 +1773,31 @@ impl State {
         self.spotify.connect_selected(false).filter(|d|!d.title.trim().is_empty())
     }
     pub fn spotify_control(&self)->Option<&(crate::spotify_volume::Source,u8)>{
-        if self.external_media()||self.spotify.control_view!=crate::spotify::view_epoch()||!crate::spotify::current_volume_proof(&self.spotify){return None;}
+        if self.external_media()||self.spotify.control_view!=crate::spotify::view_epoch()
+            ||!self.spotify.provider.is_some_and(|p|p.web&&p.view==self.spotify.control_view)
+            ||self.spotify.transient_player||!self.spotify.fresh_player(Instant::now())
+            ||!crate::spotify::current_volume_proof(&self.spotify)
+            ||self.spotify.volume_deadline().is_none_or(|t|t<=Instant::now()){return None;}
         let web=self.spotify.connect_selected(self.track.is_some());
-        self.spotify.volume.as_ref().filter(|(source,_)|matches!(source,crate::spotify_volume::Source::Web(id,_) if web.is_some_and(|d|d.id==*id)))
-            .or_else(||(self.spotify_local_fallback()&&self.fresh_spotify_local(Instant::now())).then_some(self.spotify_local_volume.as_ref()).flatten())
+        self.spotify.volume.as_ref().filter(|(source,_)|matches!(source,crate::spotify_volume::Source::Web(id,_) if web.is_some_and(|d|d.id==*id)
+            &&self.spotify.auth.is_some_and(|a|!crate::spotify::web_volume_denied(a,id))))
             .filter(|(source,_)|crate::spotify::accepts(source))
+    }
+    /// Last real Spotify scalar is visible but never a writable control.
+    /// No system/session/master volume can populate this field.
+    pub fn spotify_reported_volume(&self)->Option<(u8,bool)>{
+        let q=&self.spotify;
+        if self.external_media()||q.control_view!=crate::spotify::view_epoch()
+            ||!q.provider.is_some_and(|p|p.web==q.web&&p.view==q.control_view){return None;}
+        if q.web {
+            if q.auth.is_none()||q.connect_selected(self.track.is_some()).is_none(){return None;}
+        }else if q.native_target.is_none(){return None;}
+        let value=q.read_only_volume?;
+        let seen=q.read_only_volume_at?;
+        let now=Instant::now();
+        crate::spotify::fresh_observation(seen,now,std::time::Duration::from_secs(20))
+            .then_some((value,q.volume_report_stale||q.transient_player||q.web&&!q.fresh_player(now)
+                ||now.saturating_duration_since(seen)>std::time::Duration::from_secs(13)))
     }
     pub fn external_media(&self) -> bool {
         !self.cfg.bar.spotify_only && self.track.as_ref().is_some_and(|t| !os::media::spotify_source(&t.app))

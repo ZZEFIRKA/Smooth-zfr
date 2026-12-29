@@ -173,6 +173,17 @@ fn retry_after_utc(now: i64, value: &str) -> Option<i64> {
     Some(date.at(h * 60 + m) + s)
 }
 impl HttpMeta {
+    /// HTTP Retry-After as a nonnegative delay from now. A valid decimal
+    /// that exceeds representable time stays blocked instead of falling back
+    /// to a short retry. No change to release-specific retry policy.
+    pub fn retry_after_seconds(&self,now:i64)->Option<i64>{
+        let value=self.retry_after.as_deref()?.trim();
+        if !value.is_empty()&&value.bytes().all(|b|b.is_ascii_digit()){
+            return Some(value.bytes().fold(0i64,|seconds,b|
+                seconds.saturating_mul(10).saturating_add(i64::from(b-b'0'))));
+        }
+        retry_after_utc(now,value).map(|t|t.saturating_sub(now).max(0))
+    }
     fn deadline(&self, now: i64) -> i64 {
         let retry = self.retry_after.as_deref().and_then(|v| retry_after_utc(now, v)).unwrap_or(now);
         let reset = if self.rate_remaining == Some(0) { self.rate_reset.unwrap_or(now) } else { now };
@@ -401,6 +412,15 @@ mod tests {
         assert_eq!(cold.wait_seconds(reset + 1), CHECK_COOLDOWN);
     }
 
+    #[test]
+    fn exact_retry_after_never_shortens_a_real_server_deadline() {
+        let delay=|header:&str|HttpMeta{retry_after:Some(header.into()),..Default::default()}.retry_after_seconds(10);
+        assert_eq!(delay("3600"),Some(3600));
+        assert_eq!(delay("999999999999999999999999999999"),Some(i64::MAX));
+        assert_eq!(delay("Thu, 01 Jan 1970 00:10:00 GMT"),Some(590));
+        assert_eq!(delay("Thu, 01 Jan 1970 00:00:01 GMT"),Some(0));
+        assert_eq!(delay("-2"),None);
+    }
     #[test]
     fn secondary_retry_after_http_date_and_error_classes_are_distinct() {
         let mut cache = CheckCache::default();

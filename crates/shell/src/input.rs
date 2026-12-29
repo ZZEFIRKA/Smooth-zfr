@@ -1116,7 +1116,7 @@ impl App {
             self.say(tr("Spotify volume"), tr("Playback moved to another device. Try again."));
             return;
         }
-        let id=crate::spotify::request_volume(&self.link,source.clone(),percent,self.st.spotify.control_view,self.st.spotify.auth,self.st.spotify.transient_deadline());
+        let id=crate::spotify::request_volume(&self.link,source.clone(),percent,self.st.spotify.control_view,self.st.spotify.auth,self.st.spotify.volume_deadline());
         self.st.spotify_volume.sent(id, source, percent, actual);
     }
 

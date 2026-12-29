@@ -128,6 +128,8 @@ pub fn action_available(st: &State, act: &Act) -> bool {
             crate::views::settings::theme_share_action_current(st,act),
         Act::StatusSelect(..)|Act::StatusMove(..)=>crate::views::settings::status_order_action_current(st,act),
         Act::SoundControl(edit) => st.sound_control_current(edit),
+        Act::SpotifyVolume(source,_)|Act::Slide(Slide::SpotifyVolume(source))=>
+            st.spotify_control().is_some_and(|(current,_)|current==source),
         Act::ShowAppAudioRouting(on) => st.cfg.general.show_app_audio_routing != *on,
         _ => true,
     }

@@ -83,6 +83,62 @@ pub fn transport_source(expected:u64,current:u64,live:bool)->bool {
     expected!=0 && expected==current && live
 }
 
+/// Missing artwork is temporary for some providers. Try again on the
+/// already-demanded metadata reads, without adding timers or piling up work
+/// on repeated Song notifications. A successful image is not re-decoded by
+/// supplemental polls.
+#[derive(Clone, Default)]
+pub struct ArtworkRetry { next: Option<std::time::Instant>, failures: usize }
+impl ArtworkRetry {
+    pub fn due(&self, now: std::time::Instant, already_has_art: bool, event: bool) -> bool {
+        (!already_has_art || event) && self.next.is_none_or(|next| now >= next)
+    }
+    pub fn complete(&mut self, now: std::time::Instant, success: bool) {
+        use std::time::Duration;
+        const BACKOFF: [u64; 4] = [4, 12, 30, 60];
+        let seconds = if success {
+            self.failures = 0;
+            2
+        } else {
+            let at = self.failures.min(BACKOFF.len() - 1);
+            self.failures = at + 1;
+            BACKOFF[at]
+        };
+        self.next = now.checked_add(Duration::from_secs(seconds));
+    }
+}
+
+/// Keep media text and its optional artwork tied separately to their latest
+/// actual evidence. A failed/revoked artwork poll must not erase a title
+/// that was independently published by the exact session's native event.
+#[derive(Clone, Default)]
+pub struct SongEvidence { metadata: Option<RefreshLease>, art: Option<RefreshLease> }
+impl SongEvidence {
+    pub fn metadata(&mut self, lease: Option<RefreshLease>, changed: bool) {
+        if changed || lease.is_none() || self.metadata.is_some() {
+            self.metadata = lease;
+        }
+    }
+    pub fn artwork(&mut self, lease: Option<RefreshLease>, changed: bool) {
+        if changed || lease.is_none() || self.art.is_some() { self.art = lease; }
+    }
+    pub fn publish(&self) -> Option<RefreshLease> { self.metadata.or(self.art) }
+    pub fn retired(&self, current: impl Fn(RefreshLease) -> bool) -> (bool, bool) {
+        (self.metadata.is_some_and(|l| !current(l)), self.art.is_some_and(|l| !current(l)))
+    }
+    pub fn clear_artwork(&mut self) { self.art = None; }
+}
+
+/// An explicit native retry is permitted only after an unambiguous false
+/// acknowledgement, the same exact session and unchanged playback phase.
+/// A COM error, accepted write, or advanced state can never replay a click.
+pub fn retry_explicit(rejected: bool, same_session: bool, was_playing: bool, now_playing: bool,
+    play: bool, pause: bool) -> Option<ToggleMode>
+{
+    (rejected && same_session && was_playing == now_playing)
+        .then(|| toggle_mode(was_playing, false, play, pause)).flatten()
+}
+
 /// Exact reported capability, never an assumed media-key fallback.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum ToggleMode{Toggle,Play,Pause}
@@ -158,6 +214,58 @@ mod tests {
         assert!(!transport_source(0,0,true));
         // A -> B -> another A receives a newer serial, not A's old receipt.
         assert!(!transport_source(7,9,true));
+    }
+    #[test]
+    fn exact_metadata_outlives_revoked_optional_art_but_sampled_text_does_not() {
+        let gate = RefreshGate::default();
+        gate.revise(Some(target()), true);
+        let old = gate.request().unwrap();
+        let mut song = SongEvidence::default();
+        song.metadata(None, true);
+        song.metadata(Some(old), false);
+        song.artwork(Some(old), true);
+        assert_eq!(song.publish(), Some(old));
+        gate.revise(None, false);
+        assert_eq!(song.retired(|l| gate.current(l)), (false, true));
+        song.clear_artwork();
+        assert_eq!(song.publish(), None);
+
+        song.metadata(Some(old), true);
+        assert_eq!(song.retired(|l| gate.current(l)), (true, false));
+        // A genuine event can freshly prove the text on that same session.
+        song.metadata(None, false);
+        assert_eq!(song.publish(), None);
+    }
+    #[test]
+    fn unchanged_track_can_recover_art_with_bounded_failure_backoff() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut art = ArtworkRetry::default();
+        assert!(art.due(now, false, false));
+        art.complete(now, false);
+        assert!(!art.due(now + Duration::from_secs(3), false, true));
+        let next = now + Duration::from_secs(4);
+        assert!(art.due(next, false, false));
+        art.complete(next, true);
+        assert!(!art.due(next + Duration::from_secs(60), true, false));
+        assert!(art.due(next + Duration::from_secs(2), true, true));
+        art.complete(next + Duration::from_secs(2), false);
+        assert!(!art.due(next + Duration::from_secs(3), true, true));
+        for n in 1..30 {
+            art.complete(next + Duration::from_secs(n), false);
+        }
+        let max = next + Duration::from_secs(29);
+        assert!(!art.due(max + Duration::from_secs(59), false, true));
+        assert!(art.due(max + Duration::from_secs(60), false, true));
+    }
+    #[test]
+    fn only_a_rejected_toggle_can_try_explicit_transport_on_unchanged_source_and_phase() {
+        assert_eq!(retry_explicit(true, true, false, false, true, true), Some(ToggleMode::Play));
+        assert_eq!(retry_explicit(true, true, true, true, true, true), Some(ToggleMode::Pause));
+        assert_eq!(retry_explicit(false, true, false, false, true, true), None);
+        assert_eq!(retry_explicit(true, false, true, true, true, true), None);
+        assert_eq!(retry_explicit(true, true, false, true, true, true), None);
+        assert_eq!(retry_explicit(true, true, false, false, false, true), None);
     }
     #[test]
     fn only_a_proved_same_session_can_use_transient_grace() {

@@ -45,7 +45,6 @@ pub enum Tick {BookSave, DragRestore,
     /// Live wall-clock seconds, separate from timer/music and minute workers.
     ClockSecond,
     Spotify,
-    SpotifyLocalVolume,
     SpotifyVolumeExpiry,
     SpotifyVolumeDrag,
     MediaRefresh,
@@ -1561,7 +1560,6 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Tick::MediaRefresh => self.refresh_media(),
             Tick::LostTrack => {
                 let prior=self.st.spotify.connect_selected(self.st.track.is_some()).is_some();
-                let local=self.st.spotify_local_fallback();
                 let external=self.st.external_media();
                 self.cancel_native_seek();
                 self.st.track = None;
@@ -1569,7 +1567,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if self.spotify_visible && (external || prior!=self.st.spotify.connect_selected(false).is_some()){
                     // Old remote/native controls cannot survive a source transition.
                     self.reset_spotify_control();self.prime_spotify();self.later(Tick::Spotify,0);
-                }else if self.spotify_visible&&(local!=self.st.spotify_local_fallback()||!self.st.spotify.web){
+                }else if self.spotify_visible&&!self.st.spotify.web{
                     self.prime_spotify();
                 }
                 self.dirty |= topic::MEDIA;
@@ -1585,26 +1583,20 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Tick::SpotifyVolumeExpiry=>{
                 if self.spotify_visible{
-                    if self.st.spotify.transient_player&&self.st.spotify.transient_deadline().is_none_or(|t|t<=Instant::now()){
-                        self.st.spotify.volume=None;self.st.spotify.volume_observed_at=None;
-                        self.st.spotify.read_only_volume=None;self.st.spotify.local_volume_allowed=false;
-                        self.sync_spotify_control();
+                    let now=Instant::now();
+                    let q=&mut self.st.spotify;
+                    if q.volume_deadline().is_none_or(|t|t<=now){
+                        if q.volume.take().is_some(){q.volume_report_stale=true;}
+                        q.volume_observed_at=None;
                     }
+                    if q.read_only_volume_at.is_none_or(|t|!crate::spotify::fresh_observation(t,now,Duration::from_secs(20))){
+                        q.read_only_volume=None;q.read_only_volume_at=None;q.volume_report_stale=false;
+                    }
+                    self.sync_spotify_control();
                     self.dirty|=topic::MEDIA;
                 }
             }
             Tick::SpotifyVolumeDrag => self.tick_spotify_volume_drag(),
-            Tick::SpotifyLocalVolume => {
-                self.sync_media_refresh(false);
-                if self.spotify_visible&&self.spotify_transition.is_none()&&crate::spotify::local_epoch().is_some(){
-                    // Poll only the exact independently acquired native session.
-                    // An unavailable or stale scalar is never a made-up value.
-                    if !self.st.fresh_spotify_local(Instant::now())&&self.st.spotify_local_volume.is_some(){
-                        self.st.spotify_volume.retain_source(None);self.dirty|=topic::MEDIA;
-                    }
-                    crate::spotify::request_local(&self.link);self.after(Tick::SpotifyLocalVolume,1000);
-                }
-            }
             Tick::Discord => {
                 if self.st.cfg.bar.discord_enabled && self.visible {
                     crate::discord::probe(&self.link,None);
@@ -2700,18 +2692,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         let was_external=st.external_media();
         let was_connect=st.spotify.connect_selected(st.track.is_some()).is_some();
-        let was_local=st.spotify_local_fallback();
         if st.track.as_ref().map(|t|&t.app)!=track.as_ref().map(|t|&t.app) && self.level_feed.transition(false).is_some(){
             audio::stop_listening();
             st.levels=[0.;audio::BANDS];
         }
         st.track=track;
         let switched_connect=was_connect!=st.spotify.connect_selected(st.track.is_some()).is_some();
-        let switched_local=was_local!=st.spotify_local_fallback();
         if was_external!=st.external_media() || self.spotify_visible && switched_connect{
             self.reset_spotify_control();
             if self.spotify_visible&&!self.st.external_media(){self.prime_spotify();self.later(Tick::Spotify,0);}
-        }else if self.spotify_visible&&(switched_local||!self.st.spotify.web){
+        }else if self.spotify_visible&&!self.st.spotify.web{
             self.prime_spotify();
         }
         self.dirty|=topic::MEDIA;
@@ -2734,7 +2724,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // A display epoch can already be invalid in WndProc before its
         // queued Display event reaches App. Never let a delayed Spotify
         // callback rearm a retired composed consumer.
-        if matches!(&m,Msg::SpotifyLogin(..)|Msg::SpotifyReady(..)|Msg::Spotify(..)|Msg::SpotifyEarly(..)|Msg::SpotifyPlayer(..)|Msg::SpotifyLocalVolume(..)|Msg::SpotifyVolume(..)){
+        if matches!(&m,Msg::SpotifyLogin(..)|Msg::SpotifyReady(..)|Msg::Spotify(..)|Msg::SpotifyActionDone(..)|Msg::SpotifyEarly(..)|Msg::SpotifyPlayer(..)|Msg::SpotifyVolume(..)){
             self.sync_media_refresh(false);
         }
         let search_open = self.panel() == Some(&What::Start);
@@ -2774,51 +2764,50 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if view!=crate::spotify::view_epoch()||!self.spotify_visible||self.spotify_transition.is_some(){return;}
                 let latest=st.spotify_volume.finished(id);
                 let current=st.spotify_control().is_some_and(|(s,_)|*s==source);
-                let cached=if source.is_windows(){st.spotify_local_volume.as_ref()}else{st.spotify.volume.as_ref()};
-                let same_cached=cached.is_some_and(|(s,_)|*s==source);
-                let title=tr(if source.is_windows(){"Local Windows app volume"}else{"Spotify volume"});
+                let same_cached=st.spotify.volume.as_ref().is_some_and(|(s,_)|*s==source);
+                let title=tr("Spotify volume");
                 match result{
                     Ok(value) if current=>{
-                        let newer=if source.is_windows(){st.spotify_local_observed_at.is_none_or(|t|observed>=t)}else{st.spotify.volume_observed_at.is_none_or(|t|observed>=t)};
+                        let newer=st.spotify.volume_observed_at.is_none_or(|t|observed>=t);
                         if newer{
-                            let reading=if source.is_windows(){&mut st.spotify_local_volume}else{&mut st.spotify.volume};
-                            if let Some((_,level))=reading{*level=value;}
-                            if source.is_windows(){st.spotify_local_observed_at=Some(observed);}else{st.spotify.volume_observed_at=Some(observed);}
+                            if let Some((_,level))=&mut st.spotify.volume{*level=value;}
+                            st.spotify.volume_observed_at=Some(observed);
+                            st.spotify.read_only_volume=Some(value);
+                            st.spotify.read_only_volume_at=Some(observed);
+                            st.spotify.volume_report_stale=false;
                         }
                         if latest && newer && !st.spotify_volume.previewing(&source) && value!=requested{
                             self.say(title,&tr("Device reports {value}% (requested {requested}%)").replace("{value}",&value.to_string()).replace("{requested}",&requested.to_string()));
                         }
                     }
                     Err(error) if same_cached=>{
-                        // The worker has already revoked this exact lease.
-                        // Retire pending gesture state instead of replaying it
-                        // through a different provider or the next session.
-                        if source.is_windows(){st.spotify_local_volume=None;st.spotify_local_observed_at=None;st.spotify_local_muted=false;}
-                        else{st.spotify.volume=None;st.spotify.local_volume_allowed=false;}
+                        // The request lost its exact lease. Show only the
+                        // last measured Spotify scalar, with original age.
+                        if st.spotify.read_only_volume.is_none(){
+                            st.spotify.read_only_volume=st.spotify.volume.as_ref().map(|(_,v)|*v);
+                            st.spotify.read_only_volume_at=st.spotify.volume_observed_at;
+                        }
+                        st.spotify.volume_report_stale=true;
+                        st.spotify.volume=None;st.spotify.volume_observed_at=None;
                         st.spotify_volume.retain_source(None);
                         self.cancel_spotify_volume_drag_for(&source);
                         self.say(title,&error);
-                        if music_open{
-                            if source.is_windows(){self.sync_spotify_control();}
-                            else{crate::spotify::request(&self.link,crate::spotify::Command::Read);}
-                        }
+                        if music_open{crate::spotify::request_player(&self.link);}
                     }
                     _=>{}
                 }
                 self.dirty|=topic::MEDIA;
             }
-            Msg::SpotifyLocalVolume(view,epoch,reading,observed)=>{
-                if self.spotify_visible && self.spotify_transition.is_none() && view==crate::spotify::view_epoch() && st.spotify_local_fallback()
-                    && crate::spotify::local_epoch()==Some(epoch) && st.spotify_local_observed_at.is_none_or(|t|observed>=t){
-                    let was_fresh=st.fresh_spotify_local(Instant::now());
-                    let muted=reading.is_some_and(|r|r.muted);
-                    let next=reading.map(|r|(crate::spotify_volume::Source::Windows{epoch,ticket:r.ticket},r.percent));
-                    st.spotify_local_observed_at=next.as_ref().map(|_|observed);
-                    if next!=st.spotify_local_volume || muted!=st.spotify_local_muted || was_fresh!=st.fresh_spotify_local(Instant::now()){
-                        st.spotify_local_volume=next;st.spotify_local_muted=muted;
-                        let source=st.spotify_control().map(|(s,_)|s.clone());st.spotify_volume.retain_source(source.as_ref());
-                        self.dirty|=topic::MEDIA;
+            Msg::SpotifyActionDone(ticket,note)=>{
+                if st.spotify_pending==Some(ticket){
+                    st.spotify_pending=None;
+                    if music_open&&self.spotify_visible&&self.spotify_transition.is_none()&&ticket.view==crate::spotify::view_epoch(){
+                        st.spotify_action_note=note;
+                        // The worker returned current player proof first. Refill
+                        // the queue/library separately, never repeat the write.
+                        self.later(Tick::Spotify,0);
                     }
+                    self.dirty|=topic::MEDIA;
                 }
             }
             Msg::SpotifyReady(key,ticket,cached)=>{
@@ -2833,7 +2822,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if music_open && self.spotify_visible && self.spotify_transition.is_none() && !st.external_media() && epoch==crate::spotify::view_epoch()
                     && snapshot.auth==crate::spotify_web::connection()&&snapshot.provider.is_some_and(|p|p.view==epoch){
                     if !crate::spotify::current_volume_proof(&snapshot){
-                        snapshot.volume=None;snapshot.volume_observed_at=None;snapshot.read_only_volume=None;snapshot.local_volume_allowed=false;
+                        snapshot.volume=None;snapshot.volume_observed_at=None;snapshot.read_only_volume=None;snapshot.read_only_volume_at=None;
                     }
                     st.spotify.apply_player(snapshot);
                     if !st.spotify.ready {st.spotify.status=tr("Working…").into();}
@@ -2845,7 +2834,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if self.spotify_visible&&self.spotify_transition.is_none()&&!st.external_media()&&epoch==crate::spotify::view_epoch()
                     && snapshot.auth==crate::spotify_web::connection()&&snapshot.provider.is_some_and(|p|p.view==epoch){
                     if !crate::spotify::current_volume_proof(&snapshot){
-                        snapshot.volume=None;snapshot.volume_observed_at=None;snapshot.read_only_volume=None;snapshot.local_volume_allowed=false;
+                        snapshot.volume=None;snapshot.volume_observed_at=None;snapshot.read_only_volume=None;snapshot.read_only_volume_at=None;
                     }
                     // Read-only actual player proof, never a library reset or
                     // a request to show/navigate Spotify's own window.
@@ -2856,7 +2845,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Msg::Spotify(epoch,mut snapshot)=>{
                 if music_open && self.spotify_visible && self.spotify_transition.is_none() && !st.external_media() && epoch==crate::spotify::view_epoch() && snapshot.auth==crate::spotify_web::connection(){
                     if !crate::spotify::current_volume_proof(&snapshot){
-                        snapshot.volume=None;snapshot.volume_observed_at=None;snapshot.read_only_volume=None;snapshot.local_volume_allowed=false;
+                        snapshot.volume=None;snapshot.volume_observed_at=None;snapshot.read_only_volume=None;snapshot.read_only_volume_at=None;
                     }
                     snapshot.preserve_measured_volume(&st.spotify);
                     if st.spotify.heading!=snapshot.heading{st.music_offset[1]=0;}
@@ -4493,7 +4482,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn revoke_spotify_demand(&mut self){
         self.spotify_transition=None;
         if std::mem::take(&mut self.spotify_visible){self.reset_spotify_control();}
-        self.cancel(Tick::Spotify);self.cancel(Tick::SpotifyLocalVolume);
+        self.cancel(Tick::Spotify);
     }
     fn prime_spotify(&mut self){
         if !self.spotify_visible||self.st.external_media()||self.run.hands_off||self.run.trial{return;}
@@ -4502,13 +4491,6 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.reset_spotify_control();self.st.spotify=Default::default();self.st.spotify.auth=auth;
         }
         if pending{return;}
-        if auth.is_none(){
-            // A closed empty pill does not enumerate native mixer sessions.
-            // An actual native Spotify track (or explicit Music panel) can
-            // acquire the separate exact local Windows proof before UIA.
-            self.st.spotify.local_volume_allowed=self.spotify_music_composed()
-                ||self.st.track.as_ref().is_some_and(|t|media::spotify_source(&t.app));
-        }
         self.sync_spotify_control();
     }
     /// A physical panel change always invalidates old library commands and
@@ -4523,47 +4505,36 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
     }
     fn transition_spotify_view(&mut self,opening_music:bool){
-        use crate::spotify_volume::Source;
         self.cancel_native_seek();
+        self.st.spotify_pending=None;self.st.spotify_action_note=None;
         let now=Instant::now();let auth=crate::spotify_web::connection();
         let target=self.media_refresh_target();
         let eligible=self.spotify_visible&&target.is_some()&&!self.st.external_media()
             &&!crate::spotify_web::login_pending()&&auth==self.st.spotify.auth
             &&self.st.spotify.control_view==crate::spotify::view_epoch()&&crate::spotify::current_volume_proof(&self.st.spotify);
         let web=eligible&&self.st.spotify.fresh_player(now)&&self.st.spotify.provider.is_some_and(|p|p.web&&p.view==crate::spotify::view_epoch());
-        let current=self.st.spotify_control().map(|(s,_)|s.clone());
-        let local=eligible&&self.st.fresh_spotify_local(now)&&current.as_ref().is_some_and(Source::is_windows);
-        if !web&&!local{
+        if !web{
             self.reset_spotify_control();
             let mut old=std::mem::take(&mut self.st.spotify);
             self.st.spotify.auth=auth;self.st.spotify.web=auth.is_some();
             if !crate::spotify_web::login_pending(){self.st.spotify.take_library(&mut old);}
             return;
         }
+        let source=self.st.spotify_control().map(|(s,_)|s.clone());
         self.spotify_transition=if opening_music{target}else{None};
-        let source=current.as_ref().filter(|s|if s.is_windows(){local}else{web});
         self.cancel_spotify_volume_drag();
-        let (view,next)=crate::spotify::rotate_view(source);
+        let (view,next)=crate::spotify::rotate_view(source.as_ref());
         self.st.spotify_volume.retain_source(None);
         let mut old=std::mem::take(&mut self.st.spotify);
         self.st.spotify.auth=auth;self.st.spotify.web=auth.is_some();
         self.st.spotify.take_library(&mut old);
-        if web{self.st.spotify.apply_player(old);if let Some(p)=&mut self.st.spotify.provider{p.view=view;}}
-        else{self.st.spotify.auth=auth;self.st.spotify.web=auth.is_some();self.st.spotify.local_volume_allowed=local;}
+        self.st.spotify.apply_player(old);
+        if let Some(p)=&mut self.st.spotify.provider{p.view=view;}
         self.st.spotify.control_view=view;
-        match next{
-            Some(new@Source::Web(..))=>{
-                if let Some((source,_))=&mut self.st.spotify.volume{*source=new;}
-                self.st.spotify_local_volume=None;self.st.spotify_local_observed_at=None;self.st.spotify_local_muted=false;
-            }
-            Some(new@Source::Windows{..})=>{
-                if let Some((source,_))=&mut self.st.spotify_local_volume{*source=new;}
-                self.st.spotify.volume=None;
-            }
-            None=>{
-                self.st.spotify.volume=None;self.st.spotify_local_volume=None;
-                self.st.spotify_local_observed_at=None;self.st.spotify_local_muted=false;
-            }
+        if let (Some(new),Some((source,_)))=(next,&mut self.st.spotify.volume){
+            *source=new;
+        }else{
+            self.st.spotify.volume=None;self.st.spotify.volume_observed_at=None;
         }
         self.sync_spotify_control();self.dirty|=topic::MEDIA;
     }
@@ -4571,50 +4542,44 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// interaction can reach the worker.
     pub(crate) fn reset_spotify_control(&mut self){
         self.cancel_spotify_volume_drag();self.cancel_native_seek();self.spotify_transition=None;
+        self.st.spotify_pending=None;self.st.spotify_action_note=None;
         crate::spotify::reset_view();
         if self.spotify_initial_queue.is_some(){
             self.spotify_initial_queue=(self.panel()==Some(&What::Music)).then(crate::spotify::view_epoch);
         }
-        self.cancel(Tick::SpotifyVolumeExpiry);self.cancel(Tick::SpotifyLocalVolume);
+        self.cancel(Tick::SpotifyVolumeExpiry);
         self.st.spotify.volume=None;self.st.spotify.read_only_volume=None;
-        self.st.spotify.local_volume_allowed=false;self.st.spotify.provider=None;
-        self.st.spotify.connect=None;self.st.spotify.transient_player=false;
+        self.st.spotify.read_only_volume_at=None;self.st.spotify.volume_report_stale=false;self.st.spotify.provider=None;
+        self.st.spotify.connect=None;self.st.spotify.native_target=None;self.st.spotify.transient_player=false;
         self.st.spotify.player_observed_at=None;self.st.spotify.volume_observed_at=None;
         self.st.spotify.volume_failure_serial=0;self.st.spotify.control_view=0;
-        self.st.spotify_local_volume=None;self.st.spotify_local_observed_at=None;self.st.spotify_local_muted=false;
         self.st.spotify_volume.retain_source(None);
         self.dirty|=topic::MEDIA;
     }
     fn sync_spotify_control(&mut self){
         use crate::spotify_volume::{Mode,Source};
         if !self.spotify_visible||self.st.external_media()||self.run.hands_off||self.run.trial{return;}
-        let transition=self.spotify_transition.is_some();
         self.cancel(Tick::SpotifyVolumeExpiry);
-        // The same twenty-second maximum also retires a closed-pill Connect
-        // title if a fresh native/HTTP read is stalled; no phantom track.
-        if let Some(deadline)=self.st.spotify.transient_deadline().or_else(||self.st.spotify.player_observed_at.map(|t|t+Duration::from_secs(20))).filter(|t|*t>Instant::now()){
+        let now=Instant::now();
+        let q=&self.st.spotify;
+        if let Some(deadline)=[q.volume_deadline(),q.player_observed_at.map(|t|t+Duration::from_secs(20)),
+            q.read_only_volume_at.map(|t|t+Duration::from_secs(20))].into_iter().flatten().filter(|t|*t>now).min(){
             self.at(Tick::SpotifyVolumeExpiry,deadline);
         }
-        let native_allowed=self.spotify_music_composed()||self.st.track.as_ref().is_some_and(|t|media::spotify_source(&t.app));
         let st=&mut self.st;
         st.spotify.control_view=crate::spotify::view_epoch();
-        let local=native_allowed&&st.spotify_local_fallback();
-        let selected=crate::spotify::current_volume_proof(&st.spotify)&&st.spotify.connect_selected(st.track.is_some()).is_some_and(|d|
-            matches!(&st.spotify.volume,Some((Source::Web(id,_),_)) if id==&d.id));
+        let selected=!st.spotify.transient_player&&st.spotify.fresh_player(now)
+            &&st.spotify.provider.is_some_and(|p|p.web&&p.view==st.spotify.control_view)
+            &&st.spotify.volume_deadline().is_some_and(|t|t>now)
+            &&crate::spotify::current_volume_proof(&st.spotify)
+            &&st.spotify.connect_selected(st.track.is_some()).is_some_and(|d|
+                matches!(&st.spotify.volume,Some((Source::Web(id,_),_)) if id==&d.id)
+                &&st.spotify.auth.is_some_and(|auth|!crate::spotify::web_volume_denied(auth,&d.id)));
         if let Some((Source::Web(_,epoch),_))=st.spotify.volume.as_mut().filter(|_|selected){
             *epoch=crate::spotify::control_mode(Mode::Web,*epoch==0);
-            st.spotify_local_volume=None;st.spotify_local_observed_at=None;st.spotify_local_muted=false;
-        }else if local{
-            let epoch=crate::spotify::control_mode(Mode::Windows,false);
-            if st.spotify_local_volume.as_ref().is_some_and(|(source,_)|source.epoch()!=epoch){st.spotify_local_volume=None;st.spotify_local_observed_at=None;st.spotify_local_muted=false;}
-            if !transition{crate::spotify::request_local(&self.link);}
-        }else{
-            crate::spotify::control_mode(Mode::Off,false);
-            st.spotify_local_volume=None;st.spotify_local_observed_at=None;st.spotify_local_muted=false;
-        }
+        }else{crate::spotify::control_mode(Mode::Off,false);}
         let source=st.spotify_control().map(|(s,_)|s.clone());
         st.spotify_volume.retain_source(source.as_ref());
-        if local&&!selected&&!transition{self.later(Tick::SpotifyLocalVolume,1000);}else{self.cancel(Tick::SpotifyLocalVolume);}
     }
     pub(crate) fn clipboard_preview_visible(&self) -> bool {
         self.visible && self.panel() == Some(&What::Clips)

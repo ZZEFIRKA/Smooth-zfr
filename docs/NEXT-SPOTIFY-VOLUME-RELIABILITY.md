@@ -1,5 +1,7 @@
 # Spotify volume and tray repeat reliability (review)
 
+> Historical review. The separate Windows app-volume route below is superseded by the [current internal Spotify volume rule](SPOTIFY-VOLUME-ACCEPTANCE.md); the tray review remains independent.
+
 - Current active, named, unrestricted Connect device still takes priority when the displayed player matches. Existing player GET can publish measured volume before slow library pages complete; volume writes have a separate, bounded latest-value worker. No new API scope or credentials. Every write rechecks the exact view/account/device; stale requests and failed writes are not replayed through another provider.
 - A temporary player read failure can keep the last measured same-account/view/source volume for at most 20 seconds, with a new live device check before a write. More recent measured write readback wins over delayed library results. Cached data does not authorize playback/like actions, and a known remote/unknown device or a rejected write cannot create local permission.
 - Without an authorized account, start the existing strict local mixer probe immediately on opening Music. When a current Computer cannot report its adjustable Connect volume, an independently verified local Spotify session may offer **Local Windows app volume** only with native Spotify player evidence and exact local session proof. A remote Computer name is not proof of this PC. Never change system master, browser, unrelated app, routes or session mute.

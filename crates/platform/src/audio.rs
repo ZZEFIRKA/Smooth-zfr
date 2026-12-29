@@ -20,7 +20,7 @@ mod visualizer;
 mod route;
 #[path = "audio_spotify_session.rs"] mod spotify_session;
 #[path = "audio_mixer_order.rs"] mod mixer_order;
-pub use spotify_session::{SpotifySessionMixer,SpotifySessionReading,SpotifySessionError};
+pub use spotify_session::SpotifyDesktopProcess;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndpointKind { Output, Input }

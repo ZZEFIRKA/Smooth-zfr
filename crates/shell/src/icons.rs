@@ -15,8 +15,41 @@ pub const ACCOUNT: &str = "account-photo:";
 pub const BIG: &str = "big:";
 pub const BROWSER: &str = "browser-icon:";
 
+/// Only the provider's public artwork path, never an arbitrary URL,
+/// bearer, query, redirect target, local path, or playlist dependency.
+pub const SPOTIFY_ART: &str = "spotify-current-art:";
+pub fn spotify_art_key(url: &str) -> Option<String> {
+    let path = [
+        "https://i.scdn.co/image/",
+        "https://image-cdn-ak.spotifycdn.com/image/",
+        "https://image-cdn-fa.spotifycdn.com/image/",
+    ].into_iter().find_map(|prefix| url.strip_prefix(prefix))?;
+    if path.is_empty() || path.len() > 256 || !path.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+        return None;
+    }
+    Some(format!("{SPOTIFY_ART}{url}"))
+}
+
+#[test]
+fn current_spotify_art_is_bound_to_a_public_cdn_object() {
+    assert!(spotify_art_key("https://i.scdn.co/image/ab67616d00001e02a").is_some());
+    for url in [
+        "http://i.scdn.co/image/a", "https://i.scdn.co.evil.example/image/a",
+        "https://i.scdn.co@evil.example/image/a", "https://i.scdn.co/image/a?private=1",
+        "https://i.scdn.co/image/a#part", "https://i.scdn.co/image/../a",
+        "https://i.scdn.co/image/%2fa", "https://i.scdn.co/image/",
+    ] { assert!(spotify_art_key(url).is_none(), "{url}"); }
+}
+
 /// Slow; runs on a worker thread.
 pub fn load(key: &str) -> Option<Pixels> {
+    if let Some(url) = key.strip_prefix(SPOTIFY_ART) {
+        if spotify_art_key(url).as_deref() != Some(key) { return None; }
+        // A nonempty header keeps WinHTTP redirect policy at NEVER;
+        // authorization is deliberately not attached to public CDN artwork.
+        let bytes = smooth_platform::web::request(url, 4 * 1024 * 1024, |_| {}, "GET", "Accept: image/*\r\n", "").ok()?;
+        return image::decode_bounded_scaled(&bytes, 128, 8_000_000).ok();
+    }
     if let Some(exe) = key.strip_prefix(BROWSER) {
         return apps::browser_icon(exe, SIZE.load(Relaxed));
     }

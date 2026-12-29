@@ -614,16 +614,29 @@ fn player_line(ui: &mut Ui, r: Rect, v: f32, slide: Slide, label: &str) {
     spot.role = Role::Slider;
     spot.glow = None;
 }
+fn spotify_command(st:&State,cmd:crate::spotify::Command)->Act{
+    let q=&st.spotify;
+    q.rendered_command(cmd,st.track.is_some()).filter(|cmd|!st.spotify_action_pending()||!matches!(cmd,crate::spotify::Command::Device(..)))
+        .map_or(Act::None,|cmd|Act::Spotify(cmd,q.provider))
+}
 pub(crate) fn transport_action(st:&State,cmd:smooth_platform::media::Cmd)->Act {
     use smooth_platform::media::Cmd;
     let q=&st.spotify;
     let t=st.track.as_ref();
     if q.connect_selected(t.is_some()).is_some(){
-        q.rendered_command(crate::spotify::Command::Transport(cmd),t.is_some())
-            .map_or(Act::None,|cmd|Act::Spotify(cmd,q.provider))
+        spotify_command(st,crate::spotify::Command::Transport(cmd))
     }else if t.is_some_and(|t|match cmd{Cmd::Prev=>t.can_prev,Cmd::Toggle=>t.can_toggle,Cmd::Next=>t.can_next,_=>false}){
         Act::Media(cmd.bind(st.media_source))
     }else{Act::None}
+}
+
+/// The denial is account/device scoped independently of whether that player
+/// also reports a usable percentage. A stale/unselected player cannot lend
+/// its error to another source or a later view.
+fn spotify_volume_denied_current(st:&State,lookup:impl FnOnce(crate::spotify_web::Ticket,&str)->bool)->bool{
+    let q=&st.spotify;let view=crate::spotify::view_epoch();
+    q.control_view==view&&q.provider.is_some_and(|p|p.web&&p.view==view)&&!q.transient_player&&q.fresh_player(std::time::Instant::now())
+        &&q.auth.zip(q.connect_selected(st.track.is_some())).is_some_and(|(auth,d)|lookup(auth,&d.id))
 }
 
 pub fn music(ui: &mut Ui) {
@@ -637,7 +650,7 @@ pub fn music(ui: &mut Ui) {
     let green = rgb(0x1ed760);
     let q = &st.spotify;
     let native=st.track.is_some();
-    let command=|cmd|q.rendered_command(cmd,native).map_or(Act::None,|cmd|Act::Spotify(cmd,q.provider));
+    let command=|cmd|spotify_command(st,cmd);
     let connect=q.connect.as_ref().filter(|_|q.web && q.provider.is_some_and(|p|p.web));
     let selected=q.connect_selected(native);
     let layout=smooth_core::player_layout::Player::new(ui.p.area());
@@ -680,8 +693,15 @@ pub fn music(ui: &mut Ui) {
                 }
                 ui.spot(tab, label, 8.0, command(cmd)).tip=Some(label.into());
             }
-            let status=if !q.status.is_empty(){q.status.as_str()}else if q.history{tr("History")}else{tr("Up next")};
-            ui.text(status,column.status,11.5,600,if q.status.is_empty(){c.dim}else{c.warn});
+            let pending=st.spotify_action_pending();
+            let notice=st.spotify_action_note.as_deref().or_else(||q.visible_status());
+            let status=if pending{tr("Sending to Spotify…")}else if let Some(note)=notice{note}else if q.history{tr("History")}else{tr("Up next")};
+            ui.text(status,column.status,11.5,600,if pending{c.text}else if notice.is_some(){c.warn}else{c.dim});
+            // Errors often exceed this narrow label; hover reveals the exact
+            // result even when cached queue rows are still visible.
+            if (pending||notice.is_some())&&column.status.h>0.0&&column.status.w>0.0{
+                let notice=ui.spot(column.status,status,0.0,Act::None);notice.role=Role::Label;notice.glow=None;notice.tip=Some(status.into());
+            }
         } else {
             ui.text(
                 if col == 0 {
@@ -708,8 +728,8 @@ pub fn music(ui: &mut Ui) {
         if rows.is_empty() && list.h>=22.0 {
             if col == 1 && !q.ready {
                 ui.button(list.cut_top(34.0), None, tr("Open Spotify"), Kind::Normal, Act::Url("spotify:".into()));
-            } else if col == 2 && !q.status.is_empty() {
-                ui.para(&q.status, list.inset(6.0, 3.0), 12.0, c.dim);
+            } else if let Some(notice)=q.visible_status().filter(|_|col==2) {
+                ui.para(notice, list.inset(6.0, 3.0), 12.0, c.dim);
             } else {
                 ui.center(tr("No matches"), list.cut_top(40.0), 12.0, 400, c.dim);
             }
@@ -748,9 +768,14 @@ pub fn music(ui: &mut Ui) {
         }
     }
     let (art,mut title,like)=footer.track_parts();
-    let web_art=selected.and_then(|d|d.uri.as_ref()).and_then(|uri|q.ids.iter().find_map(|(key,id)|{
-        if id==uri{q.art.get(key).and_then(|key|st.icon(key))}else{None}
-    }));
+    let web_art=selected.and_then(|d| {
+        let fresh=q.fresh_player(std::time::Instant::now())&&!q.transient_player;
+        let art=|key:&String| if fresh { st.icon(key) }
+            else { st.icons.borrow().get(key).and_then(Clone::clone) };
+        d.artwork.as_ref().and_then(art).or_else(||d.uri.as_ref().and_then(|uri|q.ids.iter().find_map(|(key,id)|{
+            if id==uri{q.art.get(key).and_then(art)}else{None}
+        })))
+    });
     if let Some(image)=web_art {
         ui.p.image(&image,art,7.0,1.0);
     }else if let Some(k) = st.cover.as_ref().filter(|_|selected.is_none()) {
@@ -767,7 +792,7 @@ pub fn music(ui: &mut Ui) {
     }
     let like_action=command(Like);
     let can_like=!matches!(like_action,Act::None);
-    let liked=q.liked&&can_like;
+    let liked=q.liked&&(can_like||st.spotify_action_pending());
     ui.p.circle(like.cx(), like.cy(), 9.0, if liked { green } else { c.track });
     ui.p.icon(if liked { g::CHECK } else { g::ADD }, like, 11.0, if liked { rgb(0x111111) } else if can_like{c.text}else{c.dim});
     if can_like{ui.spot(like,tr("Save to library"),14.0,like_action).tip=Some(q.library_label.clone());}
@@ -791,7 +816,7 @@ pub fn music(ui: &mut Ui) {
         ('\u{E8EE}', tr("Repeat"), command(Repeat), q.repeat),
     ].into_iter().zip(footer.key_cells()) {
         let enabled=!matches!(act,Act::None);
-        let on=on&&enabled;
+        let on=on&&(enabled||st.spotify_action_pending());
         let main = gl == g::PLAY || gl == g::PAUSE;
         if main {
             ui.p.circle(k.cx(), k.cy(), 16.0f32.min((k.w.min(k.h)/2.0-1.0).max(1.0)), c.text);
@@ -831,36 +856,43 @@ pub fn music(ui: &mut Ui) {
         if t.can_seek{player_line(ui,seek,(t.now()/t.duration) as f32,Slide::Seek(st.media_source),tr("Seek"));}
         else{let b=seek.center(seek.w,3.0);ui.p.fill(b,1.5,c.track);ui.p.fill(rect(b.x,b.y,b.w*(t.now()/t.duration) as f32,b.h),1.5,c.dim);}
     }
-    use crate::spotify_volume::Display;
-    let reported=q.read_only_volume.filter(|_|crate::spotify::current_volume_proof(q)&&(!q.web||selected.is_some()));
-    if let Display::Adjustable(source, actual) = crate::spotify_volume::display(st.spotify_control(), reported) {
-        let percent = st.spotify_volume.shown(source, actual);
-        let v = f32::from(percent) / 100.0;
-        let volume=footer.volume_parts(source.is_windows());
-        if source.is_windows(){
-            // The Windows scalar is distinct from Spotify's playback/Connect
-            // control, and changing it never clears an independent mute.
-            ui.p.icon(if st.spotify_local_muted{g::MUTE}else{g::VOLUME[(v*3.0).ceil() as usize]},volume.icon,14.0,c.dim);
-            let text=if st.spotify_local_muted{tr("Windows app muted")}else{tr("Local Windows app volume")};
-            ui.right(&format!("{percent}%"),volume.percent,11.0,500,c.dim);
-            ui.text(text,volume.name,10.5,400,c.dim);
-            player_line(ui,volume.slider,v,Slide::SpotifyVolume(source.clone()),tr("Spotify Windows app volume"));
-        }else{
-            let (glyph,label,target)=
-                if percent==0{(g::MUTE,tr("Unmute Spotify"),st.spotify_volume.unmute(source))}else{(g::VOLUME[(v*3.0).ceil() as usize],tr("Mute Spotify"),0)};
-            ui.icon_button(volume.icon,glyph,label,Act::SpotifyVolume(source.clone(),target));
-            ui.right(&format!("{percent}%"),volume.percent,11.0,500,c.dim);
-            player_line(ui,volume.slider,v,Slide::SpotifyVolume(source.clone()),tr("Spotify player volume"));
-        }
-    } else {
+    // This is the volume inside Spotify. A Windows mixer session is not
+    // interchangeable with a Connect device and must never appear here.
+    if let Some((source,actual))=st.spotify_control() {
+        let percent=st.spotify_volume.shown(source,*actual);
+        let v=f32::from(percent)/100.0;
+        let volume=footer.volume_parts(false);
+        let (glyph,label,target)=if percent==0{(g::MUTE,tr("Unmute Spotify"),st.spotify_volume.unmute(source))}
+            else{(g::VOLUME[(v*3.0).ceil() as usize],tr("Mute Spotify"),0)};
+        ui.icon_button(volume.icon,glyph,label,Act::SpotifyVolume(source.clone(),target));
+        ui.right(&format!("{percent}%"),volume.percent,11.0,500,c.dim);
+        player_line(ui,volume.slider,v,Slide::SpotifyVolume(source.clone()),tr("Spotify player volume"));
+    }else{
         let mut right=footer.volume;right.cut_left(if footer.compact{4.0}else{14.0});
-        ui.p.icon(g::VOLUME[0], right.cut_left(32.0), 14.0, c.dim);
-        match crate::spotify_volume::display(st.spotify_control(), reported) {
-            Display::ReadOnly(value) => {
-                ui.text(&format!("{value}% · {}", tr("Read-only")), right.cut_top(18.0), 11.5, 500, c.dim);
-                ui.text(tr("Adjust in Spotify"), right.cut_top(18.0), 10.5, 400, c.dim);
-            }
-            _ => ui.text(tr("Volume unavailable"), right, 10.5, 400, c.dim),
+        ui.p.icon(g::VOLUME[0],right.cut_left(32.0),14.0,c.dim);
+        let area=right;
+        let denied=spotify_volume_denied_current(st,crate::spotify::exact_web_volume_denial);
+        let notice=if let Some((value,stale))=st.spotify_reported_volume(){
+            // A measured read-only value can briefly bridge a failed read,
+            // but never restore a slider or claim the old scalar is current.
+            let label=if stale{tr("Last known value")}else{tr("Read-only")};
+            let text=format!("{value}% · {label}");
+            let reason=tr(if denied{"Spotify denied volume (HTTP 403)"}else{"Adjust in Spotify"});
+            ui.text(&text,right.cut_top(18.0),11.5,500,c.dim);
+            ui.text(reason,right.cut_top(18.0),10.5,400,c.dim);
+            format!("{text} · {reason}")
+        }else if denied{
+            let label=tr("Volume unavailable");let reason=tr("Spotify denied volume (HTTP 403)");
+            ui.text(label,right.cut_top(18.0),10.5,400,c.dim);
+            ui.text(reason,right.cut_top(18.0),10.5,400,c.dim);
+            format!("{label} · {reason}")
+        }else{
+            let label=tr("Volume unavailable");ui.text(label,right,10.5,400,c.dim);label.into()
+        };
+        if area.w>0.0&&area.h>0.0{
+            // No actionable UIA target; hover or a screen reader exposes
+            // the exact state/error even in a narrow player footer.
+            let status=ui.spot(area,&notice,0.0,Act::None);status.role=Role::Label;status.glow=None;status.tip=Some(notice);
         }
     }
 }
@@ -908,31 +940,48 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
         st.spotify.items=(0..8).map(|i|(format!("Queue track {i}"),"Singer".into())).collect();
         st.spotify.ids.insert((2,0),"synthetic:queue:0".into());
         st.spotify.library_label="Save track".into();
-        for (mode,native_track,device) in [(Mode::Web,true,Some(true)),(Mode::Web,true,Some(false)),(Mode::Web,false,Some(false)),(Mode::Web,false,None),(Mode::Windows,true,None),(Mode::Off,true,None)]{
-            st.spotify.connect=device.map(|computer|crate::spotify::ConnectPlayer{id:"synthetic-device".into(),name:"Exact PC".into(),computer,title:"Connect song".into(),artist:"Connect artist".into(),uri:Some("spotify:track:item".into()),playing:false,liked:Some(false),progress:Some((1500,3000))});
+        // A pending exact Web command retires only Web mutations, not refresh,
+        // navigation, or authenticated volume. Never start the worker here.
+        st.spotify.web=true;st.spotify.auth=Some(crate::spotify_web::fixture_ticket());
+        st.spotify.provider=Some(ProviderKey{web:true,view:spotify::view_epoch(),revision:3});
+        st.spotify.connect=Some(crate::spotify::ConnectPlayer{id:"pending-device".into(),name:"Pending PC".into(),computer:true,title:"Song".into(),artist:"Artist".into(),uri:Some("spotify:track:pending".into()),artwork:None,playing:false,liked:Some(false),progress:None});
+        st.spotify.player_observed_at=Some(Instant::now());
+        assert!(st.spotify.rendered_command(Command::Transport(Cmd::Toggle),false).is_some());
+        st.spotify_pending=Some(crate::spotify::ActionTicket::fixture());
+        let pending_ctx=Ctx{apps:0,monitor:1,w:1000.0,h:700.0};
+        gfx.offscreen(728,460,1.0,|p|{
+            let mut ui=Ui::new(p,&st,pending_ctx);music(&mut ui);
+            let spots=&ui.out.spots;
+            assert!(spots.iter().any(|s|matches!(&s.act,Act::Spotify(Command::Read,_))));
+            assert!(spots.iter().any(|s|s.role==Role::Label&&s.label==tr("Sending to Spotify…")));
+            assert!(!spots.iter().any(|s|matches!(&s.act,Act::Spotify(Command::Device(..),_))));
+        })?;
+        st.spotify_pending=None;
+        for (mode,native_track,device) in [(Mode::Web,true,Some(true)),(Mode::Web,true,Some(false)),(Mode::Web,false,Some(false)),(Mode::Web,false,None),(Mode::Off,true,None)]{
+            st.spotify.connect=device.map(|computer|crate::spotify::ConnectPlayer{id:"synthetic-device".into(),name:"Exact PC".into(),computer,title:"Connect song".into(),artist:"Connect artist".into(),uri:Some("spotify:track:item".into()),artwork:None,playing:false,liked:Some(false),progress:Some((1500,3000))});
             st.track=native_track.then(||track.clone());
             if native_track {st.track.as_mut().unwrap().app="Spotify.exe".into();}
             let selected=device.is_some_and(|computer|computer||!native_track);
             st.media_source=if native_track{42}else{0};
             let epoch=spotify::control_mode(mode,true);
-            let provider=ProviderKey{web:mode==Mode::Web,view:42,revision:7};
-            st.spotify.web=mode==Mode::Web;st.spotify.provider=Some(provider);st.spotify.control_view=spotify::view_epoch();
-            st.spotify.volume=None;st.spotify.local_volume_allowed=false;st.spotify_local_volume=None;
-            st.spotify.read_only_volume=None;
+            let provider=ProviderKey{web:mode==Mode::Web,view:spotify::view_epoch(),revision:7};
+            st.spotify.web=mode==Mode::Web;st.spotify.auth=(mode==Mode::Web).then(crate::spotify_web::fixture_ticket);
+            st.spotify.provider=Some(provider);st.spotify.control_view=spotify::view_epoch();
+            st.spotify.volume=None;st.spotify.volume_observed_at=None;
+            st.spotify.player_observed_at=device.map(|_|Instant::now());
+            st.spotify.read_only_volume=None;st.spotify.read_only_volume_at=None;st.spotify.volume_report_stale=false;
             let source=match mode{
                 Mode::Web if device.is_some()=>{
                     let source=Source::Web("synthetic-device".into(),epoch);
-                    st.spotify.volume=Some((source.clone(),37));selected.then_some(source)
-                }
-                Mode::Windows=>{
-                    let source=Source::Windows{epoch,ticket:23};
-                    st.spotify.local_volume_allowed=true;st.spotify_local_volume=Some((source.clone(),37));st.spotify_local_observed_at=Some(std::time::Instant::now());Some(source)
+                    st.spotify.volume=Some((source.clone(),37));st.spotify.volume_observed_at=Some(Instant::now());selected.then_some(source)
                 }
                 Mode::Off|Mode::Web=>{st.spotify.read_only_volume=Some(37);None}
             };
             for (physical_w,physical_h,scale,edge_offset) in [(1920.0,1080.0,1.25,5),(1280.0,720.0,2.0,5),(768.0,1366.0,2.0,5),
                 (1080.0,1920.0,2.5,5),(1366.0,768.0,2.8,5),(1280.0,720.0,2.8,5),(1280.0,720.0,2.8,36)] {
                 st.cfg.bar.edge_offset=edge_offset;
+                if st.spotify.player_observed_at.is_some(){st.spotify.player_observed_at=Some(Instant::now());}
+                if st.spotify.volume_observed_at.is_some(){st.spotify.volume_observed_at=Some(Instant::now());}
                 let(ctx_w,ctx_h)=(physical_w/scale,physical_h/scale);
                 let ctx=Ctx{apps:0,monitor:1,w:ctx_w,h:ctx_h};
                 let(w,h)=smooth_core::player_layout::size(ctx_w,ctx_h-crate::layout::strip(&st));
@@ -941,6 +990,7 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
                     let mut ui=Ui::new(p,&st,ctx);
                     music(&mut ui);
                     let spots=&ui.out.spots;
+                    assert!(!spots.iter().any(|s|matches!(&s.act,Act::Slide(Slide::Volume|Slide::App(_))|Act::MuteApp(..))),"no Windows mixer control in Spotify");
                     let volume:Vec<_>=spots.iter().filter(|s|matches!(&s.act,Act::Slide(Slide::SpotifyVolume(_)))).collect();
                     match &source {
                         Some(expected)=>{
@@ -948,14 +998,15 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
                             let s=volume[0];
                             assert!(matches!(&s.act,Act::Slide(Slide::SpotifyVolume(actual)) if actual==expected));
                             assert_eq!(s.role,Role::Slider);
-                            assert_eq!(s.r,layout.footer.volume_parts(expected.is_windows()).slider);
-                            assert_eq!(s.label,tr(if expected.is_windows(){"Spotify Windows app volume"}else{"Spotify player volume"}));
+                            assert_eq!(s.r,layout.footer.volume_parts(false).slider);
+                            assert_eq!(s.label,tr("Spotify player volume"));
+                            assert_eq!(s.navigation_role(&st),Role::Slider);
                             assert!(s.r.w>=30.0&&s.r.h>=12.0&&(s.value-0.37).abs()<0.01,"{:?}",s.r);
                         }
                         None=>assert!(volume.is_empty()),
                     }
                     let mute=spots.iter().filter(|s|matches!(&s.act,Act::SpotifyVolume(_, _))).collect::<Vec<_>>();
-                    if let Some(expected)=source.as_ref().filter(|s|!s.is_windows()){
+                    if let Some(expected)=source.as_ref(){
                         assert_eq!(mute.len(),1);
                         assert!(matches!(&mute[0].act,Act::SpotifyVolume(actual,0) if actual==expected));
                     }else{assert!(mute.is_empty());}
@@ -968,7 +1019,7 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
                     }
                     for wanted in [Cmd::Prev,Cmd::Toggle,Cmd::Next] {
                         let matching=spots.iter().any(|s|if selected{
-                            matches!(&s.act,Act::Spotify(Command::Device(ConnectAction::Transport(cmd),id),Some(key)) if *cmd==wanted&&*key==provider&&id=="synthetic-device")
+                            matches!(&s.act,Act::Spotify(Command::Device(ConnectAction::Transport(cmd,uri,_),id),Some(key)) if *cmd==wanted&&*key==provider&&id=="synthetic-device"&&!uri.is_empty())
                         }else{matches!(&s.act,Act::Media(cmd) if *cmd==wanted.bind(st.media_source))});
                         assert_eq!(matching,selected||native_track);
                     }
@@ -981,7 +1032,7 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
                     // The real renderer's clickable rectangles must stay
                     // visible and mutually exclusive across the dense footer.
                     let targets:Vec<_>=spots.iter().filter(|s|matches!(&s.act,
-                        Act::Spotify(Command::Like|Command::Shuffle|Command::Repeat|Command::Transport(_)|Command::Device(ConnectAction::Transport(_)|ConnectAction::Like(..)|ConnectAction::Shuffle|ConnectAction::Repeat,_),_)|
+                        Act::Spotify(Command::Like|Command::Shuffle|Command::Repeat|Command::Transport(_)|Command::Device(ConnectAction::Transport(..)|ConnectAction::Like(..)|ConnectAction::Shuffle(..)|ConnectAction::Repeat(..),_),_)|
                         Act::Media(Cmd::Bound(_, _))|Act::Slide(Slide::Seek(_)|Slide::SpotifyVolume(_))|Act::SpotifyVolume(_,_)
                     )).collect();
                     for (i,a) in targets.iter().enumerate(){
@@ -996,6 +1047,69 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
                 })?;
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn spotify_volume_denial_matches_current_device_even_without_any_scalar(){
+    use crate::spotify::{self,ConnectPlayer};use crate::spotify_volume::ProviderKey;
+    use smooth_core::config::{Config,Lang};use smooth_platform::util::SystemLook;
+    use std::time::{Duration,Instant};
+    let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+    let auth=crate::spotify_web::fixture_ticket();let view=spotify::view_epoch();
+    st.spotify.web=true;st.spotify.auth=Some(auth);st.spotify.provider=Some(ProviderKey{web:true,view,revision:1});st.spotify.control_view=view;
+    st.spotify.connect=Some(ConnectPlayer{id:"denied-device".into(),name:"Fixture".into(),computer:true,title:"Song".into(),artist:"Artist".into(),uri:Some("spotify:track:one".into()),artwork:None,playing:false,liked:Some(false),progress:None});
+    st.spotify.player_observed_at=Some(Instant::now()); // current identity, no scalar proof at all
+    let denied=|ticket,id:&str|ticket==auth&&id=="denied-device";
+    assert!(spotify_volume_denied_current(&st,denied));
+    st.spotify.connect.as_mut().unwrap().id="different".into();assert!(!spotify_volume_denied_current(&st,denied));
+    st.spotify.connect.as_mut().unwrap().id="denied-device".into();
+    st.spotify.control_view=view.wrapping_add(1);assert!(!spotify_volume_denied_current(&st,denied));st.spotify.control_view=view;
+    st.spotify.auth=None;assert!(!spotify_volume_denied_current(&st,denied));st.spotify.auth=Some(auth);
+    st.spotify.player_observed_at=Some(Instant::now()-Duration::from_secs(21));assert!(!spotify_volume_denied_current(&st,denied));
+}
+
+#[test]
+#[ignore="requires isolated Windows offscreen rendering; synthetic internal Spotify provider only"]
+fn spotify_internal_volume_is_read_only_without_live_device_authority()->windows::core::Result<()> {
+    if crate::isolated_graphics_test(concat!(module_path!(),"::spotify_internal_volume_is_read_only_without_live_device_authority")){return Ok(());}
+    use crate::spotify::{self,ConnectPlayer};
+    use crate::spotify_volume::{Mode,ProviderKey,Source};
+    use smooth_core::config::{Config,Lang};
+    use smooth_platform::util::SystemLook;
+    use windows::Win32::System::WinRT::*;
+    use std::time::{Duration,Instant};
+    unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+    let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+    let gfx=smooth_compose::Gfx::new()?;
+    struct Reset;impl Drop for Reset {fn drop(&mut self){spotify::reset_view();}}
+    let _reset=Reset;
+    let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+    st.cfg.bar.spotify_only=true;st.spotify.web=true;st.spotify.auth=Some(crate::spotify_web::fixture_ticket());
+    st.spotify.control_view=spotify::view_epoch();st.spotify.provider=Some(ProviderKey{web:true,view:spotify::view_epoch(),revision:2});
+    let epoch=spotify::control_mode(Mode::Web,true);let source=Source::Web("exact-device".into(),epoch);
+    st.spotify.connect=Some(ConnectPlayer{id:"exact-device".into(),name:"Fixture".into(),computer:true,title:"Song".into(),artist:"Artist".into(),uri:Some("spotify:track:one".into()),artwork:None,playing:false,liked:Some(false),progress:None});
+    st.spotify.player_observed_at=Some(Instant::now());
+    let ctx=Ctx{apps:0,monitor:1,w:1000.,h:760.};
+    for (available,stale,expired) in [(true,false,false),(false,false,false),(false,true,false),(false,true,true)]{
+        let now=Instant::now();let seen=if expired{now-Duration::from_secs(21)}else{now};
+        st.spotify.player_observed_at=Some(seen);
+        st.spotify.volume=available.then(||(source.clone(),37));st.spotify.volume_observed_at=available.then_some(seen);
+        st.spotify.read_only_volume=Some(37);st.spotify.read_only_volume_at=Some(seen);st.spotify.volume_report_stale=stale;st.spotify.transient_player=stale;
+        gfx.offscreen(728,460,1.0,|p|{
+            let mut ui=Ui::new(p,&st,ctx);music(&mut ui);
+            let spots=&ui.out.spots;
+            assert!(!spots.iter().any(|s|matches!(&s.act,Act::Slide(Slide::Volume|Slide::App(_))|Act::MuteApp(..))));
+            let adjustable=spots.iter().filter(|s|matches!(&s.act,Act::Slide(Slide::SpotifyVolume(_))|Act::SpotifyVolume(..))).count();
+            assert_eq!(adjustable,if available{2}else{0});
+            if !available{
+                assert!(!crate::ui::action_available(&st,&Act::SpotifyVolume(source.clone(),0)));
+                assert!(!crate::ui::action_available(&st,&Act::Slide(Slide::SpotifyVolume(source.clone()))));
+                let expected=if expired{tr("Volume unavailable")}else if stale{tr("Last known value")}else{tr("Read-only")};
+                assert!(spots.iter().any(|s|s.role==Role::Label&&s.label.contains(expected)),"{expected}");
+            }
+        })?;
     }
     Ok(())
 }

@@ -445,6 +445,18 @@ impl App {
                     crate::spotify::request(&self.link,Sp::Read);
                     return;
                 }
+                if matches!(cmd,Sp::Device(..)){
+                    // An already-sent mutation can be accepted by Spotify even
+                    // before playback is observed. Repeated physical/UIA hits
+                    // from an old frame must not queue the opposite action.
+                    if self.st.spotify_action_pending(){return;}
+                    if let Some(ticket)=provider.and_then(|p|crate::spotify::request_action(&self.link,cmd,p)){
+                        self.st.spotify_pending=Some(ticket);self.st.spotify_action_note=None;
+                    }else{self.st.spotify_action_note=Some(tr("Spotify did not respond. Refresh to retry.").into());}
+                    self.dirty|=topic::MEDIA;
+                    return;
+                }
+                if matches!(cmd,Sp::Read){self.st.spotify_action_note=None;}
                 if self.st.spotify.web{
                     // A queued mutation is not a confirmed playback result.
                     self.st.spotify.status.clear();

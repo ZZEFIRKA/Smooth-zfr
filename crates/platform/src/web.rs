@@ -49,7 +49,12 @@ pub struct Response {
 /// The release checker needs HTTP status and backoff headers even on errors.
 /// Keep legacy callers' success/error contract on ordinary document requests.
 pub fn response(url: &str, limit: usize, headers: &str) -> Result<Response> {
-    request_inner(url, limit, |_| {}, "GET", headers, "", true)
+    response_method(url, limit, "GET", headers)
+}
+/// The exact status and rate-limit headers survive an error body. Headered
+/// requests still have redirects disabled in the shared transport.
+pub fn response_method(url: &str, limit: usize, method: &str, headers: &str) -> Result<Response> {
+    request_inner(url, limit, |_| {}, method, headers, "", true)
 }
 
 fn response_header(r: *mut c_void, name: &str) -> Option<String> {
