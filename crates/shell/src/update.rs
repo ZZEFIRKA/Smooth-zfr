@@ -336,7 +336,7 @@ fn replace_with(exe: &Path, bytes: &[u8], r: &Release, trial: bool, rollback: Op
         None => r.version > own,
         Some(offer) => manual::swap_allowed(exe, offer, r, bytes),
     };
-    if !allowed || !verified_bytes(bytes, r) {
+    if !allowed || !release::native_executable(bytes) || !verified_bytes(bytes, r) {
         return Err(tr("What arrived is not what was published").into());
     }
     // An earlier try may have moved the running image out of its name and

@@ -7,6 +7,9 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+win10-review = []
+
 [dependencies]
 smooth-shapes.workspace = true
 serde.workspace = true

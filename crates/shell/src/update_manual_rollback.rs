@@ -16,7 +16,9 @@ pub(super) fn unavailable() -> String {
 }
 
 pub(super) fn canonical_install(path: &Path) -> bool {
-    if !cfg!(target_arch = "x86_64") || std::env::var_os("SMOOTH_HOME").is_some() { return false; }
+    if !cfg!(target_arch = "x86_64") || release::ASSET_NAME != "smooth.exe" || std::env::var_os("SMOOTH_HOME").is_some() {
+        return false;
+    }
     let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute()) else { return false; };
     let programs = base.join("Programs");
     let installed = programs.join("Smooth-zfr");

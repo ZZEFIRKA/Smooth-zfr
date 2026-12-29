@@ -60,7 +60,7 @@ fn published(json: &str, version: Version) -> Option<(u64, u64, Release)> {
     let file = files.next()?;
     if files.next().is_some() || file.get("state")?.as_str()? != "uploaded" { return None; }
     let asset = file.get("id")?.as_u64()?;
-    let release = super::read(json)?;
+    let release = super::read_for_asset(json, "smooth.exe")?;
     (id != 0 && asset != 0 && release.version == version
         && release.api == format!("https://api.github.com/repos/{REPO}/releases/assets/{asset}"))
         .then_some((id, asset, release))
@@ -85,11 +85,15 @@ pub fn handover_allowed(own: Version, destination: Version, candidate: &Artifact
 /// The installed desktop build and the pinned downgrade are AMD64 PE32+.
 /// Refuse to run a mismatched or truncated candidate even for --version.
 pub fn amd64_pe(bytes: &[u8]) -> bool {
+    pe_for_machine(bytes, 0x8664)
+}
+
+pub(super) fn pe_for_machine(bytes: &[u8], machine: u16) -> bool {
     if !bytes.starts_with(b"MZ") { return false; }
     let Some(offset) = bytes.get(60..64).and_then(|b| <[u8; 4]>::try_from(b).ok())
         .map(|b| u32::from_le_bytes(b) as usize).filter(|n| *n >= 64) else { return false; };
     let Some(header) = bytes.get(offset..).and_then(|b| b.get(..26)) else { return false; };
-    header[0..4] == *b"PE\0\0" && header[4..6] == [0x64, 0x86] && header[24..26] == [0x0b, 0x02]
+    header[0..4] == *b"PE\0\0" && header[4..6] == machine.to_le_bytes() && header[24..26] == [0x0b, 0x02]
 }
 
 #[cfg(test)]
@@ -164,7 +168,9 @@ mod tests {
         f[88..90].copy_from_slice(&[0x0b, 0x02]);
         assert!(amd64_pe(&f));
         assert!(!amd64_pe(&f[..89]));
-        f[68..70].copy_from_slice(&[0x64, 0xaa]); assert!(!amd64_pe(&f));
+        f[68..70].copy_from_slice(&[0x64, 0xaa]);
+        assert!(!amd64_pe(&f));
+        assert!(pe_for_machine(&f, 0xaa64));
         f[60..64].copy_from_slice(&u32::MAX.to_le_bytes()); assert!(!amd64_pe(&f));
     }
 }
