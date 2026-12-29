@@ -261,6 +261,9 @@ impl App {
             // Menu cancellation already closed the menu at the dispatch boundary.
             Act::None | Act::CancelMenu | Act::Slide(_) | Act::SettingsGrip => {}
             Act::SettingsChoice(k) => {
+                if k==SettingsChoice::PortableSettings||self.st.settings_choice==Some(SettingsChoice::PortableSettings){
+                    self.st.settings_file.retire_view();
+                }
                 if k==SettingsChoice::WorkspaceSuggestions||self.st.settings_choice==Some(SettingsChoice::WorkspaceSuggestions){self.st.retire_workspace_suggestion_edits();}
                 if k==SettingsChoice::MergeTrayPanels||self.st.settings_choice==Some(SettingsChoice::MergeTrayPanels){
                     self.st.retire_panel_merge();
@@ -579,6 +582,7 @@ impl App {
                 }
             }
             Act::StashQr(target, show) => self.clip_qr(target, show),
+            Act::StashOcr(target,cmd) => self.clip_ocr_action(target,cmd,at),
             Act::Sort(s) => self.sort_clips(s),
             Act::Edit(p) => self.draw_on(p),
             Act::StashPin(id) => {
@@ -757,6 +761,7 @@ impl App {
                 self.save_calendar_visibility(hidden);
             }
             Act::OpenCalendarEventLink(target)=>self.open_calendar_event_link(target,at),
+            Act::LocalCalendar(action)=>self.edit_local_calendar(action,at),
             Act::CalendarRefresh=>{
                 if !self.run.hands_off && !self.st.calendar_busy && !self.st.cfg.feeds.calendars.is_empty(){
                     self.later(Tick::Calendars,0);
@@ -925,12 +930,14 @@ impl App {
             }
             Act::SwitchLayout=>{util::cycle_layout();self.after(Tick::KeyboardLayout,60);}
             Act::ClearSettingsSearch => {
+                self.st.settings_file.retire_view();
                 self.st.drafts.insert(Field::SettingsSearch, TextBox::default());
                 self.st.settings_choice = None;
                 self.settings_y = Some(0.);
                 self.set_field(Some(Field::SettingsSearch));
                 self.dirty |= topic::VIEW;
             }
+            Act::PortableSettings(command)=>self.portable_settings_action(command,at),
             act @ (Act::CopyPalette|Act::CopyTheme|Act::ApplyPalette(_)|Act::UndoPalette(_)) => {
                 if !self.theme_share_visible(&act, at) { return; }
                 use smooth_core::palette_code::ThemeShare;

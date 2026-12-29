@@ -27,6 +27,8 @@ pub enum Msg {
     Discord(Option<crate::discord::Voice>,bool),
     BookScan(u64,Result<crate::notebook::Index,()>),
     ProjectPicked(Result<Option<String>, ()>),
+    PortableSettingsPicked(u64,crate::settings_file::Outcome),
+    LocalCalendar(u64, crate::calendar_file::Result),
     ProjectUnavailable(crate::projects::Target),
     SpotifyLogin(crate::spotify_web::Ticket,std::result::Result<(),String>),
     SpotifyReady(crate::spotify_volume::ProviderKey,crate::spotify_web::Ticket,Option<crate::spotify::Snapshot>),
@@ -55,6 +57,7 @@ pub enum Msg {
     Stats(os::stats::Stats, Option<Vec<os::stats::Process>>, crate::stats_scope::Scope),
     Copied(Capture),
     PictureEdit(Result<(), &'static str>),
+    ImageOcr(u64, smooth_core::image_ocr::Outcome),
     /// The pointer moves with something dragged out of the stash.
     Dragged,
     /// It has been let go; `true` when somebody took it.
@@ -267,6 +270,23 @@ pub fn clips(link: &Link, enabled: bool) -> ClipboardWorker {
     ClipboardWorker { tx, consent }
 }
 /// The editor works on a copy; the clipboard stash remains content-addressed and immutable.
+pub fn image_ocr(link:&Link,target:smooth_core::image_ocr::Target,ticket:smooth_core::image_ocr::Ticket){
+    let id=ticket.id();let done=link.clone();
+    let start=std::thread::Builder::new().name("selected image OCR".into()).stack_size(1024*1024).spawn(move||{
+        let result=std::panic::catch_unwind(||{
+            use windows::Win32::System::Com::{CoInitializeEx,COINIT_MULTITHREADED};
+            if !ticket.current()||unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)}.is_err(){
+                return smooth_core::image_ocr::Outcome::Unavailable;
+            }
+            struct Com;impl Drop for Com{fn drop(&mut self){unsafe{windows::Win32::System::Com::CoUninitialize();}}}
+            let _com=Com;
+            os::ocr::recognize(&data_dir().join("stash"),&target,||ticket.current())
+        }).unwrap_or(smooth_core::image_ocr::Outcome::Unavailable);
+        done.send(Msg::ImageOcr(id,result));
+    });
+    if start.is_err(){link.send(Msg::ImageOcr(id,smooth_core::image_ocr::Outcome::Unavailable));}
+}
+
 pub fn edit_picture(link: &Link, source: String) {
     let link = link.clone();
     thread("picture editor", move || {

@@ -656,6 +656,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
             themes(l);
             palette_share(l);
+            portable_settings(l);
             l.section(tr("Colours"));
             l.toggle(tr("As in Windows"), tr("Accent"), cfg.look.accent=="windows", |c| c.look.accent=if c.look.accent=="windows"{String::new()}else{"windows".into()});
             colour(l, tr("Accent"), tr("Automatic follows the wallpaper"), ColourSetting::Accent);
@@ -1169,6 +1170,12 @@ fn page_rows(l: &mut List, p: Page) {
                 l.button(&label,status,tr("Remove"),action);
             }
             l.field(tr("Add a calendar"), tr("Private .ics address from Google, Outlook or Apple"), Field::Calendar, "https://…");
+            l.button(tr("Local calendar file"),tr("Preview an .ics file for this session, without reminders"),
+                if st.local_calendar.busy {tr("Working…")} else {tr("Choose")},
+                st.local_calendar.action(false).map_or(Act::None,Act::LocalCalendar));
+            if let Some(clear)=st.local_calendar.action(true) {
+                l.button(tr("Local calendar preview"),tr("This session only"),tr("Remove"),Act::LocalCalendar(clear));
+            }
             if !st.hidden_events.is_empty() {
                 l.section(tr("Hidden calendar events"));
                 for event in st.hidden_events.iter().rev() {
@@ -1723,6 +1730,124 @@ fn palette_share(l: &mut List) {
         l.button(if old.full(){tr("Restore previous theme")}else{tr("Restore previous colours")},"",tr("Undo"),Act::UndoPalette(old.clone()));
     }
     if let Some(query)=query{l.query=query;}
+}
+
+fn portable_settings(l:&mut List){
+    use crate::settings_file::{Notice,Op};
+    use smooth_core::settings_bundle::{BuiltIn,Scale};
+    let st=l.ui.st;
+    let title=tr("Portable settings file");
+    if !l.query.is_empty(){
+        l.button(title,tr("Import, export and review default appearance"),tr("Open"),Act::Open(What::Settings(Page::Look)));
+        return;
+    }
+    let open=st.settings_choice==Some(SettingsChoice::PortableSettings);
+    l.button(title,tr("Appearance, layout and display preferences only"),if open{tr("Hide")}else{tr("Show")},Act::SettingsChoice(SettingsChoice::PortableSettings));
+    if !open{return;}
+    let state=&st.settings_file;
+    let act=|op|Act::PortableSettings(state.command(op));
+    if state.choosing(){
+        l.note(tr("Choose a local settings file…"));
+        return;
+    }
+    l.button(tr("Save portable settings"),tr("A new JSON file; existing files are not replaced"),tr("Export"),act(Op::Export));
+    l.button(tr("Read portable settings"),tr("Choose a file, then review changes before applying"),tr("Import"),act(Op::Choose));
+    l.button(tr("Default appearance"),tr("Review only visual colours and effects; layout and font are kept"),tr("Review"),act(Op::ResetAppearance));
+    if let Some(notice)=state.notice {
+        l.note(tr(match notice {
+            Notice::Saved=>"Portable settings saved",
+            Notice::Read=>"File read. Review the settings before applying.",
+            Notice::Invalid=>"Unsupported portable file, path or setting",
+            Notice::Exists=>"Choose a new filename; existing files are not replaced",
+            Notice::Failed=>"Could not read or finish writing the settings file",
+            Notice::Changed=>"Settings changed; review again before applying",
+            Notice::Applied=>"Portable settings applied",
+            Notice::NotSaved=>"Settings not saved. Retrying…",
+        }));
+    }
+    for (op,label) in [(Op::ToggleAppearance,"Appearance"),(Op::ToggleLayout,"Bar"),
+        (Op::TogglePreferences,"General")] {
+        if let Some(selected)=state.selected_group(op){
+            l.button(tr(label),"",if selected{tr("Included")}else{tr("Excluded")},act(op));
+        }
+    }
+    if state.loaded.is_some() && state.changes().is_none(){
+        if state.available(state.command(Op::Review)){
+            l.button(tr(if state.resetting{"Review default appearance"}else{"Review imported settings"}),"",tr("Review"),act(Op::Review));
+        }else{l.note(tr("Select settings to review"));}
+
+        l.button(tr(if state.resetting{"Discard appearance preview"}else{"Discard the imported file"}),"",tr("Cancel"),act(Op::Discard));
+    }
+    if let Some(change)=state.changes(){
+        if change.empty(){l.note(tr("No portable settings would change"));}
+        let sections=|before:&smooth_core::palette_code::ThemeShare,after:&smooth_core::palette_code::ThemeShare|{
+            let describe=|code:&smooth_core::palette_code::ThemeShare|{
+                let names=[tr("Accent"),tr("Panel colour"),tr("Taskbar background"),tr("Glass colour"),tr("Shadow colour"),tr("Outline colour")];
+                let colours=names.into_iter().zip(&code.palette().colours)
+                    .map(|(name,hex)|format!("{name}: {}",if hex.is_empty(){tr("Automatic")}else if hex=="windows"{tr("As in Windows")}else{hex.as_str()}))
+                    .collect::<Vec<_>>().join(", ");
+                format!("{}\n{colours}",theme_preview_detail(code))
+            };
+            format!("{}:\n{}\n{}:\n{}",tr("Current"),describe(before),tr(if state.resetting{"Default appearance"}else{"After import"}),describe(after))
+        };
+        if let Some((before,after))=&change.appearance{
+            l.section(tr("Appearance"));l.note(&sections(before,after));
+        }
+        let bit=|v:bool|if v{tr("On")}else{tr("Off")};
+        let order_name=|i:&BuiltIn|match i{
+            BuiltIn::Status=>tr("Status"),BuiltIn::Clipboard=>tr("Clipboard"),BuiltIn::Pill=>tr("Pill"),
+            BuiltIn::Apps=>tr("Apps"),BuiltIn::Memory=>tr("Memory"),BuiltIn::Cpu=>tr("Processor"),
+            BuiltIn::Disk=>tr("Disks"),BuiltIn::Network=>tr("Network"),BuiltIn::Ai=>tr("AI"),
+            BuiltIn::Github=>"GitHub",BuiltIn::ScreenTime=>tr("Screen time"),BuiltIn::Wallpaper=>tr("Wallpaper"),
+        };
+        let mut lines:Vec<String>=vec![];
+        macro_rules! diff{($a:expr,$b:expr,$label:expr)=>{
+            if $a!=$b{lines.push(format!("{}: {:?} → {:?}",tr($label),$a,$b));}
+        };}
+        macro_rules! flag{($a:expr,$b:expr,$label:expr)=>{
+            if $a!=$b{lines.push(format!("{}: {} → {}",tr($label),bit($a),bit($b)));}
+        };}
+        if let Some((a,b))=&change.layout{
+            l.section(tr("Bar"));
+            diff!(a.edge,b.edge,"Edge");diff!(a.edge_offset,b.edge_offset,"Edge offset");
+            diff!(a.panel_gap,b.panel_gap,"Island gap");diff!(a.panel_radius,b.panel_radius,"Corner radius");
+            flag!(a.magnify,b.magnify,"Magnify");flag!(a.labels,b.labels,"Labels");
+            diff!(a.icon_size,b.icon_size,"Icon size");diff!(a.player_width,b.player_width,"Player width");
+            diff!(a.preview_size,b.preview_size,"Preview size");diff!(a.preview_ms,b.preview_ms,"Preview delay");
+            if a.order!=b.order{
+                let show=|order:&[BuiltIn]|order.iter().map(order_name).collect::<Vec<_>>().join(", ");
+                lines.push(format!("{}: {}\n{}: {}",tr("Current"),show(&a.order),tr("After import"),show(&b.order)));
+            }
+            l.note(&lines.join("\n"));lines.clear();
+        }
+        if let Some((a,b))=&change.preferences{
+            l.section(tr("General"));
+            if a.language!=b.language{lines.push(format!("{}: {} → {}",tr("Language"),a.language.code(),b.language.code()));}
+            if a.scale!=b.scale{
+                let scale=|v:Scale|match v{
+                    Scale::Custom{size,percent}=>format!("{percent}% ({size:?})"),
+                    Scale::Named{size}=>format!("{size:?}"),
+                };
+                lines.push(format!("{}: {} → {}",tr("Interface scale"),scale(a.scale),scale(b.scale)));
+            }
+            diff!(a.clock,b.clock,"Time format");flag!(a.clock_seconds,b.clock_seconds,"Seconds");
+            diff!(a.date,b.date,"Date format");flag!(a.week_starts_monday,b.week_starts_monday,"Week starts on Monday");
+            diff!(a.temperature_units,b.temperature_units,"Temperature units");flag!(a.temperature_only,b.temperature_only,"Temperature only");
+            flag!(a.quick_slider_percent,b.quick_slider_percent,"Show slider percentages");
+            flag!(a.show_app_audio_routing,b.show_app_audio_routing,"Show per-app audio routing");
+            l.note(&lines.join("\n"));lines.clear();
+        }
+        if state.omitted()>0{
+            l.note(&format!("{}: {}",tr("Not enabled on this PC"),state.omitted()));
+        }
+        if !change.empty(){
+            l.button(tr(if state.resetting{"Apply reviewed appearance"}else{"Apply reviewed portable settings"}),tr("Existing pins, devices, accounts and local layouts are kept."),tr("Apply"),act(Op::Apply));
+        }
+        l.button(tr(if state.resetting{"Discard appearance preview"}else{"Discard the imported file"}),"",tr("Cancel"),act(Op::Discard));
+    }
+    if state.undo_available(){
+        l.button(tr("Undo last reviewed settings"),"",tr("Undo"),act(Op::Undo));
+    }
 }
 
 fn themes(l:&mut List) {

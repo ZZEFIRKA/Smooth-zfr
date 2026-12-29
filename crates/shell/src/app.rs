@@ -662,6 +662,7 @@ pub struct App {
     start_stamp: Vec<(u64, Option<std::time::SystemTime>)>,
     weather_refresh: smooth_core::calendar_sync::Refresh,
     calendar_refresh: smooth_core::calendar_sync::Refresh,
+    local_calendar_refresh: smooth_core::calendar_sync::Refresh,
     calendar_snapshot: smooth_core::calendar_sync::Snapshot<smooth_core::ics::Event>,
     calendar_reminders: crate::calendar_alerts::Runtime,
     /// A saved timer that could not be consumed is never overwritten later.
@@ -1058,6 +1059,7 @@ impl App {
             start_stamp: vec![],
             weather_refresh: Default::default(),
             calendar_refresh: Default::default(),
+            local_calendar_refresh: Default::default(),
             calendar_snapshot: Default::default(),
             calendar_reminders: Default::default(),
             timer_store_blocked: false,
@@ -2023,7 +2025,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
             Ev::Visible(on) => {
-                if !on { self.reset_weather_detail(); self.st.retire_timer_actions(); }
+                if !on { self.reset_weather_detail(); self.st.retire_timer_actions(); self.local_calendar_refresh.invalidate(); self.retire_clip_ocr(); }
                 if !on && self.st.clip_qr.take().is_some() { self.dirty |= topic::CLIP_SELECTION; }
                 if !on {self.cancel_status_drag();self.retire_rollback_preview();}
                 if self.visible!=on{self.retire_battery_edits();}
@@ -3009,6 +3011,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     });
                 }
             }
+            Msg::PortableSettingsPicked(ticket,outcome)=>{
+                if st.settings_file.picked(ticket,outcome){self.dirty|=topic::VIEW;}
+            }
             Msg::ProjectPicked(result) => {
                 if !st.choosing_project { return; }
                 st.choosing_project = false;
@@ -3179,6 +3184,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.dirty |= topic::STATS;
             }
             Msg::Copied(c) => self.copied(c),
+            Msg::ImageOcr(id,result)=>self.finish_clip_ocr(id,result),
             Msg::PictureEdit(Ok(())) => self.say(tr("Editing a copy"), tr("Save your edits in Pictures / Smooth edits. The original stays in the stash.")),
             Msg::PictureEdit(Err(message)) => self.say(tr("Could not edit the picture"), tr(message)),
             Msg::Dragged => self.drag_on(),
@@ -3378,6 +3384,22 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Msg::Towns(v) => {
                 st.towns = v;
                 self.dirty |= topic::VIEW;
+            }
+            Msg::LocalCalendar(id,result) => {
+                use smooth_core::calendar_sync::Finished;
+                use crate::calendar_file::Result;
+                let finish=self.local_calendar_refresh.finish(id);
+                if finish==Finished::Ignore {return;}
+                // The explicit owned file picker can outlive Settings focus.
+                // Its actual selection is consent; global hide/lock/display
+                // invalidation or quit still retires that worker's ticket.
+                let accepted=finish==Finished::Accept&&self.visible&&!self.quit&&!self.run.hands_off&&!self.run.trial;
+                let result=if accepted {result} else {Result::Canceled};
+                let invalid=matches!(&result,Result::Invalid);
+                let events=if let Result::Loaded(rows)=result {Some(rows)} else {None};
+                st.local_calendar.finished(events);
+                self.dirty|=topic::AGENDA|topic::VIEW;
+                if invalid {self.say(tr("Could not preview the local calendar"),tr("Choose a complete .ics file on a local disk."));}
             }
             Msg::Events(id, v) => match self.calendar_refresh.finish(id) {
                 smooth_core::calendar_sync::Finished::Accept => {
@@ -3589,9 +3611,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.calendar_wheel.reset();
         self.revoke_desktop_index();
         self.st.retire_timer_actions();
+        self.local_calendar_refresh.invalidate();
         self.reset_weather_detail();
         keys::configure_system_tools(false,&[]);
         keys::configure_lock_hint(false);
+        self.retire_clip_ocr();
         if self.switch_session.current().and_then(|id|self.switch_session.monitor(id)).is_some(){
             // The local switcher's monitor receipt was made before this
             // topology invalidation. Do not bind it to a later identical map.
@@ -3826,6 +3850,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     pub fn start_over(&mut self) {
+        self.local_calendar_refresh.invalidate();
+        self.retire_clip_ocr();
         self.clear_tray_toggle();
         self.st.retire_sound_controls();
         self.clear_media_refresh();
@@ -4702,6 +4728,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn open_with_keyboard(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, keyboard: bool) {
         if self.panel()==Some(&What::Home){self.st.retire_timer_actions();}
         self.reset_weather_detail();
+        self.retire_clip_ocr();
         self.st.clip_qr = None;
         if self.panel()==Some(&What::Notebook){self.book_save();}
         self.retire_battery_edits();
@@ -4753,6 +4780,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         let fresh = self.panel() != Some(&what);
         if fresh || self.shown.panel.as_ref().is_some_and(|p| p.monitor != monitor) {
+            self.st.settings_file.retire_view();
             self.retire_rollback_preview();
         }
         if self.shown.panel.as_ref().is_some_and(|p|p.what==What::Quick(Quick::Sound)&&
@@ -4805,6 +4833,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
         if self.panel()==Some(&What::Home){self.st.retire_timer_actions();}
         self.reset_weather_detail();
+        self.retire_clip_ocr();
         self.st.clip_qr = None;
         self.retire_rollback_preview();
         self.retire_battery_edits();
@@ -5107,7 +5136,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn close_inner(&mut self, back: bool, cancel_switch: bool) {
         self.calendar_wheel.reset();
         if self.panel()==Some(&What::Home){self.st.retire_timer_actions();}
+        self.st.settings_file.retire_view();
         self.reset_weather_detail();
+        self.retire_clip_ocr();
         self.st.clip_qr = None;
         self.status_focus_next=None;
         self.panel_merge_focus_next=None;
@@ -5325,6 +5356,36 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         self.dirty |= topic::NOTES;
     }
+    pub(crate) fn edit_local_calendar(&mut self,action:crate::calendar_file::Action,at:crate::acts::At){
+        if !self.local_anchor_inputs_current()||self.shown.menu.is_some()||at.slot!=Slot::Sheet
+            ||!self.st.local_calendar.current(action)
+        {return;}
+        let Some(panel)=self.shown.panel.as_ref()
+            .filter(|p|matches!(p.what,What::Settings(_))&&p.monitor==at.monitor)else{return;};
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready())else{return;};
+        // Search can display the same Integrations row from another settings
+        // page. Reprove the actual rendered row, not the current category alone.
+        let Some(sheet)=screen.surface(Slot::Sheet).filter(|s|s.what==panel.what)else{return;};
+        let rendered=sheet.page.order().into_iter().any(|place|{
+            let (Some(spot),Some(r))=(sheet.page.spot(place),sheet.page.place(place))else{return false;};
+            matches!(&spot.act,Act::LocalCalendar(target) if *target==action)
+                &&(!matches!(place,Place::Body(_))||sheet.page.in_view(r))
+                &&r.offset(sheet.rect.x,sheet.rect.y)==at.from
+        });
+        if !rendered{return;}
+        if action.clear {
+            self.st.local_calendar.clear();
+            self.dirty|=topic::AGENDA|topic::VIEW;
+            return;
+        }
+        let owner=screen.input;
+        if let Some(ticket)=self.local_calendar_refresh.begin(){
+            self.st.local_calendar.started();
+            self.dirty|=topic::VIEW;
+            crate::calendar_file::choose(&self.link,ticket,owner);
+        }
+    }
+
     pub(crate) fn calendar_event_url(&self,target:&smooth_core::calendar_links::Target)->Option<String>{
         // Retire outgoing links as soon as the shell hides or shuts down.
         // The visibility proof stays inside the App that owns it.
@@ -5960,6 +6021,69 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         })
     }
 
+    /// New settings file actions use the exact composed Appearance card and
+    /// ephemeral command stamp, not a stale hit, search alias or tray menu.
+    fn portable_settings_visible(&self,command:crate::settings_file::Command,at:crate::acts::At)->bool{
+        if self.run.hands_off||self.run.trial||!self.visible||self.quit||self.config_save_blocked
+            ||!win::display_inputs_current()||self.st.display_profiles.pending()||self.shown.menu.is_some()
+            ||at.slot!=Slot::Sheet||self.st.settings_choice!=Some(SettingsChoice::PortableSettings)
+            ||!self.st.draft(Field::SettingsSearch).trim().is_empty()||!self.st.settings_file.available(command){return false;}
+        if !self.shown.panel.as_ref().is_some_and(|p|p.monitor==at.monitor&&p.what==What::Settings(Page::Look)){return false;}
+        let visible=|h|unsafe{IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&visible(s.input)&&visible(s.show))else{return false;};
+        if self.front()!=self.screens.iter().position(|s|s.m.id==at.monitor).map(|n|(n,Slot::Sheet)){return false;}
+        let Some(sheet)=screen.surface(Slot::Sheet).filter(|s|s.what==What::Settings(Page::Look))else{return false;};
+        sheet.page.order().into_iter().any(|place|{
+            let (Some(spot),Some(r))=(sheet.page.spot(place),sheet.page.place(place))else{return false;};
+            matches!(&spot.act,Act::PortableSettings(next) if next==&command)
+                &&(!matches!(place,Place::Body(_))||sheet.page.in_view(r))&&r.offset(sheet.rect.x,sheet.rect.y)==at.from
+        })
+    }
+    pub(crate) fn portable_settings_action(&mut self,command:crate::settings_file::Command,at:crate::acts::At){
+        use crate::settings_file::{Notice,Op,Request};
+        if !self.portable_settings_visible(command,at){return;}
+        self.set_field(None);
+        if !self.portable_settings_visible(command,at){return;}
+        match command.op{
+            Op::Export|Op::Choose=>{
+                let request=if command.op==Op::Export{
+                    let Some(bytes)=crate::settings_file::export(&self.st.cfg)else{
+                        self.st.settings_file.fail(Notice::Invalid);self.dirty|=topic::VIEW;return;
+                    };
+                    Request::Export(bytes)
+                }else{Request::Import};
+                if let Some(ticket)=self.st.settings_file.begin(command){
+                    let owner=self.screen(at.monitor).map_or(0,|s|s.input);
+                    crate::settings_file::choose(&self.link,owner,ticket,request);
+                }
+            }
+            Op::ResetAppearance=>self.st.settings_file.preview_defaults(command,&self.st.cfg),
+            Op::ToggleAppearance|Op::ToggleLayout|Op::TogglePreferences=>self.st.settings_file.toggle_group(command),
+            Op::Review=>self.st.settings_file.review(command,&self.st.cfg),
+            Op::Discard=>self.st.settings_file.discard(command),
+            Op::Apply|Op::Undo=>{
+                let revision=self.st.settings_file.revision();
+                let Some(plan)=self.st.settings_file.take_plan(command)else{return;};
+                // The normal settings transaction calls Config::repair.
+                // Preflight that exact normalization on a clone and refuse
+                // if it would alter unrelated local settings or memberships.
+                let mut candidate=self.st.cfg.clone();
+                if !plan.apply(&mut candidate,revision){
+                    self.st.settings_file.fail(Notice::Changed);self.dirty|=topic::VIEW;return;
+                }
+                let mut repaired=candidate.clone();repaired.repair();
+                if repaired!=candidate{
+                    self.st.settings_file.fail(Notice::Changed);self.dirty|=topic::VIEW;return;
+                }
+                self.set(|c|*c=candidate);
+                let saved=self.flush_config(ConfigFlush::Explicit);
+                self.st.settings_file.finish_apply(plan,&self.st.cfg,saved,command.op==Op::Undo);
+                self.st.drafts.remove(&Field::Background);
+            }
+        }
+        self.dirty|=topic::VIEW;
+    }
+
     /// Preview-only display profile rules use the current actual Settings
     /// row and a fresh full native enumeration, never the filtered overlay
     /// list or a remembered display address. All mutations require a click.
@@ -6416,7 +6540,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.look_around();
             }
         }
-        if !now.feeds.clipboard { self.st.clip_qr = None; }
+        if !now.feeds.clipboard { self.retire_clip_ocr();self.st.clip_qr = None; }
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
         }

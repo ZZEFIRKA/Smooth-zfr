@@ -90,3 +90,28 @@ Clipboard OCR, local calendar previews and privacy-limited settings files
 are still isolated candidates. Hardware/UI acceptance still includes real
 multiple virtual desktops, actual signed Spotify and Connect devices,
 Arknights/other fullscreen apps, and Explorer restart on two displays.
+
+## Seventh cumulative checkpoint
+
+- Add an explicit local text-recognition button for one selected, owned
+  clipboard picture. Limits, source reproof and revocable display prevent
+  a delayed read from resurfacing after dismissal. Uses an already
+  installed Windows OCR language, without uploading or continuous scans.
+  Copy is a separate action. A conservative secret heuristic can mask
+  ordinary text too; it is not proof that all secrets can be recognized.
+- Preview a deliberately chosen local `.ics` for the current session, not
+  as a permanent account, source, reminder or file watcher. Local regular
+  file checks disable redirects, external links and attachments. A canceled
+  or rejected file does not discard an existing calendar preview.
+- Offer bounded portable settings files under Appearance. Import previews
+  selected safe groups and omits local identities, decorative additions,
+  accounts, paths and device data. It requires a separate Apply and permits
+  one exact Undo after a confirmed save. Export never replaces a file.
+  The separate default appearance review resets only color/effect choices,
+  not geometry, font, widgets or entire profiles; it also requires Apply.
+
+The supported native path must still be exercised on a disposable Windows
+installation with synthetic local files and an already-installed OCR
+language. No production tag, installer, account, profile migration, or
+private Files changes; the previous Spotify internal-only volume contract
+stays intact.

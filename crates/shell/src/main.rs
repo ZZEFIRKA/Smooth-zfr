@@ -21,6 +21,7 @@ fn isolated_graphics_test(key: &str) -> bool {
 mod app;
 mod battery_history;
 mod calendar_alerts;
+mod calendar_file;
 mod clips;
 mod drop;
 mod drop_policy;
@@ -37,6 +38,7 @@ mod layout;
 mod level_feed;
 mod overlay;
 mod pick;
+mod settings_file;
 mod projects;
 mod diagnostics;
 mod render;

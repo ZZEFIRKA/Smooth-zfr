@@ -319,6 +319,22 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
                 .tip = Some(name.into());
         }
     }
+    if row.w>=44.0&&st.cfg.feeds.clipboard{
+        use smooth_core::image_ocr::{Command,Display,Outcome,Target};
+        if let Some(target)=Target::from_item(&smooth_platform::util::data_dir().join("stash"),i){
+            if let Some(p)=st.clip_ocr.preview.as_ref().filter(|p|p.target==target){
+                let label=tr("Hide recognized text");
+                ui.icon_button(row.cut_left(42.0).center(38.0,38.0),g::CLOSE,label,Act::StashOcr(target.clone(),Command::Hide(p.stamp))).tip=Some(label.into());
+                if row.w>=44.0&&matches!(&p.display,Display::Ready(Outcome::Text(_))){
+                    let label=tr("Copy recognized text");
+                    ui.icon_button(row.cut_left(42.0).center(38.0,38.0),g::COPY,label,Act::StashOcr(target,Command::Copy(p.stamp))).tip=Some(label.into());
+                }
+            }else if st.clip_ocr.available(){
+                let label=tr("Read text in picture");
+                ui.icon_button(row.cut_left(42.0).center(38.0,38.0),g::TEXT,label,Act::StashOcr(target,Command::Start(st.clip_ocr.stamp()))).tip=Some(label.into());
+            }
+        }
+    }
     a.cut_bottom(10.0);
 
     let mut facts = vec![ago(st, i.at), about(i,ui.st.cfg.alerts.mask_codes)];
@@ -332,6 +348,26 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     }
     a.cut_bottom(8.0);
 
+    if let Some(p)=st.clip_ocr.preview.as_ref().filter(|p|p.target.matches(i)&&st.cfg.feeds.clipboard){
+        use smooth_core::image_ocr::{Display,Outcome};
+        match &p.display{
+            Display::Pending=>ui.center(tr("Reading text on this PC…"),a,13.0,400,c.dim),
+            Display::Ready(Outcome::Text(text))=>{
+                let text_area=a.cut_top((a.h-24.0).max(0.0));
+                if text_area.h>10.0{
+                    ui.p.clip(text_area);
+                    ui.p.text(text,text_area,TextStyle{size:13.0,weight:400,align:Align::Left,color:c.text,wrap:true});
+                    ui.p.unclip();
+                }
+                ui.center(tr("Preview · Copy recognized text"),a,11.0,400,c.dim);
+            }
+            Display::Ready(Outcome::Empty)=>ui.center(tr("No text was found"),a,13.0,400,c.dim),
+            Display::Ready(Outcome::Blocked)=>ui.center(tr("Possible authentication text was not shown"),a,13.0,400,c.dim),
+            Display::Ready(Outcome::TooLong)=>ui.center(tr("The recognized text is too long"),a,13.0,400,c.dim),
+            Display::Ready(Outcome::Unavailable)=>ui.center(tr("Text recognition is unavailable for this picture"),a,13.0,400,c.dim)
+        }
+        return;
+    }
     if let Some(preview) = st.clip_qr.as_ref().filter(|p| p.target.active(st)) {
         draw_qr(ui, &preview.code, a);
         return;

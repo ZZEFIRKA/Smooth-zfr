@@ -1908,6 +1908,7 @@ impl App {
                 self.dirty |= topic::SEARCH;
             }
             Field::SettingsSearch => {
+                self.st.settings_file.retire_view();
                 self.retire_rollback_preview();
                 self.settings_y=Some(0.);
                 self.st.settings_choice=None;

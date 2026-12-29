@@ -153,6 +153,7 @@ pub enum SettingsChoice {
     MergeTrayPanels,
     PinReview,
     PaletteShare,
+    PortableSettings,
     Diagnostics,
     Projects,
     Integrations,
@@ -438,6 +439,7 @@ pub enum Act {
     StashCopy(u64),
     StashColourCopy(smooth_core::clipboard_colour::Target),
     StashQr(crate::clips::QrTarget, bool),
+    StashOcr(smooth_core::image_ocr::Target, smooth_core::image_ocr::Command),
     StashPin(u64),
     /// Explicit desired state from a particular rendered clipboard row.
     StashSetPinned(u64,bool),
@@ -463,6 +465,7 @@ pub enum Act {
     EventHide(EventKey),
     EventRestore(EventKey),
     CalendarRefresh,
+    LocalCalendar(crate::calendar_file::Action),
     OpenCalendarEventLink(smooth_core::calendar_links::Target),
     CalendarReminderEnabled(bool),
     CalendarReminderLead(u16,bool),
@@ -496,6 +499,7 @@ pub enum Act {
     CopyPalette,
     CopyTheme,
     ApplyPalette(smooth_core::palette_code::Transfer),
+    PortableSettings(crate::settings_file::Command),
     UndoPalette(smooth_core::palette_code::Transfer),
     DiagnosticsReset,
     DiagnosticsRefresh,
@@ -849,6 +853,7 @@ pub struct State {
     /// Taken from the wallpaper.
     pub accent: Color,
     pub previous_palette: Option<smooth_core::palette_code::Transfer>,
+    pub settings_file:crate::settings_file::State,
     pub theme_share_revisions: smooth_core::palette_code::Revisions,
     pub diagnostics: crate::diagnostics::Diagnostics,
     pub choosing_project: bool,
@@ -973,6 +978,7 @@ pub struct State {
     pub calendar_notices: Vec<smooth_core::calendar_reminders::Notice>,
     pub calendar_sources:Vec<Option<smooth_core::calendar_sync::CopyKind>>,
     pub events: Vec<Event>,
+    pub local_calendar: crate::calendar_file::Preview,
     pub hidden_events: Vec<HiddenEvent>,
     pub own: Vec<OwnEvent>,
     pub todos: Vec<Todo>,
@@ -1008,6 +1014,7 @@ pub struct State {
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
     pub(crate) clip_qr: Option<crate::clips::QrPreview>,
+    pub(crate) clip_ocr: smooth_core::image_ocr::Session,
     pub sort: Sort,
     /// Which of them, in search or the clipboard list.
     pub selected: usize,
@@ -1076,6 +1083,7 @@ impl State {
             look,
             accent,
             previous_palette: None,
+            settings_file:Default::default(),
             theme_share_revisions: Default::default(),
             diagnostics: Default::default(),
             choosing_project: false,
@@ -1169,6 +1177,7 @@ impl State {
             weather_detail: Default::default(),
             towns: vec![],
             events: vec![],
+            local_calendar: Default::default(),
             calendar_busy:false,calendar_sources:vec![],cleared_calendar:vec![],calendar_notices:vec![],
             hidden_events: vec![],
             own: vec![],
@@ -1200,6 +1209,7 @@ impl State {
             search_generation: 0,
             clips: vec![],
             clip_qr: None,
+            clip_ocr: Default::default(),
             sort: Sort::All,
             selected: 0,
             screen_day: 0,
@@ -1303,10 +1313,12 @@ impl State {
         self.panel_merge_source=smooth_core::panel_merge::Selection::bind(&self.cfg.bar,id,self.panel_merge_preview_revision);
     }
     pub fn retire_theme_share(&mut self) {
+        self.settings_file.retire_view();
         self.theme_share_revisions.retire_all();
         self.previous_palette=None;
     }
     pub fn theme_share_changed(&mut self, previous:&Config) {
+        if previous!=&self.cfg{self.settings_file.configuration_changed();}
         if previous.bar.displays!=self.cfg.bar.displays||previous.bar.all_screens!=self.cfg.bar.all_screens
             ||previous.previous_workspace!=self.cfg.previous_workspace {
             self.retire_theme_share();
@@ -1930,6 +1942,7 @@ impl State {
         let mut v: Vec<_> = self
             .events
             .iter()
+            .chain(self.local_calendar.events.iter().flatten())
             .filter(|e| e.start < b && e.end.max(e.start + 1) > a && self.event_visible(e))
             .map(|e| AgendaEvent {
                 start: if e.all_day { a } else { e.start },
@@ -1994,6 +2007,25 @@ pub struct AgendaEvent<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_calendar_preview_is_in_the_agenda_but_not_merged_into_saved_or_remote_events() {
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let day = Date::new(2026, 12, 25);
+        st.local_calendar.finished(Some(vec![Event {
+            title: "Preview".into(), place: "Local".into(), link: None,
+            start:day.at(0),end:day.add(2).at(0),start_utc:None,all_day:true,key:None,
+        }]));
+        for date in [day,day.add(1)] {
+            let agenda=st.agenda(date);
+            assert_eq!(agenda.len(),1);
+            assert_eq!(agenda[0].title,"Preview");
+            assert!(agenda[0].own.is_none()&&agenda[0].key.is_none());
+        }
+        assert!(st.agenda(day.add(2)).is_empty());
+        assert!(st.events.is_empty()&&st.own.is_empty());
+        st.local_calendar.clear();
+        assert!(st.agenda(day).is_empty());
+    }
     #[test]
     fn hsl_edits_keep_other_axes_even_at_black_and_grey(){
         let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});

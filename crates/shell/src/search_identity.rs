@@ -281,6 +281,7 @@ impl MenuGuard {
 enum ClipCommand {
     CopyCode(u64), Copy(u64), Paste(u64), Pin(u64), SetPinned(u64,bool), Delete(u64), Menu(u64),
     ClearSnapshot(Vec<u64>), Qr(crate::clips::QrTarget, bool), Colour(smooth_core::clipboard_colour::Target),
+    Ocr(smooth_core::image_ocr::Target,smooth_core::image_ocr::Command),
 }
 impl ClipCommand {
     fn of(act: &Act) -> Option<Self> {
@@ -289,6 +290,7 @@ impl ClipCommand {
             Act::StashCopy(id) => Self::Copy(*id),
             Act::StashColourCopy(target)=>Self::Colour(*target),
             Act::StashQr(target, show) => Self::Qr(target.clone(), *show),
+            Act::StashOcr(target,cmd)=>Self::Ocr(target.clone(),*cmd),
             Act::Paste(id) => Self::Paste(*id),
             Act::StashPin(id) => Self::Pin(*id),
             Act::StashSetPinned(id,on) => Self::SetPinned(*id,*on),
@@ -461,6 +463,7 @@ enum TypedControl {
     PaletteCopy(bool),
     PaletteImport(smooth_core::palette_code::Transfer),
     PaletteUndo(smooth_core::palette_code::Transfer),
+    PortableSettings(crate::settings_file::Command),
     PanelMergeSelect(smooth_core::panel_merge::Selection),
     PanelMergeBack(smooth_core::panel_merge::Selection),
     PanelMerge(smooth_core::panel_merge::Merge),
@@ -470,6 +473,7 @@ enum TypedControl {
     StatusMove(smooth_core::display_profiles::StatusTarget,smooth_core::status_order::Step),
     CalendarReminderEnabled(bool),
     CalendarReminderLead(u16,bool),
+    LocalCalendar(crate::calendar_file::Action),
     ForecastDay(smooth_core::feeds::ForecastDay),
     ForecastWeek(smooth_core::feeds::ForecastWeek),
     TimerExtend(TimerExtension),
@@ -496,6 +500,7 @@ impl TypedControl{
             Act::CopyTheme=>Self::PaletteCopy(true),
             Act::ApplyPalette(code)=>Self::PaletteImport(code.clone()),
             Act::UndoPalette(code)=>Self::PaletteUndo(code.clone()),
+            Act::PortableSettings(command)=>Self::PortableSettings(*command),
             Act::PanelMergeSelect(source)=>Self::PanelMergeSelect(source.clone()),
             Act::PanelMergeBack(source)=>Self::PanelMergeBack(source.clone()),
             Act::PanelMerge(plan)=>Self::PanelMerge(plan.clone()),
@@ -505,6 +510,7 @@ impl TypedControl{
             Act::StatusMove(target,step)=>Self::StatusMove(target.clone(),step.clone()),
             Act::CalendarReminderEnabled(on)=>Self::CalendarReminderEnabled(*on),
             Act::CalendarReminderLead(minutes,on)=>Self::CalendarReminderLead(*minutes,*on),
+            Act::LocalCalendar(action)=>Self::LocalCalendar(*action),
             Act::ForecastDay(day)=>Self::ForecastDay(*day),
             Act::ForecastWeek(view)=>Self::ForecastWeek(*view),
             Act::TimerExtend(target)=>Self::TimerExtend(*target),

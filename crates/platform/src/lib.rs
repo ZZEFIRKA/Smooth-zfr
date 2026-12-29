@@ -14,6 +14,7 @@ pub mod keys;
 pub mod media;
 pub mod net;
 pub mod notify;
+pub mod ocr;
 pub mod power;
 pub mod radio_battery;
 pub mod privacy;

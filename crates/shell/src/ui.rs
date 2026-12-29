@@ -122,13 +122,20 @@ pub fn action_available(st: &State, act: &Act) -> bool {
         Act::StashClearSnapshot(ids)=>crate::views::clips::clear_snapshot(st,std::time::Instant::now()).as_ref()==Some(ids),
         Act::OpenStartFolder(_) => crate::views::start::folder_links_visible(st),
         Act::TimerExtend(target)=>st.timer_extension(std::time::Instant::now())==Some(*target),
+        Act::LocalCalendar(action) => st.local_calendar.current(*action),
         Act::ForecastDay(day) => st.weather.as_ref().is_some_and(|w| st.weather_detail.current(w, *day)),
         Act::ForecastWeek(view) => st.weather.as_ref().is_some_and(|w| st.weather_detail.week_current(w,*view)),
         Act::StashQr(target, show) => target.available(st, *show),
+        Act::StashOcr(target,cmd)=>st.cfg.feeds.clipboard
+            && st.clips.get(st.selected)==Some(&target.id)
+            && st.stash.fresh(target.id,std::time::Instant::now()).is_some_and(|i|target.matches(i))
+            && st.clip_ocr.permits(target,*cmd),
         Act::DisplayProfile(edit) => st.display_profiles.valid(&st.cfg.bar,edit),
         Act::WorkspaceSuggestion(_)=>crate::views::settings::workspace_suggestion_action_current(st,act),
         Act::PanelMergeSelect(_)|Act::PanelMergeBack(_)|Act::PanelMerge(_)|Act::PanelMergeUndo(_)=>
             crate::views::settings::panel_merge_action_current(st,act),
+        Act::PortableSettings(command)=>st.settings_choice==Some(crate::state::SettingsChoice::PortableSettings)
+            &&st.draft(crate::state::Field::SettingsSearch).trim().is_empty()&&st.settings_file.available(*command),
         Act::CopyPalette|Act::CopyTheme|Act::ApplyPalette(_)|Act::UndoPalette(_)=>
             crate::views::settings::theme_share_action_current(st,act),
         Act::StatusSelect(..)|Act::StatusMove(..)=>crate::views::settings::status_order_action_current(st,act),

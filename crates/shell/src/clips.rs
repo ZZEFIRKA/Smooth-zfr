@@ -220,6 +220,10 @@ impl App {
     pub fn offer_code(&mut self, code: String, from: String, arrived: i64, native_note: bool, messenger: Option<&'static str>) -> Option<(u64, Instant)> {
         if !self.st.cfg.alerts.codes { return None; }
         let offer = self.st.stash.offer_notification_code_from(code, from, arrived, util::now(), Instant::now(), native_note, messenger)?;
+        if self.st.clip_ocr.preview.as_ref().is_some_and(|p|matches!(&p.display,
+            smooth_core::image_ocr::Display::Ready(smooth_core::image_ocr::Outcome::Text(text)) if Self::ocr_live_code(&self.st,text))){
+            self.retire_clip_ocr();
+        }
         self.code_list_changed();
         self.schedule_code_expiry();
         Some(offer)
@@ -324,6 +328,66 @@ impl App {
 
     // The list.
 
+    pub(crate) fn retire_clip_ocr(&mut self) {
+        if self.st.clip_ocr.retire(){self.dirty|=topic::CLIP_SELECTION;}
+    }
+    fn ocr_item_current(st:&State,target:&smooth_core::image_ocr::Target)->bool{
+        st.cfg.feeds.clipboard && st.clips.get(st.selected)==Some(&target.id)
+            && st.stash.fresh(target.id,Instant::now()).is_some_and(|i|target.matches(i))
+    }
+    fn ocr_live_code(st:&State,text:&str)->bool{
+        st.stash.live_items(Instant::now()).into_iter().any(|i|matches!(&i.kind,
+            StashKind::Code{code,..} if !code.is_empty() && text.contains(code)))
+    }
+    fn ocr_scene_current(&self,monitor:isize)->bool{
+        self.local_anchor_inputs_current()&&!self.soft&&self.shown.menu.is_none()
+            &&self.shown.panel.as_ref().is_some_and(|p|p.what==What::Clips&&p.monitor==monitor)
+            && self.clipboard_preview_visible()
+    }
+    pub(crate) fn clip_ocr_action(&mut self,target:smooth_core::image_ocr::Target,cmd:smooth_core::image_ocr::Command,at:crate::acts::At){
+        use smooth_core::image_ocr::{Command,Display,Outcome};
+        if at.slot!=Slot::Sheet||!self.ocr_scene_current(at.monitor)||!Self::ocr_item_current(&self.st,&target){return;}
+        let Some(surface)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready())
+            .and_then(|s|s.surface(at.slot)).filter(|surface|surface.what==What::Clips)else{return;};
+        if !surface.page.order().into_iter().any(|place|{
+            let (Some(spot),Some(r))=(surface.page.spot(place),surface.page.place(place))else{return false;};
+            matches!(&spot.act,Act::StashOcr(t,c) if *t==target&&*c==cmd)
+                &&(!matches!(place,Place::Body(_))||surface.page.in_view(r))
+                &&r.offset(surface.rect.x,surface.rect.y)==at.from
+        }){return;}
+        match cmd {
+            Command::Start(stamp)=>{
+                let Some(ticket)=self.st.clip_ocr.begin(target.clone(),stamp)else{return;};
+                crate::jobs::image_ocr(&self.link,target,ticket);self.dirty|=topic::CLIP_SELECTION;
+            }
+            Command::Hide(stamp) if self.st.clip_ocr.current(&target,stamp).is_some()=>self.retire_clip_ocr(),
+            Command::Copy(stamp)=>{
+                let Some(p)=self.st.clip_ocr.current(&target,stamp)else{return;};
+                let Display::Ready(Outcome::Text(text))=&p.display else{return;};
+                if Self::ocr_live_code(&self.st,text){self.retire_clip_ocr();return;}
+                // Explicit copy only, using the existing private-history
+                // and cloud-exclusion markers, never keeping or pasting it.
+                if clipboard::write_private_text(self.link_host(),text){
+                    self.retire_clip_ocr();self.say(tr("Copied"),"");
+                }else{self.say(tr("That did not work"),"");}
+            }
+            _=>{}
+        }
+    }
+    pub(crate) fn finish_clip_ocr(&mut self,id:u64,mut value:smooth_core::image_ocr::Outcome){
+        use smooth_core::image_ocr::Outcome;
+        let current=self.shown.panel.as_ref().is_some_and(|p|self.ocr_scene_current(p.monitor))
+            &&self.st.clip_ocr.preview.as_ref().is_some_and(|p|Self::ocr_item_current(&self.st,&p.target));
+        if !current{self.retire_clip_ocr();}
+        if let Outcome::Text(text)=&value{
+            if Self::ocr_live_code(&self.st,text){value=Outcome::Blocked;}
+        }
+        let accepted=self.st.clip_ocr.finish(id,value);
+        // A retired worker finishing can re-enable a start button in a
+        // new scene, without reintroducing its old contents.
+        if accepted || self.panel()==Some(&What::Clips){self.dirty|=topic::CLIP_SELECTION;}
+    }
+
     pub(crate) fn clip_qr(&mut self, target: QrTarget, show: bool) {
         if self.panel() != Some(&What::Clips) || self.run.hands_off || self.run.trial
             || self.soft || self.shown.menu.is_some() || !self.clipboard_preview_visible() || !target.available(&self.st, show) {
@@ -343,6 +407,9 @@ impl App {
         let at = on.and_then(|o| st.clips.iter().position(|c| *c == o));
         st.selected = at.unwrap_or(st.selected.min(st.clips.len().saturating_sub(1)));
         if st.clip_qr.as_ref().is_some_and(|p| !p.target.current(st)) { st.clip_qr = None; }
+        if on!=st.clips.get(st.selected).copied()||st.clip_ocr.preview.as_ref().is_some_and(|p|!Self::ocr_item_current(st,&p.target)){
+            st.clip_ocr.retire();
+        }
         self.dirty |= topic::LISTS;
     }
     pub fn open_clips(&mut self) {
@@ -357,6 +424,7 @@ impl App {
     }
     /// Another list: begin at its top.
     pub fn first_clip(&mut self) {
+        self.retire_clip_ocr();
         self.st.clip_qr = None;
         self.st.clips.clear();
         self.list_clips();
@@ -373,6 +441,7 @@ impl App {
         let Some(Act::Paste(id) | Act::StashCopy(id) | Act::StashSetPinned(id,_) | Act::StashDelete(id)) =
             self.screens.iter().find(|s| s.input == h).and_then(|s| s.spot(slot, place)).map(|(s, _)| s.act.clone()) else { return };
         if let Some(i) = self.st.clips.iter().position(|c| *c == id).filter(|i| *i != self.st.selected) {
+            self.retire_clip_ocr();
             self.st.clip_qr = None;
             self.st.selected = i;
             self.dirty |= topic::CLIP_SELECTION;
@@ -420,7 +489,7 @@ impl App {
                 return true;
             }
         };
-        if to != self.st.selected { self.st.clip_qr = None; }
+        if to != self.st.selected { self.retire_clip_ocr();self.st.clip_qr = None; }
         self.st.selected = to;
         self.reveal = true;
         self.dirty |= topic::VIEW;
