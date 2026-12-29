@@ -51,6 +51,9 @@ pub fn start(link: &Link, load: Load) -> bool {
     OURS.store(true, Relaxed);
     let eyes = link.clone();
     let run = move || unsafe {
+        if let Load::Files(all) = &load {
+            all.iter().for_each(|f| smooth_platform::vault::lend(f));
+        }
         let ole = OleInitialize(None);
         let me = GetCurrentThreadId();
         // The button went down in one of our windows. Sharing the state of the input with that
@@ -112,29 +115,15 @@ unsafe fn drag(load: &Load) -> Result<bool> {
 /// The same object Explorer would drag, so that every program knows what to do with it.
 unsafe fn files(f: &[String]) -> Result<IDataObject> {
     unsafe {
-        if smooth_core::stash::file_batch_cost(f).is_none() {
+        // The shell takes no path with slashes the other way round.
+        let id = |p: &String| ILCreateFromPathW(&HSTRING::from(p.replace('/', "\\"))) as *const Common::ITEMIDLIST;
+        let ids: Vec<_> = f.iter().map(id).filter(|p| !p.is_null()).collect();
+        if ids.is_empty() {
             return Err(E_FAIL.into());
-        }
-        // Every path must resolve. No partial Shell item array may start a drag.
-        let mut ids = Vec::with_capacity(f.len());
-        for p in f {
-            if !std::path::Path::new(p).exists() {
-                ids.iter().for_each(|p| ILFree(Some(*p)));
-                return Err(E_FAIL.into());
-            }
-            // The shell takes no path with slashes the other way round.
-            let id = ILCreateFromPathW(&HSTRING::from(p.replace('/', "\\"))) as *const Common::ITEMIDLIST;
-            if id.is_null() {
-                ids.iter().for_each(|p| ILFree(Some(*p)));
-                return Err(E_FAIL.into());
-            }
-            ids.push(id);
         }
         let all = SHCreateShellItemArrayFromIDLists(&ids);
         ids.iter().for_each(|p| ILFree(Some(*p)));
-        let all = all?;
-        if all.GetCount()? as usize != f.len() { return Err(E_FAIL.into()); }
-        all.BindToHandler(None, &BHID_DataObject)
+        all?.BindToHandler(None, &BHID_DataObject)
     }
 }
 unsafe fn text(t: &str) -> Result<IDataObject> {
@@ -144,14 +133,17 @@ unsafe fn text(t: &str) -> Result<IDataObject> {
         let g = GlobalAlloc(GMEM_MOVEABLE, b.len() * 2)?;
         let p = GlobalLock(g) as *mut u16;
         if p.is_null() {
+            let _ = GlobalFree(Some(g));
             return Err(E_OUTOFMEMORY.into());
         }
         std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len());
         let _ = GlobalUnlock(g);
         let format = FORMATETC { cfFormat: CF_UNICODETEXT.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
         let medium = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: g }, ..Default::default() };
-        // The object owns the memory from here on.
-        data.SetData(&format, &medium, true)?;
+        // The object owns the memory from here on, unless it refuses.
+        data.SetData(&format, &medium, true).inspect_err(|_| {
+            let _ = GlobalFree(Some(g));
+        })?;
         Ok(data)
     }
 }

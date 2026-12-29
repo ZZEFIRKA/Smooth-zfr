@@ -40,7 +40,7 @@ jobs:
           awk -v v="$v" '/^## /{on = (index($2, "[" v "](") == 1)} on && !/^## /' CHANGELOG.md > notes.md
           grep -q '[^[:space:]]' notes.md
       - run: rustup update stable --no-self-update && rustup default stable
-      - run: SMOOTH_HOME="$RUNNER_TEMP/smooth-tests" cargo test --workspace --locked -- --test-threads=1
+      - run: LOCALAPPDATA="$RUNNER_TEMP/smooth-tests" cargo test --workspace --locked -- --test-threads=1
       - run: cargo build --release --locked --no-default-features -p smooth-shell
       - name: It says what it should
         run: test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth ${TAG#v}"

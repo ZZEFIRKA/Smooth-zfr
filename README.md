@@ -1,10 +1,14 @@
 # Smooth-zfr
 
-A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.8.2**, maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA), builds on [Smooth 0.6.0 by fursonek](https://github.com/fursonek/smooth/releases/tag/v0.6.0).
+A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.9.0 (integration build)**, maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA), builds on [Smooth 0.7.1 by fursonek](https://github.com/fursonek/smooth/releases/tag/v0.7.1).
 
 [**Download smooth.exe**](https://github.com/ZZEFIRKA/Smooth-zfr/releases/latest/download/smooth.exe)
 
-## New in 1.8.2
+## Testing 0.7.1
+
+This branch imports compatible preferences and saves changes to config-zfr.toml. The download link points to the latest published version. See [integration notes](docs/UPSTREAM.md) for known differences.
+
+## Prior features in 1.8.2
 
 - Spotify keeps your library in memory between visits and refreshes it in the background.
 - The Discord dot turns green on microphone activity, grey when quiet and red with a slash when muted.

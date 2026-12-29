@@ -611,7 +611,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<(u64,Option<ProviderKey>,Com
                 let provider=ProviderKey{web:connection.is_some(),view:epoch,revision};
                 // Rebind a previously rendered library only after the worker
                 // verifies the same account. Do not wait for every playlist page.
-                if expected.is_none() && matches!(cmd,Command::Queue) {
+                if expected.is_none() && matches!(cmd,Command::Queue|Command::Read) {
                     if let Some(ticket)=connection {
                         link.send(crate::jobs::Msg::SpotifyReady(provider,ticket,web.cached_library(ticket)));
                     }

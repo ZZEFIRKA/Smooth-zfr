@@ -31,7 +31,7 @@ impl Exclusions {
     }
     fn skip(&self, app: &App) -> bool {
         let binary = exe(&app.target).to_lowercase();
-        [&app.name[..], &app.id, &app.native.model, &binary].into_iter().any(|v| self.keys.contains(&key(v)))
+        [&app.name[..], &app.id, &binary].into_iter().any(|v| self.keys.contains(&key(v)))
             || self.commands.iter().any(|line| (!binary.is_empty() && line.contains(&binary)) || (app.id.contains('!') && line.contains(&app.id.to_lowercase())))
     }
     fn startup(&mut self) {

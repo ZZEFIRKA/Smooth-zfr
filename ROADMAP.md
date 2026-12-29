@@ -1,5 +1,12 @@
 # Smooth-zfr roadmap
 
+## 1.9 integration checks
+
+- [x] Make Smooth 0.7.1 the merge base. Keep extension code separate.
+- [ ] Compare real monitor layouts, saved themes and legacy keyboard mappings on a disposable copy of a profile.
+- [ ] Exercise the switcher in exclusive games and after Explorer restarts. Verify desktop recovery on exit.
+- [ ] Check Discord placement modes, Spotify queue, native volume and session restore against 1.8.3 before distribution.
+
 The first milestone shipped in 1.3.0. Later milestones describe planned work. Their order can change with bug reports.
 
 ## 1.3 · Panel profiles and faster navigation

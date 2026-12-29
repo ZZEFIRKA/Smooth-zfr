@@ -636,8 +636,8 @@ impl App {
                             self.st.book.status = tr("Choose a future time").into();
                             return;
                         };
-                        let e = OwnEvent::on_day(format!("✎ {}", self.st.draft(NoteTitle)), day, Some(m));
-                        if !self.st.own.iter().any(|old| old.same_entry(&e)) {
+                        let e = OwnEvent{title:format!("✎ {}",self.st.draft(NoteTitle)), start:day.at(m)};
+                        if !self.st.own.iter().any(|old| old.title==e.title && old.start==e.start) {
                             self.st.own.push(e);
                         }
                         self.events_changed();

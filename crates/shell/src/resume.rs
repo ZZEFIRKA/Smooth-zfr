@@ -1,7 +1,7 @@
 //! Session restore stores only catalog IDs. Never replay a command line or open a saved path.
 use crate::{
     app::{file, App},
-    state::{Pill, State},
+    state::State,
     views::topic,
 };
 use smooth_core::store;
@@ -18,21 +18,21 @@ fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 512 && !id.contains([':', '/', '\\', '"']) && !id.chars().any(char::is_control) && !id.starts_with('.')
 }
 fn valid(st: &State, id: &str) -> bool {
-    safe_id(id) && st.catalog_id_unambiguous(id) && st.app(id).is_some_and(|app| !st.browser_profiles.claimed(id) && (app.target.is_empty() || app.target.to_ascii_lowercase().ends_with(".exe")))
+    safe_id(id) && st.apps.iter().filter(|a| a.id==id).count()==1 && st.app(id).is_some_and(|app| !st.profiles.contains_key(id) && (app.target.is_empty() || app.target.to_ascii_lowercase().ends_with(".exe")))
 }
 fn live(st: &State, id: &str) -> bool {
     st.tasks.iter().any(|t| t.id == id && !t.windows.is_empty())
 }
 impl App {
     pub fn save_session(&mut self) {
-        if self.run.hands_off || self.run.trial || !self.st.cfg.general.resume_apps || self.st.catalog_partial {
+        if self.run.hands_off || self.run.trial || !self.st.cfg.general.resume_apps || self.st.apps.is_empty() {
             return;
         }
         let ids: Vec<_> = self.st.tasks.iter().filter(|t| !t.windows.is_empty() && valid(&self.st, &t.id)).take(MAX).map(|t| t.id.clone()).collect();
         let _ = store::save(&file(FILE), &ids);
     }
     pub fn offer_session(&mut self) {
-        if self.run.hands_off || self.run.trial || self.st.resume.checked || !self.st.cfg.general.resume_apps || self.st.catalog_partial {
+        if self.run.hands_off || self.run.trial || self.st.resume.checked || !self.st.cfg.general.resume_apps || self.st.apps.is_empty() {
             return;
         }
         self.st.resume.checked = true;
@@ -46,17 +46,17 @@ impl App {
                 self.st.resume.ids.push(id);
             }
         }
-        self.dirty |= topic::PILL;
+        self.dirty |= topic::APPS;
     }
     pub fn clear_session(&mut self) {
         self.st.resume = Session { checked: true, ..Default::default() };
         if !self.run.hands_off && !self.run.trial && file(FILE).exists() {
             let _ = store::save(&file(FILE), &Vec::<String>::new());
         }
-        self.dirty |= topic::PILL;
+        self.dirty |= topic::APPS;
     }
     pub fn answer_session(&mut self, yes: bool) {
-        if self.run.hands_off || self.run.trial || self.st.pill() != Pill::Resume {
+        if self.run.hands_off || self.run.trial || self.st.resume.ids.is_empty() {
             return;
         }
         // Consume once before off-thread discovery. A second click cannot enqueue the batch again.

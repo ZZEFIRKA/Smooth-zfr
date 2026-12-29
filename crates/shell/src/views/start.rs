@@ -1,255 +1,364 @@
 //! Start and search are one panel: typing turns the first into the second.
 use crate::state::*;
 use crate::ui::*;
+use smooth_core::applist::{self, Row};
+use smooth_core::color::{rgb, Color};
+use smooth_core::config::{AppsAs, StartAt, StartSize};
 use smooth_core::i18n::tr;
+use smooth_core::start::Tile;
 use smooth_core::{rect, Rect};
 
 const PAD: f32 = 18.0;
-const COLS: usize = 8;
-const CELL: f32 = 76.0;
-
-fn pin_columns(inner_width: f32) -> usize {
-    ((inner_width / CELL).floor() as usize).clamp(1, COLS)
-}
-
-fn recent_columns(inner_width: f32) -> usize {
-    if inner_width < 400.0 { 1 } else { 2 }
-}
-const TILE: f32 = 84.0;
+const TILE: f32 = 92.0;
+const COLUMN: f32 = 604.0 / 6.0;
+pub const ICON_SIZE: f32 = 40.0;
+pub const FOLDER_RADIUS: f32 = 11.5;
+const HEADER: f32 = 30.0;
+const FOLDER_COLS: usize = 4;
 pub const ROWS: usize = 7;
 const ROW: f32 = 50.0;
 /// The card next to the results: its picture, names and button, and a line for everything else that can be done.
 const CARD: f32 = 198.0;
 const LINE: f32 = 34.0;
+/// What stands above the recent files and all apps.
+const HEADING: f32 = 34.0;
+const FILE: f32 = 48.0;
+/// All apps as a list: a letter, and an app or a folder.
+const LETTER: f32 = 30.0;
+const APP: f32 = 42.0;
+const AZ: &str = "A–Z";
 
-/// A side preview needs room for both the result text and its actions. At high
-/// DPI, a wide physical screen can still have a very short logical work area.
-fn compact_search(ctx: Ctx) -> bool {
-    800.0_f32.min(ctx.w - 24.0) < 680.0 || ctx.h - 24.0 < 540.0
-}
-
-fn result_menu(h: &Hit) -> Option<Menu> {
-    crate::search_identity::menu_for_hit(h)
-}
-
-/// The input layer verifies a spot's label between press and release.
-/// Include immutable app/file identity, not just its potentially duplicate
-/// display name, so a late asynchronous result cannot retarget either button.
-fn result_action_label(h: &Hit, menu: Option<&Menu>) -> String {
-    match menu {
-        Some(Menu::StartApp(id) | Menu::File(id)) => format!("{}. {} · {id}", h.title, h.kind),
-        _ => format!("{}. {}", h.title, h.kind),
+/// How many apps are next to each other, how many rows of pins there are before one has to scroll, and how many of all apps.
+fn shape(st: &State) -> (usize, usize, f32) {
+    match st.cfg.search.start_size {
+        StartSize::Small => (5, 2, 1.4),
+        StartSize::Normal => (6, 3, 2.4),
+        StartSize::Large => (8, 4, 3.4),
     }
 }
-
-/// Opening the visible context button selects the same immutable result as a
-/// right-click. A late file-result update may move the row but never change
-/// the menu's identity; preserve an already selected match first.
-pub fn menu_result_index(st: &State, menu: &Menu) -> Option<usize> {
-    if !searching(st) { return None; }
-    let matches = |h: &Hit| result_menu(h).as_ref() == Some(menu);
-    if st.results.get(st.selected).is_some_and(matches) { return Some(st.selected); }
-    let mut found = st.results.iter().enumerate().filter(|(_, h)| matches(h));
-    let (index, _) = found.next()?;
-    found.next().is_none().then_some(index)
-}
-
-fn avatar_key(st: &State) -> Option<&str> {
-    if !st.cfg.bar.avatar.is_empty() {
-        Some(&st.cfg.bar.avatar)
-    } else if st.current_user_picture && st.cfg.bar.account_photo {
-        Some(crate::icons::ACCOUNT)
+/// How many pins are next to each other, in Start itself and in a folder.
+pub fn cols(st: &State, folder: bool) -> usize {
+    if folder {
+        FOLDER_COLS
     } else {
-        None
+        shape(st).0
     }
 }
-
-/// What is pinned in Start: the native ordered snapshot, or the intact local fallback.
-pub fn pinned(st: &State) -> Vec<String> {
-    st.start_layout().pins
+/// The apps listed below the pins.
+fn listed(st: &State) -> Vec<&smooth_platform::apps::App> {
+    let s = &st.cfg.search;
+    st.apps.iter().filter(|a| s.all_apps && !s.hidden.contains(&a.id)).collect()
 }
-// A folder occupies the slot of its first pinned member.
-fn tiles(st: &State) -> Vec<(String, bool)> {
-    if !st.cfg.bar.folders_enabled {
-        return pinned(st).into_iter().map(|i| (i, false)).collect();
+/// The same as a list.
+fn rows(st: &State) -> Vec<Row> {
+    let apps: Vec<(&str, &str)> = listed(st).iter().map(|a| (a.name.as_str(), if st.cfg.search.folders { a.folder.as_str() } else { "" })).collect();
+    applist::rows(&apps, &st.open_folders)
+}
+fn row_height(r: &Row) -> f32 {
+    if matches!(r, Row::Letter(_)) {
+        LETTER
+    } else {
+        APP
     }
-    let layout = st.start_layout();
-    let folders = &layout.folders;
-    if let Some(ids) = st.folder.as_ref().and_then(|n| folders.get(n)) {
-        return ids.iter().cloned().map(|id| (id, false)).collect();
+}
+/// The letters all apps begin with, and how far down each of them is.
+pub fn letters(st: &State) -> Vec<(char, f32)> {
+    let mut y = pins_height(st, usize::MAX) + files_height(st) + HEADING;
+    match st.cfg.search.apps_as {
+        AppsAs::Grid => applist::letters(listed(st).iter().map(|a| a.name.as_str())).into_iter().map(|(l, i)| (l, y + (i / cols(st, false)) as f32 * TILE)).collect(),
+        AppsAs::List => {
+            let mut out = vec![];
+            for r in rows(st) {
+                if let Row::Letter(l) = r {
+                    out.push((l, y));
+                }
+                y += row_height(&r);
+            }
+            out
+        }
     }
-    let mut seen = std::collections::HashSet::new();
-    layout.pins
-        .into_iter()
-        .filter_map(|id| match folders.iter().find(|(_, v)| v.contains(&id)) {
-            Some((n, _)) => seen.insert(n).then(|| (n.clone(), true)),
-            None => Some((id, false)),
-        })
-        .collect()
 }
 fn searching(st: &State) -> bool {
-    st.browsing || !st.draft(Field::Search).trim().is_empty()
+    !st.draft(Field::Search).trim().is_empty()
+}
+
+/// Of the pins with their heading, up to that many rows of them.
+fn pins_height(st: &State, most: usize) -> f32 {
+    if !st.cfg.search.pinned {
+        return 0.0;
+    }
+    let count = st.cfg.bar.start_pins.as_ref().map_or_else(|| st.pins().len(), |p| p.0.len());
+    HEADER + count.div_ceil(cols(st, false)).clamp(1, most) as f32 * TILE
+}
+fn files_height(st: &State) -> f32 {
+    match recent(st) {
+        0 => 0.0,
+        n => HEADING + n.div_ceil(2) as f32 * FILE,
+    }
+}
+fn list_height(st: &State) -> f32 {
+    let apps = match st.cfg.search.apps_as {
+        _ if listed(st).is_empty() => 0.0,
+        AppsAs::Grid => HEADING + listed(st).len().div_ceil(cols(st, false)) as f32 * TILE,
+        AppsAs::List => HEADING + rows(st).iter().map(row_height).sum::<f32>(),
+    };
+    pins_height(st, usize::MAX) + files_height(st) + apps
+}
+/// The first rows of pins, the recent files, and enough of all apps to see that there is more below.
+fn shown_height(st: &State) -> f32 {
+    let (_, pins, apps) = shape(st);
+    pins_height(st, pins) + files_height(st) + if listed(st).is_empty() { 0.0 } else { HEADING + apps * TILE }
 }
 
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
-    let pending=if st.config_save_pending{22.0}else{0.0};
     if searching(st) {
-        // Keep the height steady while navigating or receiving async file
-        // results. Compact search has a full-width scrollable result list.
-        let list = if compact_search(ctx) { ROWS as f32 * ROW } else { CARD + 6.0 * LINE };
-        return (800.0f32.min(ctx.w - 24.0), (PAD + 48.0 + 12.0 + 46.0 + list + 12.0 + 20.0 + PAD + pending).min(ctx.h - 24.0));
+        let list = (st.results.len().min(ROWS) as f32 * ROW).max(CARD + 3.0 * LINE);
+        // Enough for any of them, so that it stays as it is while going through the list.
+        let list = st.results.iter().take(ROWS).map(|h| CARD + h.more.len() as f32 * LINE).fold(list, f32::max);
+        return (800.0f32.min(ctx.w - 24.0), PAD + 48.0 + 12.0 + list + 12.0 + 20.0 + PAD);
     }
-    let width = 692.0_f32.min(ctx.w - 24.0);
-    let inner = (width - 2.0 * PAD).max(1.0);
-    let pins = tiles(st).len().div_ceil(pin_columns(inner)).clamp(1, 5) as f32;
-    let recent_rows = recent(st).div_ceil(recent_columns(inner)) as f32;
-    let list = 30.0 + pins * TILE + if recent_rows > 0.0 { 34.0 + recent_rows * 48.0 } else { 0.0 };
-    (width, (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD + pending).min(ctx.h - 24.0))
+    rest(st, ctx)
+}
+/// While nothing is looked for.
+fn rest(st: &State, ctx: Ctx) -> (f32, f32) {
+    let w = 2.0 * PAD + shape(st).0 as f32 * COLUMN;
+    // In the middle of the screen it leaves the bar alone.
+    let room = ctx.h - if st.cfg.search.start_at == StartAt::Middle { (2.0 * crate::layout::strip(st)).max(120.0) } else { 24.0 };
+    (w.min(ctx.w - 24.0), (PAD + 48.0 + 12.0 + shown_height(st) + 10.0 + 40.0 + PAD).min(room))
+}
+/// Where it is in the middle of the screen. The field stays where it is when typing turns Start into search.
+pub fn middle(st: &State, ctx: Ctx, s: (f32, f32)) -> Rect {
+    let (m, top) = (crate::layout::middle(ctx, s), crate::layout::middle(ctx, rest(st, ctx)).y);
+    rect(m.x, top.min(ctx.h - s.1 - 12.0).max(12.0), s.0, s.1)
 }
 
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
-    let mut top = a.cut_top(48.0);
-    if st.naming.is_some() {
-        let mut r = top;
-        ui.icon_button(r.cut_right(42.0), g::CLOSE, tr("Cancel"), Act::Folder(st.folder.clone()));
-        ui.button(r.cut_right(74.0).inset(4.0, 5.0), None, tr("Save"), Kind::Primary, Act::Submit(Field::FolderName));
-        ui.field(r, Field::FolderName, tr("Folder name"), Some(g::FOLDER), 15.0);
-    } else {
-        if searching(st) && compact_search(ui.ctx) {
-            // On small screens the rank selector can use the entire next row.
-            let back = ui.icon_button(top.cut_left(36.0).center(36.0, 36.0), g::LEFT, tr("Back to pins"), Act::Folder(st.folder.clone()));
-            back.tip = Some(tr("Back to pins").into());
-            top.cut_left(6.0);
-        }
-        ui.field(top, Field::Search, tr("Search apps, files and the web"), Some(g::SEARCH), 15.0);
-    }
+    ui.field(a.cut_top(48.0), Field::Search, tr("Search apps, files and the web"), Some(g::SEARCH), 15.0);
     a.cut_top(12.0);
-    if st.config_save_pending {
-        ui.text(tr("Settings not saved. Retrying…"),a.cut_top(22.0),12.0,600,c.warn);
-    }
     if searching(st) {
         return results(ui, a);
     }
     let mut foot = a.cut_bottom(40.0);
     a.cut_bottom(10.0);
-    let columns = pin_columns(a.w);
-    let extra = if st.cfg.bar.all_apps && st.folder.is_none() { 34.0 + st.apps.len().div_ceil(columns) as f32 * TILE } else { 0.0 };
-    let list = extra + 30.0 + tiles(st).len().div_ceil(columns).max(1) as f32 * TILE + if recent(st) > 0 { 34.0 + recent(st).div_ceil(recent_columns(a.w)) as f32 * 48.0 } else { 0.0 };
-    ui.out.body = Some((a, list));
+    ui.out.body = Some((a, list_height(st)));
 
-    // Make room for all three system actions before allotting space to the name.
-    let action_width = 40.0_f32.min((foot.w - 34.0).max(0.0) / 3.0);
-    let me = foot.cut_left(260.0_f32.min((foot.w - 3.0 * action_width).max(0.0)));
-    let pic = rect(me.x, me.cy() - 15.0, 30.0_f32.min(me.w), 30.0);
-    ui.p.fill(pic, 15.0, c.accent);
-    let name = if st.cfg.general.name.trim().is_empty() { &st.user } else { &st.cfg.general.name };
-    let initial: String = name.chars().next().unwrap_or('S').to_uppercase().collect();
-    if let Some(photo) = avatar_key(st).and_then(|key| st.icon(key)) {
-        ui.p.image(&photo, pic, 15.0, 1.0);
-    } else {
-        ui.center(&initial, pic, 13.5, 600, c.on_accent);
+    // From the right. The first one behind a menu, so that no single click turns the computer off.
+    let mut buttons =
+        vec![(g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power))), (g::LOCK, tr("Lock"), Act::Session(Session::Lock)), (g::SETTINGS, tr("Windows settings"), Act::Url("ms-settings:".into()))];
+    if st.cfg.search.places {
+        // By the names Windows has for them, wherever they are.
+        buttons.extend(
+            [(g::PICTURE, tr("Pictures"), "shell:My Pictures"), (g::DOWNLOAD, tr("Downloads"), "shell:Downloads"), (g::FILE, tr("Documents"), "shell:Personal")]
+                .map(|(gl, l, at)| (gl, l, Act::Url(at.into()))),
+        );
     }
-    if me.w > 40.0 {
-        ui.text(name, rect(pic.right() + 10.0, me.y, me.w - 40.0, me.h), 13.0, 600, c.text);
+    let me = foot.cut_left((foot.w - 40.0 * buttons.len() as f32).min(260.0));
+    let pic = rect(me.x, me.cy() - 15.0, 30.0, 30.0);
+    let name = Some(st.cfg.general.name.trim()).filter(|n| !n.is_empty()).unwrap_or(&st.user);
+    match st.user_picture.as_ref().and_then(|p| st.icon(p)) {
+        Some(b) => ui.p.image(&b, pic, 15.0, 1.0),
+        None => {
+            ui.p.fill(pic, 15.0, c.accent);
+            let initial: String = name.chars().next().unwrap_or('S').to_uppercase().collect();
+            ui.center(&initial, pic, 13.5, 600, c.on_accent);
+        }
     }
-    let account = ui.spot(me.inset(0.0, 1.0), tr("Account settings"), 16.0, Act::Url("ms-settings:yourinfo".into()));
-    account.tip = Some(name.clone());
-    for (gl, l, act) in [
-        // Behind a menu, so that no single click turns the computer off.
-        (g::POWER, tr("Power"), Act::Open(What::Menu(Menu::Power))),
-        (g::LOCK, tr("Lock"), Act::Session(Session::Lock)),
-        (g::SETTINGS, tr("Windows settings"), Act::Url("ms-settings:".into())),
-    ] {
-        let b = foot.cut_right(action_width);
-        ui.icon_button(b.center(36.0_f32.min(b.w), 36.0), gl, l, act).tip = Some(l.into());
+    ui.text(name, rect(pic.right() + 10.0, me.y, me.w - 40.0, me.h), 13.0, 600, c.text);
+    ui.spot(me.inset(-4.0, 1.0), tr("Account settings"), 16.0, Act::Url("ms-settings:yourinfo".into()));
+    for (gl, l, act) in buttons {
+        let b = foot.cut_right(40.0);
+        ui.icon_button(b.center(36.0, 36.0), gl, l, act).tip = Some(l.into());
     }
 }
 fn recent(st: &State) -> usize {
-    if st.folder.is_none() && st.cfg.search.recent {
+    if st.cfg.search.recent {
         st.recent.len().min(6)
     } else {
         0
     }
 }
 
-fn tile(ui: &mut Ui, r: Rect, id: &str, draggable: bool) {
-    let drag = draggable && ui.st.cfg.bar.folders_enabled && ui.st.local_start_folders() && (!ui.st.uses_native_start() || ui.st.folder.is_none());
-    let name = ui.st.app_name(id);
-    let q = r.inset(4.0, 3.0);
-    let spot = ui.spot(q, &name, 14.0, Act::Launch(id.into()));
-    if drag {
-        spot.drag = Some(id.to_owned());
+fn app_icon(ui: &Ui, r: Rect, id: &str) {
+    ui.picture(&IconRef::App(id.into()), r);
+}
+
+/// Centre incomplete rows and let a single row use slightly larger icons.
+fn miniature(r: Rect, count: usize, i: usize) -> Rect {
+    let size = if count <= 2 { 16.0 } else { 14.0 };
+    let x = match (count, i) {
+        (1, _) | (3, 2) => 0.0,
+        (_, 0 | 2) => -8.0,
+        _ => 8.0,
+    };
+    let y = if count <= 2 {
+        0.0
+    } else if i < 2 {
+        -8.0
+    } else {
+        8.0
+    };
+    r.center(size, size).offset(x, y)
+}
+
+fn folder_icon<'a>(ui: &Ui, r: Rect, apps: impl Iterator<Item = &'a str> + Clone) {
+    if !ui.p.sees(r.inset(-4.0, -4.0)) {
+        return;
     }
-    spot.tip = Some(name.clone());
-    spot.alt = Act::Open(What::Menu(Menu::StartApp(id.into())));
-    let key = ui.st.cfg.bar.icons.get(id).map_or(id, |s| s.as_str());
-    ui.picture(&IconRef::App(key.into()), rect(q.cx() - 16.0, q.y + 8.0, 32.0, 32.0));
-    let mut style = Ui::style(11.7, 400, ui.c.text, smooth_compose::Align::Center);
-    style.wrap = true;
-    ui.p.text(&name, rect(q.x + 1.0, q.y + 44.0, q.w - 2.0, 32.0), style);
+    if ui.c.edge.is_some() {
+        ui.plate(r, FOLDER_RADIUS, ui.c.card);
+    }
+    let (shadow, top, bottom, rim) = if ui.c.edge.is_some() {
+        (0.0, Color::WHITE.alpha(0.0), Color::WHITE.alpha(0.0), 0.0)
+    } else if ui.c.dark {
+        (0.24, Color::WHITE.alpha(0.33), rgb(0xb9c9ec).alpha(0.18), 0.26)
+    } else {
+        (0.115, Color::WHITE.alpha(0.90), rgb(0xfafcff).alpha(0.46), 0.84)
+    };
+    for i in (0..5).rev() {
+        let spread = i as f32 * 0.42;
+        let shade = rgb(0x02091b).alpha(shadow * (5 - i) as f32 / 15.0);
+        ui.p.fill(r.inset(-spread, -spread).offset(0.0, 1.35), FOLDER_RADIUS + spread, shade);
+    }
+    ui.p.fill_gradient(r, FOLDER_RADIUS, &[(0.0, top), (1.0, bottom)], false);
+    ui.p.stroke(r, FOLDER_RADIUS, 0.9, Color::WHITE.alpha(rim));
+    ui.p.stroke(r.inset(1.0, 1.0), FOLDER_RADIUS - 1.0, 0.5, Color::WHITE.alpha(0.08));
+    let preview = apps.take(4);
+    let count = preview.clone().count();
+    for (i, id) in preview.enumerate() {
+        app_icon(ui, miniature(r, count, i), id);
+    }
+}
+
+pub fn drag_icon(ui: &Ui, tile: &Tile) {
+    let r = ui.p.area().center(ICON_SIZE, ICON_SIZE);
+    match tile {
+        Tile::App(id) => app_icon(ui, r, id),
+        Tile::Folder(id) => {
+            if let Some(f) = ui.st.cfg.bar.start_pins.as_ref().and_then(|p| p.folder(*id)) {
+                folder_icon(ui, r, f.apps.iter().map(String::as_str));
+            }
+        }
+    }
+}
+
+pub fn folder_size(st: &State, ctx: Ctx) -> (f32, f32) {
+    let count = st.start_folder().map_or(0, |f| f.apps.len());
+    let rows = count.div_ceil(FOLDER_COLS).clamp(1, 3);
+    let height = 80.0 + TILE * rows as f32;
+    (436.0, height.min(size(st, ctx).1 - 32.0))
+}
+
+pub fn folder(ui: &mut Ui) {
+    let Some(f) = ui.st.start_folder() else { return };
+    let mut a = ui.p.area().inset(PAD, PAD);
+    let header = a.cut_top(38.0);
+    if ui.st.field == Some(Field::FolderName) {
+        ui.field(header.inset(24.0, 0.0), Field::FolderName, tr("Folder name"), None, 16.0);
+    } else {
+        let width = (ui.p.measure(&f.name, 16.0, 600) + 32.0).clamp(72.0, header.w);
+        let title = header.center(width, header.h);
+        let s = ui.spot(title, &f.name, 12.0, Act::EditFolder(f.id));
+        s.tip = Some(tr("Rename").into());
+        ui.center(&f.name, title.inset(8.0, 0.0), 16.0, 600, ui.c.text);
+    }
+    a.cut_top(6.0);
+    ui.out.body = Some((a, TILE * f.apps.len().div_ceil(FOLDER_COLS).max(1) as f32));
+}
+
+pub fn folder_body(ui: &mut Ui) {
+    let Some(f) = ui.st.start_folder() else { return };
+    let mut a = ui.p.area();
+    grid(ui, &mut a, Some(f.id));
+}
+
+/// The icon inside the shortcut's clickable area, also the origin of a folder opening.
+pub fn tile_icon(spot: Rect) -> Rect {
+    rect(spot.cx() - ICON_SIZE / 2.0, spot.y + 12.0, ICON_SIZE, ICON_SIZE)
+}
+
+fn tile_name(ui: &Ui, r: Rect, name: &str) {
+    ui.center(name, rect(r.x + 5.0, r.bottom() - 31.0, r.w - 10.0, 20.0), 12.0, 400, ui.c.text);
+}
+
+/// Draw both the static tiles and their individual layers during a drag.
+pub fn paint_tile(ui: &Ui, r: Rect, tile: &Tile, group: Option<&str>) {
+    let q = r.inset(4.0, 3.0);
+    let icon = tile_icon(q);
+    let pins = ui.st.cfg.bar.start_pins.as_ref();
+    match (tile, group) {
+        (Tile::App(id), None) => {
+            app_icon(ui, icon, id);
+            tile_name(ui, r, &ui.st.app_name(id));
+        }
+        (Tile::App(id), Some(held)) => {
+            folder_icon(ui, icon, [id.as_str(), held].into_iter());
+            let base = tr("New folder");
+            let name = pins.map_or_else(|| base.to_owned(), |p| p.folder_name(base));
+            tile_name(ui, r, &name);
+        }
+        (Tile::Folder(id), _) => {
+            let Some(f) = pins.and_then(|p| p.folder(*id)) else { return };
+            folder_icon(ui, icon, f.apps.iter().map(String::as_str).chain(group));
+            tile_name(ui, r, &f.name);
+        }
+    }
+    if group.is_some() {
+        ui.p.stroke(q.inset(1.0, 1.0), 15.0, 2.0, ui.c.accent);
+    }
+}
+
+fn grid(ui: &mut Ui, a: &mut Rect, folder: Option<u32>) {
+    let st = ui.st;
+    let cols = cols(st, folder.is_some());
+    let drag = st.pin_drag.as_ref().filter(|d| d.folder == folder);
+    let tiles = st.start_pins().tiles(folder).unwrap_or_default();
+    if tiles.is_empty() && folder.is_none() {
+        ui.text(tr("Right-click an app to pin it here"), a.cut_top(TILE).inset(6.0, 0.0), 13.0, 400, ui.c.faint);
+    }
+    for row in tiles.chunks(cols) {
+        for (i, r) in a.cut_top(TILE).columns(cols, 0.0).into_iter().enumerate() {
+            ui.out.pin_cells.push(r);
+            let Some(tile) = row.get(i) else { continue };
+            if drag.is_some() {
+                continue;
+            }
+            let q = r.inset(4.0, 3.0);
+            let act = Act::StartTile(tile.clone());
+            match tile {
+                Tile::App(id) => {
+                    ui.spot(q, &st.app_name(id), 16.0, act).alt = Act::Open(What::Menu(Menu::StartApp(id.clone())));
+                }
+                Tile::Folder(id) => {
+                    let Some(f) = st.cfg.bar.start_pins.as_ref().and_then(|p| p.folder(*id)) else { continue };
+                    let s = ui.spot(q, &f.name, 16.0, act);
+                    s.alt = Act::Open(What::Menu(Menu::StartFolder(*id)));
+                    s.detail = tr("Folder").into();
+                    s.tip = Some(f.name.clone());
+                }
+            }
+            paint_tile(ui, r, tile, None);
+        }
+    }
+    if let Some(d) = drag {
+        if let Some(r) = ui.out.pin_cells.get(d.gap).filter(|_| d.target == smooth_core::start::Target::Insert) {
+            ui.chosen(r.inset(5.0, 4.0), 16.0, 0.13);
+        }
+    }
 }
 
 pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
-    if searching(st) {
-        return result_rows(ui, a);
-    }
-    let mut header = a.cut_top(30.0);
-    if let Some(name) = &st.folder {
-        ui.icon_button(header.cut_left(32.0), g::LEFT, tr("Back"), Act::Folder(None));
-        if st.local_start_folders() {
-            ui.icon_button(header.cut_right(32.0), g::MORE, tr("Folder options"), Act::Open(What::Menu(Menu::Folder(name.clone()))));
-        }
-        ui.text(name, header, 14.0, 600, c.text);
-    } else {
-        ui.text(tr("Pinned"), header.inset(6.0, 0.0), 13.0, 600, c.dim);
-    }
-    let layout = st.start_layout();
-    let columns = pin_columns(a.w);
-    let pins = tiles(st);
-    if pins.is_empty() {
-        let note = if st.cfg.bar.native_start_pins { tr("Pin in Windows or right-click an app to pin it here") } else { tr("Right-click an app to pin it here") };
-        ui.text(note, a.cut_top(TILE).inset(6.0, 0.0), 13.0, 400, c.faint);
-    }
-    for row in pins.chunks(columns) {
-        for ((id, folder), r) in row.iter().zip(a.cut_top(TILE).columns(columns, 0.0)) {
-            if let Some((src, x, y)) = &st.pin_drag {
-                let q = r.inset(4.0, 3.0);
-                if src != id && q.contains(*x, *y) {
-                    if !folder && (*x - q.cx()).abs() > q.w * 0.32 {
-                        if !st.uses_native_start() { ui.p.fill(rect(if *x > q.cx() { q.right() } else { q.x } - 1.5, q.y + 6.0, 3.0, q.h - 12.0), 1.5, c.accent); }
-                    } else {
-                        ui.p.fill(q, 14.0, c.accent.alpha(0.22));
-                        ui.p.stroke(q, 14.0, 1.4, c.accent);
-                    }
-                }
-            }
-            if !folder {
-                tile(ui, r, id, true);
-                continue;
-            }
-            let q = r.inset(4.0, 3.0);
-            let apps = &layout.folders[id];
-            let s = ui.spot(q, id, 14.0, Act::Folder(Some(id.clone())));
-            if st.local_start_folders() { s.alt = Act::Open(What::Menu(Menu::Folder(id.clone()))); }
-            s.tip = Some(format!("{id} · {}", apps.len()));
-            let face = rect(q.cx() - 20.0, q.y + 4.0, 40.0, 40.0);
-            ui.p.fill(face, 11.0, c.accent.alpha(0.19));
-            ui.p.stroke(face, 11.0, 1.0, c.line);
-            for (i, key) in apps.iter().take(4).enumerate() {
-                ui.picture(&IconRef::App(st.cfg.bar.icons.get(key).unwrap_or(key).clone()), rect(face.x + 5.0 + (i % 2) as f32 * 16.0, face.y + 5.0 + (i / 2) as f32 * 16.0, 14.0, 14.0));
-            }
-            ui.center(id, rect(q.x, q.y + 43.0, q.w, 20.0), 11.7, 600, c.text);
-        }
+    if st.cfg.search.pinned {
+        ui.text(tr("Pinned"), a.cut_top(HEADER).inset(6.0, 0.0), 13.0, 600, c.dim);
+        grid(ui, &mut a, None);
     }
     if recent(st) > 0 {
-        ui.text(tr("Recent"), a.cut_top(34.0).inset(6.0, 0.0), 13.0, 600, c.dim);
-        let columns = recent_columns(a.w);
-        for row in st.recent[..recent(st)].chunks(columns) {
-            for ((name, path), mut r) in row.iter().zip(a.cut_top(48.0).columns(columns, 6.0)) {
+        ui.text(tr("Recent"), a.cut_top(HEADING).inset(6.0, 0.0), 13.0, 600, c.dim);
+        for row in st.recent[..recent(st)].chunks(2) {
+            for ((name, path), mut r) in row.iter().zip(a.cut_top(FILE).columns(2, 6.0)) {
                 r = r.inset(2.0, 2.0);
                 ui.spot(r, name, 12.0, Act::Url(path.clone())).alt = Act::Open(What::Menu(Menu::File(path.clone())));
                 r.cut_left(8.0);
@@ -259,87 +368,105 @@ pub fn body(ui: &mut Ui) {
             }
         }
     }
-    if st.cfg.bar.all_apps && st.folder.is_none() {
-        ui.text(tr("All apps"), a.cut_top(34.), 13., 600, c.dim);
-        for row in st.apps.chunks(columns) {
-            for (app, r) in row.iter().zip(a.cut_top(TILE).columns(columns, 0.)) {
-                tile(ui, r, &app.id, false);
-            }
-        }
+    // The list takes a moment after the start.
+    if listed(st).is_empty() {
+        return;
     }
-    if let Some((id, x, y)) = &st.pin_drag {
-        let q = rect(x - 22.0, y - 22.0, 44.0, 44.0);
-        ui.p.fill(q, 12.0, c.raised);
-        ui.p.stroke(q, 12.0, 1.0, c.line);
-        ui.picture(&IconRef::App(st.cfg.bar.icons.get(id).unwrap_or(id).clone()), q.center(32.0, 32.0));
+    let mut top = a.cut_top(HEADING).inset(6.0, 0.0);
+    let w = ui.p.measure(AZ, 12.0, 600) + 20.0;
+    let az = top.cut_right(w).center(w, 24.0);
+    ui.spot(az, tr("Go to a letter"), 9.0, Act::Open(What::Menu(Menu::Letters))).tip = Some(tr("Go to a letter").into());
+    ui.center(AZ, az, 12.0, 600, c.dim);
+    ui.text(tr("All apps"), top, 13.0, 600, c.dim);
+    if st.cfg.search.apps_as == AppsAs::List {
+        return list(ui, a);
+    }
+    let cols = cols(st, false);
+    for row in listed(st).chunks(cols) {
+        for (app, r) in row.iter().zip(a.cut_top(TILE).columns(cols, 0.0)) {
+            let q = r.inset(4.0, 3.0);
+            ui.spot(q, &app.name, 16.0, Act::Launch(app.id.clone())).alt = Act::Open(What::Menu(Menu::StartApp(app.id.clone())));
+            app_icon(ui, tile_icon(q), &app.id);
+            tile_name(ui, r, &app.name);
+        }
     }
 }
 
-fn rank_selector(ui: &mut Ui, r: Rect, compact: bool) {
-    let c = ui.c;
-    let ranks = [
-        (tr("Relevance"), Rank::Relevant, g::SEARCH),
-        (tr("Most opened"), Rank::Frequent, g::APPS),
-        (tr("Newest"), Rank::Newest, g::CLOCK),
-    ];
-    if !compact {
-        let from = ui.out.spots.len();
-        ui.segments(r, &ranks.map(|(title, rank, _)| (title.into(), ui.st.rank == rank, Act::Rank(rank))));
-        for s in &mut ui.out.spots[from..] { s.tip = Some(s.label.clone()); }
-        return;
-    }
-    ui.p.fill(r, 12.0, c.well);
-    for ((label, rank, glyph), cell) in ranks.into_iter().zip(r.inset(3.0, 3.0).columns(3, 3.0)) {
-        let on = ui.st.rank == rank;
-        if on { ui.p.fill(cell, 9.5, c.raised); }
-        let text = if on { c.text } else { c.dim };
-        let weight = if on { 600 } else { 400 };
-        let q = cell.inset(4.0, 0.0);
-        if ui.p.measure(label, 12.5, weight) <= q.w {
-            ui.center(label, q, 12.5, weight, text);
-        } else {
-            let h = ui.p.height(label, 11.5, weight, q.w).ceil() + 1.0;
-            if h <= q.h {
-                let mut style = Ui::style(11.5, weight, text, smooth_compose::Align::Center);
-                style.wrap = true;
-                ui.p.text(label, rect(q.x, q.cy() - h / 2.0, q.w, h), style);
-            } else {
-                ui.p.icon(glyph, q, 15.0, text);
+fn list(ui: &mut Ui, mut a: Rect) {
+    let (st, c) = (ui.st, ui.c);
+    let all = listed(st);
+    for row in rows(st) {
+        let r = a.cut_top(row_height(&row)).inset(2.0, 1.0);
+        let (pic, text) = (rect(r.x + 10.0, r.cy() - 13.0, 26.0, 26.0), rect(r.x + 48.0, r.y, r.w - 60.0, r.h));
+        match row {
+            Row::Letter(l) => {
+                ui.spot(rect(r.x + 6.0, r.y, 36.0, r.h), &l.to_string(), 9.0, Act::Open(What::Menu(Menu::Letters))).detail = tr("Go to a letter").into();
+                ui.text(&l.to_string(), r.inset(18.0, 0.0), 12.5, 600, c.dim);
+            }
+            Row::Folder { name, count, open } => {
+                ui.spot(r, &name, 12.0, Act::AppFolder(name.clone())).role = Role::Toggle(open);
+                ui.p.icon(g::FOLDER, pic, 20.0, c.accent);
+                ui.p.icon(if open { g::UP } else { g::DOWN }, rect(r.right() - 34.0, r.y, 24.0, r.h), 11.0, c.dim);
+                ui.right(&count.to_string(), rect(r.right() - 84.0, r.y, 46.0, r.h), 12.0, 400, c.faint);
+                ui.text(&name, rect(text.x, r.y, text.w - 80.0, r.h), 13.0, 400, c.text);
+            }
+            Row::App { at, inside } => {
+                let app = all[at];
+                let by = if inside { 32.0 } else { 0.0 };
+                let r = rect(r.x + by, r.y, r.w - by, r.h);
+                ui.spot(r, &app.name, 12.0, Act::Launch(app.id.clone())).alt = Act::Open(What::Menu(Menu::StartApp(app.id.clone())));
+                app_icon(ui, pic.offset(by, 0.0), &app.id);
+                ui.text(&app.name, rect(text.x + by, r.y, text.w - by, r.h), 13.0, 400, c.text);
             }
         }
-        let s = ui.spot(cell, label, 9.5, Act::Rank(rank));
-        s.role = Role::Radio(on);
-        s.tip = Some(label.into());
     }
 }
 
 fn results(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
-    let compact = compact_search(ui.ctx);
-    let mut side = if compact {
-        None
-    } else {
-        let side = a.cut_right(a.w * 0.4);
-        a.cut_right(14.0);
-        Some(side)
-    };
-    let mut sort = a.cut_top(34.0);
-    if !compact {
-        ui.icon_button(sort.cut_left(36.0), g::LEFT, tr("Back to pins"), Act::Folder(st.folder.clone())).tip = Some(tr("Back to pins").into());
-        sort.cut_left(10.0);
+    let mut foot = a.cut_bottom(20.0);
+    for (key, what) in [("Enter", tr("Open")), ("Ctrl + Enter", tr("As administrator")), ("↑ ↓", tr("Choose")), ("Esc", tr("Close"))] {
+        let w = ui.p.measure(key, 11.0, 600) + 12.0;
+        let k = foot.cut_left(w);
+        ui.plate(k, 6.0, c.track);
+        ui.center(key, k, 11.0, 600, c.dim);
+        foot.cut_left(7.0);
+        let w = ui.p.measure(what, 11.5, 400) + 18.0;
+        ui.text(what, foot.cut_left(w), 11.5, 400, c.faint);
     }
-    if st.draft(Field::Search).trim_start().starts_with('>') {
-        ui.text(tr("Projects, profiles and settings"), sort.inset(6.,0.), 13., 600, c.dim);
-    } else {
-        rank_selector(ui, sort, compact);
-    }
-    a.cut_top(12.0);
+    a.cut_bottom(12.0);
+    let mut side = a.cut_right(a.w * 0.4);
+    a.cut_right(14.0);
     if st.results.is_empty() {
         ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));
         return;
     }
-    ui.out.body = Some((a, st.results.len() as f32 * ROW));
-    let Some(mut side) = side.take() else { return; };
+    for (i, h) in st.results.iter().take(ROWS).enumerate() {
+        let r = a.cut_top(ROW);
+        let q = r.inset(0.0, 1.5);
+        if i == st.selected {
+            ui.out.ring = Some((q, 13.0));
+        }
+        let s = ui.spot(q, &format!("{}. {}", h.title, h.kind), 13.0, Act::Result(i));
+        s.role = Role::Radio(i == st.selected);
+        s.alt = match (&h.act, &h.icon) {
+            (Act::Launch(id), _) => Act::Open(What::Menu(Menu::StartApp(id.clone()))),
+            (_, IconRef::File(p)) => Act::Open(What::Menu(Menu::File(p.clone()))),
+            _ => Act::None,
+        };
+        let mut r = q.inset(10.0, 0.0);
+        ui.picture(&h.icon, r.cut_left(30.0).center(28.0, 28.0));
+        r.cut_left(12.0);
+        let w = ui.p.measure(h.kind, 11.5, 400) + 4.0;
+        ui.right(h.kind, r.cut_right(w), 11.5, 400, c.faint);
+        r.cut_right(8.0);
+        if h.sub.is_empty() {
+            ui.text(&h.title, r, 13.5, 600, c.text);
+        } else {
+            ui.text(&h.title, rect(r.x, r.y + 5.0, r.w, 20.0), 13.5, 600, c.text);
+            ui.text(&h.sub, rect(r.x, r.y + 24.0, r.w, 17.0), 11.5, 400, c.dim);
+        }
+    }
     let Some(h) = st.results.get(st.selected) else { return };
     ui.card(side);
     side = side.inset(14.0, 16.0);
@@ -353,15 +480,15 @@ fn results(ui: &mut Ui, mut a: Rect) {
     ui.center(&h.title, side.cut_top(24.0), 16.0, 600, c.text);
     ui.center(if h.sub.is_empty() { h.kind } else { &h.sub }, side.cut_top(20.0), 12.0, 400, c.dim);
     side.cut_top(12.0);
-    let label = if let Act::OpenProject(_, target) = &h.act { target.label() } else { tr("Open") };
-    ui.button(side.cut_top(36.0), None, label, Kind::Primary, crate::search_identity::primary(st, st.selected, true));
-    for (gl, l, act) in crate::search::actions(st,h).iter() {
-        if side.h < LINE { break; }
+    ui.button(side.cut_top(36.0), None, tr("Open"), Kind::Primary, Act::Result(st.selected));
+    for (gl, l, act) in &h.more {
+        if side.h < LINE {
+            break;
+        }
         side.cut_top(2.0);
         let mut r = side.cut_top(32.0);
         let bad = *gl == g::DELETE;
-        let spot = ui.spot(r, l, 10.0, crate::search_identity::secondary(st, st.selected, act));
-        spot.tip = Some((*l).into());
+        ui.spot(r, l, 10.0, act.clone());
         r.cut_left(10.0);
         ui.p.icon(*gl, r.cut_left(18.0), 14.0, if bad { c.bad } else { c.dim });
         r.cut_left(10.0);
@@ -369,941 +496,65 @@ fn results(ui: &mut Ui, mut a: Rect) {
     }
 }
 
-fn result_rows(ui: &mut Ui, mut a: Rect) {
-    let (st, c) = (ui.st, ui.c);
-    let compact = compact_search(ui.ctx);
-    // If a wide but height-constrained preview cannot hold all six actions,
-    // expose the same complete app/file menu explicitly on the result row.
-    let show_more = compact || ui.ctx.h - 24.0 < 580.0;
-    // The scroll thumb/drag rail lives on the right edge of the body. Keep
-    // the result and its explicit context button out of that input region.
-    a.cut_right(8.0);
-    for (i, h) in st.results.iter().enumerate() {
-        let r = a.cut_top(ROW);
-        let mut q = r.inset(0.0, 1.5);
-        let menu = result_menu(h);
-        let more = if show_more && menu.is_some() {
-            let more = q.cut_right(40.0);
-            q.cut_right(2.0);
-            Some(more.center(36.0, 36.0))
-        } else { None };
-        let details = if h.sub.is_empty() { format!("{} · {}", h.title, h.kind) } else { format!("{} · {}\n{}", h.title, h.kind, h.sub) };
-        if i == st.selected {
-            ui.out.ring = Some((q, 13.0));
-        }
-        let label = result_action_label(h, menu.as_ref());
-        let s = ui.spot(q, &label, 13.0, crate::search_identity::primary(st, i, false));
-        s.role = Role::Radio(i == st.selected);
-        s.tip = Some(details.clone());
-        s.detail = h.sub.clone();
-        s.alt = menu.as_ref().map_or(Act::None, |m| crate::search_identity::context(st, i, m));
-        if let (Some(r), Some(menu)) = (more, menu) {
-            let menu_label = format!("{}: {label}", tr("Result actions"));
-            let spot = ui.icon_button(r, g::MORE, &menu_label, crate::search_identity::context(st, i, &menu));
-            spot.tip = Some(format!("{} · {}", tr("Result actions"), h.title));
-            spot.detail = details;
-        }
-        if !ui.p.sees(q) { continue; }
-        let mut r = q.inset(10.0, 0.0);
-        if compact && i == st.selected {
-            // Keep the selected file's real image preview (when available)
-            // within its row, rather than dropping preview information entirely.
-            if let IconRef::File(path) = &h.icon {
-                let image = r.cut_left(34.0).center(34.0, 34.0);
-                if let Some(preview) = st.icon(&format!("preview:{path}")) {
-                    ui.p.image_fit(&preview, image, 1.0);
-                } else {
-                    ui.picture(&h.icon, image);
-                }
-            } else {
-                ui.picture(&h.icon, r.cut_left(30.0).center(28.0, 28.0));
-            }
-        } else {
-            ui.picture(&h.icon, r.cut_left(30.0).center(28.0, 28.0));
-        }
-        r.cut_left(12.0);
-        if compact {
-            // Let the title keep the full line. The kind moves to the
-            // subtitle for apps; file paths remain visible and in the tooltip.
-            ui.text(&h.title, rect(r.x, r.y + 5.0, r.w, 20.0), 13.5, 600, c.text);
-            let sub = if h.sub.is_empty() { h.kind } else { &h.sub };
-            if !h.sub.is_empty() {
-                let w = ui.p.measure(h.kind, 11.5, 400) + 8.0;
-                if r.w - w >= 180.0 {
-                    let kind = r.cut_right(w);
-                    ui.right(h.kind, rect(kind.x, r.y + 24.0, kind.w, 17.0), 11.5, 400, c.faint);
-                }
-            }
-            ui.text(sub, rect(r.x, r.y + 24.0, r.w, 17.0), 11.5, 400, c.dim);
-        } else {
-            let w = (ui.p.measure(h.kind, 11.5, 400) + 4.0).min((r.w - 80.0).max(0.0));
-            if w >= 24.0 {
-                ui.right(h.kind, r.cut_right(w), 11.5, 400, c.faint);
-                r.cut_right(8.0);
-            }
-            if h.sub.is_empty() {
-                ui.text(&h.title, r, 13.5, 600, c.text);
-            } else {
-                ui.text(&h.title, rect(r.x, r.y + 5.0, r.w, 20.0), 13.5, 600, c.text);
-                ui.text(&h.sub, rect(r.x, r.y + 24.0, r.w, 17.0), 11.5, 400, c.dim);
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smooth_core::config::Config;
+
+    fn state(cfg: Config) -> State {
+        State::new(cfg, smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None })
     }
-}
 
-#[test]
-fn duplicate_search_result_names_do_not_retarget_pressed_actions() {
-    let hit = |id: &str| Hit { title: "Same title".into(), sub: String::new(), icon: IconRef::App(id.into()),
-        act: Act::Launch(id.into()), identity: None, kind: "App", more: vec![], score: 10 };
-    let a = hit("first-id");
-    let b = hit("second-id");
-    assert_ne!(result_action_label(&a, result_menu(&a).as_ref()), result_action_label(&b, result_menu(&b).as_ref()));
-    let mut st = State::new(smooth_core::config::Config::default(), smooth_platform::util::system_look());
-    st.browsing = true;
-    st.results = vec![a, b];
-    assert_eq!(menu_result_index(&st, &Menu::StartApp("second-id".into())), Some(1));
-    st.results.swap(0, 1);
-    assert_eq!(menu_result_index(&st, &Menu::StartApp("second-id".into())), Some(0));
-    assert_eq!(menu_result_index(&st, &Menu::StartApp("vanished-id".into())), None);
-}
-
-#[test]
-fn compact_search_changes_only_small_or_short_logical_desktops() {
-    let ctx = |w, h| Ctx { apps: 0, monitor: 2, w, h };
-    assert!(compact_search(ctx(440.0, 460.0)));
-    assert!(compact_search(ctx(320.0, 720.0)));
-    assert!(compact_search(ctx(950.0, 330.0)));
-    assert!(!compact_search(ctx(960.0, 720.0)));
-}
-
-#[test]
-#[ignore = "Windows native offscreen rendering; run alone"]
-fn ui_polish_search_compact_keeps_launch_preview_and_complete_context_actions() -> windows::core::Result<()> {
-    if crate::isolated_graphics_test(concat!(module_path!(), "::ui_polish_search_compact_keeps_launch_preview_and_complete_context_actions")) { return Ok(()); }
-    use smooth_core::config::{Config, Lang};
-    use smooth_core::removal::Remove;
-    use smooth_platform::util::SystemLook;
-    use windows::Win32::System::WinRT::*;
-    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
-    let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
-    let gfx = smooth_compose::Gfx::new()?;
-    for language in [Lang::En, Lang::Ru, Lang::Pl] {
-        smooth_core::i18n::set_language(language);
+    #[test]
+    fn start_in_the_middle_keeps_its_field_in_place_and_off_the_bar() {
         let mut cfg = Config::default();
-        cfg.bar.native_start_pins = false;
-        cfg.bar.native_taskbar_pins = false;
-        let mut st = State::new(cfg, SystemLook { dark: true, transparency: true, animations: false, h24: true, language });
-        let app_id = "Mock.Package!Application";
-        let file = r"C:\Preview\Long folder name\Selected image.png";
-        st.apps = vec![smooth_platform::apps::App {
-            id: app_id.into(), name: "Mock application with a long name".into(),
-            target: r"C:\Preview\Mock.exe".into(), remove: Remove::Package("Mock.Package".into()),
-            ..Default::default()
-        }];
-        st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new("mock"));
-        st.results = vec![
-            Hit { title: st.apps[0].name.clone(), sub: String::new(), icon: IconRef::App(app_id.into()), act: Act::Launch(app_id.into()), identity: Some(crate::search_identity::Target::app(&st.apps[0])), kind: tr("App"), more: vec![], score: 100 },
-            crate::search::file_hit(&smooth_platform::files::Hit { name: "Selected image.png".into(), path: file.into(), folder: false }),
-        ];
-        for i in 0..9 {
-            st.results.push(Hit { title: format!("Mock web result {i}"), sub: "Long mock subtext".into(), icon: IconRef::Glyph(g::GLOBE),
-                act: Act::Url("https://example.invalid".into()), identity: crate::search_identity::Target::plain(&Act::Url("https://example.invalid".into())), kind: tr("Web"), more: vec![], score: 20 });
-        }
-        st.selected = 1;
-        for (w, h) in [(960.0, 720.0), (960.0, 570.0), (950.0, 330.0), (440.0, 460.0), (320.0, 400.0)] {
-            let ctx = Ctx { apps: 0, monitor: 2, w, h };
-            let (pw, ph) = size(&st, ctx);
-            let compact = compact_search(ctx);
-            st.wanted.borrow_mut().clear();
-            gfx.offscreen(pw as u32, ph as u32, 1.0, |p| {
-                let mut ui = Ui::new(p, &st, ctx);
-                draw(&mut ui);
-                assert_eq!(ui.out.spots.iter().filter(|s| matches!(s.act, Act::Rank(_)) && s.tip.is_some()).count(), 3);
-                assert_eq!(ui.out.spots.iter().filter(|s| matches!(s.act, Act::Folder(_))).count(), 1);
-                assert!(ui.out.spots.iter().all(|s| s.r.w > 0.0 && s.r.h > 0.0 && s.r.x >= 0.0 && s.r.y >= 0.0 && s.r.right() <= pw + 0.1 && s.r.bottom() <= ph + 0.1));
-                let (area, total) = ui.out.body.expect("search list");
-                assert_eq!(total, st.results.len() as f32 * ROW);
-                assert!(area.w > 0.0 && area.h > 0.0);
-                if compact { assert!(area.w >= pw - 2.0 * PAD - 0.1); }
-                else { assert!(area.w < pw * 0.65); }
-                assert_eq!(ui.out.spots.iter().any(|s| crate::search_identity::invocation(&s.act).is_some_and(|a| a.is_primary() && a.index_hint() == 1)), !compact);
-                p.inner(rect(0.0, 0.0, area.w, total), |p| {
-                    let mut ui = Ui::new(p, &st, ctx);
-                    body(&mut ui);
-                    let result: Vec<_> = ui.out.spots.iter().filter(|s| crate::search_identity::invocation(&s.act).is_some_and(|a| a.is_primary())).collect();
-                    assert_eq!(result.len(), st.results.len());
-                    assert_eq!(result.iter().filter(|s| s.role == Role::Radio(true)).count(), 1);
-                    assert!(result[1].tip.as_ref().unwrap().contains(r"C:\Preview\Long folder name"));
-                    let resolved = |act: &Act| crate::search_identity::invocation(act).and_then(|a| crate::search_identity::resolve(&st, a)).map(|(_, act)| act);
-                    assert!(matches!(resolved(&result[0].alt), Some(Act::Open(What::Menu(Menu::StartApp(id)))) if id == app_id));
-                    assert!(matches!(resolved(&result[1].alt), Some(Act::Open(What::Menu(Menu::File(path)))) if path == file));
-                    let menus: Vec<_> = ui.out.spots.iter().filter(|s| crate::search_identity::invocation(&s.act).is_some_and(|a| a.is_context())).collect();
-                    assert_eq!(menus.len(), if compact || h - 24.0 < 580.0 { 2 } else { 0 });
-                    if !menus.is_empty() {
-                        assert!(menus[0].label.contains(app_id));
-                        assert!(menus[1].label.contains(file));
-                    }
-                    for (i, spot) in ui.out.spots.iter().enumerate() {
-                        let r = spot.r;
-                        assert!(r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.right() <= area.w - 8.0 + 0.1 && r.bottom() <= total + 0.1,
-                            "{language:?} {w}x{h} {r:?}");
-                        assert!(ui.out.spots[..i].iter().all(|s| s.r.right() <= r.x || s.r.x >= r.right() || s.r.bottom() <= r.y || s.r.y >= r.bottom()),
-                            "overlapping result/menu hitboxes");
-                    }
-                    if compact {
-                        assert!(st.wanted.borrow().iter().any(|k| k == &format!("preview:{file}")), "selected file preview not requested");
-                    }
-                });
-            })?;
-        }
-        // The explicit more button reuses the exact existing menu types. Their
-        // native hitboxes include every selected result action, not a partial list.
-        for (i, menu) in [Menu::StartApp(app_id.into()), Menu::File(file.into())].into_iter().enumerate() {
-            let actions = crate::search::actions(&st, &st.results[i]);
-            let (w, h) = super::menu::size(&st, &gfx.shared, Ctx { apps:0, monitor:2,w:440.,h:460. }, &menu);
-            gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
-                let mut ui = Ui::new(p, &st, Ctx { apps: 0, monitor: 2, w: 440.0, h: 460.0 });
-                super::menu::draw(&mut ui, &menu);
-                for (_, label, _) in &actions {
-                    assert!(ui.out.spots.iter().any(|s| &s.label == label), "missing context action: {label}");
-                }
-                if i == 0 {
-                    assert!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::Admin(id) if id == app_id)));
-                    assert!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::Open(What::Menu(Menu::Uninstall(id))) if id == app_id)));
-                } else {
-                    assert!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::Copy(path) if path == file)));
-                    assert!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::Reveal(path) if path == file)));
-                }
-            })?;
+        cfg.search.start_at = StartAt::Middle;
+        let mut st = state(cfg);
+        st.taskbar_pins = (0..20).map(|i| i.to_string()).collect();
+        for size in [StartSize::Small, StartSize::Normal, StartSize::Large] {
+            st.cfg.search.start_size = size;
+            for (w, h) in [(1920.0, 1080.0), (1366.0, 768.0), (960.0, 540.0)] {
+                let ctx = Ctx { apps: 0, monitor: 0, w, h };
+                st.drafts.clear();
+                let start = middle(&st, ctx, super::size(&st, ctx));
+                st.drafts.insert(Field::Search, smooth_core::edit::TextBox::new("notes"));
+                let search = middle(&st, ctx, super::size(&st, ctx));
+                assert!(start.x >= 0.0 && start.right() <= w && start.bottom() <= h - 60.0, "{start:?} on {w}x{h}");
+                assert!(search.bottom() <= h && search.y <= start.y, "{search:?} on {w}x{h}");
+                assert!(h < 600.0 || search.y == start.y);
+            }
         }
     }
-    smooth_core::i18n::set_language(Lang::En);
-    Ok(())
-}
+    #[test]
+    fn a_letter_leads_to_where_its_apps_are() {
+        let mut st = state(Config::default());
+        st.apps = ["Alpha", "Beta", "Bravo", "Calc", "Delta", "Echo", "Fax", "Golf"].map(|n| smooth_platform::apps::App { id: n.into(), name: n.into(), ..Default::default() }).into();
+        let top = pins_height(&st, usize::MAX) + HEADING;
+        assert_eq!(letters(&st).iter().find(|l| l.0 == 'G'), Some(&('G', top + TILE)));
+        st.cfg.search.apps_as = AppsAs::List;
+        assert_eq!(letters(&st)[1], ('B', top + LETTER + APP));
+        assert_eq!(list_height(&st), top + 7.0 * LETTER + 8.0 * APP);
+        st.cfg.search.hidden = vec!["Alpha".into()];
+        assert_eq!(letters(&st)[0], ('B', top));
+        (st.cfg.search.pinned, st.cfg.search.all_apps) = (false, false);
+        assert_eq!(list_height(&st), 0.0);
+    }
 
-#[test]
-fn narrow_start_adapts_tile_and_recent_columns() {
-    assert_eq!(pin_columns(692.0 - 2.0 * PAD), 8);
-    assert_eq!(pin_columns(440.0 - 24.0 - 2.0 * PAD), 5);
-    assert_eq!(pin_columns(320.0 - 24.0 - 2.0 * PAD), 3);
-    assert_eq!(recent_columns(380.0), 1);
-    assert_eq!(recent_columns(656.0), 2);
-}
-
-#[test]
-#[ignore = "requires Windows native offscreen rendering; run alone"]
-fn ui_polish_start_responsive_tiles_and_footer_stay_reachable() -> windows::core::Result<()> {
-    if crate::isolated_graphics_test(concat!(module_path!(), "::ui_polish_start_responsive_tiles_and_footer_stay_reachable")) { return Ok(()); }
-    use smooth_core::config::{Config, Lang};
-    use smooth_platform::util::SystemLook;
-    use windows::Win32::System::WinRT::*;
-    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
-    let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
-    let gfx = smooth_compose::Gfx::new()?;
-    for language in [Lang::En, Lang::Ru, Lang::Pl] {
-        smooth_core::i18n::set_language(language);
-        let mut cfg = Config::default();
-        cfg.bar.native_start_pins = false;
-        cfg.bar.start_pins = Some((0..30).map(|i| format!("demo-{i}")).collect());
-        cfg.bar.all_apps = false;
-        cfg.bar.folders_enabled = false;
-        cfg.search.recent = true;
-        let mut st = State::new(cfg, SystemLook { dark: true, transparency: true, animations: false, h24: true, language });
-        st.apps = (0..30).map(|i| smooth_platform::apps::App { id: format!("demo-{i}"), name: format!("Long application name {i}"), ..Default::default() }).collect();
-        st.user = "A long mock account name".into();
-        st.recent = (0..3).map(|i| (format!("Document {i}"), format!("preview-file-{i}"))).collect();
-        for (w,h) in [(960.0, 720.0), (440.0, 460.0), (320.0, 400.0)] {
-            let ctx = Ctx { apps: 0, monitor: 2, w, h };
-            let (pw, ph) = size(&st, ctx);
-            gfx.offscreen(pw as u32, ph as u32, 1.0, |p| {
-                let mut ui = Ui::new(p, &st, ctx);
-                draw(&mut ui);
-                let footer: Vec<_> = ui.out.spots.iter().filter(|s| matches!(&s.act, Act::Open(What::Menu(Menu::Power)) | Act::Session(Session::Lock) | Act::Url(_))).map(|s| s.r).collect();
-                assert_eq!(footer.len(), 4, "{language:?} {w}x{h}");
-                for (i,r) in footer.iter().enumerate() {
-                    assert!(r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.right() <= pw && r.bottom() <= ph);
-                    assert!(footer.iter().take(i).all(|b| b.right() <= r.x || b.x >= r.right() || b.bottom() <= r.y || b.y >= r.bottom()));
+    #[test]
+    fn folder_previews_centre_each_row_inside_the_tile() {
+        let r = rect(31.5, 72.0, ICON_SIZE, ICON_SIZE);
+        for count in 1..=4 {
+            let icons: Vec<_> = (0..count).map(|i| miniature(r, count, i)).collect();
+            for row in icons.chunks(2) {
+                assert_eq!((row[0].x + row.last().unwrap().right()) / 2.0, r.cx());
+                if row.len() == 2 {
+                    assert!(row[0].right() <= row[1].x);
                 }
-                let (area, total) = ui.out.body.expect("Start scroll body");
-                let cols = pin_columns(area.w);
-                let want = 30.0 + 30usize.div_ceil(cols) as f32 * TILE + 34.0 + 3usize.div_ceil(recent_columns(area.w)) as f32 * 48.0;
-                assert_eq!(total, want);
-                p.inner(rect(0.0, 0.0, area.w, total), |p| {
-                    let mut ui = Ui::new(p, &st, ctx);
-                    body(&mut ui);
-                    let pins: Vec<_> = ui.out.spots.iter().filter(|s| matches!(&s.act, Act::Launch(_))).collect();
-                    assert_eq!(pins.len(), 30, "{language:?} {w}x{h}");
-                    for spot in pins {
-                        let r = spot.r;
-                        assert!(r.w >= 60.0 && r.h >= 70.0 && r.x >= 0.0 && r.right() <= area.w + 0.1 && r.bottom() <= total);
-                    }
-                });
-            })?;
+            }
+            assert_eq!((icons[0].y + icons.last().unwrap().bottom()) / 2.0, r.cy());
+            if count > 2 {
+                assert!(icons[0].bottom() < icons[2].y);
+            }
         }
     }
-    smooth_core::i18n::set_language(Lang::En);
-    Ok(())
-}
-
-#[test]
-fn pins_grow_to_five_rows() {
-    let mut st = State::new(smooth_core::config::Config::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
-    let ctx = Ctx { apps: 0, monitor: 0, w: 2400.0, h: 1200.0 };
-    let mut height = |count| {
-        st.cfg.bar.start_pins = Some((0..count).map(|i| i.to_string()).collect());
-        size(&st, ctx).1
-    };
-    let three = height(24);
-    assert_eq!(height(25), three + TILE);
-    assert_eq!(height(33), three + 2.0 * TILE);
-    assert_eq!(height(60), three + 2.0 * TILE);
-    st.cfg.bar.folders.insert("Tools".into(), vec!["0".into(), "1".into()]);
-    assert_eq!(tiles(&st).len(), 59);
-    st.folder = Some("Tools".into());
-    assert_eq!(tiles(&st).len(), 2);
-}
-
-#[test]
-fn windows_avatar_is_opted_in_only_for_real_shell_and_custom_overrides_win() {
-    let mut st = State::new(smooth_core::config::Config::default(), smooth_platform::util::SystemLook { dark: false, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
-    assert_eq!(avatar_key(&st), None); // demo/offscreen rendering cannot load the account photo
-    st.current_user_picture = true;
-    assert_eq!(avatar_key(&st), Some(crate::icons::ACCOUNT));
-    st.cfg.bar.account_photo = false;
-    assert_eq!(avatar_key(&st), None); // initials
-    st.cfg.bar.avatar = "C:\\Example\\avatar.png".into();
-    assert_eq!(avatar_key(&st), Some(st.cfg.bar.avatar.as_str()));
-    st.cfg.bar.avatar.clear();
-    assert_eq!(avatar_key(&st), None);
-}
-
-
-#[test]
-fn actual_start_tiles_keep_three_groups_and_both_independent_pin_sources() {
-    use smooth_core::pins::{NativePin, NativeStart, ReadStatus};
-    let ids: Vec<_> = (0..28).map(|n| format!("old{n}")).collect();
-    let mut cfg = smooth_core::config::Config::default();
-    cfg.bar.start_pins = Some(ids.clone());
-    cfg.bar.pins = Some(vec!["customDock".into()]);
-    cfg.bar.native_taskbar_pins = false;
-    cfg.bar.folders = std::collections::BTreeMap::from([("Art".into(), ids[0..7].to_vec()), ("Tools".into(), ids[7..10].to_vec()), ("Games".into(), ids[10..12].to_vec())]);
-    let mut st = State::new(cfg.clone(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
-    let mut ordered = vec!["newFirst".to_string(), "newSecond".to_string()];
-    ordered.extend(ids); ordered.extend(["newLast1".into(), "newLast2".into()]);
-    st.apps = ordered.iter().chain(["catalogOnly".to_string()].iter()).map(|id| smooth_platform::apps::App { id: id.clone(), ..Default::default() }).collect();
-    let native = |ids: &[String]| NativeStart { pins: ids.iter().map(|id| NativePin { id: id.clone(), ..Default::default() }).collect(), folders: None };
-    st.accept_native_start(Some(native(&ordered)), ReadStatus::Read);
-    st.accept_native_taskbar(vec![("NativeDock1".into(), "".into()), ("NativeDock2".into(), "".into())], ReadStatus::Read);
-    assert_eq!(pinned(&st), ordered);
-    let tile = tiles(&st);
-    assert_eq!(tile[..5], [("newFirst".into(), false), ("newSecond".into(), false), ("Art".into(), true), ("Tools".into(), true), ("Games".into(), true)]);
-    assert_eq!(tile.len(), 23);
-    assert_eq!(tile[tile.len()-2..], [("newLast1".into(), false), ("newLast2".into(), false)]);
-    st.folder = Some("Art".into()); assert_eq!(tiles(&st).len(), 7); st.folder = None;
-    assert_eq!(st.effective_pins(), ["customDock"]);
-    st.cfg.bar.native_taskbar_pins = true;
-    assert_eq!(st.effective_pins(), ["NativeDock1", "NativeDock2"]);
-    assert!(st.effective_pins().iter().all(|id| !ordered.contains(id)));
-    assert!(!st.following_start_pin("old0"));
-    let previous = st.start_layout();
-    st.accept_native_start(None, ReadStatus::Unavailable);
-    st.accept_native_taskbar(vec![], ReadStatus::Partial);
-    assert_eq!(st.start_layout(), previous);
-    assert_eq!(st.effective_pins(), ["NativeDock1", "NativeDock2"]);
-    let mut changed = ordered.clone(); changed.retain(|x| x != "old1"); changed.swap(0,1);
-    st.accept_native_start(Some(native(&changed)), ReadStatus::Read);
-    assert_eq!(pinned(&st), changed);
-    st.folder = Some("Art".into()); assert_eq!(tiles(&st).len(), 6); st.folder = None;
-    st.accept_native_taskbar(vec![("NativeDock2".into(), "".into()), ("NativeDock3".into(), "".into())], ReadStatus::Read);
-    assert_eq!(st.effective_pins(), ["NativeDock2", "NativeDock3"]);
-    assert_eq!(st.cfg.bar.start_pins, cfg.bar.start_pins);
-    assert_eq!(st.cfg.bar.folders, cfg.bar.folders);
-    assert_eq!(st.cfg.bar.pins, cfg.bar.pins);
-    st.cfg.bar.native_start_pins = false; st.cfg.bar.native_taskbar_pins = false;
-    assert_eq!(pinned(&st), cfg.bar.start_pins.unwrap()); assert_eq!(st.effective_pins(), ["customDock"]);
-    st.cfg.bar.follow_start_pins = true;
-    assert_eq!(st.effective_pins()[0], "customDock"); assert_eq!(st.effective_pins().len(), 29);
-}
-
-#[test]
-fn pin_to_start_action_updates_visible_tiles_and_menu_even_during_native_sync() {
-    use smooth_core::pins::{NativePin, NativeStart, ReadStatus};
-    let mut cfg = smooth_core::config::Config::default();
-    cfg.bar.start_pins = Some(vec!["old".into()]);
-    cfg.bar.pins = Some(vec!["dock".into()]);
-    let mut st = State::new(cfg, smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
-    st.apps = ["old", "clicked", "fromWindows", "dock", "unrelated"].iter().map(|id|
-        smooth_platform::apps::App { id: (*id).into(), name: (*id).into(), ..Default::default() }).collect();
-    let native = |ids: &[&str]| NativeStart { pins: ids.iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None };
-    let click = |st: &mut State, id: &str| {
-        let (_, _, act) = crate::search::start_pin_action(st, id);
-        let Act::StartPin(id, on) = act else { panic!("missing actionable Start pin") };
-        let mut cfg = st.cfg.clone();
-        st.change_start_pin(&mut cfg, &id, on);
-        cfg.repair();
-        st.cfg = cfg;
-        st.rebuild_native_start();
-    };
-    // Existing profile, native read still pending: a click must not disappear
-    // when the first native snapshot arrives.
-    click(&mut st, "clicked");
-    assert!(tiles(&st).contains(&("clicked".into(), false)));
-    st.accept_native_start(Some(native(&["fromWindows", "old"])), ReadStatus::Read);
-    assert_eq!(pinned(&st), ["fromWindows", "old", "clicked"]);
-    assert_eq!(st.effective_pins(), ["dock"]);
-    assert!(!pinned(&st).contains(&"unrelated".into()));
-    // Both sorted native re-pin and local alias/unpin are reflected immediately.
-    st.accept_native_start(Some(native(&["clicked", "old", "fromWindows"])), ReadStatus::Read);
-    assert_eq!(pinned(&st), ["clicked", "old", "fromWindows"]);
-    click(&mut st, "clicked");
-    assert_eq!(pinned(&st), ["old", "fromWindows"]);
-    click(&mut st, "clicked");
-    assert_eq!(pinned(&st), ["clicked", "old", "fromWindows"]);
-    click(&mut st, "unrelated");
-    assert_eq!(tiles(&st).last(), Some(&("unrelated".into(), false)));
-    let before = st.start_layout();
-    st.accept_native_start(None, ReadStatus::Unavailable);
-    assert_eq!(st.start_layout(), before);
-    let cfg = st.cfg.clone();
-    assert_eq!(cfg.bar.start_local_added, ["clicked", "unrelated"]);
-    let mut restarted = State::new(cfg, st.look);
-    restarted.apps = st.apps.clone();
-    restarted.accept_native_start(Some(native(&["clicked", "old", "fromWindows"])), ReadStatus::Read);
-    assert_eq!(restarted.start_layout(), before);
-    assert_eq!(restarted.effective_pins(), ["dock"]);
-}
-
-#[test]
-fn initial_import_never_flashes_known_deleted_apps_and_exclusions_survive_failed_reads_restart_and_repin() {
-    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
-    let cfg = Config::parse("[bar]\npin_policy_version=1\nstart_pins=['keep','folderOne','folderTwo']\nstart_local_hidden=['removed1','removed2','removed3']\npins=['dock']\n[bar.folders]\nTools=['folderOne','folderTwo']\n");
-    let mut st = State::new(cfg, smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
-    let native = |ids: &[&str]| NativeStart { pins: ids.iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None };
-    let snapshot = native(&["removed1", "folderTwo", "imported", "folderOne", "keep", "removed2", "removed3"]);
-    st.accept_native_start(Some(snapshot.clone()), ReadStatus::Read);
-    assert!(st.reconciled_start_config().is_none(), "wait until launch identities have arrived");
-    assert_eq!(pinned(&st), ["keep", "folderOne", "folderTwo"]);
-    st.apps = ["removed1", "removed2", "removed3", "folderOne", "folderTwo", "keep", "imported", "future", "dock"].iter().map(|s| smooth_platform::apps::App { id: (*s).into(), name: (*s).into(), ..Default::default() }).collect();
-    let prior=st.cfg.clone();
-    st.catalog_partial=true;
-    assert!(st.reconciled_start_config().is_none(),"partial app identities must not consume migration or rewrite history");
-    st.rebuild_native_start();
-    assert_eq!(st.cfg,prior);
-    assert_eq!(pinned(&st),["keep","folderOne","folderTwo"]);
-    st.catalog_partial=false;
-    let apply = |st: &mut State| {
-        if let Some(cfg) = st.reconciled_start_config() { st.cfg = cfg; st.rebuild_native_start(); }
-    };
-    apply(&mut st);
-    assert_eq!(pinned(&st), ["folderTwo", "imported", "folderOne", "keep"]);
-    assert_eq!(tiles(&st), [("Tools".into(), true), ("imported".into(), false), ("keep".into(), false)]);
-    assert_eq!(st.cfg.bar.start_local_hidden.len(), 3);
-    assert_eq!(st.effective_pins(), ["dock"]);
-    st.accept_native_start(None, ReadStatus::Partial);
-    apply(&mut st);
-    assert_eq!(st.cfg.bar.start_local_hidden.len(), 3);
-    let mut reopened = State::new(st.cfg.clone(), st.look);
-    reopened.apps = st.apps.clone();
-    reopened.accept_native_start(Some(snapshot), ReadStatus::Read);
-    apply(&mut reopened);
-    assert_eq!(pinned(&reopened), ["folderTwo", "imported", "folderOne", "keep"]);
-
-    // Genuine native additions after the baseline appear in native order.
-    reopened.accept_native_start(Some(native(&["future", "removed1", "folderTwo", "imported", "folderOne", "keep", "removed2", "removed3"])), ReadStatus::Read);
-    apply(&mut reopened);
-    assert_eq!(pinned(&reopened), ["future", "folderTwo", "imported", "folderOne", "keep"]);
-
-    // Pin to Start from Smooth explicitly restores an excluded entry, instead of
-    // promising a Windows metadata change.
-    let (_, _, Act::StartPin(id, true)) = crate::search::start_pin_action(&reopened, "removed2") else { panic!("pin action missing") };
-    let mut edited = reopened.cfg.clone();
-    reopened.change_start_pin(&mut edited, &id, true);
-    reopened.cfg = edited; reopened.rebuild_native_start();
-    assert!(pinned(&reopened).contains(&"removed2".into()));
-    assert!(!pinned(&reopened).contains(&"removed3".into()));
-    assert_eq!(reopened.effective_pins(), ["dock"]);
-
-    // Manual-mode removal of a local-only pin, after a saved complete native
-    // observation proved it was absent, cannot suppress a genuine future Pin
-    // made in Windows. Removal of a known native pin does keep its exclusion.
-    let mut manual_cfg = reopened.cfg.clone();
-    manual_cfg.bar.native_start_pins = false;
-    manual_cfg.bar.start_pins = Some(vec!["localOnly".into(), "keep".into()]);
-    let manual = State::new(manual_cfg.clone(), reopened.look);
-    manual.change_start_pin(&mut manual_cfg, "localOnly", false);
-    manual.change_start_pin(&mut manual_cfg, "keep", false);
-    assert!(!manual_cfg.bar.start_local_hidden.contains(&"localOnly".into()));
-    assert!(manual_cfg.bar.start_local_hidden.contains(&"keep".into()));
-}
-
-#[test]
-fn explicit_smooth_repin_while_native_history_is_stale_survives_the_fresh_snapshot() {
-    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
-    let native = |ids: &[&str]| NativeStart { pins: ids.iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None };
-    let mut cfg = Config::default();
-    cfg.bar.start_pins = Some(vec!["other".into()]);
-    cfg.bar.pins = Some(vec!["dock".into()]);
-    // In the previous Smooth run desired had been locally unpinned while it
-    // was still a native Windows pin. The persisted native observation is stale.
-    cfg.bar.start_native_seen = Some(native(&["desired", "other"]).observations(&[]));
-    cfg.bar.start_local_hidden = vec!["desired".into()];
-    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
-    let mut st = State::new(cfg.clone(), look);
-    st.apps = ["desired", "other"].iter().map(|id| smooth_platform::apps::App { id: (*id).into(), name: (*id).into(), ..Default::default() }).collect();
-    let (_, _, Act::StartPin(id, true)) = crate::search::start_pin_action(&st, "desired") else { panic!("local repin action missing") };
-    st.change_start_pin(&mut cfg, &id, true);
-    st.cfg = cfg;
-    st.rebuild_native_start();
-    assert_eq!(pinned(&st), ["desired", "other"], "cached order remains authoritative until fresh news");
-
-    // The app was unpinned natively while Smooth was closed: seeing an
-    // old positive ID must not erase this new deliberate Smooth pin.
-    st.accept_native_start(Some(native(&["other"])), ReadStatus::Read);
-    if let Some(updated) = st.reconciled_start_config() { st.cfg = updated; st.rebuild_native_start(); }
-    assert_eq!(pinned(&st), ["other", "desired"]);
-    assert!(st.cfg.bar.start_local_added.contains(&"desired".into()));
-
-    // If it later becomes native again, exactly one tile is shown, in Windows order.
-    st.accept_native_start(Some(native(&["desired", "other"])), ReadStatus::Read);
-    if let Some(updated) = st.reconciled_start_config() { st.cfg = updated; st.rebuild_native_start(); }
-    assert_eq!(pinned(&st), ["desired", "other"]);
-    assert_eq!(st.effective_pins(), ["dock"]);
-}
-
-#[test]
-fn explicit_smooth_pin_is_durable_even_with_a_last_complete_native_positive() {
-    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
-    let native = |ids: &[&str]| NativeStart { pins: ids.iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None };
-    let mut cfg = Config::default();
-    cfg.bar.start_pins = Some(vec!["other".into()]);
-    cfg.bar.pins = Some(vec!["dock".into()]);
-    cfg.bar.start_local_hidden = vec!["desired".into()];
-    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
-    let mut st = State::new(cfg, look);
-    st.apps = ["desired", "other", "nativeOnly"].iter().map(|id| smooth_platform::apps::App { id: (*id).into(), name: (*id).into(), ..Default::default() }).collect();
-    let apply = |st: &mut State| {
-        if let Some(cfg) = st.reconciled_start_config() { st.cfg = cfg; st.rebuild_native_start(); }
-    };
-    let click = |st: &mut State, name: &str| {
-        let (_, _, Act::StartPin(id, on)) = crate::search::start_pin_action(st, name) else { panic!("pin action missing") };
-        let mut cfg = st.cfg.clone();
-        st.change_start_pin(&mut cfg, &id, on);
-        st.cfg = cfg; st.rebuild_native_start();
-    };
-    st.accept_native_start(Some(native(&["desired", "other", "nativeOnly"])), ReadStatus::Read);
-    apply(&mut st);
-    assert_eq!(pinned(&st), ["other", "nativeOnly"]);
-    // Even the last completed read is allowed to be stale at the exact moment
-    // of a user click. Smooth Pin is an explicit, independent local intent.
-    click(&mut st, "desired");
-    assert_eq!(pinned(&st), ["desired", "other", "nativeOnly"]);
-    st.accept_native_start(Some(native(&["other"])), ReadStatus::Read);
-    apply(&mut st);
-    assert_eq!(pinned(&st), ["other", "desired"]);
-    assert!(st.cfg.bar.start_local_added.contains(&"desired".into()));
-    assert!(!pinned(&st).contains(&"nativeOnly".into()));
-    // A genuine later native pin does not append a duplicate, and explicit
-    // local unpin means the existing native entry is excluded again.
-    st.accept_native_start(Some(native(&["desired", "other"])), ReadStatus::Read);
-    apply(&mut st);
-    assert_eq!(pinned(&st), ["desired", "other"]);
-    click(&mut st, "desired");
-    assert_eq!(pinned(&st), ["other"]);
-    assert!(st.cfg.bar.start_local_added.is_empty());
-    assert_eq!(st.effective_pins(), ["dock"]);
-}
-
-#[test]
-fn aliased_local_addition_keeps_saved_slot_and_folder_without_stale_manual_duplicate() {
-    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
-    let mut cfg = Config::default();
-    cfg.bar.start_pins = Some(vec!["oldApp".into(), "other".into()]);
-    cfg.bar.start_local_added = vec!["oldApp".into()];
-    cfg.bar.folders.insert("Tools".into(), vec!["oldApp".into(), "other".into()]);
-    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
-    let mut st = State::new(cfg, look);
-    let native = |raw: &str| NativeStart { pins: vec![NativePin { id: raw.into(), target: r"C:\App.exe".into(), ..Default::default() }, NativePin { id: "other".into(), ..Default::default() }], folders: None };
-    let catalogue = |id: &str| vec![smooth_platform::apps::App { id: id.into(), name: id.into(), target: r"C:\App.exe".into(), ..Default::default() }, smooth_platform::apps::App { id: "other".into(), ..Default::default() }];
-    let apply = |st: &mut State| {
-        if let Some(cfg) = st.reconciled_start_config() { st.cfg = cfg; st.rebuild_native_start(); }
-    };
-    st.apps = catalogue("oldApp");
-    st.accept_native_start(Some(native(r"C:\Old.lnk")), ReadStatus::Read);
-    apply(&mut st);
-    st.apps = catalogue("newApp");
-    st.accept_native_start(Some(native(r"C:\Renamed.lnk")), ReadStatus::Read);
-    apply(&mut st);
-    assert_eq!(pinned(&st), ["newApp", "other"]);
-    assert_eq!(st.cfg.bar.start_pins.as_ref().unwrap(), &["newApp", "other"]);
-    assert_eq!(st.cfg.bar.folders["Tools"], ["newApp", "other"]);
-    assert_eq!(tiles(&st), [("Tools".into(), true)]);
-    let mut manual = st.cfg.clone();
-    manual.bar.native_start_pins = false;
-    st.change_start_pin(&mut manual, "newApp", false);
-    st.cfg = manual; st.rebuild_native_start();
-    assert_eq!(pinned(&st), ["other"]);
-    assert!(st.cfg.bar.start_local_added.is_empty());
-}
-
-/// Optional on-host software test. Reads Windows' actual supported Start export and taskbar
-/// metadata; never activates a window or changes native pins/config. A caller can supply a
-/// sanitized pin-only profile path; only aggregate counts are printed, no app IDs or settings.
-#[test]
-#[ignore = "requires an interactive Windows user's native pin metadata; read-only"]
-fn windows_native_pin_snapshot_read_only() {
-    use smooth_core::pins::{ReadStatus, resolve_native};
-    use smooth_platform::apps;
-    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
-    let path = std::env::var_os("SMOOTH_QA_PIN_PROFILE");
-    let original = path.as_ref().map(|p| std::fs::read(p).expect("read explicitly supplied QA profile"));
-    let cfg = original.as_ref().map(|b| smooth_core::config::Config::parse(std::str::from_utf8(b).unwrap())).unwrap_or_default();
-    let mut st = State::new(cfg.clone(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
-    st.apps = apps::installed();
-    let (source, read) = apps::start_pin_snapshot();
-    assert_eq!(read, ReadStatus::Read);
-    let source = source.expect("recognized native export");
-    let catalog: Vec<_> = st.apps.iter().map(|a| a.pin_identity()).collect();
-    let known = source.pins.iter().filter(|p| catalog.iter().any(|a| a.id == resolve_native(p, &catalog))).count();
-    let count = source.pins.len();
-    let exact_groups = source.folders.is_some();
-    let resolved = source.resolved(&catalog);
-    let old = cfg.bar.start_pins.as_deref().unwrap_or(&[]);
-    let old_positions: Vec<_> = old.iter().filter_map(|id| resolved.iter().position(|(_, aliases)| aliases.iter().any(|a| a.eq_ignore_ascii_case(id)))).collect();
-    let new_positions: Vec<_> = (0..resolved.len()).filter(|i| !old_positions.contains(i)).map(|i| i + 1).collect();
-    let old_in_order = old_positions.windows(2).all(|p| p[0] < p[1]);
-    st.accept_native_start(Some(source), read);
-    assert!(st.cfg == cfg, "reading native metadata must not mutate the current config");
-    if let Some(updated) = st.reconciled_start_config() { st.cfg = updated; st.rebuild_native_start(); }
-    let (dock, status) = apps::taskbar_pin_snapshot();
-    let dock_count = dock.len();
-    st.accept_native_taskbar(dock, status);
-    let layout = st.start_layout();
-    let known_members: usize = layout.folders.values().map(Vec::len).sum();
-    let saved_members: usize = cfg.bar.folders.values().map(Vec::len).sum();
-    println!("native Start entries={count}, catalog exact={known}, rendered app pins={}, rendered tiles={}, groups={}, known local members={known_members}/{saved_members}, structured folder evidence={exact_groups}, native taskbar={} ({status:?}), effective dock={}", layout.pins.len(), tiles(&st).len(), layout.folders.len(), dock_count, st.effective_pins().len());
-    if !old.is_empty() { println!("saved Start identities matched={}/{}, old order preserved={old_in_order}, new source slots (1-based)={new_positions:?}", old_positions.len(), old.len()); }
-    assert_eq!(st.cfg.bar.pins, cfg.bar.pins);
-    assert_eq!(st.cfg.bar.start_pins, cfg.bar.start_pins);
-    assert_eq!(st.cfg.bar.folders, cfg.bar.folders);
-    println!("legacy exclusions protected={}, source observation recorded={}", st.cfg.bar.start_local_hidden.len(), st.cfg.bar.start_native_seen.is_some());
-    if let Ok(names) = std::env::var("SMOOTH_QA_EXPECT_EXCLUDED") {
-        let expected: Vec<String> = serde_json::from_str(&names).expect("explicit expected display names");
-        let raw = st.native_start.as_ref().unwrap().layout(&catalog, &cfg.bar.folders);
-        for name in &expected {
-            let candidate: Vec<_> = raw.pins.iter().filter(|id| st.app_name(id).eq_ignore_ascii_case(name)).collect();
-            assert_eq!(candidate.len(), 1, "expected native item must be unambiguous");
-            assert!(!layout.pins.contains(candidate[0]), "expected removed native entry reappeared");
-        }
-        println!("explicit expected exclusions verified={}", expected.len());
-    }
-    if let (Some(path), Some(before)) = (path, original) { assert!(std::fs::read(path).unwrap() == before, "QA profile changed"); }
-}
-
-#[test]
-fn observed_windows_pins_survive_cold_restart_and_failed_export_without_reviving_exclusions() {
-    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
-    let cfg = Config::parse("[bar]\npin_policy_version=1\nstart_pins=['keep','folderOne','folderTwo']\nstart_local_hidden=['removed']\npins=['dock']\n[bar.folders]\nTools=['folderOne','folderTwo']\n");
-    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
-    let native = |ids: &[&str]| NativeStart {
-        pins: ids.iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None
-    };
-    let app_list = ["removed", "folderOne", "folderTwo", "keep", "future", "localNew", "dock"].iter()
-        .map(|id| smooth_platform::apps::App { id: (*id).into(), name: (*id).into(), ..Default::default() }).collect::<Vec<_>>();
-    let apply = |st: &mut State| {
-        if let Some(cfg) = st.reconciled_start_config() { st.cfg = cfg; st.rebuild_native_start(); }
-    };
-    let click = |st: &mut State, id: &str, expected_on: bool| {
-        let (_, _, Act::StartPin(id, on)) = crate::search::start_pin_action(st, id) else { panic!("missing Start action") };
-        assert_eq!(on, expected_on);
-        let mut cfg = st.cfg.clone();
-        st.change_start_pin(&mut cfg, &id, on);
-        cfg.repair();
-        st.cfg = cfg;
-        st.rebuild_native_start();
-    };
-    let path = std::env::temp_dir().join(format!("smooth-start-cache-fixture-{}.toml", std::process::id()));
-    let roundtrip = |cfg: &Config| {
-        cfg.save(&path).unwrap();
-        let result = Config::load(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        result
-    };
-
-    let mut st = State::new(cfg, look);
-    st.apps = app_list.clone();
-    st.accept_native_start(Some(native(&["removed", "folderTwo", "folderOne", "keep"])), ReadStatus::Read);
-    apply(&mut st);
-    st.accept_native_start(Some(native(&["future", "removed", "folderTwo", "folderOne", "keep"])), ReadStatus::Read);
-    apply(&mut st);
-    assert_eq!(pinned(&st), ["future", "folderTwo", "folderOne", "keep"]);
-    assert_eq!(st.cfg.bar.start_pins.as_deref().unwrap(), ["keep", "folderOne", "folderTwo"]);
-    let saved = roundtrip(&st.cfg);
-
-    // Native-only pins observed after migration must not disappear while the
-    // next process waits for a fresh export (or if that export fails).
-    let mut reopened = State::new(saved, look);
-    assert_eq!(pinned(&reopened), ["future", "folderTwo", "folderOne", "keep"]);
-    assert_eq!(tiles(&reopened), [("future".into(), false), ("Tools".into(), true), ("keep".into(), false)]);
-    assert!(reopened.uses_native_start());
-    assert_ne!(reopened.native_start_status, ReadStatus::Read, "cache isn't a fresh read");
-    reopened.apps = app_list.clone();
-    reopened.accept_native_start(None, ReadStatus::Unavailable);
-    assert_eq!(pinned(&reopened), ["future", "folderTwo", "folderOne", "keep"]);
-    assert!(reopened.reconciled_start_config().is_none(), "failure cannot write history");
-    reopened.accept_native_start(None, ReadStatus::Partial);
-    assert_eq!(pinned(&reopened), ["future", "folderTwo", "folderOne", "keep"]);
-    click(&mut reopened, "future", false);
-    click(&mut reopened, "localNew", true);
-    assert_eq!(pinned(&reopened), ["folderTwo", "folderOne", "keep", "localNew"]);
-    assert_eq!(reopened.effective_pins(), ["dock"]);
-    assert!(reopened.cfg.bar.start_local_hidden.contains(&"future".into()));
-    let mut restarted = State::new(roundtrip(&reopened.cfg), look);
-    assert_eq!(pinned(&restarted), ["folderTwo", "folderOne", "keep", "localNew"]);
-    restarted.apps = app_list;
-    restarted.accept_native_start(Some(native(&["future", "removed", "folderTwo", "folderOne", "keep"])), ReadStatus::Read);
-    apply(&mut restarted);
-    assert_eq!(pinned(&restarted), ["folderTwo", "folderOne", "keep", "localNew"]);
-    click(&mut restarted, "future", true);
-    assert_eq!(pinned(&restarted), ["future", "folderTwo", "folderOne", "keep", "localNew"]);
-    assert!(!pinned(&restarted).contains(&"removed".into()));
-    restarted.accept_native_start(Some(native(&["keep"])), ReadStatus::Read);
-    apply(&mut restarted);
-    assert_eq!(pinned(&restarted), ["keep", "localNew", "future"]);
-    let mut manual = State::new(roundtrip(&restarted.cfg), look);
-    let fallback = manual.cfg.bar.start_pins.clone().unwrap();
-    manual.cfg.bar.native_start_pins = false;
-    manual.rebuild_native_start();
-    assert_eq!(pinned(&manual), fallback);
-}
-
-#[test]
-fn v2_upgrade_restores_only_one_complete_native_import_and_protects_new_edits() {
-    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
-    let native = |ids: &[&str]| NativeStart {
-        pins: ids.iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None
-    };
-    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
-    let app_list = ["restore", "protectNew", "alreadyVisible", "folderOne", "folderTwo", "manualOnly", "later", "dock", "missingOther"].iter()
-        .map(|id| smooth_platform::apps::App { id: (*id).into(), name: (*id).into(), ..Default::default() }).collect::<Vec<_>>();
-    let path = std::env::temp_dir().join(format!("smooth-start-v2-restore-fixture-{}.toml", std::process::id()));
-    let roundtrip = |cfg: &Config| {
-        cfg.save(&path).unwrap();
-        let result = Config::load(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        result
-    };
-    let click = |st: &mut State, name: &str, expected_on: bool| {
-        let (_, _, Act::StartPin(id, on)) = crate::search::start_pin_action(st, name) else { panic!("missing Start action") };
-        assert_eq!(on, expected_on);
-        let mut cfg = st.cfg.clone();
-        st.change_start_pin(&mut cfg, &id, on);
-        cfg.repair();
-        st.cfg = cfg;
-        st.rebuild_native_start();
-    };
-    let former = native(&["restore", "protectNew", "alreadyVisible", "folderTwo", "folderOne"]);
-    let mut old = Config::default();
-    old.bar.pin_policy_version = 2;
-    old.bar.start_pins = Some(vec!["folderOne".into(), "folderTwo".into(), "manualOnly".into()]);
-    old.bar.folders.insert("Tools".into(), vec!["folderOne".into(), "folderTwo".into()]);
-    old.bar.pins = Some(vec!["dock".into()]);
-    old.bar.start_local_added = vec!["manualOnly".into()];
-    old.bar.start_native_seen = Some(former.observations(&[]));
-    old.bar.start_local_hidden = vec!["restore".into(), "protectNew".into(), "missingOther".into()];
-    let mut st = State::new(roundtrip(&old), look);
-    assert_eq!(st.cfg.bar.pin_policy_version, 3);
-    assert_eq!(st.cfg.bar.start_restore_v2_once.as_deref().unwrap(), ["restore", "protectNew", "missingOther"]);
-    assert_eq!(pinned(&st), ["alreadyVisible", "folderTwo", "folderOne", "manualOnly"]);
-    // A failed/partial exporter, or a source without the catalogue, cannot
-    // consume the pending list or restore hidden applications.
-    st.accept_native_start(None, ReadStatus::Partial);
-    assert!(st.reconciled_start_config().is_none());
-    st.accept_native_start(None, ReadStatus::Unavailable);
-    assert_eq!(pinned(&st), ["alreadyVisible", "folderTwo", "folderOne", "manualOnly"]);
-    st.accept_native_start(Some(former.clone()), ReadStatus::Read);
-    assert!(st.reconciled_start_config().is_none(), "wait for catalogue");
-    assert_eq!(pinned(&st), ["alreadyVisible", "folderTwo", "folderOne", "manualOnly"]);
-    // Deliberate new actions during the pending period cannot be undone by
-    // the one-time restore, whether the app was an eligible hidden candidate
-    // or visible in the earlier native cache.
-    click(&mut st, "protectNew", true);
-    click(&mut st, "protectNew", false);
-    click(&mut st, "alreadyVisible", false);
-    let fallback_after_edits = st.cfg.bar.start_pins.clone();
-    let mut saved = roundtrip(&st.cfg);
-    assert_eq!(saved.bar.start_restore_v2_once.as_deref().unwrap(), ["restore", "missingOther"]);
-    saved.bar.native_start_pins = false;
-    let mut manual = State::new(roundtrip(&saved), look);
-    manual.apps = app_list.clone();
-    let fresh = native(&["folderTwo", "restore", "protectNew", "alreadyVisible", "folderOne", "later"]);
-    manual.accept_native_start(Some(fresh.clone()), ReadStatus::Read);
-    assert!(manual.reconciled_start_config().is_none(), "manual mode doesn't migrate");
-    assert_eq!(pinned(&manual), fallback_after_edits.clone().unwrap());
-    assert!(manual.cfg.bar.start_restore_v2_once.is_some());
-    manual.cfg.bar.native_start_pins = true;
-    manual.rebuild_native_start();
-    manual.cfg = manual.reconciled_start_config().unwrap();
-    manual.rebuild_native_start();
-    assert_eq!(pinned(&manual), ["folderTwo", "restore", "folderOne", "later", "manualOnly"]);
-    assert_eq!(tiles(&manual), [("Tools".into(), true), ("restore".into(), false), ("later".into(), false), ("manualOnly".into(), false)]);
-    assert_eq!(manual.cfg.bar.start_pins, fallback_after_edits);
-    assert_eq!(manual.cfg.bar.folders, old.bar.folders);
-    assert_eq!(manual.cfg.bar.start_local_added, old.bar.start_local_added);
-    assert_eq!(manual.effective_pins(), ["dock"]);
-    assert!(manual.cfg.bar.start_restore_v2_once.is_none());
-    assert!(manual.cfg.bar.start_local_hidden.contains(&"missingOther".into()), "absent exclusion isn't restored");
-    assert!(manual.cfg.bar.start_local_hidden.contains(&"protectNew".into()));
-    assert!(manual.cfg.bar.start_local_hidden.contains(&"alreadyVisible".into()));
-    click(&mut manual, "restore", false);
-    let mut restarted = State::new(roundtrip(&manual.cfg), look);
-    assert_eq!(pinned(&restarted), ["folderTwo", "folderOne", "later", "manualOnly"]);
-    restarted.apps = app_list;
-    restarted.accept_native_start(None, ReadStatus::Unavailable);
-    assert_eq!(pinned(&restarted), ["folderTwo", "folderOne", "later", "manualOnly"]);
-    restarted.accept_native_start(Some(fresh), ReadStatus::Read);
-    assert!(restarted.reconciled_start_config().is_none(), "same complete read doesn't rearm migration");
-    assert_eq!(pinned(&restarted), ["folderTwo", "folderOne", "later", "manualOnly"]);
-    assert!(restarted.cfg.bar.start_restore_v2_once.is_none());
-}
-
-#[test]
-fn cached_native_folder_evidence_survives_restart_and_only_complete_sources_replace_it() {
-    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
-    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
-    let mut cfg = Config::default();
-    cfg.bar.start_pins = Some(vec!["saved".into()]);
-    cfg.bar.pins = Some(vec!["dock".into()]);
-    cfg.bar.folders.insert("Local".into(), vec!["saved".into()]);
-    let mut st = State::new(cfg, look);
-    st.apps = ["canonical", "other", "saved"].iter().map(|id| smooth_platform::apps::App { id: (*id).into(), ..Default::default() }).collect();
-    let source = NativeStart {
-        pins: ["other", "canonical"].iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(),
-        folders: Some(std::collections::BTreeMap::from([("Native".into(), vec!["canonical".into(), "other".into()])])),
-    };
-    st.accept_native_start(Some(source.clone()), ReadStatus::Read);
-    st.cfg = st.reconciled_start_config().unwrap();
-    st.rebuild_native_start();
-    assert_eq!(pinned(&st), ["other", "canonical"]);
-    let mut cold = State::new(st.cfg.clone(), look);
-    assert_eq!(tiles(&cold), [("Native".into(), true)]);
-    assert!(!cold.local_start_folders());
-    cold.accept_native_start(None, ReadStatus::Partial);
-    assert_eq!(tiles(&cold), [("Native".into(), true)]);
-    assert_eq!(cold.cfg.bar.start_native_folders_seen, source.folders);
-    let empty = NativeStart { pins: Vec::new(), folders: None };
-    cold.accept_native_start(Some(empty), ReadStatus::Read);
-    assert_eq!(tiles(&cold), [("Native".into(), true)], "before catalogue cache is still earlier");
-    cold.apps = st.apps.clone();
-    cold.cfg = cold.reconciled_start_config().unwrap();
-    cold.rebuild_native_start();
-    assert!(pinned(&cold).is_empty());
-    assert!(cold.cfg.bar.start_native_folders_seen.is_none());
-    let next = State::new(cold.cfg, look);
-    assert!(pinned(&next).is_empty(), "intentionally empty native cache is not missing history");
-    assert_eq!(next.cfg.bar.start_pins.unwrap(), ["saved"]);
-}
-
-#[test]
-fn v2_restore_cannot_undo_post_upgrade_unpin_of_renamed_launcher_before_export() {
-    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
-    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
-    let launcher = |raw: &str| NativeStart {
-        pins: vec![NativePin { id: raw.into(), target: r"C:\Example\same.exe".into(), arguments: "--same".into(), ..Default::default() }],
-        folders: None,
-    };
-    let former = launcher("oldRaw");
-    let fresh = launcher("newRaw");
-    let old_app = [NativePin { id: "oldCanonical".into(), target: r"C:\Example\same.exe".into(), arguments: "--same".into(), ..Default::default() }];
-    let mut cfg = Config::default();
-    cfg.bar.start_pins = Some(Vec::new());
-    cfg.bar.native_start_pins = false;
-    cfg.bar.start_native_seen = Some(former.observations(&old_app));
-    cfg.bar.start_local_hidden = vec!["oldRaw".into()];
-    cfg.bar.start_restore_v2_once = Some(vec!["oldRaw".into()]);
-    let mut st = State::new(cfg, look);
-    // The new installed catalogue has a different canonical launcher identity
-    // before Windows has exported its renamed native shortcut.
-    st.apps = vec![smooth_platform::apps::App {
-        id: "newCanonical".into(), name: "New name".into(), target: r"C:\Example\same.exe".into(),
-        native: NativePin { arguments: "--same".into(), ..Default::default() }, ..Default::default()
-    }];
-    let act = |st: &mut State, on: bool| {
-        let (_, _, Act::StartPin(id, action)) = crate::search::start_pin_action(st, "newCanonical") else { panic!("missing pin action") };
-        assert_eq!(action,on);
-        // Use the same config transaction closure as the production menu's
-        // App::set call, including its repair step (not a direct State clone).
-        let edit = crate::acts::start_pin_edit(st, &id, action);
-        edit(&mut st.cfg);
-        st.cfg.repair();
-        st.rebuild_native_start();
-    };
-    act(&mut st,true);
-    act(&mut st,false);
-    assert!(pinned(&st).is_empty());
-    // The new policy has not consumed the old, unrelated-by-name queue before
-    // this action. Its later launch evidence must not override that new unpin.
-    let path = std::env::temp_dir().join(format!("smooth-start-restore-rename-{}.toml", std::process::id()));
-    st.cfg.save(&path).unwrap();
-    let saved = Config::load(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    let mut restarted = State::new(saved.clone(), look);
-    restarted.apps = st.apps.clone();
-    restarted.cfg.bar.native_start_pins = true;
-    restarted.accept_native_start(Some(fresh), ReadStatus::Read);
-    restarted.cfg = restarted.reconciled_start_config().unwrap();
-    restarted.rebuild_native_start();
-    assert!(pinned(&restarted).is_empty(), "late one-time restore revived a post-upgrade unpin");
-
-    // The installed app can also be renamed a second time, or uninstalled
-    // before the complete export. Only its unique exact launch evidence can
-    // still connect the explicit edit to the stale native shortcut.
-    let mut renamed_again = State::new(saved, look);
-    renamed_again.apps = st.apps;
-    renamed_again.apps[0].id = "finalCanonical".into();
-    renamed_again.cfg.bar.native_start_pins = true;
-    renamed_again.accept_native_start(Some(launcher("finalRaw")), ReadStatus::Read);
-    renamed_again.cfg = renamed_again.reconciled_start_config().unwrap();
-    renamed_again.rebuild_native_start();
-    assert!(pinned(&renamed_again).is_empty(), "second catalogue identity churn revived prior unpin");
-    assert!(renamed_again.cfg.bar.start_restore_v2_edits.is_empty());
-}
-
-#[test]
-fn hidden_pending_uninstall_and_real_group_delete_commit_migration_intent() {
-    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
-    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
-    let native = NativeStart { pins: ["hidden", "memberOne", "memberTwo"].iter().map(|id| NativePin { id: (*id).into(), ..Default::default() }).collect(), folders: None };
-    let catalogue = ["hidden", "memberOne", "memberTwo"].iter().map(|id| smooth_platform::apps::App { id: (*id).into(), ..Default::default() }).collect::<Vec<_>>();
-    let mut cfg = Config::default();
-    cfg.bar.start_native_seen = Some(native.observations(&[]));
-    cfg.bar.start_local_hidden = vec!["hidden".into()];
-    cfg.bar.start_restore_v2_once = Some(vec!["hidden".into()]);
-    let mut st = State::new(cfg, look);
-    st.apps = catalogue.clone();
-    let mut edited = st.cfg.clone();
-    st.note_uninstalled_start(&mut edited, "hidden");
-    assert!(edited.bar.start_pins.is_none(), "hidden search uninstall can't seed manual pins");
-    assert!(edited.bar.start_restore_v2_once.as_ref().unwrap().is_empty());
-    assert_eq!(edited.bar.start_restore_v2_edits[0].key, "hidden");
-    assert!(!edited.bar.start_restore_v2_edits[0].on);
-    st.cfg = edited;
-    st.cfg.bar.start_pins = Some(vec!["memberOne".into(), "memberTwo".into()]);
-    st.cfg.bar.folders.insert("Tools".into(), vec!["memberOne".into(), "memberTwo".into()]);
-    st.cfg.bar.pins = Some(vec!["dock".into()]);
-    st.rebuild_native_start();
-    let delete_group = crate::acts::remove_start_group_edit(&st, "Tools");
-    delete_group(&mut st.cfg);
-    st.cfg.repair();
-    assert!(st.cfg.bar.folders.is_empty());
-    assert_eq!(st.cfg.bar.start_restore_v2_edits.len(), 3);
-    assert!(st.cfg.bar.start_restore_v2_edits.iter().all(|edit| !edit.on));
-    let mut restarted = State::new(st.cfg, look);
-    restarted.apps = catalogue;
-    restarted.accept_native_start(Some(native), ReadStatus::Read);
-    restarted.cfg = restarted.reconciled_start_config().unwrap();
-    restarted.rebuild_native_start();
-    assert!(pinned(&restarted).is_empty());
-    assert_eq!(restarted.effective_pins(), ["dock"]);
-    assert!(restarted.cfg.bar.start_restore_v2_once.is_none());
-    assert!(restarted.cfg.bar.start_restore_v2_edits.is_empty());
 }

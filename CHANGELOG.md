@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.9.0](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.9.0) - Unreleased
+
+- Smooth 0.7.1 brings a new Start, bar and calendar. Import pinned apps and folders and keep the original settings file.
+- Alt+Tab stays with Smooth in games when enabled. The bar uses the new Explorer taskbar recovery logic.
+
+- Новый «Пуск», панель и календарь из Smooth 0.7.1. Закрепления и папки переносятся, исходный файл настроек сохраняется.
+- В играх включённый Alt+Tab остаётся за Smooth. Обновлено скрытие панели задач при перезапуске Проводника.
+
 ## [1.8.3](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.8.3) - 2026-12-28
 
 - Open Notes from the status bar. Search notebooks, tick off tasks and set reminders. Right-click a word or selection to format it.

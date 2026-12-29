@@ -5,10 +5,10 @@ fn main() {
     r.set_icon("res/smooth.ico")
         .set_manifest_file("res/smooth.manifest")
         .set("ProductName", "Smooth-zfr")
-        // Windows uses FileDescription as the friendly process name. Keep the actual
-        // executable name stable for the installer, command line and updater.
         .set("FileDescription", "Smooth-zfr")
+        .set("CompanyName", "Smooth contributors")
         .set("OriginalFilename", "smooth.exe")
+        .set("InternalName", "smooth")
         .set("LegalCopyright", "Smooth contributors, GPL-3.0");
     if let Err(e) = r.compile() {
         // The program works without it, for those who build without the resource compiler.

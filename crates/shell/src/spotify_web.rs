@@ -4,7 +4,7 @@ use crate::app::file;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use serde_json::{json, Value};
 use smooth_core::search::encode;
-use smooth_platform::{util, web};
+use smooth_platform::{util, spotify_http as web};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
@@ -899,7 +899,7 @@ fn provider_transport_uses_current_playback_and_refuses_to_guess() {
     assert_eq!(transport(&Cmd::Next, None).unwrap(), ("POST", "next".into()));
     assert_eq!(transport(&Cmd::Seek(1.5), None).unwrap(), ("PUT", "seek?position_ms=1500".into()));
     assert!(transport(&Cmd::Seek(f64::NAN), None).is_err());
-    assert!(transport(&Cmd::Other, None).is_err());
+    assert!(transport(&Cmd::Changed, None).is_err());
 }
 
 #[test]
@@ -948,7 +948,7 @@ let mut lib = Library::default();
     unsafe {
         windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).ok().unwrap();
     }
-    assert!(crate::icons::load(&q.art[&(1, 0)]).is_some());
+    assert!(crate::icons::load(&q.art[&(1, 0)],None).is_some());
     let list = q.library[1].0.clone();
     let q = lib.snapshot(ticket,&Command::Browse(list),||true,|_|{});
     println!("Playlist tracks {} status {}", q.tracks.len(), q.status);

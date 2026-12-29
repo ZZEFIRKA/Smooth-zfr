@@ -3,39 +3,20 @@
 //! Before anything is hidden the original state is written to a file. As long as that file
 //! exists the taskbar is ours to restore: on exit, by the guard process, or on the next start.
 use crate::util::data_dir;
-use std::collections::{HashMap, HashSet};
-use std::cell::RefCell;
-use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use smooth_core::config::Edge;
+use smooth_core::layout::Sides;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, CREATE_NO_WINDOW};
-use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-#[path = "taskbar_strip_model.rs"]
-mod strip_model;
-
-#[path="taskbar_opacity.rs"]
-mod opacity;
-fn clear_owned(epoch:u64){
-    for h in explorer_bars(){
-        if !ownership().current(epoch)||!hidden(){return}
-        opacity::clear(h);
-        if !ownership().current(epoch)||!hidden(){opacity::solid(h);return}
-        if opacity::is_clear(h)&&!unsafe{IsWindowVisible(h)}.as_bool(){
-            let _=unsafe{ShowWindowAsync(h,SW_SHOWNA)};
-        }
-    }
-}
 fn note() -> PathBuf {
     data_dir().join("taskbar.txt")
 }
@@ -44,11 +25,12 @@ fn note() -> PathBuf {
 pub fn explorer_bars() -> Vec<HWND> {
     let mut out = vec![];
     unsafe {
-        let shell = shell_pid();
         for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
             let mut after = None;
             while let Ok(h) = FindWindowExW(None, after, class, None) {
-                if explorer_owned(h, shell) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid != GetCurrentProcessId() && crate::util::process_path(pid).is_some_and(|p| p.to_lowercase().ends_with("\\explorer.exe")) {
                     out.push(h);
                 }
                 after = Some(h);
@@ -58,41 +40,78 @@ pub fn explorer_bars() -> Vec<HWND> {
     out
 }
 
-fn shell_pid() -> u32 {
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid)) };
-    if explorer_process(pid) { pid } else { 0 }
+/// The taskbar of the main screen, which is another window after Explorer has started again; 0 while there is none.
+pub fn main_bar() -> isize {
+    explorer_bars().first().map_or(0, |h| h.0 as isize)
 }
 
-fn explorer_process(pid: u32) -> bool {
-    if pid == 0 { return false; }
-    static EXE: OnceLock<Option<String>> = OnceLock::new();
-    let exe = EXE.get_or_init(|| {
-        let mut buf = [0; 260];
-        let n = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
-        (0 < n && n < buf.len()).then(|| format!("{}\\explorer.exe", String::from_utf16_lossy(&buf[..n]).trim_end_matches('\\')))
-    });
-    exe.as_ref().is_some_and(|exe| crate::util::process_path(pid).is_some_and(|p| p.eq_ignore_ascii_case(exe)))
-}
+// Commands of Explorer's taskbar. Microsoft does not document the numbers. The official ways look for the first taskbar and may find
+// ours, or end in a message that no program can open this.
+const RUN: usize = 401;
+const SHOW_DESKTOP: usize = 407;
 
-fn explorer_owned(h: HWND, shell: u32) -> bool {
-    let mut pid = 0;
-    unsafe {
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        pid != 0 && pid != GetCurrentProcessId() && (pid == shell || explorer_process(pid))
+fn command(bar: HWND, id: usize) -> bool {
+    unsafe { PostMessageW(Some(bar), WM_COMMAND, WPARAM(id), LPARAM(0)).is_ok() }
+}
+/// Hide all windows, or bring back those that were hidden. Explorer keeps track of them.
+pub fn toggle_desktop() -> bool {
+    explorer_bars().first().is_some_and(|b| command(*b, SHOW_DESKTOP))
+}
+/// Close the Start menu of Windows. The same would open it, so only for when it is open.
+pub fn close_start() {
+    if let Some(b) = explorer_bars().first() {
+        let _ = unsafe { PostMessageW(Some(*b), WM_SYSCOMMAND, WPARAM(SC_TASKLIST as usize), LPARAM(0)) };
     }
 }
-
-/// A new Explorer can reuse a handle. Also record its owning PID for appbar registration.
-pub fn primary_identity() -> Option<(isize, u32)> {
-    let h = *explorer_bars().first()?;
-    let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-    (pid != 0).then_some((crate::util::id(h), pid))
+/// Open the Start menu of Windows. A hidden taskbar may be deaf to the command, so the keys come first. Never both: the second
+/// would close it again.
+pub fn open_start() {
+    if !crate::keys::busy() && crate::keys::ctrl_esc() {
+        return;
+    }
+    if let Some(b) = explorer_bars().first() {
+        let mut explorer = 0;
+        unsafe { GetWindowThreadProcessId(*b, Some(&mut explorer)) };
+        let _ = unsafe { AllowSetForegroundWindow(explorer) };
+        close_start();
+    }
+}
+/// Open the window that runs a command, and bring it to the front. Waits for it, so not for the interface.
+pub fn run_dialog() -> bool {
+    let Some(bar) = explorer_bars().first().copied() else { return false };
+    let mut explorer = 0;
+    unsafe { GetWindowThreadProcessId(bar, Some(&mut explorer)) };
+    let dialogs = || {
+        let (mut out, mut after) = (vec![], None);
+        while let Ok(h) = unsafe { FindWindowExW(None, after, w!("#32770"), None) } {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            if pid == explorer && unsafe { IsWindowVisible(h) }.as_bool() {
+                out.push(h);
+            }
+            after = Some(h);
+        }
+        out
+    };
+    let before = dialogs();
+    if !command(bar, RUN) {
+        return false;
+    }
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(h) = dialogs().into_iter().find(|h| !before.contains(h)) {
+            crate::util::foreground(h);
+            return true;
+        }
+    }
+    false
 }
 
 fn data(h: HWND) -> APPBARDATA {
     APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: h, ..Default::default() }
+}
+fn state() -> u32 {
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) as u32 }
 }
 fn set_state(state: u32) {
     if let Some(h) = explorer_bars().first() {
@@ -109,10 +128,24 @@ fn ask(what: impl FnOnce() + Send + 'static) {
     static ASKER: OnceLock<Sender<Job>> = OnceLock::new();
     let asker = ASKER.get_or_init(|| {
         let (tx, rx) = channel::<Job>();
-        crate::util::thread("taskbar", move || rx.into_iter().for_each(|job| job()));
+        crate::util::thread("taskbar", move || {
+            for job in rx {
+                job();
+                let mut open = OPEN.lock().unwrap();
+                *open = (open.0 - 1, Some(Instant::now()));
+            }
+        });
         tx
     });
+    OPEN.lock().unwrap().0 += 1;
     let _ = asker.send(Box::new(what));
+}
+/// How many questions have no answer yet, and when the last answer came.
+static OPEN: Mutex<(usize, Option<Instant>)> = Mutex::new((0, None));
+/// Has Explorer done all it was asked for, and that long ago? Until then the room it keeps can still be the old one.
+pub fn calm(time: Duration) -> bool {
+    let open = OPEN.lock().unwrap();
+    open.0 == 0 && open.1.is_none_or(|t| t.elapsed() >= time)
 }
 /// Wait until all that was asked so far is done, but not for longer than that.
 pub fn finish(time: Duration) -> bool {
@@ -133,157 +166,153 @@ pub fn finish(time: Duration) -> bool {
     }
 }
 
-/// The recovery file survives a crash and is not permission to hide anything. Only the current
-/// takeover, after the recovery state is saved, can post a hide. Revoking this synchronously
-/// prevents window events from racing a pending restore (including a stalled Explorer).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase { Released, Pending, Ready }
+/// Kept on a taskbar that was made clear, so whoever puts it back knows, also another process. The value says what
+/// it was like.
+const CLEAR: PCWSTR = w!("Smooth.Clear");
+const WAS_PLAIN: isize = 1;
+const WAS_LAYERED: isize = 2;
 
-struct Ownership {
-    epoch: u64,
-    phase: Phase,
-}
-impl Ownership {
-    const fn new() -> Self { Self { epoch: 0, phase: Phase::Released } }
-    fn request(&mut self) -> u64 {
-        if self.phase == Phase::Released {
-            self.epoch = self.epoch.wrapping_add(1);
-            self.phase = Phase::Pending;
+/// Out of sight: a window that is entirely see-through also lets the mouse through. To Windows it stays a window that is shown, and it has to.
+/// Programs that change the keyboard layout stop working without a taskbar, and Explorer has nothing to show again.
+/// Waits for Explorer.
+fn clear(h: HWND) {
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let layered = style & WS_EX_LAYERED.0 as isize != 0;
+        if GetPropW(h, CLEAR).is_invalid() {
+            let was = if layered { WAS_LAYERED } else { WAS_PLAIN };
+            // Without the note nobody would make it solid again.
+            if SetPropW(h, CLEAR, Some(HANDLE(was as _))).is_err() {
+                return;
+            }
+        } else if layered && alpha(h) == Some(0) {
+            return;
         }
-        self.epoch
+        if !layered {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
+        }
+        if SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA).is_err() {
+            solid(h);
+        }
     }
-    fn current(&self, epoch: u64) -> bool { self.epoch == epoch && self.phase != Phase::Released }
-    fn ready(&mut self, epoch: u64) -> bool {
-        if !self.current(epoch) { return false; }
-        self.phase = Phase::Ready;
-        true
+}
+fn is_clear(h: HWND) -> bool {
+    alpha(h) == Some(0)
+}
+/// Every taskbar that can be seen goes: at once, and see-through as soon as Explorer has answered. One that cannot be made so stays hidden.
+fn clear_all() {
+    for h in explorer_bars() {
+        cover_one(h);
+        clear(h);
+        if is_clear(h) && !unsafe { IsWindowVisible(h) }.as_bool() {
+            let _ = unsafe { ShowWindowAsync(h, SW_SHOWNA) };
+        }
     }
-    fn release(&mut self) { self.phase = Phase::Released; }
 }
-static OWNERSHIP: Mutex<Ownership> = Mutex::new(Ownership::new());
-
-fn ownership() -> std::sync::MutexGuard<'static, Ownership> {
-    OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner())
+/// Not waiting: if Explorer hangs, the bar must not hang with it.
+fn cover_one(h: HWND) -> bool {
+    let seen = !is_clear(h) && unsafe { IsWindowVisible(h) }.as_bool();
+    if seen {
+        let _ = unsafe { ShowWindowAsync(h, SW_HIDE) };
+    }
+    seen
+}
+fn alpha(h: HWND) -> Option<u8> {
+    let (mut a, mut how) = (255, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+    unsafe { GetLayeredWindowAttributes(h, None, Some(&mut a), Some(&mut how)) }.ok()?;
+    how.contains(LWA_ALPHA).then_some(a)
+}
+/// Undo `clear`. What can be seen comes first and needs no answer.
+fn solid(h: HWND) {
+    unsafe {
+        let was = GetPropW(h, CLEAR).0 as isize;
+        if was == 0 {
+            return;
+        }
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
+        if was == WAS_PLAIN {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & !(WS_EX_LAYERED.0 as isize));
+        }
+        let _ = RemovePropW(h, CLEAR);
+    }
 }
 
-pub fn covering() -> bool { ownership().phase == Phase::Ready }
-
-pub fn replacing() -> bool { ownership().phase != Phase::Released }
+/// It is not ours, or is being given back, so nobody may hide it again. A copy that never took it leaves it alone, even
+/// if there is a note of another one.
+static RETURNED: AtomicBool = AtomicBool::new(true);
 
 pub fn hidden() -> bool {
     note().exists()
 }
 pub fn hide() {
-    let epoch = ownership().request();
-    ask(move || {
-        if !ownership().current(epoch) { return; }
-        let state = (!hidden()).then(|| unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32);
+    ask(|| {
+        let state = (!hidden()).then(state);
         if state.is_some_and(|s| smooth_core::store::write_atomic(&note(), s.to_string().as_bytes()).is_err()) {
             return;
         }
-        if !ownership().ready(epoch) { return; }
+        RETURNED.store(false, SeqCst);
         // Out of sight first: that needs no answer.
-        cover();
-        clear_owned(epoch);
-        if state.is_some_and(|s|s & ABS_AUTOHIDE==0) && ownership().current(epoch) {
-            set_state(ABS_AUTOHIDE);
-            cover();
+        for h in explorer_bars() {
+            cover_one(h);
         }
+        clear_all();
+        set_state(ABS_AUTOHIDE);
+        clear_all();
     });
 }
-/// Hide what Explorer has shown again.
+/// Hide what Explorer has made anew, such as the taskbar of another screen.
 pub fn cover() {
-    if !covering() { return; }
-    for h in explorer_bars() {
-        cover_verified(h);
+    if RETURNED.load(SeqCst) || !hidden() {
+        return;
     }
-}
-
-/// The WinEvent thread can hide the exact bar Explorer just showed, without waiting for the
-/// UI or dropping a secondary bar's notification during a burst on the primary display.
-pub(crate) fn cover_shown(h: HWND) -> bool {
-    if !covering() || !bar_class(h) || !explorer_owned(h, shell_pid()) { return false; }
-    cover_verified(h);
-    true
-}
-
-fn bar_class(h: HWND) -> bool {
-    matches!(crate::wins::class(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
-}
-
-fn cover_verified(h: HWND) {
-    if opacity::is_clear(h){return}
-    cover_with(&OWNERSHIP, &note(), h, bar_class);
-    static QUEUED:AtomicBool=AtomicBool::new(false);
-    if !QUEUED.swap(true,SeqCst){
-        let epoch=ownership().epoch;
-        ask(move||{QUEUED.store(false,SeqCst);clear_owned(epoch);});
-    }
-}
-
-fn cover_with(owner: &Mutex<Ownership>, marker: &Path, h: HWND, target: impl FnOnce(HWND) -> bool) {
-    // `smooth --restore` can be run by a separate process. It revokes our durable lease by
-    // removing the note before its final ShowWindow, even if the old process is still running.
-    if !marker.exists() || !target(h) { return; }
-    // Hold only for the async request, never while talking to Explorer's AppBar API. A restore
-    // revokes ownership before it queues its show, so every earlier hide stays ahead of it.
-    let state = owner.lock().unwrap_or_else(|e| e.into_inner());
-    if state.phase == Phase::Ready {
-        hide_visible(h);
-    }
-}
-
-fn hide_visible(h: HWND) {
-    unsafe {
-        if IsWindowVisible(h).as_bool() {
-            let _ = ShowWindowAsync(h, SW_HIDE);
-        }
+    if explorer_bars().into_iter().filter(|h| cover_one(*h)).count() > 0 {
+        ask(|| {
+            if !RETURNED.load(SeqCst) && hidden() {
+                clear_all();
+            }
+        });
     }
 }
 /// After Explorer restarted: its new taskbar knows nothing of the old one.
 pub fn cover_again() {
-    let epoch = match &*ownership() { state if state.phase == Phase::Ready => state.epoch, _ => return };
     cover();
-    ask(move || {
-        if ownership().current(epoch) && hidden() {
-            clear_owned(epoch);
-            if unsafe{SHAppBarMessage(ABM_GETSTATE,&mut data(HWND::default()))} as u32 & ABS_AUTOHIDE==0 && ownership().current(epoch) && hidden(){set_state(ABS_AUTOHIDE);}
-            cover();
+    ask(|| {
+        if !RETURNED.load(SeqCst) && hidden() {
+            clear_all();
+            // Being told makes Explorer arrange its taskbars anew, and it may show one of them again over that.
+            if state() & ABS_AUTOHIDE == 0 {
+                set_state(ABS_AUTOHIDE);
+                clear_all();
+            }
         }
     });
 }
 /// Put everything back, without waiting for Explorer longer than that. The guard does what is not done by then.
 pub fn give_back(time: Duration) {
-    ownership().release();
-    revoke_strip_authority();
-    ask(restore_saved);
+    ask(restore);
     if !time.is_zero() {
         finish(time);
     }
 }
 /// Put everything back. Safe to call at any time, from any process, but it waits for Explorer.
 pub fn restore() {
-    ownership().release();
-    revoke_strip_authority();
-    restore_saved();
-}
-
-fn restore_saved() {
+    crate::tray::return_tasks();
     let Ok(t) = std::fs::read_to_string(note()) else { return };
     let bars = explorer_bars();
     if bars.is_empty() {
         // Explorer is not running; it will start with a visible taskbar and the note stays for later.
         return;
     }
+    RETURNED.store(true, SeqCst);
     let show = || {
         for h in &bars {
-            opacity::solid(*h);
             unsafe {
                 let _ = ShowWindowAsync(*h, SW_SHOWNA);
             }
         }
     };
     show();
+    bars.iter().for_each(|h| solid(*h));
     set_state(t.trim().parse().unwrap_or(ABS_ALWAYSONTOP));
     // Not before Explorer has answered. If it never does, there still is something for the guard to go by.
     let _ = std::fs::remove_file(note());
@@ -307,514 +336,212 @@ pub fn settle() {
             ok && inside * 2 > (r.right - r.left) * (r.bottom - r.top) && !PtInRect(&r, p).as_bool()
         })
     };
-    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data(HWND::default())) } as u32;
+    let state = state();
     if state & ABS_AUTOHIDE != 0 && !hidden() && stuck() {
         set_state(ABS_ALWAYSONTOP);
         set_state(state);
     }
 }
 
-/// Run the post-restore settle on the same serialized AppBar worker. A caller
-/// holding a cross-process recovery slot can exit its own process on timeout,
-/// rather than let a hung Explorer request outlive a replacement shell.
-pub fn settle_bounded(time: Duration) -> bool {
-    ask(settle);
-    finish(time)
+/// The part of `m` along an edge, that many pixels deep.
+pub fn strip_rect(m: &crate::util::Monitor, edge: Edge, deep: i32) -> RECT {
+    let (d, all) = (deep.max(0), RECT { left: m.x, top: m.y, right: m.x + m.w, bottom: m.y + m.h });
+    match edge {
+        Edge::Bottom => RECT { top: all.bottom - d, ..all },
+        Edge::Top => RECT { bottom: all.top + d, ..all },
+        Edge::Left => RECT { right: all.left + d, ..all },
+        Edge::Right => RECT { left: all.right - d, ..all },
+    }
 }
 
-fn ready_epoch() -> Option<u64> {
-    let owner = ownership();
-    (owner.phase == Phase::Ready).then_some(owner.epoch)
+/// Whether `work` (`left, top, right, bottom`) still overlaps the reserved edge strip.
+pub fn strip_uncovered(work: (i32, i32, i32, i32), m: &crate::util::Monitor, edge: Edge, deep: i32) -> bool {
+    let s = strip_rect(m, edge, deep);
+    deep > 0
+        && match edge {
+            Edge::Bottom => work.3 > s.top,
+            Edge::Top => work.1 < s.bottom,
+            Edge::Left => work.0 < s.right,
+            Edge::Right => work.2 > s.left,
+        }
 }
-const STRIP_WINDOW: PCWSTR = w!("SmoothZfrStripWindow");
-const STRIP_REVISION: PCWSTR = w!("SmoothZfrStripRevision");
-const STRIP_EPOCH: PCWSTR = w!("SmoothZfrStripEpoch");
-const STRIP_REQUEST: PCWSTR = w!("SmoothZfrStripRequest");
-static NEXT_STRIP: AtomicU64 = AtomicU64::new(0);
-static STRIP_AUTHORITY: OnceLock<Mutex<HashMap<isize,u64>>> = OnceLock::new();
-fn strip_authority() -> std::sync::MutexGuard<'static,HashMap<isize,u64>> {
-    STRIP_AUTHORITY.get_or_init(||Mutex::new(HashMap::new())).lock().unwrap_or_else(|e|e.into_inner())
+
+/// Current work area of `monitor` as `(left, top, right, bottom)`.
+pub fn work_area(monitor: isize) -> Option<(i32, i32, i32, i32)> {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(HMONITOR(monitor as _), &mut info).as_bool() }.then(|| {
+        let r = info.rcWork;
+        (r.left, r.top, r.right, r.bottom)
+    })
 }
-fn strip_window_owner(h:isize) -> Option<u32> {
-    if h == 0 { return None; }
-    unsafe {
-        let h=crate::util::hwnd(h);
-        let mut pid=0;
-        (IsWindow(Some(h)).as_bool() && GetWindowThreadProcessId(h,Some(&mut pid))!=0
-            && pid!=0 && crate::wins::class(h)=="SmoothShell").then_some(pid)
+
+/// The room for windows on every screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rooms(Vec<(isize, Sides)>);
+impl Rooms {
+    pub fn now() -> Rooms {
+        Rooms(crate::util::monitors().iter().filter_map(|m| work_area(m.id).map(|(l, t, r, b)| (m.id, [l, t, r, b]))).collect())
     }
-}
-fn owned_strip_window(h:isize)->bool { strip_window_owner(h)==Some(unsafe{GetCurrentProcessId()}) }
-fn property_value(h:isize,name:PCWSTR)->Option<u64> {
-    let v=unsafe{GetPropW(crate::util::hwnd(h),name)}.0 as usize as u64;
-    (v!=0).then_some(v)
-}
-fn set_value(h:isize,name:PCWSTR,value:u64)->bool {
-    value!=0 && value<=isize::MAX as u64 && unsafe{
-        SetPropW(crate::util::hwnd(h),name,Some(HANDLE(value as usize as _))).is_ok()
+    /// Take what is maximised along to the room there is now.
+    pub fn follow(&mut self) {
+        let old = std::mem::replace(self, Rooms::now());
+        let was = |m: isize| old.0.iter().find(|x| x.0 == m);
+        crate::wins::follow(&self.0.iter().filter_map(|(m, new)| Some((*m, was(*m)?.1, *new))).collect::<Vec<_>>());
     }
-}
-fn next_cookie()->Option<u64>{
-    Some(NEXT_STRIP.fetch_update(SeqCst,SeqCst,|n|n.checked_add(1).filter(|v|*v<=isize::MAX as u64)).ok()?+1)
-}
-fn claim_window_identity(h:isize)->Option<u64>{
-    if !owned_strip_window(h){return None;}
-    if let Some(cookie)=property_value(h,STRIP_WINDOW){return Some(cookie);}
-    let cookie=next_cookie()?;
-    set_value(h,STRIP_WINDOW,cookie).then_some(cookie)
-}
-thread_local! {
-    // All reads/writes happen on the single serialized AppBar worker.
-    static REGISTERED_STRIPS:RefCell<HashMap<isize,strip_model::Registration>>=RefCell::new(HashMap::new());
-    // An unconfirmed child may already be inside native SETPOS. Successful
-    // ABM_REMOVE must not erase the denial for this same stable window.
-    static BLOCKED_STRIPS:RefCell<HashSet<strip_model::BlockedRegistration>>=RefCell::new(HashSet::new());
-}
-fn registration_blocked(h:isize,window:u64,explorer:(isize,u32))->bool {
-    BLOCKED_STRIPS.with_borrow(|b|b.contains(&strip_model::BlockedRegistration{hwnd:h,window,explorer}))
-}
-fn prune_registration_blocks(explorer:(isize,u32)){
-    BLOCKED_STRIPS.with_borrow_mut(|b|b.retain(|key|
-        key.explorer==explorer && owned_strip_window(key.hwnd)
-            && property_value(key.hwnd,STRIP_WINDOW)==Some(key.window)));
-}
-fn registration(h:isize)->Option<strip_model::Registration>{
-    REGISTERED_STRIPS.with_borrow(|r|r.get(&h).copied())
-}
-fn remember_registration(h:isize,window:u64,explorer:(isize,u32)){
-    REGISTERED_STRIPS.with_borrow_mut(|r|{
-        r.retain(|h,old|owned_strip_window(*h)&&property_value(*h,STRIP_WINDOW)==Some(old.window));
-        r.insert(h,strip_model::Registration{window,explorer,blocked:false});
-    });
-}
-fn block_registration(h:isize,window:u64,explorer:(isize,u32)){
-    BLOCKED_STRIPS.with_borrow_mut(|b|{b.insert(strip_model::BlockedRegistration{hwnd:h,window,explorer});});
-    REGISTERED_STRIPS.with_borrow_mut(|r|{
-        if let Some(old)=r.get_mut(&h).filter(|old|old.same(window,explorer)){old.blocked=true;}
-    });
-}
-fn forget_registration(h:isize,window:u64){
-    REGISTERED_STRIPS.with_borrow_mut(|r|{
-        if r.get(&h).is_some_and(|old|old.window==window){r.remove(&h);}
-    });
-}
-fn claim_strip_revision(h:isize)->Option<u64> {
-    if !owned_strip_window(h) {return None;}
-    let revision=next_cookie()?;
-    let mut lease=strip_authority();
-    // Revoking the old permission comes before assigning the new cookie.
-    let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_REQUEST)};
-    let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_EPOCH)};
-    if !set_value(h,STRIP_REVISION,revision) {
-        lease.remove(&h);return None;
-    }
-    lease.insert(h,revision);
-    Some(revision)
-}
-fn mark_strip_epoch(h:isize,ticket:strip_model::Ticket)->bool {
-    let lease=strip_authority();
-    lease.get(&h)==Some(&ticket.revision) && owned_strip_window(h)
-        && property_value(h,STRIP_REVISION)==Some(ticket.revision)
-        && ready_epoch()==Some(ticket.epoch) && hidden()
-        && set_value(h,STRIP_EPOCH,ticket.epoch)
-}
-fn revoke_one_strip(h:isize,revision:u64) {
-    let mut lease=strip_authority();
-    if lease.get(&h)==Some(&revision) {lease.remove(&h);}
-    if owned_strip_window(h) && property_value(h,STRIP_REVISION)==Some(revision) {
-        // Keep only the non-authorizing identity for an exact live REMOVE.
-        let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_REQUEST)};
-        let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_EPOCH)};
-    }
-}
-fn revoke_strip_authority() {
-    let mut lease=strip_authority();
-    for (h,revision) in lease.drain() {
-        if owned_strip_window(h) && property_value(h,STRIP_REVISION)==Some(revision) {
-            let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_REQUEST)};
-            let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_EPOCH)};
+    /// The same at the end, when nobody is there any more to tell when the room has changed.
+    pub fn follow_soon(mut self) {
+        let since = Instant::now();
+        while Rooms::now() == self {
+            if since.elapsed() > Duration::from_millis(600) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // One screen after the other gets its room back.
+        for _ in 0..3 {
+            self.follow();
+            std::thread::sleep(Duration::from_millis(60));
         }
     }
-}
-fn begin_request(h:isize,window:u64,ticket:strip_model::Ticket)->Option<u64>{
-    let lease=strip_authority();
-    if lease.get(&h)!=Some(&ticket.revision) || !owned_strip_window(h)
-        || property_value(h,STRIP_WINDOW)!=Some(window)
-        || property_value(h,STRIP_REVISION)!=Some(ticket.revision) || property_value(h,STRIP_EPOCH)!=Some(ticket.epoch)
-        || ready_epoch()!=Some(ticket.epoch)||!hidden(){return None;}
-    let nonce=next_cookie()?;
-    set_value(h,STRIP_REQUEST,nonce).then_some(nonce)
-}
-fn revoke_request(h:isize,window:u64,nonce:u64){
-    if owned_strip_window(h)&&property_value(h,STRIP_WINDOW)==Some(window)&&property_value(h,STRIP_REQUEST)==Some(nonce){
-        let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_REQUEST)};
-    }
-}
-fn process_birth(pid:u32)->Option<u64> {
-    if pid==0{return None;}
-    unsafe {
-        let p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid).ok()?;
-        let (mut created,mut exit,mut kernel,mut user)=(FILETIME::default(),FILETIME::default(),FILETIME::default(),FILETIME::default());
-        let r=GetProcessTimes(p,&mut created,&mut exit,&mut kernel,&mut user);
-        let _=CloseHandle(p);
-        r.ok()?;
-        let value=(u64::from(created.dwHighDateTime)<<32)|u64::from(created.dwLowDateTime);
-        (value!=0).then_some(value)
-    }
-}
-fn actual_parent()->Option<u32> {
-    unsafe {
-        let snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0).ok()?;
-        let mut entry=PROCESSENTRY32W{dwSize:size_of::<PROCESSENTRY32W>() as u32,..Default::default()};
-        let mut next=Process32FirstW(snapshot,&mut entry).is_ok();
-        let mut parent=None;
-        while next {
-            if entry.th32ProcessID==GetCurrentProcessId() {parent=Some(entry.th32ParentProcessID);break;}
-            next=Process32NextW(snapshot,&mut entry).is_ok();
-        }
-        let _=CloseHandle(snapshot);
-        parent
-    }
-}
-fn actual_monitor_matches(h:isize,target:&strip_model::Target)->bool {
-    unsafe {
-        let monitor=MonitorFromWindow(crate::util::hwnd(h),MONITOR_DEFAULTTONULL);
-        if monitor.0 as isize!=target.monitor{return false;}
-        let mut info=MONITORINFOEXW::default();
-        info.monitorInfo.cbSize=size_of::<MONITORINFOEXW>() as u32;
-        if !GetMonitorInfoW(monitor,&mut info as *mut _ as _).as_bool(){return false;}
-        let r=info.monitorInfo.rcMonitor;
-        target.same_monitor(&crate::util::text(&info.szDevice),[r.left,r.top,r.right,r.bottom])
-    }
-}
-fn observe_strip(target: &strip_model::Target) -> strip_model::Observation {
-    let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    if !unsafe { GetMonitorInfoW(HMONITOR(target.monitor as _), &mut info as *mut _ as _) }.as_bool() {
-        return strip_model::Observation::Unknown;
-    }
-    let coords = |r: RECT| [r.left,r.top,r.right,r.bottom];
-    target.observe(&crate::util::text(&info.szDevice), coords(info.monitorInfo.rcMonitor), coords(info.monitorInfo.rcWork))
-}
-fn retry_current(ticket: strip_model::Ticket, h:isize, active:&AtomicBool, revision:&AtomicU64) -> bool {
-    let a=active.load(SeqCst);
-    let r=revision.load(SeqCst);
-    if !a || r!=ticket.revision { return false; }
-    let epoch=ready_epoch();
-    if epoch!=Some(ticket.epoch) || !hidden() { return false; }
-    let explorer=primary_identity();
-    ticket.current(a,r,epoch,explorer,hidden(),owned_strip_window(h)
-        && property_value(h,STRIP_REVISION)==Some(ticket.revision))
 }
 
 /// Reserves a strip along the screen edge, so maximised windows do not go under the bar.
-/// At most one coalesced recheck may be in the serialized worker queue at a time.
 pub struct Strip {
     hwnd: isize,
-    window: u64,
-    active: Arc<AtomicBool>,
-    revision: Arc<AtomicU64>,
-    registered: Arc<AtomicBool>,
-    pending: Arc<AtomicBool>,
-    desired: Option<strip_model::Target>,
-    budget: strip_model::Budget,
-    submitted: Instant,
 }
 impl Strip {
     pub fn new(hwnd: isize, message: u32) -> Strip {
-        let window=claim_window_identity(hwnd).unwrap_or(0);
-        let active = Arc::new(AtomicBool::new(true));
-        let current = active.clone();
-        let registered=Arc::new(AtomicBool::new(false));
-        let flag=registered.clone();
         ask(move || {
-            if window==0 || !current.load(SeqCst) || !owned_strip_window(hwnd)
-                || property_value(hwnd,STRIP_WINDOW)!=Some(window){return;}
-            let Some(explorer)=primary_identity() else{return;};
-            prune_registration_blocks(explorer);
-            if registration_blocked(hwnd,window,explorer){return;}
-            // A rapid off/on can retain an earlier *proven* registration on
-            // this same live HWND; do not mistake a duplicate ABM_NEW failure
-            // for loss of that registration. A new Explorer is different.
-            if registration(hwnd).is_some_and(|r|r.same(window,explorer)) {
-                flag.store(true,SeqCst);return;
-            }
-            let mut d=data(crate::util::hwnd(hwnd));
-            d.uCallbackMessage=message;
-            if unsafe{SHAppBarMessage(ABM_NEW,&mut d)}!=0 {
-                remember_registration(hwnd,window,explorer);
-                flag.store(true,SeqCst);
-            }
+            let mut d = data(crate::util::hwnd(hwnd));
+            d.uCallbackMessage = message;
+            unsafe { SHAppBarMessage(ABM_NEW, &mut d) };
         });
-        Strip { hwnd, window, active, revision: Arc::new(AtomicU64::new(0)), registered,
-            pending: Arc::new(AtomicBool::new(false)), desired: None,
-            budget: Default::default(), submitted: Instant::now() }
+        Strip { hwnd }
     }
-    pub fn set(&mut self, m: &crate::util::Monitor, top: bool, height: i32) {
-        if self.window==0{return;}
-        let Some(target) = strip_model::Target::new(m.id,m.name.clone(),m.x,m.y,m.w,m.h,top,height) else { return; };
-        if self.desired.as_ref() == Some(&target) { return; }
-        let Some(rev)=claim_strip_revision(self.hwnd) else {
-            // Do not allow an earlier request to apply a now-unproved strip.
-            self.revision.store(0,SeqCst);
-            self.desired=None;
-            return;
+    pub fn set(&self, m: &crate::util::Monitor, edge: Edge, deep: i32) {
+        let rc = strip_rect(m, edge, deep);
+        let edge = match edge {
+            Edge::Bottom => ABE_BOTTOM,
+            Edge::Top => ABE_TOP,
+            Edge::Left => ABE_LEFT,
+            Edge::Right => ABE_RIGHT,
         };
-        self.desired = Some(target.clone());
-        self.budget = Default::default();
-        self.submitted = Instant::now();
-        self.revision.store(rev,SeqCst);
-        let (active, revision, registered, h, window) = (self.active.clone(),self.revision.clone(),self.registered.clone(),self.hwnd,self.window);
+        let hwnd = self.hwnd;
         ask(move || {
-            let (Some(epoch),Some(explorer))=(ready_epoch(),primary_identity()) else{return;};
-            let ticket=strip_model::Ticket{epoch,explorer,revision:rev};
-            if registered.load(SeqCst) && retry_current(ticket,h,&active,&revision) && actual_monitor_matches(h,&target)
-                && mark_strip_epoch(h,ticket) && retry_current(ticket,h,&active,&revision) {
-                send_out(h,window,&target,ticket);
-            }
+            let mut d = data(crate::util::hwnd(hwnd));
+            d.uEdge = edge;
+            d.rc = rc;
+            // No ABM_QUERYPOS: the bar's place is fixed, only the reservation matters.
+            unsafe { SHAppBarMessage(ABM_SETPOS, &mut d) };
         });
-    }
-
-    /// Probe only a real active strip and the current verified Explorer. An
-    /// unknown work area or changed monitor cannot schedule a retry.
-    /// Returned milliseconds request a single coalesced follow-up.
-    pub fn recheck(&mut self, explorer: (isize,u32)) -> Option<u64> {
-        use strip_model::{Decision, Ticket, Observation};
-        if !self.registered.load(SeqCst) { return None; }
-        let target = self.desired.as_ref()?;
-        let epoch = ready_epoch()?;
-        let ticket = Ticket { epoch, explorer, revision:self.revision.load(SeqCst) };
-        if !retry_current(ticket,self.hwnd,&self.active,&self.revision) { return None; }
-        match self.budget.observe(observe_strip(target),self.pending.load(SeqCst),self.submitted.elapsed()) {
-            Decision::Idle => None,
-            Decision::Wait(ms) => Some(ms),
-            Decision::Retry => {
-                if self.pending.swap(true,SeqCst) { return None; }
-                self.submitted = Instant::now();
-                let (h,window,target,active,revision,pending) = (self.hwnd,self.window,target.clone(),self.active.clone(),self.revision.clone(),self.pending.clone());
-                ask(move || {
-                    // A queued job is not consent to resize a later strip,
-                    // a restarted Explorer, or a released takeover.
-                    let live = || retry_current(ticket,h,&active,&revision);
-                    if live() && observe_strip(&target) == Observation::Exposed && live() {
-                        // Keep the existing timeout-isolated child. Do not
-                        // call a potentially hung ABM_SETPOS on this worker.
-                        if actual_monitor_matches(h,&target) && mark_strip_epoch(h,ticket) && live() {
-                            send_out(h,window,&target,ticket);
-                        }
-                    }
-                    pending.store(false,SeqCst);
-                });
-                Some(strip_model::CHECK_AFTER_REQUEST_MS)
-            }
-        }
     }
 }
 impl Drop for Strip {
     fn drop(&mut self) {
-        self.active.store(false,SeqCst);
-        let (h,window,revision,registered)=(self.hwnd,self.window,self.revision.load(SeqCst),self.registered.clone());
-        revoke_one_strip(h,revision);
+        let h = self.hwnd;
         ask(move || {
-            if !owned_strip_window(h) || property_value(h,STRIP_WINDOW)!=Some(window) {
-                forget_registration(h,window);return;
-            }
-            // Never remove a recycled foreign/live replacement window.
-            // If a new revision already claimed this same window, the
-            // previously confirmed registration is available for that one.
-            if registered.load(SeqCst) && revision!=0
-                && property_value(h,STRIP_REVISION)==Some(revision) && property_value(h,STRIP_EPOCH).is_none() {
-                let Some(explorer)=primary_identity() else{forget_registration(h,window);return;};
-                if registration(h).is_some_and(|r|r.same(window,explorer)) {
-                    if unsafe{SHAppBarMessage(ABM_REMOVE,&mut data(crate::util::hwnd(h)))}!=0{
-                        forget_registration(h,window);
-                    }else{block_registration(h,window,explorer);}
-                }
-                if owned_strip_window(h) && property_value(h,STRIP_WINDOW)==Some(window) && property_value(h,STRIP_REVISION)==Some(revision) {
-                    let _=unsafe{RemovePropW(crate::util::hwnd(h),STRIP_REVISION)};
-                }
-            }
+            unsafe { SHAppBarMessage(ABM_REMOVE, &mut data(crate::util::hwnd(h))) };
         });
     }
-}
-
-/// How a second copy of the program is told to place a strip, see `place`.
-pub const PLACE: &str = "--strip";
-
-/// Windows gives the rectangle of a strip to the process that owns `Shell_TrayWnd`, in shared memory. But where our tray
-/// host is in front that is ourselves, and to its own process it gives a mere address, which means nothing to Explorer when
-/// the host passes it on. So another process has to ask.
-fn send_out(h:isize,window:u64,target:&strip_model::Target,ticket:strip_model::Ticket) {
-    if registration_blocked(h,window,ticket.explorer)
-        || !registration(h).is_some_and(|r|r.same(window,ticket.explorer)&&!r.blocked){return;}
-    let owner=unsafe{GetCurrentProcessId()};
-    let Some(birth)=process_birth(owner) else{return;};
-    let Ok(exe) = std::env::current_exe() else { return };
-    let Some(nonce)=begin_request(h,window,ticket) else{return;};
-    let (x,y,w,height,reserved)=target.geometry();
-    let args=[h as i64,owner as i64,birth as i64,ticket.epoch as i64,ticket.revision as i64,window as i64,nonce as i64,
-        ticket.explorer.0 as i64,ticket.explorer.1 as i64,target.monitor as i64,
-        x as i64,y as i64,w as i64,height as i64,if target.top(){1}else{0},reserved as i64];
-    let child=Command::new(exe).arg(PLACE).args(args.map(|n|n.to_string())).arg(&target.name)
-        .creation_flags(CREATE_NO_WINDOW.0).spawn();
-    let Ok(mut child)=child else{revoke_request(h,window,nonce);return;};
-    let since=Instant::now();
-    loop {
-        let running=match child.try_wait(){
-            Ok(Some(_))=>{revoke_request(h,window,nonce);return;},
-            Ok(None)=>true,
-            Err(_)=>false,
-        };
-        let authorized=ready_epoch()==Some(ticket.epoch) && hidden() && owned_strip_window(h)
-            && property_value(h,STRIP_WINDOW)==Some(window)
-            && property_value(h,STRIP_REVISION)==Some(ticket.revision)
-            && property_value(h,STRIP_EPOCH)==Some(ticket.epoch)
-            && property_value(h,STRIP_REQUEST)==Some(nonce);
-        if !running||!authorized||since.elapsed()>Duration::from_secs(3){
-            // Revoke this nonce before terminating; a later request cannot
-            // authenticate a delayed/timed-out child with the same revision.
-            revoke_request(h,window,nonce);
-            let _=child.kill();
-            let grace=Instant::now();
-            let mut exited=false;
-            while grace.elapsed()<Duration::from_millis(250){
-                if matches!(child.try_wait(),Ok(Some(_))){exited=true;break;}
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            if !exited{block_registration(h,window,ticket.explorer);}
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-/// Internal timed child. The previous raw six-number form is no longer
-/// authority: prove actual origin and the exact still-authorized strip.
-pub fn place(args:&[String]) {
-    let [h,p,birth,epoch,revision,window,request,ex,ep,m,x,y,w,height,top,reserved,name]=args else{return;};
-    let parse = || -> Option<(isize,strip_model::ChildProof,strip_model::Target)> {
-        let h=h.parse::<isize>().ok()?;
-        let owner=p.parse::<u32>().ok()?;
-        let birth=birth.parse::<u64>().ok()?;
-        let ticket=strip_model::Ticket{epoch:epoch.parse().ok()?,revision:revision.parse().ok()?,
-            explorer:(ex.parse().ok()?,ep.parse().ok()?)};
-        let top=match top.as_str(){"1"=>true,"0"=>false,_=>return None};
-        let target=strip_model::Target::new(m.parse().ok()?,name.clone(),x.parse().ok()?,y.parse().ok()?,
-            w.parse().ok()?,height.parse().ok()?,top,reserved.parse().ok()?)?;
-        Some((h,strip_model::ChildProof{owner,birth,ticket,window:window.parse().ok()?,request:request.parse().ok()?},target))
-    };
-    let Some((h,proof,target))=parse() else{return;};
-    let live=||{
-        if !hidden() || property_value(h,STRIP_WINDOW)!=Some(proof.window)
-            || property_value(h,STRIP_REVISION)!=Some(proof.ticket.revision)
-            || property_value(h,STRIP_EPOCH)!=Some(proof.ticket.epoch) || property_value(h,STRIP_REQUEST)!=Some(proof.request) {return false;}
-        let parent=actual_parent();
-        if parent!=Some(proof.owner) || strip_window_owner(h)!=parent {return false;}
-        let same_image=crate::util::process_path(proof.owner).zip(crate::util::process_path(unsafe{GetCurrentProcessId()}))
-            .is_some_and(|(a,b)|a.eq_ignore_ascii_case(&b));
-        proof.accepts(parent,strip_window_owner(h),process_birth(proof.owner),same_image,
-            property_value(h,STRIP_WINDOW),property_value(h,STRIP_REVISION),property_value(h,STRIP_EPOCH),property_value(h,STRIP_REQUEST),
-            primary_identity(),hidden(),actual_monitor_matches(h,&target))
-    };
-    if !live(){return;}
-    let [left,top,right,bottom]=target.rectangle();
-    let mut d=data(crate::util::hwnd(h));
-    d.uEdge=if target.top(){ABE_TOP}else{ABE_BOTTOM};
-    d.rc=RECT{left,top,right,bottom};
-    // No ABM_QUERYPOS: fixed reservation only, on this checked child.
-    if live(){unsafe{SHAppBarMessage(ABM_SETPOS,&mut d)};}
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn delayed_takeover_cannot_rehide_after_returning_the_bar() {
-        let mut owner = Ownership::new();
-        let first = owner.request();
-        assert!(owner.phase == Phase::Pending);
-        assert_eq!(first, owner.request(), "duplicate requests are the same takeover");
-        owner.release();
-        assert!(!owner.ready(first), "the delayed state capture is obsolete");
-        let second = owner.request();
-        assert_ne!(first, second);
-        assert!(!owner.ready(first), "an earlier request cannot activate a newer one");
-        assert!(owner.ready(second));
-        assert!(owner.phase == Phase::Ready);
-        owner.release();
-        assert!(!owner.ready(second));
-    }
 
-    // Manual/CI smoke fixture. Never use the input desktop, real Explorer HWNDs, profiles or
-    // system AppBar settings. The target predicate and recovery marker belong entirely to QA.
     #[test]
-    #[ignore = "needs permission to create a private Windows desktop"]
-    fn native_cover_hides_two_fixture_bars_and_respects_external_restore() {
-        use std::ffi::c_void;
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn CreateDesktopW(name: PCWSTR, device: PCWSTR, mode: *const c_void, flags: u32, access: u32, attributes: *const c_void) -> HANDLE;
-            fn SetThreadDesktop(desktop: HANDLE) -> BOOL;
-            fn CloseDesktop(desktop: HANDLE) -> BOOL;
-        }
-        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let name = format!("Smooth-QA-{}-{}-{}", std::process::id(), crate::util::now(), SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let marker = std::env::temp_dir().join(format!("{name}.txt"));
-        let name = HSTRING::from(name);
-        let desktop = unsafe { CreateDesktopW(PCWSTR(name.as_ptr()), PCWSTR::null(), std::ptr::null(), 0, 0x000f, std::ptr::null()) };
-        assert!(!desktop.is_invalid(), "CreateDesktopW: {}", Error::from_thread());
-        let handle = desktop.0 as usize;
-        let temp = marker.clone();
-        let tested = std::thread::spawn(move || unsafe {
-            assert!(SetThreadDesktop(HANDLE(handle as *mut c_void)).as_bool(), "SetThreadDesktop: {}", Error::from_thread());
-            let make = || CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("Static"), w!("Smooth taskbar visibility fixture"), WS_POPUP, 0, 0, 100, 30, None, None, None, None).unwrap();
-            let (main, second, unrelated) = (make(), make(), make());
-            let targets = |h| h == main || h == second;
-            let owner = Mutex::new(Ownership::new());
-            let epoch = owner.lock().unwrap().request();
-            let expose = |h| { let _ = ShowWindow(h, SW_SHOWNA); };
-            let shown = |h| IsWindowVisible(h).as_bool();
-            let wait_hidden = |a, b| {
-                let until = Instant::now() + Duration::from_secs(2);
-                let mut msg = MSG::default();
-                while (shown(a) || shown(b)) && Instant::now() < until {
-                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&msg); }
-                    std::thread::sleep(Duration::from_millis(1));
+    #[ignore = "shows the real desktop twice, run with Smooth replacing the taskbar"]
+    fn show_desktop_minimizes_and_restores_a_window() {
+        unsafe {
+            let h = CreateWindowExW(WS_EX_APPWINDOW, w!("STATIC"), w!("Smooth test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 240, 100, None, None, None, None).unwrap();
+            let settle = || {
+                let until = Instant::now() + Duration::from_millis(800);
+                while Instant::now() < until {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                assert!(!shown(a) && !shown(b));
             };
-            for h in [main, second, unrelated] { expose(h); }
-            std::fs::write(&temp, b"0").unwrap();
-            cover_with(&owner, &temp, main, targets);
-            assert!(shown(main), "pending takeover does not hide an Explorer window");
-            assert!(owner.lock().unwrap().ready(epoch));
-            for _ in 0..16 {
-                for h in [main, second, unrelated] {
-                    expose(h);
-                    cover_with(&owner, &temp, h, targets);
-                }
-                wait_hidden(main, second);
-                assert!(shown(unrelated));
+            settle();
+            for minimized in [true, false] {
+                assert!(toggle_desktop());
+                settle();
+                assert_eq!(IsIconic(h).as_bool(), minimized);
             }
-            // An external recovery helper removes the marker; this in-process phase remains Ready.
-            std::fs::remove_file(&temp).unwrap();
-            for h in [main, second] {
-                expose(h);
-                cover_with(&owner, &temp, h, targets);
-                assert!(shown(h), "removed recovery marker makes a stale owner harmless");
-            }
-            std::fs::write(&temp, b"0").unwrap();
-            owner.lock().unwrap().release();
-            for h in [main, second] {
-                cover_with(&owner, &temp, h, targets);
-                assert!(shown(h), "released owner cannot re-hide during restoration");
-            }
-            for h in [main, second, unrelated] { let _ = DestroyWindow(h); }
-        }).join();
-        let _ = std::fs::remove_file(marker);
-        assert!(unsafe { CloseDesktop(desktop) }.as_bool(), "CloseDesktop: {}", Error::from_thread());
-        tested.unwrap();
+            DestroyWindow(h).unwrap();
+        }
     }
 
+    #[test]
+    fn it_is_not_calm_before_every_question_has_its_answer() {
+        let (go, wait) = channel::<()>();
+        for _ in 0..2 {
+            ask(|| {});
+        }
+        ask(move || _ = wait.recv());
+        assert!(!finish(Duration::from_millis(30)) && !calm(Duration::ZERO));
+        go.send(()).unwrap();
+        assert!(finish(Duration::from_secs(5)));
+        let until = Instant::now() + Duration::from_secs(5);
+        while !calm(Duration::ZERO) {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!calm(Duration::from_secs(600)), "only just");
+    }
+    #[test]
+    fn a_window_made_clear_can_be_put_back() {
+        unsafe {
+            for ex in [WS_EX_TOOLWINDOW, WS_EX_TOOLWINDOW | WS_EX_LAYERED] {
+                let h = CreateWindowExW(ex, w!("STATIC"), None, WS_POPUP, 0, 0, 10, 10, None, None, None, None).unwrap();
+                let before = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                // Twice changes nothing, and does not forget what it was like.
+                for _ in 0..2 {
+                    clear(h);
+                    assert_eq!(alpha(h), Some(0));
+                }
+                solid(h);
+                assert_eq!(GetWindowLongPtrW(h, GWL_EXSTYLE), before);
+                assert!(alpha(h).is_none_or(|a| a == 255) && GetPropW(h, CLEAR).is_invalid());
+                DestroyWindow(h).unwrap();
+            }
+        }
+    }
+    #[test]
+    fn a_strip_lies_along_its_edge_and_is_known_when_it_is_lost() {
+        let m = crate::util::Monitor { id: 1, name: String::new(), x: -1920, y: 120, w: 1920, h: 1200, scale: 1.0, primary: false };
+        let all = (-1920, 120, 0, 1320);
+        // The strip, the work area with just that taken off, and one where another bar took more.
+        for (edge, strip, exact, more) in [
+            (Edge::Bottom, (-1920, 1260, 0, 1320), (-1920, 120, 0, 1260), (-1920, 120, 0, 1200)),
+            (Edge::Top, (-1920, 120, 0, 180), (-1920, 180, 0, 1320), (-1920, 220, 0, 1320)),
+            (Edge::Left, (-1920, 120, -1860, 1320), (-1860, 120, 0, 1320), (-1800, 120, 0, 1320)),
+            (Edge::Right, (-60, 120, 0, 1320), (-1920, 120, -60, 1320), (-1920, 120, -100, 1320)),
+        ] {
+            let r = strip_rect(&m, edge, 60);
+            assert_eq!((r.left, r.top, r.right, r.bottom), strip, "{edge:?}");
+            assert_eq!([all, exact, more].map(|w| strip_uncovered(w, &m, edge, 60)), [true, false, false], "{edge:?}");
+            assert!(!strip_uncovered(all, &m, edge, 0), "nothing was asked for");
+            // What somebody else takes at another edge does not count.
+            let other = if edge.upright() { (all.0, 200, all.2, 1300) } else { (-1800, all.1, -100, all.3) };
+            assert!(strip_uncovered(other, &m, edge, 60), "{edge:?}");
+        }
+    }
+    #[test]
+    #[ignore = "opens a window of Windows for a moment"]
+    fn the_run_window_comes_to_the_front() {
+        assert!(run_dialog());
+        std::thread::sleep(Duration::from_millis(200));
+        unsafe {
+            let h = GetForegroundWindow();
+            let mut name = [0; 20];
+            let n = GetClassNameW(h, &mut name) as usize;
+            assert_eq!(String::from_utf16_lossy(&name[..n]), "#32770");
+            PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
+        }
+    }
     #[test]
     fn nobody_waits_for_an_explorer_that_does_not_answer() {
         let (tx, rx) = channel::<()>();
