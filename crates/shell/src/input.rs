@@ -1243,6 +1243,13 @@ impl App {
                 }
                 self.dirty |= topic::MEDIA;
             }
+            Slide::BrightnessGroup(target)=>{
+                if self.run.hands_off||self.run.trial||!self.group_brightness_visible()||!win::display_inputs_current()||self.shown.menu.is_some()
+                    || !self.shown.panel.as_ref().is_some_and(|p|p.what==What::Quick(Quick::Main)&&p.monitor==target.monitor){return;}
+                if let Some(current)=self.st.group_brightness_target(target.monitor){
+                    if self.st.brightness_group.preview(&current,target,v){self.dirty|=topic::SOUND;}
+                }
+            }
             Slide::Brightness(target) => {
                 // A display change can invalidate the rendered slider while it
                 // is held. Never apply an old slider to a replacement target.
@@ -1760,8 +1767,14 @@ impl App {
         self.point_clip();
     }
     /// Louder or quieter, and show how much.
-    pub fn volume(&mut self, steps: i32) {
-        let _ = self.to.audio.send(audio::Cmd::Step(steps));
+    pub fn volume(&mut self, steps: i32) {self.volume_with_cue(steps,None);}
+    fn volume_with_cue(&mut self,steps:i32,cue:Option<audio::VolumeCue>){
+        let command=match cue{
+            Some(receipt) if receipt.valid()&&self.volume_feedback_allowed()&&!self.st.sound.device.is_empty()=>
+                audio::Cmd::StepCue(steps,receipt,self.st.sound.device.clone()),
+            _=>audio::Cmd::Step(steps),
+        };
+        let _=self.to.audio.send(command);
         self.st.sound.volume = (self.st.sound.volume + steps as f32 / 100.0).clamp(0.0, 1.0);
         if steps > 0 {
             self.st.sound.muted = false;
@@ -2406,6 +2419,10 @@ impl App {
         let Some((spot,_))=self.screens[n].spot(slot,p) else{return false;};
         if crate::search_identity::keyboard_key(&self.st,self.screens[n].m.id,slot,spot,self.search_menu_for(slot))!=self.focus_search{self.show_focus(None);return false;}
         let (Act::Slide(s),mut v)=(spot.act.clone(),spot.value) else{return false;};
+        if let Slide::BrightnessGroup(target)=&s {
+            if !crate::ui::action_available(&self.st,&Act::Slide(s.clone())){return false;}
+            if let Some(d)=self.st.brightness_group.draft(target){v=f32::from(d.percent)/100.0;}
+        }
         if let Slide::SpotifyVolume(source)=&s {
             if self.spotify_volume_rect(w, slot, source).is_none() { return false; }
             let Some((_, actual))=self.st.spotify_control() else{return false;};
@@ -2585,6 +2602,7 @@ impl App {
             }
             Key::VolumeUp => self.volume(2),
             Key::VolumeDown => self.volume(-2),
+            Key::VolumeCue(steps,receipt)=>self.volume_with_cue(steps,Some(receipt)),
             Key::Mute => {
                 let _ = self.to.audio.send(audio::Cmd::ToggleMute);
                 self.st.sound.muted ^= true;

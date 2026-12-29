@@ -520,6 +520,11 @@ pub const WAKE: u32 = WM_APP + 1;
 pub const STRIP: u32 = WM_APP + 2;
 
 pub fn push(e: Ev) {
+    // Revoke optional physical sound receipts as soon as the real session
+    // or display message arrives, before the queued App reconciliation.
+    if matches!(&e,Ev::Visible(..)|Ev::Display|Ev::Resumed|Ev::Ending){
+        smooth_platform::audio::configure_volume_feedback(false);
+    }
     QUEUE.with_borrow_mut(|q| {
         if let Ev::Strip(h) = &e {
             if q.iter().any(|pending| matches!(pending,Ev::Strip(old) if old==h)) { return; }

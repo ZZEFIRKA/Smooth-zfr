@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// Everything that arrives from other threads.
 pub enum Msg {
+    AppRecent(smooth_core::recent_labels::Request,smooth_core::recent_labels::Read),
     DiscordLevel(u32,u64,bool),
     Discord(Option<crate::discord::Voice>,bool),
     BookScan(u64,Result<crate::notebook::Index,()>),

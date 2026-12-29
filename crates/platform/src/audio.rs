@@ -22,6 +22,12 @@ mod route;
 #[path = "audio_mixer_order.rs"] mod mixer_order;
 pub use spotify_session::SpotifyDesktopProcess;
 
+#[path="volume_feedback_policy.rs"] mod feedback_policy;
+#[path="volume_feedback.rs"] mod feedback;
+pub use feedback::Receipt as VolumeCue;
+pub fn configure_volume_feedback(on:bool){feedback::configure(on);}
+pub(crate) fn capture_volume_cue(steps:i32,at:u32)->Option<VolumeCue>{feedback::capture(steps,at)}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndpointKind { Output, Input }
 impl EndpointKind {
@@ -98,6 +104,9 @@ pub enum Cmd {
     Volume(f32),
     /// Change by hundredths.
     Step(i32),
+    /// A physical locally consumed key may carry an optional Windows
+    /// master-volume cue. A stale receipt only loses the cue, not the step.
+    StepCue(i32,VolumeCue,String),
     ToggleMute,
     Device(EndpointKind, String),
     Session(String, f32),
@@ -133,18 +142,22 @@ impl IAudioEndpointVolumeCallback_Impl for Listener_Impl {
 }
 impl IMMNotificationClient_Impl for Listener_Impl {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        feedback::endpoint_changed();
         let _ = self.0.send(Cmd::Refresh);
         Ok(())
     }
     fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        feedback::endpoint_changed();
         let _ = self.0.send(Cmd::Refresh);
         Ok(())
     }
     fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        feedback::endpoint_changed();
         let _ = self.0.send(Cmd::Refresh);
         Ok(())
     }
     fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
+        feedback::endpoint_changed();
         let _ = self.0.send(Cmd::Refresh);
         Ok(())
     }
@@ -285,7 +298,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
         let Ok(e) = enumerator() else { return };
         let on_volume: IAudioEndpointVolumeCallback = Listener(own.clone()).into();
         let on_device: IMMNotificationClient = Listener(own.clone()).into();
-        let _ = e.RegisterEndpointNotificationCallback(&on_device);
+        let cue_notified=e.RegisterEndpointNotificationCallback(&on_device).is_ok();
         let policy = route::Policy::open().ok();
         let mut route_serial = 0_u64;
         let mut route_error = None;
@@ -293,6 +306,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
         let mut last = Sound::default();
         let mut watch = false;
         let mut next = Cmd::Refresh;
+        let mut cues=feedback::CueQueue::default();
         // Taken from the queue, but not yet its turn.
         let mut kept = None;
         loop {
@@ -321,16 +335,29 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             if let Some((_, v, _)) = &open {
                 match &next {
                     Cmd::Volume(x) => {
+                        feedback::begin_adjustment();
                         let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
                         let _ = v.SetMute(*x <= 0.001, std::ptr::null());
                     }
-                    Cmd::Step(n) => {
-                        let now = v.GetMasterVolumeLevelScalar().unwrap_or(0.0);
-                        let x = ((now * 100.0).round() + *n as f32) / 100.0;
-                        let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
-                        let _ = v.SetMute(x <= 0.001, std::ptr::null());
+                    Cmd::Step(n)|Cmd::StepCue(n,..) => {
+                        let adjustment=feedback::begin_adjustment();
+                        let prior=v.GetMasterVolumeLevelScalar().ok();
+                        let x=((prior.unwrap_or(0.0)*100.0).round()+*n as f32)/100.0;
+                        let cue=if let Cmd::StepCue(_,receipt,wanted)=&next{
+                            let epoch=feedback::endpoint_epoch();
+                            (cue_notified&&receipt.matches(*n)&&wanted==&id&&feedback::roles_current(&e,&id))
+                                .then(||(*receipt,epoch,v.GetMute().is_ok_and(|m|!m.as_bool())))
+                        }else{None};
+                        // Exactly the previous master-volume step, including
+                        // its normal mute/unmute behavior. Never Spotify/app gain.
+                        let accepted=v.SetMasterVolumeLevelScalar(x.clamp(0.0,1.0),std::ptr::null()).is_ok();
+                        let mute_ok=v.SetMute(x<=0.001,std::ptr::null()).is_ok();
+                        if let Some((receipt,epoch,was_unmuted))=cue{
+                            cues.offer(&e,v,&id,epoch,adjustment,receipt,*n,prior,x.clamp(0.0,1.0),accepted&&mute_ok,was_unmuted);
+                        }
                     }
                     Cmd::ToggleMute => {
+                        feedback::begin_adjustment();
                         let m = v.GetMute().is_ok_and(|m| m.as_bool());
                         let _ = v.SetMute(!m, std::ptr::null());
                     }
@@ -420,6 +447,8 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     (Cmd::Refresh, _) | (Cmd::Mic(_), Cmd::Mic(_)) | (Cmd::Volume(_), Cmd::Volume(_)) => next = c,
                     (Cmd::Session(a, _), Cmd::Session(b, _)) if a == b => next = c,
                     (Cmd::Step(a), Cmd::Step(b)) => next = Cmd::Step(a + b),
+                    (Cmd::StepCue(a,old,id),Cmd::StepCue(b,new,next_id)) if id==next_id&&old.same_group(*new) =>
+                        next=Cmd::StepCue(a.saturating_add(*b),*new,next_id.clone()),
                     _ => {
                         kept = Some(c);
                         break;
@@ -427,6 +456,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 }
             }
         }
+        feedback::endpoint_changed();
         let _ = e.UnregisterEndpointNotificationCallback(&on_device);
     });
     tx

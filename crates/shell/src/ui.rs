@@ -145,6 +145,9 @@ pub fn action_available(st: &State, act: &Act) -> bool {
             crate::views::settings::theme_share_action_current(st,act),
         Act::StatusSelect(..)|Act::StatusMove(..)=>crate::views::settings::status_order_action_current(st,act),
         Act::SoundControl(edit) => st.sound_control_current(edit),
+        Act::Slide(Slide::BrightnessGroup(target))=>st.brightness_group.feedback()!=Some(crate::brightness_group::Feedback::Pending)
+            &&st.group_brightness_target(target.monitor).as_ref()==Some(target),
+        Act::ApplyBrightnessGroup(apply)=>st.group_brightness_apply_current(apply),
         Act::SpotifyVolume(source,_)|Act::Slide(Slide::SpotifyVolume(source))=>
             st.spotify_control().is_some_and(|(current,_)|current==source),
         Act::ShowAppAudioRouting(on) => st.cfg.general.show_app_audio_routing != *on,

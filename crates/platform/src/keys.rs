@@ -48,6 +48,9 @@ pub enum Key {
     SwitchKey(u64, u16),
     VolumeUp,
     VolumeDown,
+    /// Optional feedback receipt for an already captured local physical
+    /// up/down key. Never a helper/native pass-through action.
+    VolumeCue(i32,crate::audio::VolumeCue),
     Mute,
     /// Passive local lock-key measurement. Never consumed or sent by the helper.
     LockHint(LockHintEvent),
@@ -194,6 +197,14 @@ fn ctrl_side(v:VIRTUAL_KEY)->Option<usize>{
 fn volume_key(v:VIRTUAL_KEY)->Option<(usize,Key)>{
     match v{VK_VOLUME_UP=>Some((0,Key::VolumeUp)),VK_VOLUME_DOWN=>Some((1,Key::VolumeDown)),VK_VOLUME_MUTE=>Some((2,Key::Mute)),_=>None}
 }
+
+/// Only a physical, consumed local down/repeat may decorate the existing
+/// volume action with a sound receipt. This does not decide key ownership.
+fn volume_cue_step(key:Key,swallowed:bool,down:bool,helper:bool,injected:bool)->Option<i32>{
+    if !swallowed||!down||helper||injected{return None;}
+    match key{Key::VolumeUp=>Some(2),Key::VolumeDown=>Some(-2),_=>None}
+}
+
 
 impl Default for Machine {
     fn default() -> Self {
@@ -1103,7 +1114,9 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                             Key::Switch(expected, back) => start_switch_capture(expected, back),
                             Key::SwitchDone(id) => (SWITCH_CAPTURE.release(id) && switch_allowed(id)).then_some(key),
                             Key::SwitchKey(id, _) => (active_switch() == id && switch_allowed(id)).then_some(key),
-                            _ => Some(key),
+                            _ => Some(volume_cue_step(key,verdict.swallow,down,privileged,injected)
+                                .and_then(|step|crate::audio::capture_volume_cue(step,k.time).map(|receipt|Key::VolumeCue(step,receipt)))
+                                .unwrap_or(key)),
                         };
                         let failed=matches!(key,Key::Switch(0,_)) && message.is_none();
                         if let Some(message) = message { p(message); }
@@ -1265,6 +1278,19 @@ mod tests {
     const LWIN: u16 = VK_LWIN.0;
     const ALT: u16 = VK_LMENU.0;
     const TAB: u16 = VK_TAB.0;
+
+    #[test]
+    fn only_a_consumed_noninjected_local_volume_down_or_repeat_can_cue(){
+        assert_eq!(volume_cue_step(Key::VolumeUp,true,true,false,false),Some(2));
+        assert_eq!(volume_cue_step(Key::VolumeDown,true,true,false,false),Some(-2));
+        for key in [Key::VolumeUp,Key::VolumeDown]{
+            assert_eq!(volume_cue_step(key,false,true,false,false),None);
+            assert_eq!(volume_cue_step(key,true,false,false,false),None);
+            assert_eq!(volume_cue_step(key,true,true,true,false),None);
+            assert_eq!(volume_cue_step(key,true,true,false,true),None);
+        }
+        for key in [Key::Mute,Key::Win,Key::Quick]{assert_eq!(volume_cue_step(key,true,true,false,false),None);}
+    }
 
     #[test]
     fn modified_media_keys_are_native_and_pair_across_policy_or_modifier_changes(){

@@ -85,12 +85,33 @@ fn brightness(st: &State, ctx: Ctx) -> Option<&smooth_platform::power::Screen> {
     smooth_platform::power::screen_for_monitor(&st.screens,ctx.monitor)
 }
 
+const GROUP_BRIGHTNESS_HEIGHT:f32=86.0;
+fn group_brightness_names(target:&crate::brightness_group::Target)->Option<String>{
+    // Use the already observed GDI display labels, not a new monitor query.
+    // Refuse to hide any affected member behind an ambiguous/truncated list.
+    let names=target.names()?.into_iter().map(|name|{
+        let short=name.strip_prefix(r"\\.\").unwrap_or(name);
+        (!short.is_empty()&&short.len()<=16&&short.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_')).then_some(short)
+    }).collect::<Option<Vec<_>>>()?.join(" · ");
+    (names.chars().count()<=44).then_some(names)
+}
+fn main_height(st:&State,ctx:Ctx)->f32{
+    let sliders=(!st.cfg.bar.split_controls) as u8 as f32+brightness(st,ctx).is_some() as u8 as f32;
+    PAD*2.0+62.0+12.0+sliders*48.0+2.0*66.0+8.0+12.0+36.0
+}
+fn group_brightness_height(st:&State,ctx:Ctx,pane:Option<Rect>)->f32{
+    // Measurement may already have reserved a smaller actual viewport (e.g.
+    // floating panel bounds or a docked touch keyboard). Drawing must not
+    // infer the omitted extra row back from the larger raw monitor context.
+    let (w,h)=pane.map_or((ctx.w-24.0,ctx.h-24.0),|r|(r.w.min(ctx.w-24.0),r.h.min(ctx.h-24.0)));
+    if !st.cfg.general.group_brightness||!w.is_finite()||!h.is_finite()||w<W-0.1{return 0.0;}
+    let extra=if st.group_brightness_target(ctx.monitor).is_some_and(|t|group_brightness_names(&t).is_some()){GROUP_BRIGHTNESS_HEIGHT}
+        else if st.brightness_group.feedback().is_some(){24.0}else{0.0};
+    if main_height(st,ctx)+extra<=h+0.1{extra}else{0.0}
+}
 pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
     let h = match q {
-        Quick::Main => {
-            let sliders = (!st.cfg.bar.split_controls) as u8 as f32 + brightness(st, ctx).is_some() as u8 as f32;
-            PAD * 2.0 + 62.0 + 12.0 + sliders * 48.0 + 2.0 * 66.0 + 8.0 + 12.0 + 36.0
-        }
+        Quick::Main => main_height(st,ctx)+group_brightness_height(st,ctx,None),
         Quick::Tray => PAD * 2.0 + 28.0 + tray(st).len().div_ceil(TRAY_COLS).max(1) as f32 * 42.0,
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Sound => (PAD*2.+136.+sound_rows(st)).min(620.),
@@ -512,6 +533,109 @@ fn small_tile(st: &State, dark: bool, tile: smooth_core::quick_tile_order::Tile)
     }
 }
 
+#[test]
+#[ignore="requires isolated Windows offscreen rendering; synthetic brightness readings only"]
+fn group_brightness_keeps_individual_control_and_explicit_current_apply()->windows::core::Result<()> {
+    if crate::isolated_graphics_test(concat!(module_path!(),"::group_brightness_keeps_individual_control_and_explicit_current_apply")){return Ok(());}
+    use smooth_core::config::Lang;
+    use smooth_platform::power::{Screen,Target};
+    use windows::Win32::System::WinRT::*;
+    unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+    let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+    let gfx=smooth_compose::Gfx::new()?;
+    for language in [Lang::En,Lang::Ru,Lang::Pl]{
+        smooth_core::i18n::set_language(language);
+        let mut st=synthetic_mixer();let ctx=Ctx{apps:0,monitor:1,w:940.0,h:700.0};
+        st.display_profiles.replace(vec![(1,r"\\.\DISPLAY1".into()),(2,r"\\.\DISPLAY2".into()),(3,r"\\.\DISPLAY3".into())]);
+        st.brightness_epoch=5;
+        st.brightness_measured=vec![Screen{monitor:1,ticket:10,level:0.25},Screen{monitor:2,ticket:20,level:0.8}];
+        st.screens=st.brightness_measured.clone();st.screens[0].level=0.95; // only the old individual held preview
+        let before=size(&st,ctx,Quick::Main);assert_eq!(group_brightness_height(&st,ctx,None),0.0);
+        let map=|ui:&Ui|ui.out.spots.iter().map(|s|(s.r,s.label.clone(),s.role,s.value,
+            match &s.act{Act::Slide(slide)=>Some(slide.clone()),_=>None})).collect::<Vec<_>>();
+        let mut legacy=Vec::new();
+        gfx.offscreen(before.0 as u32,before.1 as u32,1.0,|p|{let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Quick::Main);legacy=map(&ui);})?;
+        st.cfg.general.group_brightness=true;
+        // This is the same large raw monitor Ctx, but an actually measured
+        // smaller popup. The omitted group cannot clip the old tiles/foot.
+        assert_eq!(group_brightness_height(&st,ctx,Some(rect(0.,0.,before.0,before.1))),0.0);
+        gfx.offscreen(before.0 as u32,before.1 as u32,1.0,|p|{
+            let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Quick::Main);
+            assert_eq!(legacy,map(&ui));assert!(!ui.out.spots.iter().any(|s|matches!(&s.act,Act::Slide(Slide::BrightnessGroup(_))|Act::ApplyBrightnessGroup(_))));
+        })?;
+        let target=st.group_brightness_target(1).unwrap();assert_eq!(target.group.len(),2);assert_eq!(target.visible_count(),3);
+        let names=group_brightness_names(&target).unwrap();assert_eq!(names,"DISPLAY1 · DISPLAY2");
+        assert_eq!(size(&st,ctx,Quick::Main),(before.0,before.1+GROUP_BRIGHTNESS_HEIGHT));
+        let narrow=Ctx{w:300.0,..ctx};let short=Ctx{h:before.1+24.0,..ctx};
+        assert_eq!(group_brightness_height(&st,narrow,None),0.0);assert_eq!(group_brightness_height(&st,short,None),0.0);
+        let (w,h)=size(&st,ctx,Quick::Main);let mut key=None;
+        gfx.offscreen(w as u32,h as u32,1.0,|p|{
+            let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Quick::Main);
+            let local=ui.out.spots.iter().find(|s|matches!(&s.act,Act::Slide(Slide::Brightness(_)))).unwrap();
+            assert!(matches!(&local.act,Act::Slide(Slide::Brightness(t)) if *t==(Target{monitor:1,ticket:10})));assert_eq!(local.value,0.95);
+            let group=ui.out.spots.iter().find(|s|matches!(&s.act,Act::Slide(Slide::BrightnessGroup(t)) if t==&target)).unwrap();
+            assert!(group.detail.contains(&format!("{}–{}",percent(0.25),percent(0.8))));assert!(group.detail.contains("DISPLAY1 · DISPLAY2"));
+            assert!(!ui.out.spots.iter().any(|s|matches!(&s.act,Act::ApplyBrightnessGroup(_))));
+            key=crate::search_identity::activation_key(&group.act,None);
+        })?;
+        assert!(st.brightness_group.preview(&target,&target,0.6));
+        let apply=st.brightness_group.draft(&target).unwrap().clone();
+        gfx.offscreen((w*1.5) as u32,(h*1.5) as u32,1.5,|p|{
+            let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Quick::Main);
+            let button=ui.out.spots.iter().find(|s|matches!(&s.act,Act::ApplyBrightnessGroup(a) if a==&apply)).unwrap();
+            assert!(crate::ui::action_available(&st,&button.act));assert_eq!(button.role,Role::Button);
+        })?;
+        assert_eq!(st.brightness_measured[0].level,0.25);
+        st.brightness_group.retire_view();let later=st.group_brightness_target(1).unwrap();
+        assert_ne!(key,crate::search_identity::activation_key(&Act::Slide(Slide::BrightnessGroup(later)),None));
+        assert!(!crate::ui::action_available(&st,&Act::ApplyBrightnessGroup(apply)));
+        st.display_profiles.replace(vec![(1,r"\\.\DISPLAY1".into()),(3,r"\\.\DISPLAY3".into())]);
+        assert!(st.group_brightness_target(1).is_none());assert_eq!(group_brightness_height(&st,ctx,None),0.0);
+    }
+    Ok(())
+}
+
+/// Additional draft-only row. The thumb represents a proposed value, never a
+/// fabricated common measurement; the true current measured range is separate.
+fn group_brightness(ui:&mut Ui,a:&mut Rect){
+    use crate::brightness_group::Feedback;
+    let st=ui.st;let h=group_brightness_height(st,ui.ctx,Some(ui.p.area()));if h==0.0{return;}
+    let mut area=a.cut_top(h);
+    let feedback=st.brightness_group.feedback();
+    let status=match feedback{
+        Some(Feedback::Pending)=>tr("Applying group brightness…").to_owned(),
+        Some(Feedback::Done{reached,readback,total})=>format!("{}: {reached}/{total} · {readback}/{total}",tr("Reached / read back")),
+        Some(Feedback::Interrupted)=>tr("Group brightness not fully verified").to_owned(),
+        None=>tr("Choose a target, then Apply").to_owned(),
+    };
+    let target=st.group_brightness_target(ui.ctx.monitor);
+    if let Some((target,names))=target.and_then(|target|group_brightness_names(&target).map(|names|(target,names))){
+        let Some((lo,hi))=target.group.range(st.brightness_epoch,&st.brightness_measured)else{return;};
+        if ui.p.measure(&names,11.0,400)>area.w{
+            ui.text(tr("Group brightness not fully verified"),area.cut_top(18.0),11.0,400,ui.c.dim);return;
+        }
+        let range=if percent(lo)==percent(hi){percent(lo)}else{format!("{}–{}",percent(lo),percent(hi))};
+        let title=format!("{} · {}/{} · {range}",tr("Supported displays"),target.group.len(),target.visible_count());
+        let top=area.cut_top(18.0);ui.text(&title,top,12.0,500,ui.c.dim);
+        ui.spot(top,&title,0.0,Act::None).role=Role::Label;
+        let members=area.cut_top(14.0);ui.text(&names,members,11.0,400,ui.c.dim);
+        ui.spot(members,&names,0.0,Act::None).role=Role::Label;
+        let mut line=area.cut_top(32.0);
+        let button=line.cut_right(82.0);line.cut_right(6.0);
+        let draft=st.brightness_group.draft(&target).cloned();
+        let value=draft.as_ref().map_or((lo+hi)/2.0,|d|f32::from(d.percent)/100.0);
+        let read=line.cut_right(42.0);ui.right(&percent(value),read,12.0,600,ui.c.text);
+        ui.slider(line,value,Some(g::SUN),tr("Set group brightness"),Slide::BrightnessGroup(target));
+        if let Some(spot)=ui.out.spots.last_mut(){spot.detail=format!("{title} · {names}");}
+        let enabled=draft.is_some()&&feedback!=Some(Feedback::Pending);
+        let act=draft.filter(|_|enabled).map_or(Act::None,Act::ApplyBrightnessGroup);
+        let spot=ui.button(button,None,tr("Apply"),if enabled{Kind::Primary}else{Kind::Quiet},act);
+        spot.detail=tr("Apply group brightness").into();if !enabled{spot.role=Role::Label;}
+    }
+    let bottom=area.cut_top(18.0);ui.text(&status,bottom,11.0,400,ui.c.dim);
+    ui.spot(bottom,&status,0.0,Act::None).role=Role::Label;
+}
+
 fn main(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let n = &st.net;
@@ -540,6 +664,7 @@ wide(ui,row[1],if st.sound.devices.iter().any(|d|d.id==st.sound.device && d.head
         slider_value(ui, line, s.level, false);
         a.cut_top(10.0);
     }
+    group_brightness(ui,&mut a);
     if !st.cfg.bar.split_controls {
         let mut line = a.cut_top(38.0);
         let next = line.cut_right(36.0).center(32.0, 32.0);

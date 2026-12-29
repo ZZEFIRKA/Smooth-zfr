@@ -51,7 +51,7 @@ impl HookPolicy {
         let local = self.local_menu(elevated_owns);
         match key {
             Custom(e)=>self.custom.get(e.action)==Some(e.chord),
-            VolumeUp | VolumeDown | Mute => self.volume,
+            VolumeUp | VolumeDown | VolumeCue(..) | Mute => self.volume,
             Switch(..) | SwitchDone(..) | SwitchKey(..) => self.alt_tab,
             WinBlocked(_) => local.win,
             CtrlEsc(..) => self.ctrl_escape && !elevated_owns,

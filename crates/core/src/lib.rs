@@ -14,6 +14,7 @@ pub mod custom_shortcuts;
 pub mod workspace;
 pub mod workspace_suggestions;
 pub mod rollback_schema_183;
+pub mod recent_labels;
 pub mod start_visibility;
 pub mod status_order;
 pub mod shift_click;

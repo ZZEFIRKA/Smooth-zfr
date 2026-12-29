@@ -65,6 +65,7 @@ pub enum Quick {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Menu {
     App(String),
+    AppRecent(u64),
     DiscordVoice(String, os::wins::WindowBirth),
     StartApp(String),
     Folder(String),
@@ -328,6 +329,7 @@ pub enum Slide {
     Mic,
     Volume,
     Brightness(os::power::Target),
+    BrightnessGroup(crate::brightness_group::Target),
     App(String),
     SpotifyVolume(crate::spotify_volume::Source),
     Seek(u64),
@@ -403,6 +405,8 @@ pub enum Act {
     Launch(String),
     Admin(String),
     NewWindow(String),
+    /// A one-shot explicit read of one exact app's official Recent labels.
+    ReadAppRecent(smooth_core::recent_labels::Target),
     Pin(String),
     RefreshPinSnapshot,
     EditWindowsStart,
@@ -499,6 +503,7 @@ pub enum Act {
     Disconnect(u64, String),
     MuteMic,
     SoundControl(SoundEdit),
+    ApplyBrightnessGroup(crate::brightness_group::Apply),
     ShowAppAudioRouting(bool),
     Mute,
     MuteApp(String, bool),
@@ -918,6 +923,7 @@ pub struct State {
     pub active: isize,
     pub attention: HashSet<isize>,
     pub tasks: Vec<Task>,
+    pub recent_label_view:smooth_core::recent_labels::Session,
     pub order: Vec<String>,
     pub taskbar_pins: Vec<String>,
     pub native_pin_status: smooth_core::pins::ReadStatus,
@@ -962,7 +968,10 @@ pub struct State {
     /// percentage or a guessed power-plan/AC state.
     pub power_saver:Option<bool>,
     pub screens: Vec<os::power::Screen>,
+    /// Existing worker readbacks, never the individual held slider preview.
+    pub(crate) brightness_measured: Vec<os::power::Screen>,
     pub brightness_epoch: u64,
+    pub(crate) brightness_group: crate::brightness_group::Session,
     pub mode: Option<os::power::Mode>,
     /// Only a current verified pane snapshot may expose editable choices.
     pub power_choices_ready: bool,
@@ -1063,6 +1072,14 @@ fn cached_native_start(bar: &smooth_core::config::Bar) -> Option<smooth_core::pi
 }
 
 impl State {
+    pub(crate) fn group_brightness_target(&self,monitor:isize)->Option<crate::brightness_group::Target>{
+        if !self.cfg.general.group_brightness||self.display_profiles.pending(){return None;}
+        let visible=self.display_profiles.entries().iter().map(|(id,_)|self.display_profiles.key(*id).map(|name|(*id,name.to_owned()))).collect::<Option<Vec<_>>>()?;
+        self.brightness_group.target(monitor,visible,self.brightness_epoch,&self.brightness_measured)
+    }
+    pub(crate) fn group_brightness_apply_current(&self,apply:&crate::brightness_group::Apply)->bool{
+        self.group_brightness_target(apply.target.monitor).is_some_and(|target|self.brightness_group.apply_current(&target,apply))
+    }
     pub fn pause_wave_for_saver(&self)->bool{
         smooth_core::saver_decoration::pause_wave(self.cfg.general.pause_wave_on_saver,self.power_saver)
     }
@@ -1155,6 +1172,7 @@ impl State {
             attention: Default::default(),
             agents: None,
             tasks: vec![],
+            recent_label_view:Default::default(),
             order: vec![],
             taskbar_pins: vec![],
             native_pin_status: Default::default(),
@@ -1187,7 +1205,9 @@ impl State {
             battery: None,
             power_saver:None,
             screens: vec![],
+            brightness_measured: vec![],
             brightness_epoch: 0,
+            brightness_group: Default::default(),
             mode: None,
             power_choices_ready: false,
             plans: vec![],
@@ -1948,6 +1968,17 @@ impl State {
             .filter(|w| !self.own_only(monitor) || w.monitor == monitor)
             .collect()
     }
+    /// One actual currently installed explicit AppUserModelID, never an
+    /// inferred executable path, browser-profile link, guessed name or args.
+    pub(crate) fn app_recent_target(&self,id:&str,monitor:isize)->Option<smooth_core::recent_labels::Target>{
+        use smooth_core::recent_labels as recent;
+        if self.catalog_partial||self.catalog_native_partial||unresolved_window(id)||self.known_browser_profile(id)||
+            !self.tasks_on(monitor).iter().any(|t|t.id==id){return None;}
+        let app=self.app_action(id)?;
+        if !recent::exact_aumid(&app.id,&app.native.id,&app.native.model,&app.native.arguments){return None;}
+        let identity=app.catalog_identity();let fields=identity.each_ref().map(String::as_str);
+        let proof=os::util::sha256(&recent::identity_bytes(&fields));recent::Target::new(app.id.clone(),proof)
+    }
     /// New opt-in Shift-click only: a current complete native catalog row
     /// proves an ordinary launcher, never an inferred executable from HWND.
     /// Existing launch, middle click, keyboard and window focus stay intact.
@@ -2099,6 +2130,24 @@ pub struct AgendaEvent<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_item_read_requires_exact_current_catalog_task_identity(){
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let id="Vendor.App";
+        let app=os::apps::App{id:id.into(),name:"Example".into(),native:smooth_core::pins::NativePin{id:id.into(),model:id.into(),target:r"C:\Apps\example.exe".into(),..Default::default()},..Default::default()};
+        st.apps.push(app.clone());
+        assert!(st.app_recent_target(id,1).is_none());
+        st.tasks.push(Task{id:id.into(),pinned:true,windows:vec![]});
+        let before=st.app_recent_target(id,1).unwrap();
+        assert_eq!(before.aumid(),id);
+        assert!(st.app_recent_target("vendor.app",1).is_none());
+        st.apps[0].native.target=r"C:\Apps\replaced.exe".into();
+        assert_ne!(st.app_recent_target(id,1).unwrap(),before);
+        st.apps[0].native.arguments="--profile other".into();assert!(st.app_recent_target(id,1).is_none());
+        st.apps[0]=app.clone();st.apps[0].native.model="Other.App".into();assert!(st.app_recent_target(id,1).is_none());
+        st.apps[0]=app.clone();st.catalog_native_partial=true;assert!(st.app_recent_target(id,1).is_none());
+        st.catalog_native_partial=false;st.apps.push(app);assert!(st.app_recent_target(id,1).is_none());
+    }
     #[test]
     fn local_calendar_preview_is_in_the_agenda_but_not_merged_into_saved_or_remote_events() {
         let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});

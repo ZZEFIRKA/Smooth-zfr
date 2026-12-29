@@ -273,6 +273,17 @@ pub fn medium_process() -> bool {
     level_matches(unsafe { GetCurrentProcess() }, false)
 }
 
+/// Optional local notification sound: only an actual medium-integrity
+/// foreground in the same interactive session can authorize the cue.
+pub(crate) fn medium_feedback_peer(pid:u32)->bool{
+    if pid==0||!medium_process(){return false;}
+    let Some(target)=session(pid) else{return false;};
+    if session(unsafe{GetCurrentProcessId()})!=Some(target){return false;}
+    let Ok(raw)= (unsafe{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,false,pid)}) else{return false;};
+    let Some(p)=Handle::new(raw) else{return false;};
+    level_matches(p.0,false)
+}
+
 /// The normal UI can submit an explicitly requested native keyboard shortcut
 /// only to a verified same-session, equal/lower-integrity foreground process.
 /// Unknown or elevated targets require a real pointer focus handoff first.

@@ -17,6 +17,7 @@ pub mod notify;
 pub mod ocr;
 pub mod power;
 pub mod radio_battery;
+pub mod recent_labels;
 pub mod privacy;
 pub mod sqlite;
 pub mod shell_trace;

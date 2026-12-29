@@ -78,6 +78,9 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             if !game && !st.known_browser_profile(id) {
                 v.push(i(g::SHIELD, tr("Run as administrator"), Act::Admin(id.clone())));
             }
+            if let Some(target)=st.app_recent_target(id,monitor){
+                v.push(i(g::CLOCK,tr("Recent items (read only)"),Act::ReadAppRecent(target)));
+            }
             v.extend(search::place(st, id).map(|(glyph, label, act)| i(glyph, label, act)));
             if windows > 1 {
                 // The way to them without a mouse to hover with.
@@ -101,6 +104,19 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 }
             }
             v
+        }
+        Menu::AppRecent(serial)=>{
+            use smooth_core::recent_labels::Read;
+            let mut rows=vec![i(QUESTION,tr("Recent items (read only)"),Act::None)];
+            let view=st.recent_label_view.active(*serial,monitor).filter(|(r,_)|st.app_recent_target(r.target.aumid(),monitor).as_ref()==Some(&r.target));
+            match view{
+                Some((_,None))=>rows.push(i(QUESTION,tr("Reading recent items…"),Act::None)),
+                Some((_,Some(Read::Disabled)))=>rows.push(i(QUESTION,tr("Recent items are disabled in Windows"),Act::None)),
+                Some((_,Some(Read::Labels(names)))) if names.is_empty()=>rows.push(i(QUESTION,tr("No recent items"),Act::None)),
+                Some((_,Some(Read::Labels(names))))=>for name in names{rows.push(i(QUESTION,name,Act::None));},
+                _=>rows.push(i(QUESTION,tr("Recent items unavailable"),Act::None)),
+            }
+            rows.push(None);rows.push(i(g::CLOSE,tr("Close"),Act::CancelMenu));rows
         }
         Menu::DiscordVoice(id,window) => {
             let Some(v)=st.discord_on_task(id,monitor).filter(|v|v.instance==Some(*window)) else {
@@ -308,6 +324,28 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
         q.cut_left(12.0);
         ui.text(&i.label, q, 13.0, 400, col);
     }
+}
+
+#[test]
+fn app_recent_labels_have_no_document_action(){
+    use smooth_core::{config::{Config,Lang},pins::NativePin,recent_labels::Read,tasks::Task};
+    let mut st=State::new(Config::default(),smooth_platform::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:Lang::En});
+    let id="Vendor.App";
+    st.apps.push(smooth_platform::apps::App{id:id.into(),name:"Example".into(),native:NativePin{id:id.into(),model:id.into(),target:r"C:\Apps\example.exe".into(),..Default::default()},..Default::default()});
+    st.tasks.push(Task{id:id.into(),pinned:true,windows:vec![]});
+    let target=st.app_recent_target(id,1).unwrap();
+    let commands=items(&st,1,&Menu::App(id.into()));
+    assert_eq!(commands.iter().flatten().filter(|row|matches!(&row.act,Act::ReadAppRecent(t) if t==&target)).count(),1);
+    let request=st.recent_label_view.begin(target,1,2,3).unwrap();
+    let recent=Menu::AppRecent(request.serial);
+    assert!(st.recent_label_view.accept(&request,true,Some(5),Read::labels(["example.txt".into()])));
+    let rows=items(&st,1,&recent);assert!(rows.iter().flatten().any(|r|r.glyph==QUESTION&&r.label=="example.txt"&&matches!(&r.act,Act::None)));
+    let actions=rows.iter().flatten().filter(|r|r.glyph!=QUESTION).collect::<Vec<_>>();
+    assert_eq!(actions.len(),1);assert!(matches!(&actions[0].act,Act::CancelMenu));
+    st.apps[0].native.model="Different.App".into();
+    assert!(!items(&st,1,&recent).iter().flatten().any(|r|r.label=="example.txt"));
+    st.recent_label_view.retire();
+    assert!(!items(&st,1,&recent).iter().flatten().any(|r|r.label=="example.txt"));
 }
 
 #[test]

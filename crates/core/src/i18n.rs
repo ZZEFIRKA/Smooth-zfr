@@ -384,6 +384,23 @@ macro_rules! supplemental_texts {
 }
 
 supplemental_texts! {
+        "Volume keys sound" => ("Звук клавиш громкости", "Dźwięk klawiszy głośności"),
+        "Only when Smooth handles physical system volume keys." => ("Только когда Smooth обрабатывает физические клавиши громкости системы.", "Tylko gdy Smooth obsługuje fizyczne klawisze głośności systemu."),
+
+        "Group brightness slider" => ("Общий ползунок яркости", "Wspólny suwak jasności"),
+        "Apply only to supported visible displays; individual sliders remain" => ("Только для поддерживаемых видимых экранов; отдельные ползунки сохраняются", "Tylko obsługiwane widoczne ekrany; osobne suwaki pozostają"),
+        "Supported displays" => ("Поддерживаемые экраны", "Obsługiwane ekrany"),
+        "Set group brightness" => ("Установить общую яркость", "Ustaw wspólną jasność"),
+        "Apply group brightness" => ("Применить общую яркость", "Zastosuj wspólną jasność"),
+        "Reached / read back" => ("Достигнуто / считано", "Osiągnięto / odczytano"),
+        "Group brightness not fully verified" => ("Изменение общей яркости не подтверждено полностью", "Nie potwierdzono w pełni wspólnej jasności"),
+        "Applying group brightness…" => ("Применение общей яркости…", "Ustawianie wspólnej jasności…"),
+        "Choose a target, then Apply" => ("Выберите значение и нажмите Применить", "Wybierz wartość i zastosuj"),
+        "Recent items (read only)"=>("Недавние элементы (только просмотр)","Ostatnie elementy (tylko podgląd)"),
+        "Reading recent items…"=>("Читаю недавние элементы…","Wczytywanie ostatnich elementów…"),
+        "Recent items are disabled in Windows"=>("Недавние элементы отключены в Windows","Ostatnie elementy są wyłączone w Windows"),
+        "No recent items"=>("Нет недавних элементов","Brak ostatnich elementów"),
+        "Recent items unavailable"=>("Недавние элементы недоступны","Ostatnie elementy są niedostępne"),
         "Pause music visualization in battery saver" => ("Останавливать визуализацию музыки при энергосбережении", "Wstrzymuj wizualizację muzyki podczas oszczędzania energii"),
         "Playback and controls stay unchanged" => ("Воспроизведение и управление не меняются", "Odtwarzanie i sterowanie bez zmian"),
         "Windows battery saver: decorative waveform paused" => ("Энергосбережение Windows: декоративная аудиоволна приостановлена", "Oszczędzanie energii Windows: dekoracyjna fala dźwiękowa wstrzymana"),

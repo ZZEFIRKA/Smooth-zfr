@@ -292,6 +292,9 @@ pub struct General {
     #[serde(skip_serializing_if="switch_screen_off")]
     pub switch_this_screen: bool,
     pub media_keys: bool,
+    /// Optional feedback for an actual, explicit Windows master-volume adjustment.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub volume_feedback:bool,
     /// Win+V opens our list of copied things.
     pub clips_key: bool,
     /// Explicit opt-ins; existing profiles keep Windows' new shortcuts.
@@ -326,6 +329,9 @@ pub struct General {
     /// Optional text in the existing Quick Main sliders, never mixer layout.
     #[serde(skip_serializing_if="quick_slider_percent_off")]
     pub quick_slider_percent: bool,
+    /// A separate optional draft/Apply brightness slider for measured displays.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub group_brightness: bool,
     /// Opt-in pause of the decorative media waveform when Windows reports
     /// saver active. Global preference, not part of themes/workspaces.
     #[serde(skip_serializing_if="pause_wave_on_saver_off")]
@@ -665,6 +671,7 @@ impl Default for General {
             alt_tab: true,
             switch_this_screen:false,
             media_keys: true,
+            volume_feedback:false,
             clips_key: true,
             notifications_key: false,
             sound_key: false,
@@ -681,6 +688,7 @@ impl Default for General {
             regional_clock_digits: false,
             show_app_audio_routing: false,
             quick_slider_percent: false,
+            group_brightness: false,
             pause_wave_on_saver:false,
             quick_tile_order: Default::default(),
             week_starts_monday: true,
@@ -1395,7 +1403,7 @@ impl Config {
             if let Some(calendar)=general.remove("secondary_calendar"){
                 if !matches!(calendar.as_str(),Some("off"|"persian"|"islamic"|"hebrew")){return false;}
             }
-            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key", "lock_key_hint", "regional_clock_digits", "layout_language_hint", "pause_wave_on_saver"] {
+            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key", "lock_key_hint", "regional_clock_digits", "layout_language_hint", "pause_wave_on_saver", "volume_feedback", "group_brightness"] {
                 if let Some(extra) = general.remove(reviewed) {
                     if extra.as_bool().is_none() { return false; }
                 }
@@ -1580,6 +1588,20 @@ fn older_stable_profile_rejects_loss_except_the_reviewed_additive_status_date() 
     assert!(!Config::downgrade_profile(b"[general]\nstatus_date = 5\n".to_vec()));
     assert!(!Config::downgrade_profile(b"[general]\nunreviewed = true\n".to_vec()));
     assert!(!Config::downgrade_profile(b"[".to_vec()));
+}
+
+#[cfg(test)]
+#[test]
+fn master_volume_feedback_is_default_off_and_strictly_additive(){
+    let old=Config::parse("[general]\nmedia_keys=false\n");
+    assert!(!old.general.volume_feedback);
+    assert!(!toml::to_string(&old).unwrap().contains("volume_feedback"));
+    let mut next=old.clone();next.general.volume_feedback=true;
+    let raw=toml::to_string(&next).unwrap();let round=Config::parse(&raw);
+    assert!(round.general.volume_feedback&&!round.general.media_keys);
+    assert!(Config::downgrade_profile(raw.into_bytes()));
+    assert!(!Config::downgrade_profile(b"[general]\nvolume_feedback=1\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[bar]\nvolume_feedback=true\n".to_vec()));
 }
 
 #[cfg(test)]
@@ -1877,6 +1899,16 @@ mod tests {
         switched.undo_workspace();assert!(switched.bar.locked);assert_eq!(switched.bar.edge,Edge::Bottom);
         let mut returned=Config::parse(&text);returned.bar.locked=false;
         assert_eq!(returned,baseline);assert_eq!(toml::to_string_pretty(&returned).unwrap(),old_text);
+    }
+    #[test]
+    fn group_brightness_is_opt_in_and_does_not_change_the_existing_profile(){
+        let old=Config::default();let raw=toml::to_string_pretty(&old).unwrap();assert!(!raw.contains("group_brightness"));
+        let mut next=Config::parse(&raw);assert!(!next.general.group_brightness);next.general.group_brightness=true;
+        let raw=toml::to_string_pretty(&next).unwrap();assert!(raw.contains("group_brightness = true"));
+        assert_eq!(Config::parse(&raw),next);assert!(Config::downgrade_profile(raw.into_bytes()));
+        assert!(!Config::downgrade_profile(b"[general]\ngroup_brightness=3\n".to_vec()));
+        assert!(!Config::downgrade_profile(b"[bar.displays.fake]\ngroup_brightness=true\n".to_vec()));
+        next.general.group_brightness=false;assert_eq!(next,old);
     }
     #[test]
     fn quick_slider_percent_is_opt_in_and_does_not_change_sound_or_panel_preferences() {

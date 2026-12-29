@@ -642,10 +642,12 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Week starts on Monday"), "", cfg.general.week_starts_monday, |c| c.general.week_starts_monday ^= true);
             secondary_calendar(l);
             l.section(tr("Sound"));
+            l.toggle(tr("Volume keys sound"),tr("Only when Smooth handles physical system volume keys."),cfg.general.volume_feedback,|c|c.general.volume_feedback^=true);
             l.switch(tr("Show per-app audio routing"),tr("Existing Windows output assignments are kept."),cfg.general.show_app_audio_routing,
                 Act::ShowAppAudioRouting(!cfg.general.show_app_audio_routing));
             l.section(tr("Quick settings"));
             l.toggle(tr("Show slider percentages"), tr("Brightness and volume in Quick settings"), cfg.general.quick_slider_percent, |c| c.general.quick_slider_percent ^= true);
+            l.toggle(tr("Group brightness slider"),tr("Apply only to supported visible displays; individual sliders remain"),cfg.general.group_brightness,|c|c.general.group_brightness^=true);
             quick_tile_order(l);
             l.section(tr("Windows"));
             l.toggle(tr("Offer to reopen apps"),tr("Ask after signing in"),cfg.general.resume_apps,|c|c.general.resume_apps^=true);

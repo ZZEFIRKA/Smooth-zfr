@@ -71,6 +71,27 @@ impl App {
             Err(e)=>{self.say(tr("Spotify login"),&e);false}
         }
     }
+    fn apply_brightness_group(&mut self,apply:crate::brightness_group::Apply,at:At){
+        if self.run.hands_off||self.run.trial||!self.group_brightness_visible()||self.shown.menu.is_some()||!crate::win::display_inputs_current()
+            ||at.monitor!=apply.target.monitor||!self.st.group_brightness_apply_current(&apply)
+            ||!self.shown.panel.as_ref().is_some_and(|p|p.what==What::Quick(Quick::Main)&&p.monitor==at.monitor){return;}
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone)else{return;};
+        let visible=|h|unsafe{windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(util::hwnd(h)).as_bool()};
+        if !visible(screen.show)||!visible(screen.input)||!self.front().is_some_and(|(n,slot)|slot==at.slot&&self.screens[n].m.id==at.monitor){return;}
+        let Some(surface)=screen.surface(at.slot).filter(|s|s.what==What::Quick(Quick::Main))else{return;};
+        let rendered=surface.page.order().into_iter().any(|place|{
+            let Some(spot)=surface.page.spot(place)else{return false;};let Some(r)=surface.page.place(place)else{return false;};
+            matches!(&spot.act,Act::ApplyBrightnessGroup(current) if current==&apply)
+                &&(!matches!(place,crate::surface::Place::Body(_))||surface.page.in_view(r))
+                &&r.offset(surface.rect.x,surface.rect.y)==at.from
+        });
+        if !rendered{return;}
+        let Some(current)=self.st.group_brightness_target(at.monitor)else{return;};
+        let Some(lease)=self.to.light.group_lease()else{return;};
+        let Some(request)=self.st.brightness_group.begin(&current,&apply,lease)else{return;};
+        if self.to.light.send(smooth_platform::power::Cmd::SetGroup(request.clone())).is_err(){self.st.brightness_group.failed_send(&request);}
+        self.dirty|=topic::SOUND;
+    }
     fn sound_control(&mut self, edit: SoundEdit, at: At) {
         if self.run.hands_off || self.run.trial || self.shown.menu.is_some()
             || !self.st.sound_control_current(&edit) ||
@@ -234,6 +255,7 @@ impl App {
                 matches!(&a,Act::Toggle(What::Start)|Act::Open(What::Start)|Act::Open(What::Menu(Menu::Power))) {return;}
         }
         if !matches!(&a,Act::Tray(_)){self.cancel_pending_tray_toggle();}
+        if let Act::ReadAppRecent(target)=&a{self.open_app_recent(target.clone(),at);return;}
         if matches!(&a,Act::OpenTimerPresets(_)|Act::TimerPreset(_)|Act::TimerPresetEdit(_)){
             self.timer_preset_action(a,at);return;
         }
@@ -323,7 +345,7 @@ impl App {
         }
         match a {
             // Menu cancellation already closed the menu at the dispatch boundary.
-            Act::None | Act::CancelMenu | Act::Slide(_) | Act::SettingsGrip => {}
+            Act::None | Act::CancelMenu | Act::Slide(_) | Act::SettingsGrip | Act::ReadAppRecent(_) => {}
             Act::SettingsChoice(k) => {
                 if k==SettingsChoice::PortableSettings||self.st.settings_choice==Some(SettingsChoice::PortableSettings){
                     self.st.settings_file.retire_view();
@@ -631,6 +653,7 @@ impl App {
                 if let Some(t) = &mut self.st.timer {
                     t.toggle_pause(Instant::now());
                     self.st.retire_timer_actions();
+                    self.sync_volume_feedback();
                 }
                 self.cancel(Tick::Second);
                 self.dirty |= topic::TIMER;
@@ -639,6 +662,7 @@ impl App {
             Act::TimerStop => {
                 self.st.timer = None;
                 self.st.retire_timer_actions();
+                self.sync_volume_feedback();
                 self.cancel(Tick::Second);
                 self.dirty |= topic::TIMER;
             }
@@ -937,6 +961,7 @@ impl App {
                 let _ = self.to.audio.send(audio::Cmd::ToggleMic);
             }
             Act::SoundControl(edit) => self.sound_control(edit,at),
+            Act::ApplyBrightnessGroup(apply)=>self.apply_brightness_group(apply,at),
             Act::ShowAppAudioRouting(on) => {
                 if self.st.cfg.general.show_app_audio_routing != on {
                     self.set(|c|c.general.show_app_audio_routing=on);
@@ -1330,6 +1355,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     fn start_timer(&mut self, timer: Timer) {
         self.st.retire_timer_actions();
         self.st.timer = Some(timer);
+        self.sync_volume_feedback();
         self.cancel(Tick::Second);
         self.dirty |= topic::TIMER;
         if self.panel() == Some(&What::Start) {

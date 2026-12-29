@@ -1186,6 +1186,7 @@ impl App {
 
     /// Repaint what changed and find out when something happens next.
     fn settle(&mut self) -> Option<Instant> {
+        self.retire_stale_app_recent();
         self.sync_media_refresh(false);
         self.sync_power_scope(false);
         self.sync_notification_demand();
@@ -2055,6 +2056,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if self.st.cfg.feeds.clipboard { self.to.clips.request(); }
             }
             Ev::Settings(what) => {
+                // A Windows privacy setting can have changed while the
+                // transient read-only Recent labels were shown. Drop the
+                // view, not a background read, and never cache its labels.
+                if self.shown.menu.as_ref().is_some_and(|p|matches!(p.what,What::Menu(Menu::AppRecent(_)))){self.close_menu();}
                 if self.st.invalidate_status_date() { self.dirty |= topic::VIEW | topic::CLOCK; }
                 // SPI_SETDESKWALLPAPER
                 if what == 0x14 {
@@ -2089,6 +2094,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
             Ev::Visible(on) => {
+                if !on {self.retire_brightness_group_view();}
                 if !on { self.clear_layout_hint(); self.reset_weather_detail(); self.st.retire_timer_actions(); self.local_calendar_refresh.invalidate(); self.retire_clip_ocr(); }
                 if !on && self.st.clip_qr.take().is_some() { self.dirty |= topic::CLIP_SELECTION; }
                 if !on {self.cancel_status_drag();self.retire_rollback_preview();}
@@ -3204,6 +3210,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Msg::Screens(v) => {
                 if v.epoch==st.brightness_epoch {
+                    st.brightness_group.reconcile(v.epoch,&v.screens);
+                    if st.brightness_measured!=v.screens{
+                        st.brightness_measured=v.screens.clone();if st.cfg.general.group_brightness{self.dirty|=topic::SOUND;}
+                    }
+                    if let Some(result)=v.group{st.brightness_group.finish(result);self.dirty|=topic::SOUND;}
                     let held=match &self.grab {crate::input::Grab::Slide(Slide::Brightness(target),..)=>Some(*target),_=>None};
                     let next=power::merge_preview(&st.screens,v.screens,held);
                     if st.screens!=next {
@@ -3450,6 +3461,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 st.names.insert(exe, name);
                 self.dirty |= topic::APPS | topic::STATS;
             }
+            Msg::AppRecent(request,result)=>self.finish_app_recent(request,result),
             Msg::Recent(v) => {
                 st.recent = v;
                 self.dirty |= topic::SEARCH;
@@ -3693,6 +3705,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Observation::new(epoch,all.iter().map(|m|(m.id,Display{name:m.name.clone(),primary:m.primary,x:m.x,y:m.y,w:m.w,h:m.h,scale_bits:m.scale.to_bits()})).collect())
     }
     fn build(&mut self) -> Result<()> {
+        self.retire_brightness_group_view();
         self.clear_layout_hint();
         self.revoke_desktop_index();
         keys::configure_system_tools(false,&[]);
@@ -3732,6 +3745,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
+        self.retire_brightness_group_view();
+        crate::recent_labels::cancel_worker();self.st.recent_label_view.retire();
         self.clear_layout_hint();
         self.calendar_wheel.reset();
         self.revoke_desktop_index();
@@ -3778,8 +3793,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.cancel(Tick::WaveIdle);audio::stop_listening();self.st.levels=[0.0;audio::BANDS];
         }
     }
+    pub(crate) fn group_brightness_visible(&self)->bool{self.visible&&!self.quit}
+    fn retire_brightness_group_view(&mut self){
+        self.to.light.retire_group();self.st.brightness_group.retire_view();
+        if self.st.cfg.general.group_brightness{self.dirty|=topic::SOUND;}
+    }
     fn invalidate_brightness(&mut self) {
+        self.st.brightness_group.invalidate();
         self.st.brightness_epoch=self.to.light.invalidate();
+        self.st.brightness_measured.clear();
         self.st.screens.clear();
         self.dirty|=topic::SOUND;
     }
@@ -4131,7 +4153,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // Both optional local policies follow display rebuild and editor
         // retirement. The passive lock hint does not keep a hook alive.
         keys::configure_lock_hint(self.lock_key_hint_allowed());
+        self.sync_volume_feedback();
     }
+    pub(crate) fn volume_feedback_allowed(&self)->bool{
+        self.st.cfg.general.volume_feedback&&self.hook_policy().volume&&self.visible&&!self.quit&&!self.game&&!self.quiet()
+            &&self.covered.is_empty()&&!self.run.hands_off&&!self.run.trial&&self.native_editor.is_none()
+            &&!matches!(self.st.field,Some(Field::CustomShortcut(_)))&&!self.st.display_profiles.pending()
+            &&win::display_inputs_current()
+    }
+    pub(crate) fn sync_volume_feedback(&self){audio::configure_volume_feedback(self.volume_feedback_allowed());}
     fn lock_key_hint_allowed(&self)->bool{
         self.st.cfg.general.lock_key_hint&&self.visible&&!self.quit&&!self.game&&!self.run.hands_off&&!self.run.trial
             &&self.run.hook_keys_allowed()&&self.failed<GIVE_BACK&&self.native_editor.is_none()
@@ -4518,6 +4548,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.after(Tick::Cover, 0);
         }
         self.covered = covered;
+        self.sync_volume_feedback();
         self.sync_notification_demand();
         self.aside();
         self.sync_power_scope(false);
@@ -4932,6 +4963,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         let fresh = self.panel() != Some(&what);
         if fresh || self.shown.panel.as_ref().is_some_and(|p| p.monitor != monitor) {
+            if what==What::Quick(Quick::Main)||self.panel()==Some(&What::Quick(Quick::Main)){self.retire_brightness_group_view();}
             self.st.settings_file.retire_view();
             self.retire_rollback_preview();
         }
@@ -4991,6 +5023,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.retire_battery_edits();
         self.cancel_pending_tray_toggle();
         if self.panel()==Some(&What::Quick(Quick::Sound))||what==What::Quick(Quick::Sound){self.st.retire_sound_controls();}
+        if self.panel()==Some(&What::Quick(Quick::Main))||what==What::Quick(Quick::Main){self.retire_brightness_group_view();}
         self.cancel_tray_loan();
         if matches!(what,What::Settings(_)) || matches!(self.panel(),Some(What::Settings(_))) {
             self.st.display_profiles.retire_edits();
@@ -5314,6 +5347,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if p.what == What::Settings(Page::About) { self.retire_rollback_preview(); }
         if matches!(p.what,What::Settings(_)){self.st.display_profiles.retire_edits();self.st.retire_panel_merge();self.st.retire_workspace_suggestion_edits();}
         if p.what==What::Quick(Quick::Sound){self.st.retire_sound_controls();}
+        if p.what==What::Quick(Quick::Main){self.retire_brightness_group_view();}
         if matches!(p.what,What::Home|What::Music){self.clear_media_refresh();}
         self.sync_power_scope(false);
         self.sync_stats_scope(false);
@@ -5354,6 +5388,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
     }
     fn clear_menu(&mut self) -> bool {
+        crate::recent_labels::cancel_worker();self.st.recent_label_view.retire();
         self.search_menu_guard = None;
         if let Some(menu)=self.shown.menu.take(){
             if matches!(menu.what,What::Menu(Menu::TimerPresets(_))){self.st.retire_timer_actions();self.dirty|=topic::TIMER;}
@@ -5378,6 +5413,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.open_menu_with_keyboard(what, monitor, x, y, false);
     }
     pub fn open_menu_with_keyboard(&mut self, what: What, monitor: isize, x: f32, y: f32, keyboard: bool) {
+        if let What::Menu(Menu::AppRecent(serial))=&what{
+            if self.st.recent_label_view.active(*serial,monitor).is_none(){return;}
+        }else{crate::recent_labels::cancel_worker();self.st.recent_label_view.retire();}
         self.retire_battery_edits();
         self.cancel_pending_tray_toggle();
         self.cancel_tray_loan();
@@ -6065,6 +6103,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn timer_done(&mut self) {
         let Some(t) = self.st.timer.take() else { return };
         self.st.retire_timer_actions();
+        self.sync_volume_feedback();
         unsafe {
             let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK);
         }
@@ -6502,6 +6541,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             ||was.bar.hidden_controls!=self.st.cfg.bar.hidden_controls||was.bar.tray_groups!=self.st.cfg.bar.tray_groups {
             self.retire_battery_edits();
         }
+        if was.general.group_brightness!=self.st.cfg.general.group_brightness||was.bar.all_screens!=self.st.cfg.bar.all_screens{self.retire_brightness_group_view();}
         if was.general.resume_apps && !self.st.cfg.general.resume_apps{self.clear_session();}
         if was.bar.tray_toggle!=self.st.cfg.bar.tray_toggle{self.clear_tray_toggle();}
         if was.general.show_app_audio_routing!=self.st.cfg.general.show_app_audio_routing{
@@ -6534,6 +6574,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         if !was.general.ctrl_esc_key && self.st.cfg.general.ctrl_esc_key {self.st.ctrl_esc_gate.reenable();}
         if was.general.ctrl_esc_key!=self.st.cfg.general.ctrl_esc_key {self.sync_discrete_shortcuts();}
+        if was.general.volume_feedback!=self.st.cfg.general.volume_feedback||was.general.media_keys!=self.st.cfg.general.media_keys
+            ||was.alerts.do_not_disturb!=self.st.cfg.alerts.do_not_disturb{self.sync_volume_feedback();}
         if was.general.lock_key_hint!=self.st.cfg.general.lock_key_hint {
             self.st.lock_key_hint=None;
             keys::configure_lock_hint(self.lock_key_hint_allowed());
@@ -6852,6 +6894,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.st.cfg.ai.claude && !self.run.hands_off && !self.quit && self.claude_access.enabled()
     }
     pub fn quit(&mut self) {
+        self.retire_brightness_group_view();
+        crate::recent_labels::cancel_worker();self.st.recent_label_view.retire();
         self.revoke_desktop_index();
         self.claude_access.set_enabled(false);
         self.codex_access.set_enabled(false);
@@ -6860,6 +6904,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.clear_power_scope();
     }
     fn leave(&mut self) {
+        self.retire_brightness_group_view();
+        crate::recent_labels::cancel_worker();self.st.recent_label_view.retire();
         self.revoke_desktop_index();
         self.book_save();
         self.clear_media_refresh();self.revoke_spotify_demand();

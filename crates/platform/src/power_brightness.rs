@@ -14,23 +14,29 @@ use windows::core::w;
 #[path = "power_brightness_model.rs"]
 mod model;
 use model::{Backend, Binding, Connector, HdrAddress, Identity, Path, Registry, WriteResult};
-pub use model::{Screen, Target, merge_preview, screen_for_monitor};
+pub use model::{Group,GroupRequest,GroupResult,Screen, Target, merge_preview, screen_for_monitor};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Cmd {
     Refresh,
     Set(Target, f32),
+    SetGroup(GroupRequest),
 }
 
 /// Topology epoch accompanies even an empty snapshot, so a queued reply from
 /// before WM_DISPLAYCHANGE cannot repopulate obsolete controls.
 #[derive(Debug)]
-pub struct Snapshot {pub epoch:u64,pub screens:Vec<Screen>}
+pub struct Snapshot {pub epoch:u64,pub screens:Vec<Screen>,pub group:Option<GroupResult>}
 #[derive(Clone)]
-pub struct Controller {tx:Sender<Cmd>,epoch:Arc<AtomicU64>}
+pub struct Controller {tx:Sender<Cmd>,epoch:Arc<AtomicU64>,group_lease:Arc<AtomicU64>}
 impl Controller {
     pub fn send(&self,cmd:Cmd)->Result<(),SendError<Cmd>> {self.tx.send(cmd)}
+    pub fn group_lease(&self)->Option<u64>{let token=self.group_lease.load(Ordering::Acquire);(token!=u64::MAX&&token!=0).then_some(token)}
+    /// A closed/replaced Quick view or changed configuration revokes its
+    /// queued group members immediately, without touching individual sliders.
+    pub fn retire_group(&self){let _=self.group_lease.fetch_update(Ordering::AcqRel,Ordering::Acquire,|old|old.checked_add(1));}
     pub fn invalidate(&self)->u64 {
+        self.retire_group();
         let next=self.epoch.fetch_update(Ordering::AcqRel,Ordering::Acquire,|old|old.checked_add(1)).map_or(u64::MAX,|old|old+1);
         let _=self.tx.send(Cmd::Refresh);
         next
@@ -135,12 +141,15 @@ impl Physical {
     }
     fn level(&self)->Option<f32>{let (lo,now,hi)=self.range()?;Some((now-lo) as f32/(hi-lo) as f32)}
     fn write(&self,binding:&Binding,value:f32,live:&impl Fn()->bool)->WriteResult {
+        if !live(){return WriteResult::cancelled();}
         let Some((lo,now,hi))=self.range() else{return WriteResult::unavailable()};
-        if !current(binding) || !live() {return WriteResult::unavailable();}
+        if !live(){return WriteResult::cancelled();}
+        if !current(binding){return WriteResult::unavailable();}
+        if !live(){return WriteResult::cancelled();}
         let desired=lo+(((hi-lo) as f64*value as f64).round() as u32).min(hi-lo);
         let accepted=desired==now || unsafe {SetMonitorBrightness(self.handle(),desired)}!=0;
         let measured=self.level().filter(|_|current(binding)&&live());
-        WriteResult{accepted,measured}
+        WriteResult::observed(accepted,measured)
     }
 }
 impl Drop for Physical {
@@ -167,16 +176,22 @@ impl Lcd {
     }
     fn level(&self)->Option<f32>{let (bytes,policy)=self.state()?;Some(f32::from(bytes[policy as usize])/100.)}
     fn write(&self,binding:&Binding,value:f32,live:&impl Fn()->bool)->WriteResult {
+        if !live(){return WriteResult::cancelled();}
         let Some(levels)=self.levels() else{return WriteResult::unavailable()};
         let Some(desired)=model::nearest_level(&levels,value) else{return WriteResult::unavailable()};
+        if !live(){return WriteResult::cancelled();}
         let Some((bytes,policy))=self.state() else{return WriteResult::unavailable()};
-        if !current(binding) || power_policy()!=Some(policy) || !live() {return WriteResult::unavailable();}
+        if !live(){return WriteResult::cancelled();}
+        if !current(binding){return WriteResult::unavailable();}
+        if !live(){return WriteResult::cancelled();}
+        if power_policy()!=Some(policy){return WriteResult::unavailable();}
+        if !live(){return WriteResult::cancelled();}
         // The global endpoint was resolved to one actual internal path before
         // any SET. Use only a reported level for the current AC/DC profile.
         let payload=[policy,desired,desired];let mut n=0;
         let accepted=bytes[policy as usize]==desired || unsafe{DeviceIoControl(self.0,SET,Some(payload.as_ptr().cast()),payload.len() as u32,None,0,Some(&mut n),None).is_ok()};
         let measured=self.level().filter(|_|current(binding)&&live());
-        WriteResult{accepted,measured}
+        WriteResult::observed(accepted,measured)
     }
 }
 impl Drop for Lcd {fn drop(&mut self){let _=unsafe{CloseHandle(self.0)};}}
@@ -280,7 +295,7 @@ fn discover()->Vec<(Binding,f32)> {
     found
 }
 fn write(binding:&Binding,value:f32,live:&impl Fn()->bool)->WriteResult {
-    if !live() {return WriteResult::unavailable();}
+    if !live() {return WriteResult::cancelled();}
     match binding.backend {
         Backend::Hdr => model::write_hdr(binding, value, current, live, hdr_read, hdr_set),
         Backend::Ddc=>Physical::open(binding.identity.monitor).map_or_else(WriteResult::unavailable,|p|p.write(binding,value,live)),
@@ -291,14 +306,22 @@ fn write(binding:&Binding,value:f32,live:&impl Fn()->bool)->WriteResult {
 pub fn brightness(post: Post<Snapshot>) -> Controller {
     let (tx,rx)=channel::<Cmd>();
     let epoch=Arc::new(AtomicU64::new(0));let worker=epoch.clone();
+    let group_lease=Arc::new(AtomicU64::new(1));let group_worker=group_lease.clone();
     crate::util::thread("brightness",move||{
-        let mut registry=Registry::default();let mut registered_epoch=0;
+        let mut registry=Registry::default();let mut registered_epoch=0;let mut last_group=0;
         while let Ok(first)=rx.recv(){
             let (mut refresh,mut set)=(false,Vec::new());
             for cmd in std::iter::once(first).chain(rx.try_iter()) {
                 match cmd {
                     Cmd::Refresh=>refresh=true,
-                    Cmd::Set(target,v)=>{set.retain(|(t,_):&(Target,f32)|*t!=target);set.push((target,v));}
+                    Cmd::Set(target,v)=>{
+                        // Preserve the old single-slider coalescing, but never
+                        // reorder an independent edit across an explicit group.
+                        let start=set.iter().rposition(|c|matches!(c,Cmd::SetGroup(_))).map_or(0,|i|i+1);
+                        if let Some(i)=set[start..].iter().position(|c|matches!(c,Cmd::Set(t,_) if *t==target)){set.remove(start+i);}
+                        set.push(Cmd::Set(target,v));
+                    }
+                    Cmd::SetGroup(group)=>set.push(Cmd::SetGroup(group)),
                 }
             }
             // On real display/resume invalidation, revoke old tickets even
@@ -311,12 +334,24 @@ pub fn brightness(post: Post<Snapshot>) -> Controller {
                 if !live(){registry.invalidate();continue;}
                 registry.replace(measured);
             }
-            for (target,v) in set {let _=registry.set(target,v,|b|live()&&current(b),|b,v|write(b,v,&live));}
+            let mut group_result=None;
+            for cmd in set {
+                match cmd {
+                    Cmd::Set(target,v)=>{let _=registry.set(target,v,|b|live()&&current(b),|b,v|write(b,v,&live));}
+                    Cmd::SetGroup(group) if group.serial>last_group&&group.serial!=u64::MAX=>{
+                        last_group=group.serial;
+                        let token=group.lease;
+                        let group_live=||live()&&token!=0&&token!=u64::MAX&&group_worker.load(Ordering::Acquire)==token;
+                        group_result=Some(registry.set_group(group,registered_epoch,group_live,current,|b,v|write(b,v,&group_live)));
+                    }
+                    _=>{}
+                }
+            }
             // Fresh actual readings (or removal) return even without Refresh,
             // including denied, quantized or stale slider writes. A later
             // invalidation also guards the queued snapshot at the UI receiver.
-            if live(){post(Snapshot{epoch:registered_epoch,screens:registry.screens()});}
+            if live(){post(Snapshot{epoch:registered_epoch,screens:registry.screens(),group:group_result});}
         }
     });
-    Controller{tx,epoch}
+    Controller{tx,epoch,group_lease}
 }

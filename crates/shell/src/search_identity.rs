@@ -562,6 +562,8 @@ enum Activation {
     Notification(NoteCommand),
     Wifi(WifiCommand),
     Brightness(smooth_platform::power::Target),
+    BrightnessGroup(crate::brightness_group::Target),
+    BrightnessGroupApply(crate::brightness_group::Apply),
     SpotifyVolume(crate::spotify_volume::Source,Option<u8>),
     SoundControl(crate::state::SoundEdit),
     SpotifyCommand(SpotifyCommandKey),
@@ -586,7 +588,7 @@ enum Activation {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum TaskbarCommand {
-    Activate(String), Menu(String), DiscordMenu(String,smooth_platform::wins::WindowBirth),
+    Activate(String), Menu(String), DiscordMenu(String,smooth_platform::wins::WindowBirth), Recent(smooth_core::recent_labels::Target),
     Close(String), End(String), Window(isize), CloseWindow(isize),
 }
 impl TaskbarCommand {
@@ -595,6 +597,7 @@ impl TaskbarCommand {
             Act::App(id) => Self::Activate(id.clone()),
             Act::Open(What::Menu(Menu::App(id))) => Self::Menu(id.clone()),
             Act::Open(What::Menu(Menu::DiscordVoice(id,window))) => Self::DiscordMenu(id.clone(),*window),
+            Act::ReadAppRecent(target)=>Self::Recent(target.clone()),
             Act::CloseApp(id) => Self::Close(id.clone()),
             Act::EndTask(id) => Self::End(id.clone()),
             Act::Window(h) => Self::Window(*h),
@@ -659,6 +662,10 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::Calendar(target.clone())))
     } else if let Act::Slide(Slide::Brightness(target))=act {
         Some(ActivationKey(Activation::Brightness(*target)))
+    } else if let Act::Slide(Slide::BrightnessGroup(target))=act {
+        Some(ActivationKey(Activation::BrightnessGroup(target.clone())))
+    } else if let Act::ApplyBrightnessGroup(apply)=act {
+        Some(ActivationKey(Activation::BrightnessGroupApply(apply.clone())))
     } else if let Some(command)=TypedControl::of(act){
         Some(ActivationKey(Activation::TypedControl(command)))
     } else {
