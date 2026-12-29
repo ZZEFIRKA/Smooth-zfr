@@ -19,6 +19,20 @@ macro_rules! choice {
 }
 
 choice!(Edge { Bottom, Top });
+choice!(Mount { Shared, Horizontal, Left, Right });
+impl Mount {
+    pub fn shared(&self)->bool{*self==Self::Shared}
+    /// An invalid new orientation must not make the entire display/workspace
+    /// value fail to decode and erase sibling configuration during recovery.
+    /// The rollback preflight still checks exact raw TOML separately.
+    pub(crate) fn from_profile<'de,D:serde::Deserializer<'de>>(d:D)->Result<Self,D::Error>{
+        let value=toml::Value::deserialize(d)?;
+        Ok(match value.as_str(){
+            Some("horizontal")=>Self::Horizontal,Some("left")=>Self::Left,
+            Some("right")=>Self::Right,_=>Self::Shared,
+        })
+    }
+}
 choice!(IslandAnchor { Center, Left, Right });
 choice!(
     /// Existing idle agenda/ring by default; alternatives affect only truly
@@ -94,6 +108,8 @@ choice!(
     /// Visual format of the four existing bar metrics only.
     Meters { Full, Compact, Number }
 );
+choice!(GpuShows { Load, Memory });
+fn gpu_load(show: &GpuShows) -> bool { *show == GpuShows::Load }
 choice!(Glass { Live, Wallpaper, Solid });
 choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Springy, Calm, Instant });
@@ -197,6 +213,7 @@ pub enum Island {
     Github,
     ScreenTime,
     Wallpaper,
+    Gpu,
     /// A movable group of one or more notification-area icons.
     TrayGroup(u16),
 }
@@ -207,6 +224,8 @@ pub enum Island {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplayPanels {
+    #[serde(default,skip_serializing_if="Mount::shared",deserialize_with="Mount::from_profile")]
+    pub mount: Mount,
     pub hidden: Vec<Island>,
     pub time_only: bool,
     pub local_apps: bool,
@@ -245,7 +264,7 @@ impl DisplayPanels {
 
 impl Island {
     pub const ALL: &'static [Island] =
-        &[Island::Status, Island::Clipboard, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper];
+        &[Island::Status, Island::Clipboard, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper, Island::Gpu];
     /// The pill and the apps are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill | Island::Apps | Island::Status)
@@ -398,6 +417,8 @@ pub const APP_ICON_MAX: u16 = 32;
 pub struct Bar {
     /// The Windows display name, never a transient HMONITOR.
     pub displays: BTreeMap<String, DisplayPanels>,
+    #[serde(default,skip_serializing_if="Mount::shared",deserialize_with="Mount::from_profile")]
+    pub mount: Mount,
     pub edge: Edge,
     pub order: Vec<Island>,
     /// Optional pointer gesture lock. Explicit settings/menu layout edits
@@ -422,10 +443,17 @@ pub struct Bar {
     /// Existing exact launch route, optional Shift+physical mouse click only.
     #[serde(skip_serializing_if="switch_screen_off")]
     pub shift_click_new_window:bool,
+    /// Experimental direct touch only; old mouse/pointer promotion is default.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub experimental_touch:bool,
     pub labels: bool,
     pub disk: DiskShows,
     #[serde(skip_serializing_if="meters_full")]
     pub meters:Meters,
+    #[serde(skip_serializing_if = "crate::gpu::automatic")]
+    pub gpu: crate::gpu::Selection,
+    #[serde(skip_serializing_if = "gpu_load")]
+    pub gpu_shows: GpuShows,
     /// Explicit custom dock app IDs. Native Windows taskbar following is opt-in.
     pub pins: Option<Vec<String>>,
     /// Local unpins of imported dock pins. These do not hide running windows.
@@ -829,6 +857,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             displays: BTreeMap::new(),
+            mount: Mount::Shared,
             edge: Edge::Bottom,
             order: vec![Clipboard, Pill, Apps, Status],
             locked: false,
@@ -842,9 +871,12 @@ impl Default for Bar {
             magnify: true,
             middle_click_closes: false,
             shift_click_new_window:false,
+            experimental_touch:false,
             labels: true,
             disk: DiskShows::Free,
             meters:Meters::Full,
+            gpu: Default::default(),
+            gpu_shows: GpuShows::Load,
             pins: None,
             dock_unpinned: vec![],
             icons: BTreeMap::new(),
@@ -1395,6 +1427,7 @@ impl Config {
             }
             // Old builds always used automatic previews. Keep the explicit
             // new policy in the exact backup, never rewrite other fields.
+            if let Some(touch)=bar.remove("experimental_touch"){if touch.as_bool().is_none(){return false;}}
             if let Some(previews)=bar.remove("hover_previews"){
                 if !matches!(previews.as_str(),Some("always"|"several"|"never")){return false;}
             }
@@ -1519,6 +1552,47 @@ impl Config {
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
         crate::store::write_atomic(path, text.as_bytes())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn old_profile_does_not_guess_or_silently_discard_mount_orientation(){
+    let raw=b"[bar]\nedge=\"top\"\n[bar.displays.other]\ncompact=true\nhide_start=true\n";
+    let cfg=Config::parse(std::str::from_utf8(raw).unwrap());
+    assert_eq!(cfg.bar.mount,Mount::Shared);assert_eq!(cfg.bar.displays["other"].mount,Mount::Shared);
+    assert!(!toml::to_string(&cfg).unwrap().contains("mount ="));
+    assert!(Config::downgrade_profile(raw.to_vec()));
+    for value in ["\"left\"","\"right\"","\"horizontal\"","\"mystery\"","5"]{
+        assert!(!Config::downgrade_profile(format!("[bar]\nmount={value}\n").into_bytes()));
+        assert!(!Config::downgrade_profile(format!("[bar.displays.other]\nmount={value}\n").into_bytes()));
+    }
+    let mut next=cfg.clone();next.bar.mount=Mount::Left;next.save_workspace("Side".into());next.bar.mount=Mount::Shared;
+    assert!(!Config::downgrade_profile(toml::to_string(&next).unwrap().into_bytes()));
+}
+#[cfg(test)]
+#[test]
+fn malformed_mount_never_removes_unrelated_display_or_workspace_settings(){
+    let raw="[bar]\nedge=\"top\"\nmount=\"invalid\"\npins=[\"keep\"]\n[bar.displays.alpha]\nmount={old=7}\nhide_start=true\n[bar.displays.beta]\nmount=\"right\"\nlocal_apps=true\n";
+    let c=Config::parse(raw);
+    assert_eq!(c.bar.mount,Mount::Shared);
+    assert_eq!(c.bar.edge,Edge::Top);
+    assert_eq!(c.bar.pins,Some(vec!["keep".into()]));
+    assert_eq!(c.bar.displays.len(),2);
+    assert_eq!(c.bar.displays["alpha"].mount,Mount::Shared);
+    assert!(c.bar.displays["alpha"].hide_start);
+    assert_eq!(c.bar.displays["beta"].mount,Mount::Right);
+    assert!(c.bar.displays["beta"].local_apps);
+    assert!(!Config::downgrade_profile(raw.as_bytes().to_vec()));
+    let mut cfg=c;
+    cfg.bar.mount=Mount::Left;cfg.save_workspace("Existing".into());
+    let saved=toml::to_string(&cfg).unwrap();
+    let damaged=saved.replace("mount = \"left\"","mount = 7");
+    assert_ne!(saved,damaged);
+    let next=Config::parse(&damaged);
+    assert_eq!(next.workspaces["Existing"].display_mount(),Mount::Shared);
+    assert_eq!(next.workspaces["Existing"].display_summary(),cfg.workspaces["Existing"].display_summary());
+    assert_eq!(next.bar.displays,cfg.bar.displays);
+    assert!(!Config::downgrade_profile(damaged.into_bytes()));
 }
 
 #[cfg(test)]
@@ -2222,6 +2296,37 @@ mod tests {
         assert!(!Config::downgrade_profile(b"[bar]\nstatus_order=[\"virtual-desktops\",\"virtual-desktops\"]\n".to_vec()));
         assert!(!Config::downgrade_profile(b"[bar]\nstatus_order=[\"virtual-desktops\",\"unknown\"]\n".to_vec()));
         assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nvirtual_desktop_indicator=true\n".to_vec()));
+    }
+    #[test]
+    fn experimental_touch_defaults_off_and_only_the_known_bool_downgrades(){
+        let old=Config::parse("[bar]\npreview_ms=220\nall_screens=false\n");
+        assert!(!old.bar.experimental_touch);
+        assert!(!toml::to_string_pretty(&old).unwrap().contains("experimental_touch"));
+        let mut next=old.clone();next.bar.experimental_touch=true;
+        let text=toml::to_string_pretty(&next).unwrap();assert_eq!(Config::parse(&text),next);assert!(Config::downgrade_profile(text.as_bytes().to_vec()));
+        assert!(!Config::downgrade_profile(text.replace("experimental_touch = true","experimental_touch = 1").into_bytes()));
+        assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nexperimental_touch=true\n".to_vec()));
+        next.bar.experimental_touch=false;assert_eq!(next,old);
+    }
+    #[test]
+    fn combined_experiments_roundtrip_without_rewriting_stock_or_older_profiles(){
+        let old=Config::parse("[bar]\npreview_ms=220\npins=[\"sample-app\"]\n[bar.displays.second]\nstatus_order=[\"clock\",\"tray\"]\n");
+        assert!(!old.bar.experimental_touch&&!old.bar.order.contains(&Island::Gpu));
+        assert_eq!(old.bar.mount,Mount::Shared);
+        let stock=toml::to_string_pretty(&old).unwrap();
+        assert!(!["experimental_touch","gpu_shows","mount =","meters ="].into_iter().any(|key|stock.contains(key)));
+        assert!(Config::downgrade_profile(stock.into_bytes()));
+        let mut next=old.clone();
+        next.bar.experimental_touch=true;next.bar.mount=Mount::Left;
+        next.bar.order.push(Island::Gpu);next.bar.meters=Meters::Number;
+        let saved=toml::to_string_pretty(&next).unwrap();
+        assert_eq!(Config::parse(&saved),next);
+        assert!(!Config::downgrade_profile(saved.into_bytes()));
+        assert_eq!(next.bar.pins,old.bar.pins);
+        assert_eq!(next.bar.displays,old.bar.displays);
+        assert_eq!(next.bar.meters_for(Island::Cpu,false),Meters::Full);
+        assert_eq!(next.bar.meters_for(Island::Cpu,true),Meters::Number);
+        assert_eq!(next.bar.meters_for(Island::Gpu,true),Meters::Full);
     }
     #[test]
     fn hover_previews_default_is_unchanged_and_only_exact_choices_downgrade(){

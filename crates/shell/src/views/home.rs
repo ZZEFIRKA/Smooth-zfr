@@ -226,7 +226,7 @@ fn media(ui: &mut Ui, r: Rect) {
     ui.text(&t.title, rect(top.x, top.y, top.w, 21.0), 14.5, 600, c.text);
     ui.text(if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist }, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
     let mut keys = a.cut_bottom(32.0);
-    let now = t.now();
+    let now = st.native_seek_position(t);
     if t.duration > 0.0 {
         let line = rect(a.x, a.y + 3.0, a.w, 14.0);
         let bar = rect(line.x, line.cy() - 2.0, line.w, 4.0);
@@ -1008,10 +1008,11 @@ pub fn music(ui: &mut Ui) {
         ui.p.fill(rect(b.x,b.y,b.w*(pos as f64/len as f64) as f32,b.h),1.5,if web_stale{c.faint}else{c.dim});
     }else if let Some(t)=t.filter(|t|selected.is_none()&&t.duration>0.0) {
         let (now,seek,end)=footer.progress_parts();
-        ui.center(&countdown(t.now() as i64),now,10.5,400,c.dim);
+        let position=st.native_seek_position(t);
+        ui.center(&countdown(position as i64),now,10.5,400,c.dim);
         ui.center(&countdown(t.duration as i64),end,10.5,400,c.dim);
-        if t.can_seek{player_line(ui,seek,(t.now()/t.duration) as f32,Slide::Seek(st.media_source),tr("Seek"));}
-        else{let b=seek.center(seek.w,3.0);ui.p.fill(b,1.5,c.track);ui.p.fill(rect(b.x,b.y,b.w*(t.now()/t.duration) as f32,b.h),1.5,c.dim);}
+        if t.can_seek{player_line(ui,seek,(position/t.duration) as f32,Slide::Seek(st.media_source),tr("Seek"));}
+        else{let b=seek.center(seek.w,3.0);ui.p.fill(b,1.5,c.track);ui.p.fill(rect(b.x,b.y,b.w*(position/t.duration) as f32,b.h),1.5,c.dim);}
     }
     // This is the volume inside Spotify. A Windows mixer session is not
     // interchangeable with a Connect device and must never appear here.

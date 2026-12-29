@@ -143,6 +143,7 @@ impl Preview{
     }
     pub fn workspace(&self)->&str{self.rule.workspace()}
     pub fn summary(&self)->(crate::config::Edge,bool,usize){self.target.display_summary()}
+    pub fn mount(&self)->crate::config::Mount{self.target.display_mount()}
     pub fn dismissed(&self)->Dismissed{Dismissed::current(&self.obs,&self.rule)}
     fn current(&self,cfg:&Config,obs:Option<&Observation>,revision:u64)->bool{
         revision_valid(revision)&&revision==self.revision&&obs==Some(&self.obs)&&cfg.workspace_suggestions.enabled&&

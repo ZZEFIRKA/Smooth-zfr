@@ -48,6 +48,7 @@ pub mod topic {
     /// A live wall-clock second, not a minute/calendar or timer refresh.
     pub const CLOCK_SECONDS: u32 = 1 << 25;
     pub const PLAYERS: u32 = 1 << 26;
+    pub const GPU_CARDS: u32 = 1 << 27;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -91,8 +92,8 @@ pub fn topics(w: &What) -> u32 {
         What::Island(I::Status) => CLOCK | CLOCK_SECONDS | NET | SOUND | POWER | WEATHER | PRIVACY | TRAY,
         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
         What::Island(I::TrayGroup(_)) => TRAY | ICONS | VIEW | CLOCK | CLOCK_SECONDS | NET | SOUND | POWER | WEATHER | PRIVACY,
-        What::Island(I::Memory | I::Cpu | I::Disk | I::Network) => STATS,
-        What::Widget(I::Memory | I::Cpu | I::Disk | I::Network) => STATS | ICONS,
+        What::Island(I::Memory | I::Cpu | I::Gpu | I::Disk | I::Network) => STATS,
+        What::Widget(I::Memory | I::Cpu | I::Gpu | I::Disk | I::Network) => STATS | ICONS,
         What::Island(I::Ai) | What::Widget(I::Ai) => LIMITS | CLOCK,
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
@@ -113,6 +114,7 @@ pub fn topics(w: &What) -> u32 {
         What::Menu(Menu::TimerPresets(_))=>VIEW|TIMER,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
+        What::Settings(Page::Bar) => VIEW | EDIT | ICONS | UPDATE | GPU_CARDS,
         What::Settings(Page::Alerts) => VIEW | EDIT | ICONS | UPDATE | NOTES,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE,
     }
@@ -122,6 +124,9 @@ pub fn topics(w: &What) -> u32 {
 /// one of their siblings contains the actual clock.
 pub fn live_topics(st: &State, what: &What, monitor:isize) -> u32 {
     let mut all = topics(what);
+    // Settings search can present the Bar card selector on any settings page.
+    // Only catalog receipts (not every GPU metric tick) invalidate those rows.
+    if matches!(what,What::Settings(_))&&!st.draft(Field::SettingsSearch).trim().is_empty(){all|=topic::GPU_CARDS;}
     if matches!(what,What::Island(smooth_core::config::Island::Pill))&&st.cfg.bar.idle_pill==smooth_core::config::IdlePill::Weather&&st.pill()==Pill::Idle{
         all|=topic::WEATHER;
     }
@@ -279,6 +284,7 @@ pub fn body(ui: &mut Ui, w: &What) {
         What::Quick(q) => quick::body(ui, *q),
         What::Settings(p) => settings::body(ui, *p),
         What::Update => update::body(ui),
+        What::Menu(Menu::TimerPresets(revision)) => menu::compact_timer_body(ui,*revision),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::body(ui, w),
         _ => {}
     }

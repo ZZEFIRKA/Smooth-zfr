@@ -561,6 +561,7 @@ enum Activation {
     Brightness(smooth_platform::power::Target),
     SpotifyVolume(crate::spotify_volume::Source,Option<u8>),
     SoundControl(crate::state::SoundEdit),
+    GpuSelect(smooth_core::gpu::Select),
     SpotifyCommand(SpotifyCommandKey),
     MediaPreview(u64, smooth_platform::media::Button),
     MediaTrack(u64, smooth_platform::media::TransportAction),
@@ -637,6 +638,8 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
     } else if let Act::SpotifyVolume(source,percent)=act {
         Some(ActivationKey(Activation::SpotifyVolume(source.clone(),Some(*percent))))
 
+    } else if let Act::GpuSelect(edit)=act {
+        Some(ActivationKey(Activation::GpuSelect(*edit)))
     } else if let Act::SoundControl(edit)=act {
         Some(ActivationKey(Activation::SoundControl(edit.clone())))
     } else if let Act::BatteryPin(edit)=act {
@@ -717,6 +720,42 @@ mod tests {
     use super::*;
     use smooth_core::config::{Config, Lang};
     use smooth_platform::{apps::App, util::SystemLook};
+
+    #[test]
+    fn gpu_adapter_same_label_rows_cannot_inherit_pointer_keyboard_or_uia_choice(){
+        use smooth_core::{config::Island,gpu::{Adapter,Pick,Selection},gpu_metrics::AdapterId,rect};
+        use smooth_platform::gpu::Card;
+        use crate::{overlay::Slot,ui::{Role,Spot},uia::{Ask,spot_key}};
+        let mut cfg=Config::default();cfg.bar.order.push(Island::Gpu);
+        let mut st=State::new(cfg,SystemLook{dark:true,transparency:false,animations:false,h24:true,language:Lang::En});
+        st.display_profiles.replace(vec![(11,"first".into()),(22,"second".into())]);st.gpu_select_lease=Some(9);
+        let (x,y)=(AdapterId::from_windows(0,11).unwrap(),AdapterId::from_windows(0,22).unwrap());
+        let (a,b)=(Adapter([1,2,3,4]),Adapter([4,3,2,1]));
+        let card=|id,key|Card{id,key,name:"Same GPU name".into(),load:None,memory:None};
+        st.gpu.cards=vec![card(x,a),card(y,b)];
+        let pick=Pick::Card{id:x,key:a};let other=Pick::Card{id:y,key:b};
+        let old=st.gpu_select(11,pick).unwrap();let next=st.gpu_select(11,other).unwrap();
+        let slot=Slot::Sheet;
+        let spot=|edit|Spot{native_tray:None,r:rect(0.,0.,50.,30.),act:Act::GpuSelect(edit),alt:Act::None,
+            label:"Same GPU name".into(),detail:String::new(),role:Role::Toggle(false),glow:None,value:0.,tip:None,drag:None,status:None,take:None,pic:None};
+        let lhs=spot(old);let rhs=spot(next);assert_eq!(lhs.label,rhs.label);
+        let ptr=pointer_key(&st,11,slot,&lhs,None).unwrap();let key=keyboard_key(&st,11,slot,&lhs,None).unwrap();
+        let uia=spot_key(&st,11,slot,&lhs,None).unwrap();let request=Ask::Press(Some(uia),Role::Toggle(false));
+        assert_ne!(Some(ptr.clone()),pointer_key(&st,11,slot,&rhs,None));assert_ne!(Some(key.clone()),keyboard_key(&st,11,slot,&rhs,None));
+        assert!(!request.matches(&spot_key(&st,11,slot,&rhs,None),Role::Toggle(false)));
+        assert!(crate::ui::action_available(&st,&lhs.act));
+        // Same label with reused LUID or a new candidate cannot keep a receipt.
+        st.gpu.cards=vec![card(x,b),card(y,a)];st.retire_gpu_select();
+        let swapped=spot(st.gpu_select(11,Pick::Card{id:x,key:b}).unwrap());
+        assert!(!crate::ui::action_available(&st,&lhs.act));assert_ne!(Some(ptr),pointer_key(&st,11,slot,&swapped,None));
+        assert_ne!(Some(key),keyboard_key(&st,11,slot,&swapped,None));assert!(!request.matches(&spot_key(&st,11,slot,&swapped,None),Role::Toggle(false)));
+        st.gpu.cards=vec![card(x,a),card(y,a)];assert!(st.gpu_select(11,pick).is_none());
+        st.gpu.cards=vec![card(x,a),card(x,b)];assert!(st.gpu_select(11,pick).is_none());
+        st.gpu.cards=vec![card(x,a)];let lease=st.gpu_select(11,pick).unwrap();st.gpu_select_lease=None;assert!(!st.gpu_select_current(lease));
+        st.cfg.bar.gpu=Selection::Card(a);let auto=st.gpu_select(11,Pick::Automatic).unwrap();
+        st.retire_gpu_select();assert!(!st.gpu_select_current(auto));assert!(st.gpu_select(11,Pick::Automatic).is_some());
+        assert!(!format!("{:?}",activation_key(&lhs.act,None)).contains("Same GPU name"));
+    }
 
     #[test]
     fn calendar_settings_remove_activation_binds_exact_private_source_not_host_or_row(){
