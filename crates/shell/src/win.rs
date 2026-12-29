@@ -158,17 +158,16 @@ impl ClickPage {
 pub(crate) struct ClickLayer {
     pub rect: Rect,
     /// The same extra edge hit strip as Overlay::hit for a resting island.
-    pub edge: Option<Rect>,
+    pub edge: Option<(Rect,bool)>,
     pub page: ClickPage,
 }
 impl ClickLayer {
     fn point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
         if self.rect.contains(x, y) {
             Some((x - self.rect.x, y - self.rect.y))
-        } else if self.edge.is_some_and(|r| r.contains(x, y)) {
-            Some((x - self.rect.x, self.rect.h / 2.0))
         } else {
-            None
+            let (edge,vertical)=self.edge?;
+            edge.contains(x,y).then(||smooth_core::vertical_geometry::edge_local(self.rect,x,y,vertical))
         }
     }
 }
@@ -423,7 +422,7 @@ mod click_activation_tests {
         let mut lower=page(vec![ClickSpot{native_tray:None,rect:rect(0.,0.,100.,100.),policy:ClickPolicy::App,drop:Policy::Hover}]);
         lower.stash=Some((rect(0.,0.,20.,20.),Policy::Pill));
         let upper=ClickPage{chrome:vec![],body:Some(ClickBody{area:rect(5.,5.,30.,30.),scroll:40.,spots:vec![ClickSpot{native_tray:None,rect:rect(0.,40.,10.,30.),policy:ClickPolicy::App,drop:Policy::Hover}]}),stash:None};
-        let map=ClickMap{scale:2.,layers:vec![ClickLayer{rect:rect(10.,10.,40.,40.),edge:None,page:upper},ClickLayer{rect:rect(0.,0.,100.,100.),edge:Some(rect(0.,100.,100.,10.)),page:lower}],desktop:Some(rect(500.,500.,12.,20.))};
+        let map=ClickMap{scale:2.,layers:vec![ClickLayer{rect:rect(10.,10.,40.,40.),edge:None,page:upper},ClickLayer{rect:rect(0.,0.,100.,100.),edge:Some((rect(0.,100.,100.,10.),false)),page:lower}],desktop:Some(rect(500.,500.,12.,20.))};
         assert_eq!(map.drop_at(10,10),Policy::Pill);
         assert_eq!(map.drop_at(30,30),Policy::Hover,"scrolled actual app spot");
         assert_eq!(map.drop_at(60,30),Policy::Reject,"top empty body masks underlying app");
@@ -503,9 +502,31 @@ mod click_activation_tests {
     }
 
     #[test]
+    fn native_vertical_edge_keeps_the_exact_upright_app_tray_and_blank_rows(){
+        let native=crate::app::tray_popup::RenderedTray::fixture(8);
+        for (x,edge_x,left) in [(50.,0.,true),(850.,874.,false)]{
+            let r=rect(x,120.,48.,140.);
+            let edge=rect(edge_x,120.,if left{74.}else{90.},140.);
+            for scale in [1.,1.25,1.5,2.]{
+                let map=ClickMap {scale,layers:vec![ClickLayer {rect:r,edge:Some((edge,true)),page:page(vec![
+                    spot(rect(18.,0.,16.,32.),ClickPolicy::App),
+                    ClickSpot {native_tray:Some(native),rect:rect(18.,56.,16.,32.),policy:ClickPolicy::NativeTray,
+                        drop:crate::drop_policy::Policy::Reject},
+                ])}],desktop:None};
+                let px=|v:f32|(v*scale).round()as i32;
+                let screen_edge=if left{5.}else{960.};
+                assert_eq!(map.intent(px(screen_edge),px(132.),Button::Left),Some(ClickIntent::App));
+                assert_eq!(map.native_tray(px(screen_edge),px(194.),Button::Right),Some(native));
+                assert_eq!(map.intent(px(screen_edge),px(230.),Button::Left),None);
+                assert_eq!(map.intent(px(screen_edge),px(263.),Button::Left),None);
+            }
+        }
+    }
+
+    #[test]
     fn island_edge_hits_only_its_real_horizontal_action() {
         let map = ClickMap { scale: 1.5, layers: vec![ClickLayer {
-            rect: rect(20., 60., 50., 20.), edge: Some(rect(20., 70., 50., 30.)),
+            rect: rect(20., 60., 50., 20.), edge: Some((rect(20., 70., 50., 30.),false)),
             page: page(vec![spot(rect(0., 0., 20., 20.), ClickPolicy::App)])
         }], desktop: None };
         assert!(map.allows(40, 140, Button::Left));

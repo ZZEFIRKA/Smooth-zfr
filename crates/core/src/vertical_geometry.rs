@@ -39,6 +39,12 @@ impl Side {
         self.turn((0.5, if self.far() { 1.0 } else { 0.0 }))
     }
 }
+/// Project a proved extra screen-edge hit onto the island midpoint along
+/// the cross axis; keep the exact row/column along the mounted edge.
+pub fn edge_local(r:Rect,x:f32,y:f32,vertical:bool)->(f32,f32){
+    if vertical{(r.w/2.,y-r.y)}else{(x-r.x,r.h/2.)}
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Seat {
     pub at: f32,

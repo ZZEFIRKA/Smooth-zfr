@@ -1008,7 +1008,7 @@ impl Overlay {
             let f = self.surface(slot)?;
             Some(win::ClickLayer {
                 rect: f.rect,
-                edge: matches!(f.what, What::Island(_)).then(|| self.to_the_edge(st, f.rect)),
+                edge: matches!(f.what, What::Island(_)).then(|| (self.to_the_edge(st,f.rect),layout::vertical(st,self.ctx))),
                 page: f.page.click_page(|spot| click_policy(st,&f.what,slot,spot),|act|self.drop_policy(st,act),
                     if !self.kept_off && st.cfg.home.stash {
                         use crate::drop_policy::Policy;
@@ -1091,7 +1091,7 @@ impl Overlay {
     pub fn hit(&self, st: &State, x: f32, y: f32) -> Option<(Slot, Option<Place>)> {
         self.hit_slots(st).into_iter().find_map(|s| {
             let f = self.surface(s)?;
-            let below = || matches!(f.what, What::Island(_)).then(|| self.to_the_edge(st, f.rect)).filter(|e| e.contains(x, y)).map(|_| (x - f.rect.x, f.rect.h / 2.0));
+            let below = || matches!(f.what, What::Island(_)).then(|| self.to_the_edge(st, f.rect)).filter(|e| e.contains(x, y)).map(|_| smooth_core::vertical_geometry::edge_local(f.rect,x,y,layout::vertical(st,self.ctx)));
             let (lx, ly) = f.local(x, y).or_else(below)?;
             Some((s, f.page.hit(lx, ly)))
         })
