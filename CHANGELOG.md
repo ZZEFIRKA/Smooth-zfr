@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.8.4](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.8.4) - 2026-12-29
+
+- Keep Smooth Alt+Tab active in game mode. Reduce Windows taskbar flashes on secondary displays using the approach from Smooth 0.7.1.
+- Alt+Tab Smooth остаётся активным в играх. Для скрытия панели задач Windows на дополнительных мониторах применён способ из Smooth 0.7.1.
+
 ## [1.8.3](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.8.3) - 2026-12-28
 
 - Open Notes from the status bar. Search notebooks, tick off tasks and set reminders. Right-click a word or selection to format it.
