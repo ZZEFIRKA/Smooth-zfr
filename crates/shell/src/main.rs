@@ -94,6 +94,11 @@ fn main() {
         println!("{}",smooth_core::release::FLAVOR.receipt());
         return;
     }
+    if first=="--version"&&args.len()==1{
+        let _=unsafe{AttachConsole(ATTACH_PARENT_PROCESS)};
+        println!("{} {}",smooth_core::APP,env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if smooth_core::release::FLAVOR.review_only(){
         let _=unsafe{AttachConsole(ATTACH_PARENT_PROCESS)};
         match (first,args.len()){
@@ -109,6 +114,13 @@ fn main() {
                 return;
             }
         }
+    }
+    // A standard x64 image running in emulation is not a supported native
+    // shell. Before any profile/ownership/helper/updater work, fail closed.
+    if !platform_review::standard_native_x64(){
+        let _=unsafe{AttachConsole(ATTACH_PARENT_PROCESS)};
+        eprintln!("Smooth-zfr requires a native Windows x64 system.");
+        std::process::exit(2);
     }
     if first == "--elevated-input-helper" {
         // The elevated side has no GUI, installer, clipboard, feeds, profile or executable launch

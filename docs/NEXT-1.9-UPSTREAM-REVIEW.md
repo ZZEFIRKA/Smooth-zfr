@@ -20,7 +20,7 @@ an aid for finding sources/tests, not proof of activation or coverage.
 | Vertical/ends/continuous bar, islands and Windows-like layout | Not ported; requires adaptation to typed per-display anchors and user-owned groups. No default override, folder loss or forced new islands. Existing status reordering stays. |
 | Quick settings, stats, Win+X, touch, virtual desktops and GPU | Port off-by-default Quick slider percentages without resizing/replacing the mixer; display Windows uptime only in existing CPU details. Opt-in Win+X offers fixed local Windows tools in ordinary contexts, keeps native elevated/fullscreen fallback and Start right-click power. Other Quick tiles, touch, GPU and desktop islands remain separate. |
 | Appearance, localization, calendar sources and AI changes | Existing styling, independent translation catalogs (including RU/PL), reminders and consent boundaries stay. RTL and alternate calendars, clipboard/OCR, stronger data integrations and broader upstream locales require targeted work rather than file replacement. |
-| Packaging, ARM64/Windows 10 and File Explorer | No version, main, tag, release, installer or production workflow change. Win10 capabilities and ARM64 packaging do not establish support without independent builds and disposable native runtime/upgrade tests. Private Files remains separate. |
+| Packaging, Windows 10 x64 and File Explorer | No version, main, tag, release, installer or production workflow change. Future shell builds are limited to Windows 11 x64 and the unqualified Windows 10 x64 review target; the latter needs disposable native runtime/upgrade tests. Private Files remains separate. |
 
 The guarded **rollback** is an additional fork-only feature, not an upstream
 port. Review artifacts still identify as 1.8.3 and cannot perform the action.
@@ -141,7 +141,9 @@ stays intact.
   unreported or ambiguous observations are not turned into usage numbers.
 
 Astra's submitted vertical bar, native touch, graphics adapter stats and
-Windows 10/ARM64 review builds are independent correction lanes. None is
+Windows 10 x64 review build are independent correction lanes. The prior
+other-architecture investigation remains historical only, not a forward build
+or release target. None of these experimental runtime lanes is
 part of this checkpoint or ready for a production rollout from source review
 alone. The optional Shift-click launcher also remains an isolated input
 candidate while touch ordering is evaluated.

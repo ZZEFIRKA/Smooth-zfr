@@ -65,6 +65,9 @@ pub fn read(json: &str) -> Option<Release> {
 }
 
 fn read_for_asset(json: &str, file_name: &str) -> Option<Release> {
+    // Forward packaging is x64-only. Even a well-formed foreign asset is
+    // never a selectable target, including in an explicitly named lookup.
+    if !matches!(file_name,"smooth.exe"|"smooth-win10.exe"){return None;}
     let v: Value = serde_json::from_str(json).ok()?;
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     if ["draft", "prerelease"].iter().any(|k| v.get(k).and_then(Value::as_bool).unwrap_or(false)) {
@@ -384,7 +387,7 @@ mod tests {
     }
     #[test]
     fn each_build_accepts_only_its_own_asset() {
-        let names = ["smooth.exe", "smooth-arm64.exe", "smooth-win10.exe"];
+        let names = ["smooth.exe", "smooth-win10.exe"];
         let json = fixture(|v| {
             let item = v["assets"][0].clone();
             v["assets"] = names.iter().enumerate().map(|(i, name)| {
@@ -395,6 +398,15 @@ mod tests {
                 asset
             }).collect::<Vec<_>>().into();
         });
+        // A foreign name with otherwise valid metadata is a rejection
+        // fixture, never another build or approved packaging flavor.
+        let mut foreign:Value=serde_json::from_str(&json).unwrap();
+        let mut row=foreign["assets"][0].clone();
+        row["name"]="smooth-arm64.exe".into();
+        row["browser_download_url"]=format!("https://github.com/{REPO}/releases/download/v0.3.0/smooth-arm64.exe").into();
+        foreign["assets"].as_array_mut().unwrap().push(row);
+        assert!(read_for_asset(&foreign.to_string(),"smooth-arm64.exe").is_none());
+        assert!(read_for_asset(&foreign.to_string(),"smooth.exe").is_some());
         for (i, name) in names.into_iter().enumerate() {
             assert_eq!(read_for_asset(&json, name).unwrap().size, i as u64 + 1);
             let mut wrong_url: Value = serde_json::from_str(&json).unwrap();

@@ -1,6 +1,6 @@
 # Windows 10 qualification (not supported yet)
 
-Smooth-zfr 1.8.3 remains supported only for **Windows 11 x64**. No alternative platform is qualified, published, or enabled for normal updates. The qualification target is **Windows 10 22H2 x64, build 19045**, not all Windows 10 builds or editions. The compatibility manifest and a successful build or `--version` invocation do not establish desktop support.
+Smooth-zfr 1.8.3 remains supported only for **Windows 11 x64**. No alternative platform is qualified, published, or enabled for normal updates. Future shell builds are limited to native Windows x64; no additional architecture is a build, test or release target. The qualification target is **Windows 10 22H2 x64, build 19045**, not all Windows 10 builds or editions. The compatibility manifest and a successful build or `--version` invocation do not establish desktop support.
 
 ## What the current code tells us
 
@@ -12,23 +12,24 @@ Smooth-zfr 1.8.3 remains supported only for **Windows 11 x64**. No alternative p
 ## Review-only diagnostics
 
 The separate review script [Test-PlatformBuild.ps1](../scripts/Test-PlatformBuild.ps1)
-can compile/check Win10 x64 and Win11 ARM64 builds and emit an exact SHA256.
-They are **diagnostic artifacts**, not installation or updater variants.
+can compile/check the Win10 x64 review build and emit an exact SHA256.
+It is a **diagnostic artifact**, not an installation or updater variant.
 One read-only `--platform` receipt proves the build distinction even for the
-two same-machine x64 images. Cross-linked ARM64 must still be verified on a
-native ARM64 system. To smoke-test a verified image on the matching native
-client OS, supply its SHA256 with `-Smoke -ExistingExecutable PATH -ExpectedSha256 HASH`.
+two same-machine x64 images. The shell's compile and ordinary runtime gates
+reject other architectures, including emulation on a non-x64 native host.
+To smoke-test a verified image on the matching native x64 Windows 10 client
+OS, supply its SHA256 with `-Smoke -ExistingExecutable PATH -ExpectedSha256 HASH`.
 The only render dispatch permitted in a review binary is the script's
 synthetic Start image in a fresh isolated temporary fixture on an ordinary
 local fixed drive (no network share or redirected parent). The review
 writer retains canonical directory handles, exclusively creates a new PNG
 and writes the bounded in-memory image once without reopening its pathname.
 It never overwrites an existing output or profile. Run this only on Windows 10
-22H2 build 19045 x64 or Windows 11 ARM64 respectively. Normal startup, shell
+22H2 build 19045 x64. Normal startup, shell
 takeover, install/uninstall, helper and update/profile/dev operations are
 disabled. Windows 10 keeps the existing solid/wallpaper fallback; no
 undocumented host-backdrop probe is enabled. No physical shell acceptance or
-native ARM64/Win10 render has yet been reported.
+native Win10 render has yet been reported.
 
 ## Native acceptance gate
 

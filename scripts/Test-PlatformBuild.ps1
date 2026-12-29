@@ -1,23 +1,22 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-Build a separate Windows 10 x64 or Windows 11 ARM64 review executable.
+Build the separate Windows 10 x64 review executable on a native x64 Windows host.
 .DESCRIPTION
 Set CARGO_TARGET_DIR to the existing shared build directory when working in
-multiple checkouts. ARM64 linking needs the MSVC ARM64 libraries and linker.
+multiple checkouts. Only the x64 Microsoft toolchain is supported.
 Use -CheckOnly to type-check without linking.
 Copy the named artifact into a disposable VM or a native test system and run
 the same script with -Smoke -ExistingExecutable PATH -ExpectedSha256 HASH
 to check the exact build artifact, version and
 rendering. Review binaries refuse installation, normal shell startup, updates
 and access to an existing profile. Smoke checks only a synthetic Start image.
-Cross-linked ARM64 builds are unexecuted until a native ARM64 smoke run.
+This diagnostic is for a native Windows 10 22H2 x64 client, build 19045.
 #>
 [CmdletBinding(DefaultParameterSetName='Build')]
 param(
-    [Parameter(Mandatory)]
-    [ValidateSet('Win10X64','Win11Arm64')]
-    [string]$Variant,
+    [ValidateSet('Win10X64')]
+    [string]$Variant = 'Win10X64',
 
     [Parameter(ParameterSetName='Build')]
     [switch]$CheckOnly,
@@ -35,22 +34,14 @@ param(
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'A Windows host with the Microsoft toolchain is required.' }
 
-$arm = $Variant -eq 'Win11Arm64'
-if ($arm) {
-    $target = 'aarch64-pc-windows-msvc'
-    $asset = 'smooth-arm64.exe'
-    $machine = 0xaa64
-    $nativeArchitecture = 'Arm64'
-    $receipt = 'smooth-platform-v1 win11-arm64-review'
-    $features = @()
-} else {
-    $target = 'x86_64-pc-windows-msvc'
-    $asset = 'smooth-win10.exe'
-    $machine = 0x8664
-    $nativeArchitecture = 'X64'
-    $receipt = 'smooth-platform-v1 win10-x64-review'
-    $features = @('--features', 'win10-review')
-}
+$architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+$processArchitecture = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
+if ($architecture -ne 'X64' -or $processArchitecture -ne 'X64') { throw 'A native Windows x64 host and x64 process are required.' }
+$target = 'x86_64-pc-windows-msvc'
+$asset = 'smooth-win10.exe'
+$machine = 0x8664
+$receipt = 'smooth-platform-v1 win10-x64-review'
+$features = @('--features', 'win10-review')
 
 function Assert-Machine([string]$Image, [int]$Machine) {
     $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($Image))
@@ -117,11 +108,9 @@ if ($Smoke) {
     $image = (Resolve-Path -LiteralPath $ExistingExecutable).Path
     Assert-Machine $image $machine
     if ([IO.Path]::GetFileName($image) -ne $asset) { throw "Expected review artifact '$asset'." }
-    $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
     $windows = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     $build = [int]$windows.CurrentBuildNumber
-    if ($windows.InstallationType -ne 'Client' -or ($arm -and ($architecture -ne 'Arm64' -or $build -lt 22000)) -or
-        (!$arm -and ($architecture -ne 'X64' -or $build -ne 19045))) {
+    if ($windows.InstallationType -ne 'Client' -or $build -ne 19045) {
         throw "$Variant smoke requires the matching native OS and CPU. Found $architecture build $build."
     }
     $scratch = Join-Path (Get-LocalTemp) "smooth-platform-$([guid]::NewGuid().ToString('N'))"
@@ -163,12 +152,8 @@ try {
 
     $binary = Join-Path $targetDir "$target/fast/smooth.exe"
     Assert-Machine $binary $machine
-    if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq $nativeArchitecture) {
-        # x64 flavor proof is needed even though both x64 images are PE32+.
-        Assert-Flavor $binary $receipt
-    } else {
-        Write-Warning 'Cross-linked artifact: compiled flavor execution and native smoke remain unverified.'
-    }
+    # x64 flavor proof is needed even though both x64 images are PE32+.
+    Assert-Flavor $binary $receipt
     $output = Join-Path $targetDir "platform-review/$Variant"
     New-Item -ItemType Directory -Force $output | Out-Null
     $executable = Join-Path $output $asset

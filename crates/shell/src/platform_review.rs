@@ -9,18 +9,24 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{self, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS,FILE_FLAG_OPEN_REPARSE_POINT,FILE_SHARE_READ,FILE_SHARE_WRITE};
 
-fn matching_native_os()->bool{
-    use windows::Win32::System::{Registry::HKEY_LOCAL_MACHINE,
-        SystemInformation::{IMAGE_FILE_MACHINE,IMAGE_FILE_MACHINE_UNKNOWN},
+fn native_machines()->Option<(u16,u16)>{
+    use windows::Win32::System::{SystemInformation::{IMAGE_FILE_MACHINE,IMAGE_FILE_MACHINE_UNKNOWN},
         Threading::{GetCurrentProcess,IsWow64Process2}};
+    let mut process=IMAGE_FILE_MACHINE_UNKNOWN;
+    let mut native=IMAGE_FILE_MACHINE::default();
+    unsafe{IsWow64Process2(GetCurrentProcess(),&mut process,Some(&mut native)).ok()?;}
+    Some((process.0,native.0))
+}
+pub(super) fn standard_native_x64()->bool{
+    native_machines().is_some_and(|(process,native)|FLAVOR.native_standard_arch(process,native))
+}
+fn matching_native_os()->bool{
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
     let key=r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
     let build=smooth_platform::util::reg_text(HKEY_LOCAL_MACHINE,key,"CurrentBuildNumber")
         .and_then(|v|v.parse::<u32>().ok()).unwrap_or(0);
     let client=smooth_platform::util::reg_text(HKEY_LOCAL_MACHINE,key,"InstallationType").as_deref()==Some("Client");
-    let mut process=IMAGE_FILE_MACHINE_UNKNOWN;
-    let mut native=IMAGE_FILE_MACHINE::default();
-    let known=unsafe{IsWow64Process2(GetCurrentProcess(),&mut process,Some(&mut native)).is_ok()};
-    known&&FLAVOR.native_review_os(build,client,process.0,native.0)
+    native_machines().is_some_and(|(process,native)|FLAVOR.native_review_os(build,client,process,native))
 }
 fn absent(path:&Path)->bool{
     std::fs::symlink_metadata(path).is_err_and(|e|e.kind()==std::io::ErrorKind::NotFound)
