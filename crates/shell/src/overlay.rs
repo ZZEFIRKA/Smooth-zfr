@@ -285,6 +285,13 @@ fn hidden_wake_edge(side:Side,kept_off:bool,native_move_edge:bool)->bool{
     side!=Side::Here&&!kept_off&&!native_move_edge
 }
 
+/// Touching the passive edge already wakes the old Gone paint/input windows
+/// and grants their exit timer. A visual preference may gate only the glow.
+fn edge_touch_effects(side:Side,native_move_edge:bool,animated:bool,glow:bool)->(bool,bool){
+    if !animated||side==Side::Here||native_move_edge{return (false,false);}
+    (side==Side::Gone,glow)
+}
+
 /// Fullscreen coverage may end while auto-hide still wants a Gone scene.
 /// In that case neither a scene transition nor a new foreground event will
 /// necessarily raise the newly restored edge. Rearm only that exact input.
@@ -1219,14 +1226,20 @@ impl Overlay {
     /// The pointer touches the edge where the bar is hidden: answer at once.
     pub fn touched(&mut self, st: &State, motion: Motion, x: f32) {
         let time = motion.bloom();
-        if time.is_zero() || self.side == Side::Here || self.native_move_edge {
-            return;
-        }
-        if self.side == Side::Gone {
+        let (wake,glow)=edge_touch_effects(self.side,self.native_move_edge,!time.is_zero(),st.cfg.bar.edge_glow);
+        if wake {
             self.wake();
             self.hide_at = Some(Instant::now() + time);
         }
-        let _ = self.touch.at(x * self.scale, if st.cfg.bar.edge == Edge::Bottom { self.m.h as f32 } else { 0.0 }, time);
+        if glow {
+            let _ = self.touch.at(x * self.scale, if st.cfg.bar.edge == Edge::Bottom { self.m.h as f32 } else { 0.0 }, time);
+        }
+    }
+    /// Stop a previously running decorative animation when the user turns
+    /// it off. Never change HWND visibility, hit masks, focus or edge timers.
+    pub(crate) fn clear_edge_glow(&self){
+        let _=self.touch.visual.StopAnimation(h!("Opacity"));
+        let _=self.touch.visual.SetOpacity(0.0);
     }
     /// An island rises to meet the pointer.
     pub fn lift(&self, st: &State, i: Island, up: bool, motion: Motion) {
@@ -1392,6 +1405,17 @@ impl Drop for Overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decorative_edge_toggle_never_changes_the_original_wake_effect(){
+        for side in [Side::Here,Side::Pill,Side::Panel,Side::Gone] {
+            for guarded in [true,false] {for animated in [true,false] {
+                let eligible=animated&&side!=Side::Here&&!guarded;
+                let wake=eligible&&side==Side::Gone;
+                assert_eq!(edge_touch_effects(side,guarded,animated,true),(wake,eligible));
+                assert_eq!(edge_touch_effects(side,guarded,animated,false),(wake,false));
+            }}
+        }
+    }
     #[test]
     fn only_a_reclaimed_still_hidden_edge_needs_a_raise() {
         assert!(hidden_edge_needs_raise(true, Side::Gone, Side::Gone, false, false, false));

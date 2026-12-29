@@ -21,6 +21,22 @@ macro_rules! choice {
 choice!(Edge { Bottom, Top });
 choice!(IslandAnchor { Center, Left, Right });
 choice!(
+    /// Existing open-app marker or one of two explicitly chosen alternatives.
+    AppMarks { Dots, Lines, None }
+);
+impl AppMarks {
+    fn is_default(&self) -> bool { *self == Self::Dots }
+    /// Pure visual policy. An alert is not a running-window decoration and
+    /// must remain visible even when ordinary marks are turned off. Dots
+    /// preserve the old widths exactly, including background alerts.
+    pub fn width(self, windows: usize, active: bool, alert: bool, size: f32) -> Option<f32> {
+        if windows == 0 || (self == Self::None && !alert) { return None; }
+        Some(if self == Self::Lines { size * if active || alert { 1.0 } else { 0.6 } }
+            else if active { 16.0 } else if windows > 1 { 9.0 } else { 4.0 })
+    }
+}
+
+choice!(
     /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
     /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
     AppsOn { Everywhere, MainAndOwn, Own }
@@ -36,6 +52,11 @@ choice!(
 choice!(
     /// What the numbers and rings of the AI limits stand for.
     Count { Left, Used }
+);
+choice!(
+    /// Optional per-account compact presentation, independent of the
+    /// existing detail setting so an older reader keeps the former style.
+    BarLimits { Legacy, Apart, Marks }
 );
 choice!(
     /// How much of the AI limits the bar shows: only rings, one inside the other, or also words.
@@ -64,6 +85,14 @@ choice!(
 );
 impl DateShows {
     fn is_default(&self) -> bool { *self == Self::Day }
+}
+choice!(
+    /// Automatic app-window pictures when pointing; explicit app actions are separate.
+    HoverPreviews { Always, Several, Never }
+);
+impl HoverPreviews {
+    fn is_default(&self)->bool{*self==Self::Always}
+    pub fn allows(self,count:usize)->bool{match self{Self::Always=>count>0,Self::Several=>count>1,Self::Never=>false}}
 }
 choice!(Units { Celsius, Fahrenheit });
 // Existing enum order and disk codes are frozen. Additional reviewed LTR
@@ -255,6 +284,9 @@ pub struct General {
     /// Optional passive lock-key indicator on an already visible existing pill.
     #[serde(skip_serializing_if="switch_screen_off")]
     pub lock_key_hint: bool,
+    /// Existing measured keyboard language on an already visible pill only.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub layout_language_hint: bool,
     /// Explicit local-only extra shortcuts; Windows defaults are separate.
     pub shortcuts:crate::custom_shortcuts::Bindings,
     pub clock: Clock,
@@ -263,6 +295,9 @@ pub struct General {
     /// Optional addition: older profiles never gain an explicit date format key.
     #[serde(skip_serializing_if = "DateShows::is_default")]
     pub status_date: DateShows,
+    /// Explicit Windows native digits for the live bar clock and date only.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub regional_clock_digits: bool,
     /// Simple mixer by default; only the per-app route controls are hidden.
     pub show_app_audio_routing: bool,
     /// Optional text in the existing Quick Main sliders, never mixer layout.
@@ -355,6 +390,9 @@ pub struct Bar {
     /// Open panels beside the bar without moving its islands.
     pub floating_panels: bool,
     pub hide: Hide,
+    /// Only the decorative glow when the hidden bar is called; not input.
+    #[serde(skip_serializing_if="edge_glow_on")]
+    pub edge_glow: bool,
     /// Only while the bar never hides.
     pub reserve_space: bool,
     /// App icon size in device-independent pixels.
@@ -400,7 +438,11 @@ pub struct Bar {
     /// Retained for backwards-compatible config files. Clipboard no longer shows a badge.
     pub badge: bool,
     pub icon_size: u16,
+    #[serde(skip_serializing_if="AppMarks::is_default")]
+    pub app_marks: AppMarks,
     pub spotify_only: bool,
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub song_progress: bool,
     /// All independently selected device batteries, in the user's pin order.
     pub battery_pins: Vec<BatteryPin>,
     /// Migration-only old single battery fields. Clear after migration so
@@ -450,6 +492,8 @@ pub struct Bar {
     pub switch_close: bool,
     pub preview_ms: u64,
     pub preview_size: u16,
+    #[serde(skip_serializing_if="HoverPreviews::is_default")]
+    pub hover_previews:HoverPreviews,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -530,8 +574,13 @@ pub struct Ai {
     /// Files and https addresses with numbers of one's own.
     pub sources: Vec<String>,
     pub number: Number,
+    /// Display two separately evidenced windows, not two aliases of one reading.
+    #[serde(skip_serializing_if="ai_both_off")]
+    pub both: bool,
     pub count: Count,
     pub detail: Detail,
+    #[serde(skip_serializing_if="ai_bar_limits_legacy")]
+    pub bar_limits: BarLimits,
     pub warn: bool,
     /// By account. For the others see `usage::seats`.
     pub accounts: BTreeMap<String, Seat>,
@@ -540,6 +589,9 @@ pub struct Ai {
 fn switch_screen_off(value:&bool)->bool{!*value}
 fn quick_slider_percent_off(value:&bool)->bool{!*value}
 fn bar_lock_off(value:&bool)->bool{!*value}
+fn edge_glow_on(value:&bool)->bool{*value}
+fn ai_both_off(value:&bool)->bool{!*value}
+fn ai_bar_limits_legacy(value:&BarLimits)->bool{*value==BarLimits::Legacy}
 
 impl Default for General {
     fn default() -> Self {
@@ -562,10 +614,12 @@ impl Default for General {
             ctrl_esc_key: false,
             system_tools_key: false,
             lock_key_hint: false,
+            layout_language_hint: false,
             shortcuts:Default::default(),
             clock: Clock::Auto,
             clock_seconds: false,
             status_date: DateShows::Day,
+            regional_clock_digits: false,
             show_app_audio_routing: false,
             quick_slider_percent: false,
             quick_tile_order: Default::default(),
@@ -745,6 +799,7 @@ impl Default for Bar {
             apps_on: AppsOn::Everywhere,
             floating_panels: true,
             hide: Hide::Never,
+            edge_glow: true,
             reserve_space: true,
 
             magnify: true,
@@ -772,7 +827,9 @@ impl Default for Bar {
             all_apps: false,
             badge: false,
             icon_size: 28,
+            app_marks: AppMarks::Dots,
             spotify_only: false,
+            song_progress:false,
             battery_pins: vec![],
             headset_battery: None,
             headset_battery_id: None,
@@ -806,6 +863,7 @@ impl Default for Bar {
             switch_close: true,
             preview_ms: 80,
             preview_size: 184,
+            hover_previews:HoverPreviews::Always,
         }
     }
 }
@@ -990,10 +1048,18 @@ impl Default for Feeds {
 
 impl Default for Ai {
     fn default() -> Self {
-        Self { t3: true, claude: true, claude_desktop: false, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
+        Self { t3: true, claude: true, claude_desktop: false, codex: true, sources: vec![], number: Number::Fullest, both:false, count: Count::Left, detail: Detail::Rings, bar_limits:BarLimits::Legacy, warn: true, accounts: BTreeMap::new() }
     }
 }
 impl Ai {
+    /// Preserve the existing refresh policy for earlier AI changes, while
+    /// purely new display options only repaint already loaded observations.
+    pub fn refresh_after_edit(&self,previous:&Self)->bool{
+        let mut previous=previous.clone();
+        previous.both=self.both;
+        previous.bar_limits=self.bar_limits;
+        &previous!=self
+    }
     /// What to show for a limit of which this share, 0–1, is used.
     pub fn shown(&self, used: f32) -> f32 {
         match self.count {
@@ -1245,18 +1311,43 @@ impl Config {
             if let Some(status_date) = general.remove("status_date") {
                 if !matches!(status_date.as_str(), Some("day" | "windows" | "full" | "off")) { return false; }
             }
-            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key", "lock_key_hint"] {
+            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key", "lock_key_hint", "regional_clock_digits", "layout_language_hint"] {
                 if let Some(extra) = general.remove(reviewed) {
                     if extra.as_bool().is_none() { return false; }
                 }
             }
         }
-        // The global 1.9-only layout drag lock has no meaning in 1.8.3.
-        // Accept this known bool only; never extend the frozen old shape or
+        // These global 1.9-only bar options have no meaning in 1.8.3.
+        // Accept only their exact known booleans; never extend the frozen old shape or
         // drop an unknown nested layout field. The raw backup keeps the key.
         if let Some(Table(bar))=original.get_mut("bar"){
-            if let Some(locked)=bar.remove("locked"){
-                if locked.as_bool().is_none(){return false;}
+            for reviewed in ["locked","song_progress"]{
+                if let Some(extra)=bar.remove(reviewed){if extra.as_bool().is_none(){return false;}}
+            }
+            // Only this explicitly reviewed global visual choice is absent
+            // from 1.8.3. Preserve the exact raw source in its existing backup.
+            if let Some(marks)=bar.remove("app_marks"){
+                if !matches!(marks.as_str(),Some("dots"|"lines"|"none")){return false;}
+            }
+            // The old application always had this decorative glow. The new
+            // exact bool remains in its raw backup, never a schema rewrite.
+            if let Some(glow)=bar.remove("edge_glow"){
+                if glow.as_bool().is_none(){return false;}
+            }
+            // Old builds always used automatic previews. Keep the explicit
+            // new policy in the exact backup, never rewrite other fields.
+            if let Some(previews)=bar.remove("hover_previews"){
+                if !matches!(previews.as_str(),Some("always"|"several"|"never")){return false;}
+            }
+        }
+        // A 1.8.3 reader keeps the earlier ai.detail and ai.number;
+        // it cannot honor these source-only, strictly visual controls.
+        // Only the two exact scalar types may be projected out, while
+        // retaining the untouched raw backup and frozen old schema.
+        if let Some(Table(ai))=original.get_mut("ai"){
+            if let Some(both)=ai.remove("both"){if both.as_bool().is_none(){return false;}}
+            if let Some(style)=ai.remove("bar_limits"){
+                if !matches!(style.as_str(),Some("legacy"|"apart"|"marks")){return false;}
             }
         }
         if let Some(Table(search))=original.get_mut("search"){
@@ -1377,6 +1468,21 @@ fn older_stable_profile_rejects_loss_except_the_reviewed_additive_status_date() 
 
 #[cfg(test)]
 #[test]
+fn media_pill_progress_is_opt_in_and_reviewed_for_old_stable_rollback(){
+    let old=Config::parse("[bar]\nplayer_width=254\n");
+    assert!(!old.bar.song_progress);
+    assert!(!toml::to_string(&old).unwrap().contains("song_progress ="));
+    let mut enabled=old.clone();enabled.bar.song_progress=true;
+    let encoded=toml::to_string(&enabled).unwrap();
+    assert!(Config::parse(&encoded).bar.song_progress);
+    assert!(Config::downgrade_profile(encoded.into_bytes()));
+    assert!(Config::downgrade_profile(b"[bar]\nsong_progress=false\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[bar]\nsong_progress=0\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nsong_progress=true\n".to_vec()));
+}
+
+#[cfg(test)]
+#[test]
 fn older_stable_profile_allows_only_the_reviewed_typed_global_layout_lock(){
     let raw=b"# retain these bytes in rollback backup\n[bar]\nlocked = true\nhidden_controls = [\"control:network\"]\n";
     assert!(Config::downgrade_profile(raw.to_vec()));
@@ -1491,6 +1597,49 @@ mod tests {
         assert_eq!(next.bar,old.bar);
     }
     #[test]
+    fn app_marks_are_additive_only_and_rollback_accepts_exact_enum() {
+        let old=Config::parse("[bar]\nall_screens=false\nicon_size=31\nstart_local_hidden=[\"fixture\"]\n");
+        assert_eq!(old.bar.app_marks,AppMarks::Dots);
+        assert!(!toml::to_string(&old).unwrap().contains("app_marks"));
+        for marks in AppMarks::ALL {
+            let mut cfg=old.clone();cfg.bar.app_marks=*marks;
+            let raw=toml::to_string(&cfg).unwrap();
+            assert_eq!(Config::parse(&raw),cfg);
+            assert!(Config::downgrade_profile(raw.into_bytes()));
+            cfg.bar.app_marks=AppMarks::Dots;
+            assert_eq!(cfg,old);
+        }
+        for raw in ["[bar]\napp_marks=4\n","[bar]\napp_marks=\"unknown\"\n",
+            "[bar.displays.fixture]\napp_marks=\"lines\"\n"]{
+            assert!(!Config::downgrade_profile(raw.as_bytes().to_vec()));
+        }
+    }
+    #[test]
+    fn app_marks_keep_old_widths_and_attention_without_ordinary_marks(){
+        for size in [16.0,28.0,32.0] {
+            for windows in 0..=3 {for active in [false,true] {for alert in [false,true] {
+                let old=(windows>0).then_some(if active{16.0}else if windows>1{9.0}else{4.0});
+                assert_eq!(AppMarks::Dots.width(windows,active,alert,size),old);
+                assert_eq!(AppMarks::None.width(windows,active,alert,size),if alert{old}else{None});
+                assert_eq!(AppMarks::Lines.width(windows,active,alert,size),
+                    (windows>0).then_some(size*if active||alert{1.0}else{0.6}));
+            }}}
+        }
+    }
+    #[test]
+    fn edge_glow_keeps_the_old_profile_and_hide_mode_by_default(){
+        let old=Config::parse("[bar]\nhide=\"always\"\nall_screens=false\n");
+        assert!(old.bar.edge_glow);
+        assert!(!toml::to_string(&old).unwrap().contains("edge_glow"));
+        let mut cfg=old.clone();cfg.bar.edge_glow=false;
+        let raw=toml::to_string(&cfg).unwrap();
+        assert_eq!(Config::parse(&raw),cfg);
+        assert!(Config::downgrade_profile(raw.into_bytes()));
+        cfg.bar.edge_glow=true;assert_eq!(cfg,old);
+        assert!(!Config::downgrade_profile(b"[bar]\nedge_glow=3\n".to_vec()));
+        assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nedge_glow=false\n".to_vec()));
+    }
+    #[test]
     fn quick_tile_order_is_additive_only_and_exact_for_a_stable_profile() {
         use crate::quick_tile_order::{Tile, DEFAULT};
         let old=Config::parse("[general]\nwin_key=false\nshow_app_audio_routing=true\n[bar]\nall_screens=false\n");
@@ -1580,6 +1729,21 @@ mod tests {
         returned.general.quick_slider_percent = false;
         assert_eq!(returned, baseline);
         assert_eq!(toml::to_string_pretty(&returned).unwrap(), toml::to_string_pretty(&baseline).unwrap());
+    }
+    #[test]
+    fn regional_clock_digits_are_opt_in_and_never_change_existing_profile() {
+        let old="[general]\nlanguage=\"ru\"\nclock_seconds=true\n[bar]\nall_screens=false\n";
+        let baseline=Config::parse(old);assert!(!baseline.general.regional_clock_digits);
+        let original=toml::to_string(&baseline).unwrap();assert!(!original.contains("regional_clock_digits"));
+        let mut changed=baseline.clone();changed.general.regional_clock_digits=true;
+        let text=toml::to_string(&changed).unwrap();assert!(text.contains("regional_clock_digits = true"));
+        assert_eq!(Config::parse(&text),changed);
+        changed.general.regional_clock_digits=false;assert_eq!(changed,baseline);
+        // New selected languages themselves cannot silently downgrade. An
+        // otherwise supported old-language profile keeps its raw bool backup.
+        assert!(Config::downgrade_profile(b"[general]\nlanguage=\"ru\"\nregional_clock_digits = true\n".to_vec()));
+        assert!(!Config::downgrade_profile(b"[general]\nregional_clock_digits = 5\n".to_vec()));
+        assert!(!Config::downgrade_profile(b"[general]\nlanguage=\"bn\"\nregional_clock_digits = true\n".to_vec()));
     }
     #[test]
     fn status_date_is_additive_and_only_an_explicit_choice_is_saved() {
@@ -1894,6 +2058,18 @@ mod tests {
         assert_eq!(Config::parse(&text.replace("system_tools_key = true","system_tools_key = 3")),c);
     }
     #[test]
+    fn measured_language_hint_is_opt_in_and_does_not_change_old_layout_or_bindings(){
+        let old=Config::parse("[general]\nwin_key=false\n[bar]\nall_screens=false\n");
+        assert!(!old.general.layout_language_hint);
+        assert!(!toml::to_string(&old).unwrap().contains("layout_language_hint"));
+        let mut next=old.clone();next.general.layout_language_hint=true;
+        let raw=toml::to_string(&next).unwrap();assert_eq!(Config::parse(&raw),next);
+        assert!(Config::downgrade_profile(raw.into_bytes()));
+        next.general.layout_language_hint=false;assert_eq!(old,next);
+        assert!(!Config::downgrade_profile(b"[general]\nlayout_language_hint=4\n".to_vec()));
+        assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nlayout_language_hint=true\n".to_vec()));
+    }
+    #[test]
     fn lock_key_hint_opt_in_is_omitted_and_never_rewrites_existing_bindings_or_order(){
         let old="[general]\nwin_key=false\nalt_tab=false\n[bar]\nall_screens=false\n";
         let c=Config::parse(old);
@@ -1930,6 +2106,24 @@ mod tests {
         assert!(!Config::downgrade_profile(b"[bar]\nstatus_order=[\"virtual-desktops\",\"virtual-desktops\"]\n".to_vec()));
         assert!(!Config::downgrade_profile(b"[bar]\nstatus_order=[\"virtual-desktops\",\"unknown\"]\n".to_vec()));
         assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nvirtual_desktop_indicator=true\n".to_vec()));
+    }
+    #[test]
+    fn hover_previews_default_is_unchanged_and_only_exact_choices_downgrade(){
+        use HoverPreviews::*;
+        let old=Config::parse("[bar]\npreview_ms=220\npreview_size=200\nlabels=false\n");
+        assert_eq!(old.bar.hover_previews,Always);
+        assert!(!toml::to_string_pretty(&old).unwrap().contains("hover_previews"));
+        for (choice,allowed) in [(Always,[false,true,true]),(Several,[false,false,true]),(Never,[false,false,false])]{
+            assert_eq!([0,1,2].map(|count|choice.allows(count)),allowed);
+            let mut selected=old.clone();selected.bar.hover_previews=choice;
+            let encoded=toml::to_string_pretty(&selected).unwrap();
+            assert_eq!(Config::parse(&encoded),selected);
+            assert!(Config::downgrade_profile(encoded.into_bytes()));
+            selected.bar.hover_previews=Always;assert_eq!(selected,old);
+        }
+        assert!(!Config::downgrade_profile(b"[bar]\nhover_previews=\"unknown\"\n".to_vec()));
+        assert!(!Config::downgrade_profile(b"[bar]\nhover_previews=false\n".to_vec()));
+        assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nhover_previews=\"never\"\n".to_vec()));
     }
     #[test]
     fn one_bad_value_costs_one_value() {

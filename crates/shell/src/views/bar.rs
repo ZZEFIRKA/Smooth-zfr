@@ -6,7 +6,8 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, DiskShows, Island, APP_ICON_MIN, APP_ICON_MAX};
+use smooth_core::config::{Ai, BarLimits, Count, Detail, DiskShows, Island, APP_ICON_MIN, APP_ICON_MAX};
+use smooth_core::usage::{LimitSample,Plan};
 use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, tr};
@@ -92,7 +93,9 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
-        s.tip = if i == Island::Clipboard { Some(format!("{}  ·  Win + V", tr("Stash"))) } else { (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone()) };
+        s.tip = if i == Island::Clipboard { Some(format!("{}  ·  Win + V", tr("Stash"))) }
+            else if i==Island::Ai&&alternate_ai(&st.cfg.ai){(!s.detail.is_empty()).then(||s.detail.clone())}
+            else { (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone()) };
     }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
 }
@@ -110,6 +113,7 @@ fn detail(st: &State, i: Island) -> String {
         Island::Network => if let (Some(down),Some(up))=(s.down,s.up) {
             format!("{} {}, {} {}",tr("Download"),speed(down),tr("Upload"),speed(up))
         }else{tr("Awaiting refresh").into()},
+        Island::Ai if alternate_ai(&st.cfg.ai) => alternate_ai_detail(st),
         Island::Ai => {
             let all: Vec<_> = on_bar(st).map(|(p, w)| format!("{} {}", p.name,
                 w.measured(utc(st)).map(|used| percent(st.cfg.ai.shown(used / 100.0)))
@@ -159,6 +163,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
             // Like the existing volume hint this does not change the usual
             // player/Home target and cannot toggle a keyboard lock state.
             Pill::LockKey(kind,on)=>(format!("{} · {}",lock_key_name(kind),tr(if on{"On"}else{"Off"})),Act::Toggle(if st.cfg.bar.classic_home{What::Home}else{What::Music})),
+            Pill::LayoutLanguage(code)=>(format!("{} · {code}",tr("Keyboard layout")),Act::Toggle(if st.cfg.bar.classic_home{What::Home}else{What::Music})),
             Pill::Next(_) => (tr("Calendar").into(), Act::Toggle(if st.cfg.bar.classic_home { What::Home } else { What::Calendar })),
             _ => (tr("Music").to_string(), Act::Toggle(if st.cfg.bar.classic_home { What::Home } else { What::Music })),
         }),
@@ -180,6 +185,117 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
 fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth_core::usage::Window)> {
     let seats = smooth_core::usage::seats(&st.cfg.ai, &st.accounts);
     st.accounts.iter().zip(seats).filter(|x| x.1 == smooth_core::config::Seat::Bar).filter_map(|(p, _)| Some((p, p.main(st.cfg.ai.number, utc(st))?)))
+}
+
+/// The classic source/render path remains byte-for-byte unchanged unless
+/// the user explicitly chooses one of the new compact visual controls.
+fn alternate_ai(ai:&Ai)->bool{ai.both||ai.bar_limits!=BarLimits::Legacy}
+struct AiReading{
+    label:String,
+    sample:LimitSample,
+}
+fn alternate_ai_accounts(st:&State)->impl Iterator<Item=(&Plan,Vec<AiReading>)>{
+    let ai=&st.cfg.ai;
+    st.accounts.iter().zip(smooth_core::usage::seats(ai,&st.accounts))
+        .filter(|(p,seat)|*seat==smooth_core::config::Seat::Bar&&!p.historical()&&!p.windows.is_empty())
+        .filter_map(move |(p,_)|{
+            let now=utc(st);
+            let readings=if ai.both{
+                let pair=p.bar_pair(now);
+                vec![AiReading{label:tr("Session").into(),sample:pair.session},
+                    AiReading{label:tr("Week").into(),sample:pair.week}]
+            }else{
+                let w=p.main(ai.number,now)?;
+                vec![AiReading{label:super::widgets::window_name(&w),sample:LimitSample::from_window(&w,now)}]
+            };
+            Some((p,readings))
+        })
+}
+fn alternate_ai_detail(st:&State)->String{
+    let ai=&st.cfg.ai;
+    let all:Vec<_>=alternate_ai_accounts(st).map(|(p,limits)|{
+        let readings=limits.iter().map(|r|{
+            let value=match r.sample{
+                LimitSample::Absent=>tr("Not reported").into(),
+                LimitSample::Unmeasured=>tr("Awaiting refresh").into(),
+                LimitSample::Measured(used)=>limit(ai,used),
+            };
+            format!("{}: {value}",r.label)
+        }).collect::<Vec<_>>().join(", ");
+        let mut line=format!("{} · {readings}",p.name);
+        if p.seen>0&&utc(st).saturating_sub(p.seen)>1800{
+            line.push_str(&format!(" · {} {}",tr("Last seen"),span(utc(st).saturating_sub(p.seen))));
+        }
+        line
+    }).collect();
+    if all.is_empty(){String::new()}else{
+        format!("{} — {}",if ai.count==Count::Left{tr("What is left")}else{tr("What is used")},all.join(" · "))
+    }
+}
+/// An account's short text mark is only a visual shorthand for the name
+/// already shown in the tooltip/panel, never a provider identity guess or
+/// a request to load a different program's icon.
+fn account_mark(name:&str)->String{
+    name.chars().find(|c|c.is_alphanumeric()).map_or_else(||"·".into(),|c|c.to_string())
+}
+fn alternate_ai_island(f:&mut Flow,st:&State){
+    let ai=&st.cfg.ai;let c=f.c;
+    let marks=ai.bar_limits!=BarLimits::Legacy;
+    let names=ai.bar_limits==BarLimits::Legacy&&ai.detail==Detail::Names;
+    let numbers=match ai.bar_limits{
+        BarLimits::Apart=>false,BarLimits::Marks=>true,
+        BarLimits::Legacy=>ai.detail!=Detail::Rings,
+    };
+    let size=if marks&&ai.both{30.0}else if marks||ai.both{26.0}else{24.0};
+    let edge=(f.h-size)/2.0;
+    let mut any=false;
+    for (p,readings) in alternate_ai_accounts(st){
+        if any{f.gap(if numbers{12.0}else{8.0});}else if !numbers{f.gap(edge);}
+        any=true;
+        let mark=account_mark(&p.name);
+        f.add(size,|ui,r|{
+            let mut unknown=false;
+            for (i,reading) in readings.iter().enumerate(){
+                let radius=size/2.0-1.6-4.1*i as f32;
+                if let Some(used)=reading.sample.used().map(|p|p/100.0){
+                    let color=if !numbers&&used<=0.8{c.dim}else{load_color(&c,used)};
+                    ui.p.ring(r.cx(),r.cy(),radius,2.3,ai.shown(used),color,load_track(&c,used));
+                }else{
+                    unknown=true;
+                    ui.p.ring(r.cx(),r.cy(),radius,2.3,0.0,c.dim,c.track);
+                }
+            }
+            if unknown&&!numbers{ui.center("?",r,10.0,600,c.dim);}
+            else if marks{ui.center(&mark,r,if ai.both{9.5}else{12.0},600,c.text);}
+        });
+        if numbers{
+            f.gap(7.0);
+            if names{f.text(&p.name,12.5,400,c.dim);f.gap(5.0);}
+            let value=|r:&AiReading|r.sample.used().map(|u|percent(ai.shown(u/100.0))).unwrap_or_else(||"—".into());
+            if readings.len()==2{
+                // Both windows remain visually named even when the island
+                // is compact. Stable two-line widths avoid digit jitter.
+                let reserve=percent(1.0);
+                let lines:Vec<_>=readings.iter().map(|r|{
+                    let text=format!("{} {}",r.label,value(r));
+                    let like=format!("{} {reserve}",r.label);
+                    (text,like,r.sample.used().is_some())
+                }).collect();
+                let width=lines.iter().map(|(text,like,_)|f.sh.measure(text,11.0,600,None).0.max(f.sh.measure(like,11.0,600,None).0)).fold(0.0_f32,f32::max).ceil()+1.0;
+                f.add(width,|ui,r|{
+                    for (n,(text,_,known)) in lines.iter().enumerate(){
+                        ui.text(text,rect(r.x,r.cy()-14.0+14.0*n as f32,r.w,14.0),11.0,600,if *known{c.text}else{c.dim});
+                    }
+                });
+            }else if let Some(r)=readings.first(){
+                f.sized(&value(r),&percent(1.0),13.0,600,if r.sample.used().is_some(){c.text}else{c.dim});
+            }
+        }
+    }
+    if any&&!numbers{f.gap(edge);}
+    if !any{
+        f.icon(g::BOLT,14.0,c.dim);f.gap(7.0);f.text(tr("AI limits"),12.5,400,c.dim);
+    }
 }
 
 pub fn percent(v: f32) -> String {
@@ -290,8 +406,8 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         Island::Status => {
             f.gap(6.0);
             if st.time_only(ctx.monitor) {
-                let clock=st.current_clock();
-                let width=current_clock_width(st,f.sh,&clock,13.5,600).ceil()+18.0;
+                let clock=st.bar_clock();
+                let width=bar_clock_width(st,f.sh,&clock,13.5,600).ceil()+18.0;
                 f.add(width, |ui,r| {
                     ui.center(&clock,r,13.5,600,c.text);
                     let spot=ui.spot(r,tr("Calendar"),16.,Act::Toggle(What::Calendar));
@@ -365,6 +481,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 f.gap(if glyph == '↓' { 8.0 } else { 0.0 });
             }
         }
+        Island::Ai if alternate_ai(&st.cfg.ai) => alternate_ai_island(f,st),
         Island::Ai => {
             let mut any = false;
             let cfg = &st.cfg.ai;
@@ -476,6 +593,23 @@ pub(super) fn current_clock_width(st: &State, sh: &Shared, text: &str, size: f32
             else {
                 widest = widest.max(width(&format!("{sample} AM"))).max(width(&format!("{sample} PM")));
             }
+        }
+    }
+    widest
+}
+
+/// Native numerals may have non-tabular fallback glyphs. Reserve the widest
+/// measured value for each digit and both half-day templates in the actual
+/// chosen locale, but keep the historical minute-only width when disabled.
+fn bar_clock_width(st:&State,sh:&Shared,text:&str,size:f32,weight:u16)->f32{
+    let Some(set)=st.bar_digits() else{return current_clock_width(st,sh,text,size,weight);};
+    let width=|text:&str|sh.measure(text,size,weight,None).0;
+    let mut widest=width(text);
+    for seconds in [10*3600,22*3600]{
+        let template=smooth_core::date::wall_clock(seconds,st.h24(),st.cfg.general.clock_seconds);
+        for d in '0'..='9'{
+            let sample=template.chars().map(|c|if c.is_ascii_digit(){d}else{c}).collect::<String>();
+            widest=widest.max(width(&set.show(&sample)));
         }
     }
     widest
@@ -736,15 +870,15 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
                 chunk(f,tr("Sound"),percent(st.sound.volume),Act::Toggle(What::Quick(Quick::Sound)),&mut |f|f.icon(volume_glyph(st),15.0,if st.sound.muted{c.dim}else{c.text}));
             },
             Clock=>{
-                let clock=st.current_clock();
-                let now=smooth_core::i18n::long_date(day)+", "+&clock;
+                let clock=st.bar_clock();
+                let now=st.bar_number_text(smooth_core::i18n::long_date(day))+", "+&clock;
                 chunk(f,tr("Calendar"),now,Act::Toggle(if bar.classic_home{What::Home}else{What::Calendar}),&mut |f|{
                     let date = st.status_date();
                     if !date.is_empty() {
                         f.text(&date,13.0,400,c.dim);f.gap(7.0);
                     }
-                    if st.cfg.general.clock_seconds{
-                        let w=current_clock_width(st,f.sh,&clock,13.5,600).ceil()+1.0;
+                    if st.cfg.general.clock_seconds||st.bar_digits().is_some(){
+                        let w=bar_clock_width(st,f.sh,&clock,13.5,600).ceil()+1.0;
                         f.add(w,|ui,r|ui.text(&clock,r,13.5,600,c.text));
                     }else{f.sized(&clock,&st.clock(20*60),13.5,600,c.text);}
                 });
@@ -812,14 +946,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 None => Drawn::Letter(name),
             };
             ui.out.sprites.push(Sprite { key: t.id.clone(), r: icon, draw, magnify: true });
-            if !t.windows.is_empty() {
-                let w = if on {
-                    16.0
-                } else if t.windows.len() > 1 {
-                    9.0
-                } else {
-                    4.0
-                };
+            if let Some(w)=st.cfg.bar.app_marks.width(t.windows.len(),on,alert,size) {
                 let col = if alert {
                     c.warn
                 } else if on {
@@ -957,6 +1084,19 @@ fn pill(f: &mut Flow, st: &State) {
             let (title,artist)=if let Some(t)=native{(t.title.as_str(),t.artist.as_str())}
                 else if let Some(d)=connect{(d.title.as_str(),if d.artist.is_empty(){tr("Spotify Connect")}else{d.artist.as_str()})}
                 else{return;};
+            if let Some(progress)=st.pill_progress(std::time::Instant::now()).and_then(|p|p.fraction(std::time::Instant::now())){
+                f.add(0.0,|ui,_|{
+                    // Inside the existing straight bottom edge; zero flow
+                    // width, no extra hit target or layout reservation.
+                    let a=ui.p.area();
+                    let margin=a.h*0.5;
+                    if a.w>2.0*margin&&a.h>=12.0{
+                        let line=rect(a.x+margin,a.bottom()-3.5,a.w-2.0*margin,1.5);
+                        ui.p.fill(line,0.75,c.track);
+                        if progress>0.0{ui.p.fill(rect(line.x,line.y,line.w*progress,line.h),0.75,music_color(st));}
+                    }
+                });
+            }
             f.gap(8.0);
             f.add(30.0, |ui, r| {
                 let r = r.center(30.0, 30.0);
@@ -1081,6 +1221,15 @@ fn pill(f: &mut Flow, st: &State) {
             f.text(lock_key_name(kind),13.0,600,c.text);f.gap(10.0);
             f.text(tr(if on{"On"}else{"Off"}),12.5,500,if on{c.good}else{c.dim});f.gap(16.0);
         }
+        Pill::LayoutLanguage(code)=>{
+            f.add(st.cfg.bar.player_width.clamp(224,320)as f32,|ui,r|{
+                let mut row=r.inset(14.0,0.0);
+                ui.p.icon(g::KEYBOARD,row.cut_left(18.0),16.0,c.text);row.cut_left(8.0);
+                ui.right(&code,row.cut_right(36.0),15.0,600,c.accent);row.cut_right(8.0);
+                let label=tr("Keyboard layout");let size=12.5*(row.w/(ui.p.measure(label,12.5,500)+2.0)).min(1.0);
+                ui.text(label,row,size,500,c.text);
+            });
+        }
         Pill::Volume => {
             let v = if st.sound.muted { 0.0 } else { st.sound.volume };
             f.gap(16.0);
@@ -1184,6 +1333,99 @@ mod tests {
         assert_eq!(tray_source_from_facts(&bar, detached, idx, Some("guid:other"), key, Some(id), None, true, false), None);
         bar.hidden_controls.push("control:headset".into());
         assert_eq!(tray_source_from_facts(&bar, detached, idx, marker, key, None, Some(idx), true, false), None);
+    }
+
+    fn limit_fixture()->State{
+        use smooth_core::{config::{Lang,Seat},usage::{Plan,Window,CODEX_HISTORY}};
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        let seen=utc(&st);
+        let p=|id:&str,name:&str|Plan{id:id.into(),name:name.into(),maker:name.into(),seen,
+            windows:vec![Window{label:String::new(),used:25.0,resets_at:i64::MAX,length:18000},
+                Window{label:String::new(),used:99.0,resets_at:1,length:7*smooth_core::date::DAY}],spare:0};
+        st.accounts=vec![p("shown","Visible fixture"),p("hidden","Hidden fixture"),p(CODEX_HISTORY,"History fixture")];
+        st.cfg.ai.accounts.insert("shown".into(),Seat::Bar);
+        st.cfg.ai.accounts.insert("hidden".into(),Seat::Hidden);
+        st.cfg.ai.accounts.insert(CODEX_HISTORY.into(),Seat::Bar);
+        st
+    }
+
+    #[test]
+    fn alternative_ai_render_model_uses_only_visible_current_account_windows(){
+        let mut st=limit_fixture();
+        let original=st.cfg.clone();
+        assert!(!alternate_ai(&st.cfg.ai));
+        st.cfg.ai.both=true;st.cfg.ai.bar_limits=BarLimits::Marks;
+        let accounts:Vec<_>=alternate_ai_accounts(&st).collect();
+        assert_eq!(accounts.len(),1);
+        assert_eq!(accounts[0].0.id,"shown");
+        assert_eq!(accounts[0].1.iter().map(|r|r.sample).collect::<Vec<_>>(),
+            [LimitSample::Measured(25.0),LimitSample::Unmeasured]);
+        let detail=alternate_ai_detail(&st);
+        assert!(detail.contains("Visible fixture")&&detail.contains(tr("Awaiting refresh")));
+        assert!(!detail.contains("Hidden fixture")&&!detail.contains("History fixture"));
+        assert!(!detail.contains("99%")&&!detail.contains("1%"));
+        assert_eq!(original.ai.detail,st.cfg.ai.detail);
+        assert_eq!(original.ai.accounts,st.cfg.ai.accounts);
+        assert_eq!(original.bar,st.cfg.bar);
+    }
+
+    #[test]
+    #[ignore="Windows native offscreen rendering; run alone"]
+    fn alternate_ai_displays_and_restores_classic_without_changing_click_or_seats()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::alternate_ai_displays_and_restores_classic_without_changing_click_or_seats")){return Ok(());}
+        use smooth_core::config::Lang;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);
+            gfx.shared.set_locale(smooth_core::i18n::tag());
+            let mut st=limit_fixture();
+            let original=st.cfg.clone();
+            for scale in [1.0_f32,1.5,2.0]{
+                let ctx=Ctx{apps:0,monitor:1,w:860.,h:740.};
+                let render=|st:&State|->windows::core::Result<_>{
+                    let (w,h)=size(st,&gfx.shared,ctx,Island::Ai);
+                    assert!(w>0.0&&w<ctx.w);
+                    let pixels=gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                        let mut ui=Ui::new(p,st,ctx);draw(&mut ui,Island::Ai);
+                        let spot=ui.out.spots.iter().find(|s|matches!(s.act,Act::Toggle(What::Widget(Island::Ai)))).unwrap();
+                        assert!(spot.detail.contains("Visible fixture")&&!spot.detail.contains("Hidden fixture")&&!spot.detail.contains("History fixture"));
+                        if st.cfg.ai.both{
+                            assert!(spot.detail.contains(tr("Session"))&&spot.detail.contains(tr("Week")));
+                            assert!(spot.detail.contains(tr("Awaiting refresh")));
+                            assert_eq!(spot.tip.as_deref(),Some(spot.detail.as_str()));
+                        }
+                    })?;
+                    Ok((w,h,pixels))
+                };
+                let original_render=render(&st)?;
+                for mode in BarLimits::ALL{
+                    for both in [false,true]{
+                        st.cfg.ai.bar_limits=*mode;st.cfg.ai.both=both;
+                        let _=render(&st)?;
+                        assert_eq!(st.cfg.ai.accounts,original.ai.accounts);
+                        assert_eq!(st.cfg.bar,original.bar);
+                    }
+                }
+                st.cfg.ai.bar_limits=BarLimits::Legacy;st.cfg.ai.both=false;
+                let restored=render(&st)?;
+                assert_eq!((restored.0,restored.1),(original_render.0,original_render.1));
+                assert!(restored.2==original_render.2,"the original AI island pixels return unchanged");
+                assert_eq!(st.cfg,original);
+            }
+            gfx.offscreen(440,1600,1.0,|p|{
+                let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:860.,h:740.});
+                crate::views::settings::body(&mut ui,Page::Ai);
+                let choices:Vec<_>=ui.out.spots.iter().filter(|s|matches!(s.role,Role::Radio(_))&&s.detail==tr("Compact account display")).collect();
+                assert_eq!(choices.len(),3);
+                let pair=ui.out.spots.iter().find(|s|s.label==tr("Session and week together")).unwrap();
+                assert_eq!(pair.role,Role::Toggle(false));
+            })?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -1311,6 +1553,80 @@ mod tests {
         }
         smooth_core::i18n::set_language(Lang::En);
         Ok(())
+    }
+
+    #[test]
+    fn regional_numerals_only_apply_to_matching_explicit_bar_option(){
+        use smooth_core::{clock_digits::RegionalClockDigits,config::{Lang,Clock}};
+        let language=Lang::Bn;smooth_core::i18n::set_language(language);
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language});
+        st.now=Date::new(2026,12,24).at(13*60+5)+7;st.cfg.general.clock=Clock::H24;
+        st.cfg.general.clock_seconds=true;
+        let set=RegionalClockDigits::from_windows("bn","2","০১২৩৪৫৬৭৮৯").unwrap();
+        st.regional_clock_digits=Some(set);
+        assert_eq!(st.bar_clock(),"13:05:07");let old_date=st.status_date();
+        st.cfg.general.regional_clock_digits=true;
+        assert_eq!(st.bar_clock(),"১৩:০৫:০৭");assert_eq!(st.status_date(),set.show(&old_date));
+        assert_eq!(st.current_clock(),"13:05:07");assert_eq!(st.clock(13*60+5),"13:05");
+        st.regional_clock_digits=None;assert_eq!(st.bar_clock(),"13:05:07");assert_eq!(st.status_date(),old_date);
+        st.regional_clock_digits=Some(set);st.cfg.general.language=Lang::Hi;
+        assert_eq!(st.bar_clock(),"13:05:07","old observation never follows the new explicit language");
+        st.cfg.general.language=Lang::Auto;st.look.language=Lang::Hi;assert_eq!(st.bar_clock(),"13:05:07");
+        st.regional_clock_digits=RegionalClockDigits::from_windows("hi","2","०१२३४५६७८९");
+        assert_eq!(st.bar_clock(),"१३:०५:०७");
+        st.cfg.general.regional_clock_digits=false;assert_eq!(st.bar_clock(),"13:05:07");
+        smooth_core::i18n::set_language(Lang::En);
+    }
+
+    #[test]
+    #[ignore="Windows synthetic regional clock glyphs, detached and compact monitors; run alone"]
+    fn regional_clock_digits_fit_status_detached_and_time_only()->windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(),"::regional_clock_digits_fit_status_detached_and_time_only")){return Ok(());}
+        use smooth_core::{clock_digits::RegionalClockDigits,config::{Clock,Lang,DisplayPanels}};
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        for (language,region,digits) in [(Lang::Bn,"bn","০১২৩৪৫৬৭৮৯"),(Lang::Hi,"hi","०१२३४५६७८९"),(Lang::Th,"th","๐๑๒๓๔๕๖๗๘๙")]{
+            smooth_core::i18n::set_language(language);gfx.shared.set_locale(smooth_core::i18n::tag());
+            let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language});
+            st.cfg.general.regional_clock_digits=true;st.regional_clock_digits=RegionalClockDigits::from_windows(region,"2",digits);
+            let set=st.bar_digits().unwrap();st.now=Date::new(2026,12,24).at(13*60+5)+7;
+            let ctx=Ctx{apps:0,monitor:1,w:940.,h:620.};
+            for detached in [false,true]{
+                let group=detached.then(||st.cfg.bar.place_tray_icon("control:clock".into(),None,None).unwrap());
+                let island=group.map_or(Island::Status,Island::TrayGroup);
+                for clock in [Clock::H24,Clock::H12]{st.cfg.general.clock=clock;
+                    for seconds in [false,true]{st.cfg.general.clock_seconds=seconds;
+                        let expected=set.show(&st.current_clock());assert_eq!(st.bar_clock(),expected);
+                        let (w,h)=size(&st,&gfx.shared,ctx,island);
+                        gfx.offscreen((w*1.5).ceil() as u32,(h*1.5).ceil() as u32,1.5,|p|{
+                            let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,island);
+                            let spot=ui.out.spots.iter().find(|s|s.drag.as_deref()==Some("control:clock")).unwrap();
+                            assert!(spot.detail.ends_with(&expected));assert!(spot.r.right()<=w+0.1);
+                            assert!(spot.r.w>=gfx.shared.measure(&expected,13.5,600,None).0);
+                        })?;
+                    }
+                }
+                if let Some(group)=group{st.cfg.bar.remove_tray_group(group);}
+            }
+            st.display_profiles.replace(vec![(2,"compact-fixture".into())]);st.cfg.bar.displays.insert("compact-fixture".into(),DisplayPanels::apps_and_time());
+            let ctx=Ctx{monitor:2,..ctx};assert!(st.time_only(2));
+            let (w,h)=size(&st,&gfx.shared,ctx,Island::Status);
+            assert!(w>=bar_clock_width(&st,&gfx.shared,&st.bar_clock(),13.5,600));
+            let pixels=gfx.offscreen(w.ceil() as u32,h.ceil() as u32,1.,|p|{
+                let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Island::Status);
+                assert!(ui.out.spots.iter().any(|s|matches!(s.act,Act::Toggle(What::Calendar))&&s.r.right()<=w+0.1));
+            })?;assert!(pixels.chunks_exact(4).any(|p|p[3]>32));
+            gfx.offscreen(416,1800,1.0,|p|{
+                let mut ui=Ui::new(p,&st,ctx);crate::views::settings::body(&mut ui,Page::General);
+                let row=ui.out.spots.iter().find(|s|s.label==tr("Native numerals on bar clock")).unwrap();
+                assert_eq!(row.role,Role::Toggle(true));let Act::Set(edit)=&row.act else{panic!("not local Setting")};
+                let mut after=st.cfg.clone();edit(&mut after);let mut expected=st.cfg.clone();expected.general.regional_clock_digits=false;assert_eq!(after,expected);
+            })?;
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
     }
 
     #[test]
@@ -1595,6 +1911,89 @@ mod tests {
     }
 
     #[test]
+    #[ignore="Windows synthetic offscreen task mark preservation; no live shell or windows"]
+    fn open_app_mark_style_preserves_dock_geometry_and_warning()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::open_app_mark_style_preserves_dock_geometry_and_warning")){return Ok(());}
+        use smooth_core::{config::{AppMarks,Lang},tasks::Task};
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.main=1;st.display_profiles.replace(vec![(1,"first".into()),(2,"second".into())]);
+        st.tasks=vec![Task{id:"fixture-closed".into(),windows:vec![],pinned:true},
+            Task{id:"fixture-active".into(),windows:vec![101],pinned:true},
+            Task{id:"fixture-group".into(),windows:vec![102,103],pinned:false},
+            Task{id:"fixture-alert".into(),windows:vec![104],pinned:false}];
+        st.order=st.tasks.iter().map(|t|t.id.clone()).collect();st.active=101;st.attention.insert(104);
+        assert_eq!(st.cfg.bar.app_marks,AppMarks::Dots);
+        let old=st.cfg.clone();
+        for (monitor,scale) in [(1,1.0f32),(2,1.5),(2,2.0)]{
+            let ctx=Ctx{apps:4,monitor,w:1200.,h:760.};
+            let (w,h)=size(&st,&gfx.shared,ctx,Island::Apps);
+            let mut original=None;
+            for marks in AppMarks::ALL {
+                st.cfg.bar.app_marks=*marks;
+                assert_eq!(size(&st,&gfx.shared,ctx,Island::Apps),(w,h));
+                gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                    let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Island::Apps);
+                    let hits=ui.out.spots.iter().map(|s|(s.r,s.label.clone(),s.drag.clone(),s.tip.clone())).collect::<Vec<_>>();
+                    let icons=ui.out.sprites.iter().filter(|s|!s.key.starts_with("dot:")).map(|s|(s.key.clone(),s.r,s.magnify)).collect::<Vec<_>>();
+                    if let Some(baseline)=&original{assert_eq!(baseline,&(hits,icons));}else{original=Some((hits,icons));}
+                    for (id,windows,active,alert) in [("fixture-closed",0,false,false),("fixture-active",1,true,false),
+                        ("fixture-group",2,false,false),("fixture-alert",1,false,true)]{
+                        let item=ui.out.spots.iter().find(|s|matches!(&s.act,Act::App(i) if i==id)).unwrap();
+                        assert!(matches!(&item.alt,Act::Open(What::Menu(Menu::App(i))) if i==id));
+                        let mark=ui.out.sprites.iter().find(|s|s.key==format!("dot:{id}"));
+                        assert_eq!(mark.map(|s|s.r.w),marks.width(windows,active,alert,app_icon_size(&st)));
+                        if let Some(mark)=mark{assert!(!mark.magnify);if alert{assert!(matches!(&mark.draw,Drawn::Dot(col) if *col==st.pal.warn));}}
+                    }
+                })?;
+            }
+        }
+        st.cfg.bar.app_marks=AppMarks::Dots;assert_eq!(st.cfg,old);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore="Windows synthetic offscreen passive language hint; no actual keyboard observations"]
+    fn keyboard_language_hint_preserves_pill_size_and_existing_priority()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::keyboard_language_hint_preserves_pill_size_and_existing_priority")){return Ok(());}
+        use smooth_core::config::Lang;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        let now=std::time::Instant::now();
+        st.layout_hint.observe(true,0x409,"EN",now);st.layout_hint.observe(true,0x419,"RU",now);
+        assert!(!st.cfg.general.layout_language_hint);
+        assert!(!matches!(st.pill(),Pill::LayoutLanguage(_)));
+        for width in [224,254,320]{for (language,scale) in [(Lang::En,1.0f32),(Lang::Ru,1.5),(Lang::Pl,2.0)]{
+            smooth_core::i18n::set_language(language);gfx.shared.set_locale(smooth_core::i18n::tag());st.cfg.general.language=language;
+            st.cfg.bar.player_width=width;let ctx=Ctx{apps:0,monitor:1,w:1000.,h:760.};
+            // Refresh only the synthetic model, because an isolated native
+            // graphics fixture can take longer than the real 1.5s notice.
+            let now=std::time::Instant::now();st.layout_hint.reset();
+            st.layout_hint.observe(true,0x409,"EN",now);st.layout_hint.observe(true,0x419,"RU",now);
+            st.cfg.general.layout_language_hint=false;let (w,h)=size(&st,&gfx.shared,ctx,Island::Pill);
+            st.cfg.general.layout_language_hint=true;
+            assert_eq!(size(&st,&gfx.shared,ctx,Island::Pill),(w,h));
+            gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Island::Pill);
+                assert!(ui.out.spots.iter().any(|spot|spot.label.contains("RU")&&matches!(spot.act,Act::Toggle(What::Music|What::Home))));
+            })?;
+        }}
+        let now=std::time::Instant::now();st.layout_hint.reset();
+        st.layout_hint.observe(true,0x409,"EN",now);st.layout_hint.observe(true,0x419,"RU",now);
+        st.timer=Some(Timer::stopwatch(now));assert_eq!(st.pill(),Pill::Timer);
+        st.volume_until=Some(now+std::time::Duration::from_secs(3));assert_eq!(st.pill(),Pill::Volume);
+        smooth_core::i18n::set_language(Lang::En);Ok(())
+    }
+
+    #[test]
     fn clock_can_detach_dock_and_return() {
         let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});
         let sh=smooth_compose::Gfx::fonts().unwrap();
@@ -1616,7 +2015,7 @@ mod tests {
         let mut st = State::new(Default::default(), SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
         let sh = smooth_compose::Gfx::fonts().unwrap();
         let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
-        st.track = Some(Track { app: "Example".into(), title: "An intentionally long title".into(), artist: "Artist".into(), cover: None, playing: true, position: 0.0, duration: 100.0, at: Instant::now(), can_next: true, can_prev: true,can_toggle:true, can_seek: true, sources: 1 });
+        st.track = Some(Track { app: "Example".into(), title: "An intentionally long title".into(), artist: "Artist".into(), cover: None, playing: true, position: 0.0, duration: 100.0, at: Instant::now(), pill_progress:None, can_next: true, can_prev: true,can_toggle:true, can_seek: true, sources: 1 });
         st.stash.push(StashKind::Image("synthetic.png".into()), 10, Some(Picture { w: 3440, h: 1440, shot: true, ..Default::default() }));
         let id = st.stash.items[0].id;
         for compact in [true, false] {
@@ -1627,6 +2026,14 @@ mod tests {
                 assert_eq!(st.pill(), Pill::Media);
                 let player = size(&st, &sh, ctx, Island::Pill);
                 assert_eq!(player, (f32::from(width), pill_rest(&st)));
+                let now=Instant::now();
+                st.media_source=1;
+                st.track.as_mut().unwrap().pill_progress=smooth_platform::media::ProgressObservation::native(25.,100.,0.,true,Some(1.),now,now);
+                st.cfg.bar.song_progress=true;
+                assert_eq!(size(&st,&sh,ctx,Island::Pill),player);
+                assert!(st.pill_progress(now).is_some());
+                st.cfg.bar.song_progress=false;
+                assert!(st.pill_progress(now).is_none());
                 st.shot = Some(Shot { id, until: Instant::now() + Duration::from_secs(5), away: true });
                 assert_eq!(st.pill(), Pill::Shot);
                 assert_eq!(size(&st, &sh, ctx, Island::Pill), player);
@@ -1635,6 +2042,51 @@ mod tests {
                 assert_eq!(size(&st, &sh, ctx, Island::Pill), player);
             }
         }
+    }
+
+    #[test]
+    #[ignore="Windows native offscreen pill progress; run alone"]
+    fn optional_progress_paints_only_the_existing_pill_bottom_without_an_action()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::optional_progress_paints_only_the_existing_pill_bottom_without_an_action")){return Ok(());}
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        st.cfg.bar.player_width=224;st.media_source=1;
+        let now=Instant::now();
+        st.track=Some(Track{app:"Synthetic".into(),title:"Synthetic track".into(),artist:"Artist".into(),cover:None,
+            playing:false,position:30.,duration:100.,at:now,can_next:false,can_prev:false,can_toggle:false,can_seek:false,sources:1,
+            pill_progress:smooth_platform::media::ProgressObservation::native(30.,100.,0.,false,None,now,now)});
+        let ctx=Ctx{apps:0,monitor:0,w:800.,h:600.};
+        let (w,h)=size(&st,&gfx.shared,ctx,Island::Pill);
+        let mut spots=None;
+        let mut before:Option<Vec<u8>>=None;
+        for enabled in [false,true]{
+            st.cfg.bar.song_progress=enabled;
+            assert_eq!(size(&st,&gfx.shared,ctx,Island::Pill),(w,h));
+            let pixels=gfx.offscreen(w as u32,h as u32,1.,|p|{
+                let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Island::Pill);
+                assert_eq!(ui.out.spots.len(),1,"progress never adds a hit target");
+                let spot=&ui.out.spots[0];
+                let pane=if st.cfg.bar.classic_home{What::Home}else{What::Music};
+                assert!(matches!(&spot.act,Act::Toggle(current) if current==&pane));
+                assert!(matches!(&spot.alt,Act::Open(What::Menu(Menu::Bar))));
+                let current=(spot.r,spot.role,spot.label.clone());
+                if let Some(old)=&spots{assert_eq!(&current,old);}else{spots=Some(current);}
+            })?;
+            if let Some(old)=&before{
+                assert!(old!=&pixels);
+                let limit=(w as usize)*(h as usize-5)*4;
+                assert_eq!(&old[..limit],&pixels[..limit]);
+            }else{before=Some(pixels);}
+        }
+        st.track.as_mut().unwrap().pill_progress=None;
+        let missing=gfx.offscreen(w as u32,h as u32,1.,|p|{
+            let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Island::Pill);
+        })?;
+        assert_eq!(Some(missing),before);
+        Ok(())
     }
 
     #[test]

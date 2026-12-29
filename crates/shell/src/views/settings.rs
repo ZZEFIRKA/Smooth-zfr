@@ -638,6 +638,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.pick(tr("Clock"), "", picks!(cfg.general.clock, general.clock; tr("Automatic") => Clock::Auto, tr("24 h") => Clock::H24, tr("12 h") => Clock::H12));
             l.toggle(tr("Show seconds"), "", cfg.general.clock_seconds, |c| c.general.clock_seconds ^= true);
             date_format(l);
+            l.toggle(tr("Native numerals on bar clock"),tr("Uses native Windows digits for Bengali, Hindi and Thai when enabled in Windows."),cfg.general.regional_clock_digits,|c|c.general.regional_clock_digits^=true);
             l.toggle(tr("Week starts on Monday"), "", cfg.general.week_starts_monday, |c| c.general.week_starts_monday ^= true);
             l.section(tr("Sound"));
             l.switch(tr("Show per-app audio routing"),tr("Existing Windows output assignments are kept."),cfg.general.show_app_audio_routing,
@@ -745,6 +746,7 @@ fn page_rows(l: &mut List, p: Page) {
                 tr("Touch the edge of the screen to bring it back"),
                 picks!(cfg.bar.hide, bar.hide; tr("Never") => Hide::Never, tr("When in the way") => Hide::Covered, tr("Always") => Hide::Always),
             );
+            l.toggle(tr("Glow at the screen edge"),tr("Only the animation; the hidden bar still opens"),cfg.bar.edge_glow,|c|c.bar.edge_glow^=true);
             match cfg.bar.hide {
                 Hide::Never => l.toggle(tr("Keep space for the bar"), tr("Maximised windows end above it"), cfg.bar.reserve_space, |c| c.bar.reserve_space ^= true),
                 Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
@@ -757,12 +759,17 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("All apps in Start"), tr("Show the full list below pins"), cfg.bar.all_apps, |c| c.bar.all_apps ^= true);
             l.toggle(tr("Start folders"), tr("Group pinned apps by dragging"), cfg.bar.folders_enabled, |c| c.bar.folders_enabled ^= true);
             l.slider(tr("App icon size"), "", SettingSlider::IconSize);
+            l.pick(tr("Marks under open apps"),tr("Window attention stays visible"),picks!(cfg.bar.app_marks,bar.app_marks;
+                tr("Dots")=>AppMarks::Dots,tr("Lines")=>AppMarks::Lines,tr("Off")=>AppMarks::None));
             l.slider(tr("Player width"), tr("Also applies to screenshot previews"), SettingSlider::PlayerWidth);
+            l.toggle(tr("Song progress"),tr("A thin line on the music pill"),cfg.bar.song_progress,|c|c.bar.song_progress^=true);
             l.toggle(tr("Lock key indicator"),tr("Briefly show Caps Lock or Num Lock on the visible pill"),cfg.general.lock_key_hint,|c|c.general.lock_key_hint^=true);
+            l.toggle(tr("Keyboard language hint"),tr("Show a measured language change only on the visible pill"),cfg.general.layout_language_hint,|c|c.general.layout_language_hint^=true);
             l.toggle(tr("Separate audio button"), "", cfg.bar.split_controls, |c| c.bar.split_controls ^= true);
             l.toggle(tr("Combined Home panel"), tr("Open music, timer, tasks and notifications together"), cfg.bar.classic_home, |c| c.bar.classic_home ^= true);
             l.toggle(tr("Close buttons in Alt+Tab"), "", cfg.bar.switch_close, |c| c.bar.switch_close ^= true);
             l.slider(tr("Window previews"), tr("Follows the window aspect ratio"), SettingSlider::PreviewSize);
+            l.pick(tr("Hover previews"),tr("Only when pointing at apps"),picks!(cfg.bar.hover_previews,bar.hover_previews;tr("Always")=>HoverPreviews::Always,tr("Several windows")=>HoverPreviews::Several,tr("Off")=>HoverPreviews::Never));
             l.pick(tr("Drag to restore"),tr("Hold a file over an app icon"),picks!(cfg.bar.drag_delay,bar.drag_delay;tr("Off")=>0,tr("250 ms")=>250,tr("450 ms")=>450,tr("800 ms")=>800));
             l.slider(tr("Hover delay"), tr("Time before a preview appears"), SettingSlider::PreviewDelay);
             l.toggle(tr("Magnify icons"), "", cfg.bar.magnify, |c| c.bar.magnify ^= true);
@@ -1126,13 +1133,22 @@ fn page_rows(l: &mut List, p: Page) {
                 }
             }
             l.section(tr("On the bar"));
-            l.pick(
-                tr("How much to show"),
-                tr("A click always shows everything"),
-                picks!(cfg.ai.detail, ai.detail; tr("Only rings") => Detail::Rings, tr("Numbers") => Detail::Numbers, tr("Names too") => Detail::Names),
-            );
+            l.pick(tr("Compact account display"),tr("A click always shows everything"),
+                picks!(cfg.ai.bar_limits, ai.bar_limits; tr("Classic")=>BarLimits::Legacy,
+                    tr("Separate rings")=>BarLimits::Apart, tr("Marked numbers")=>BarLimits::Marks));
+            if cfg.ai.bar_limits==BarLimits::Legacy{
+                l.pick(
+                    tr("How much to show"),
+                    tr("A click always shows everything"),
+                    picks!(cfg.ai.detail, ai.detail; tr("Only rings") => Detail::Rings, tr("Numbers") => Detail::Numbers, tr("Names too") => Detail::Names),
+                );
+            }
             l.pick(tr("Numbers and rings show"), "", picks!(cfg.ai.count, ai.count; tr("What is left") => Count::Left, tr("What is used") => Count::Used));
-            l.pick(tr("Which limit"), "", picks!(cfg.ai.number, ai.number; tr("The most used") => Number::Fullest, tr("Session") => Number::Session, tr("Week") => Number::Week));
+            l.toggle(tr("Session and week together"),tr("Each account has a ring of its own, the session around the week"),
+                cfg.ai.both,|c|c.ai.both^=true);
+            if !cfg.ai.both{
+                l.pick(tr("Which limit"), "", picks!(cfg.ai.number, ai.number; tr("The most used") => Number::Fullest, tr("Session") => Number::Session, tr("Week") => Number::Week));
+            }
             let on = cfg.bar.order.contains(&Island::Ai);
             l.switch(tr("Show this island"), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != Island::Ai) } else { c.bar.order.push(Island::Ai) })));
             l.section(tr("Notifications"));

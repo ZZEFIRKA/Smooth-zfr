@@ -76,10 +76,65 @@ impl LayoutLabel {
     }
 }
 
+/// Receive only the existing visible keyboard observer's verified code. The
+/// first sample, a resumed/failed scene, and a different numeric locale with
+/// the same label are not language-change notices. No key/text or history.
+#[derive(Default)]
+pub struct LayoutHint {
+    last: Option<(u16,String)>,
+    hint: Option<(String,Instant)>,
+}
+impl LayoutHint {
+    pub fn reset(&mut self)->bool { self.last=None; self.hint.take().is_some() }
+    pub fn deadline(&self)->Option<Instant>{self.hint.as_ref().map(|(_,until)|*until)}
+    pub fn active(&self,now:Instant)->Option<&str>{self.hint.as_ref().filter(|(_,until)|*until>now).map(|(label,_)|label.as_str())}
+    pub fn expire(&mut self,now:Instant)->bool{
+        if self.deadline().is_some_and(|until|until<=now){self.hint=None;true}else{false}
+    }
+    pub fn observe(&mut self,verified:bool,language:u16,label:&str,now:Instant)->bool{
+        if !verified||language==0||!(2..=3).contains(&label.len())||!label.bytes().all(|b|b.is_ascii_uppercase()){
+            return self.reset();
+        }
+        let expired=self.expire(now);
+        let Some((before,old))=self.last.as_ref()else{self.last=Some((language,label.into()));return expired;};
+        if *before==language&&old==label{return expired;}
+        let changed=*before!=language&&old!=label;
+        self.last=Some((language,label.into()));
+        if changed{self.hint=Some((label.into(),now+Duration::from_millis(1500)));true}
+        else if self.hint.as_ref().is_some_and(|(active,_)|active!=label){self.hint=None;true}
+        else{expired}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn language_hint_has_no_first_or_replayed_notification_and_expires_monotonically(){
+        let mut hint=LayoutHint::default();let now=Instant::now();
+        assert!(!hint.observe(true,0x409,"EN",now));assert_eq!(hint.active(now),None);
+        assert!(hint.observe(true,0x419,"RU",now+Duration::from_millis(250)));
+        let deadline=now+Duration::from_millis(1750);assert_eq!(hint.deadline(),Some(deadline));
+        assert_eq!(hint.active(now+Duration::from_secs(1)),Some("RU"));
+        assert!(!hint.observe(true,0x419,"RU",now+Duration::from_millis(1250)));
+        assert_eq!(hint.deadline(),Some(deadline));assert!(hint.expire(deadline));
+        assert!(!hint.observe(true,0x419,"RU",deadline));assert_eq!(hint.active(deadline),None);
+    }
+    #[test]
+    fn language_hint_never_guesses_from_aliases_failed_reads_or_hidden_scene(){
+        let mut hint=LayoutHint::default();let now=Instant::now();
+        assert!(!hint.observe(true,0x409,"EN",now));
+        assert!(!hint.observe(true,0x809,"EN",now)); // regional layout, unchanged label
+        assert!(hint.observe(true,0x419,"RU",now));
+        assert!(hint.observe(false,0x409,"EN",now));assert_eq!(hint.active(now),None);
+        assert!(!hint.observe(true,0x40a,"ES",now)); // no replay on resume
+        assert!(!hint.observe(true,0,"ES",now));
+        assert!(!hint.observe(true,0x419,"—",now));
+        assert!(!hint.observe(true,0x419,"RU",now));
+        assert!(hint.observe(true,0x409,"EN",now));assert!(hint.reset());
+        assert!(!hint.observe(true,0x419,"RU",now));assert_eq!(hint.active(now),None);
+    }
     #[test]
     fn inactive_layout_has_no_timer_and_reveal_reads_immediately() {
         for waiting in [false, true] {

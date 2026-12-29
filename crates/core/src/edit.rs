@@ -45,6 +45,11 @@ impl TextBox {
     pub fn set(&mut self, text: &str) {
         *self = Self::new(text);
     }
+    /// A plain Right may leave an editor for a sibling control only after
+    /// the caret has reached the end and no selection or IME edit remains.
+    pub fn at_end_without_selection(&self)->bool{
+        self.preedit.is_none()&&self.caret==self.anchor&&self.caret==self.len()
+    }
     pub fn selection(&self) -> (usize, usize) {
         (self.caret.min(self.anchor), self.caret.max(self.anchor))
     }
@@ -190,6 +195,19 @@ impl TextBox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_collapsed_committed_end_can_leave_the_search_editor(){
+        let mut t=TextBox::new("докер 東京");
+        assert!(t.at_end_without_selection());
+        t.go(Move::Left,false);assert!(!t.at_end_without_selection());
+        t.go(Move::End,true);assert!(!t.at_end_without_selection());
+        t.go(Move::Right,false);assert!(t.at_end_without_selection());
+        t.preedit=Some(Preedit{text:"".into(),cursor:0});assert!(!t.at_end_without_selection());
+        t.preedit=Some(Preedit{text:"変換".into(),cursor:1});assert!(!t.at_end_without_selection());
+        t.preedit=None;t.select_all();assert!(!t.at_end_without_selection());
+        t.go(Move::Right,false);assert!(t.at_end_without_selection());
+        assert!(TextBox::default().at_end_without_selection());
+    }
     #[test]
     fn typing_and_deleting_polish() {
         let mut t = TextBox::default();

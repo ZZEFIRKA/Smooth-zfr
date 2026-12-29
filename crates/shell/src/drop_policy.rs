@@ -81,6 +81,7 @@ pub(crate) struct HoverGesture {
     latest: u64,
 }
 impl HoverGesture {
+    pub fn is_active(&self)->bool{self.active.is_some()}
     pub fn observe(&mut self, origin: Origin, target: Option<Target>) -> Change {
         if origin.serial == 0 || origin.serial < self.latest || (origin.serial == self.latest && self.active != Some(origin)) {
             return Change::Ignored;

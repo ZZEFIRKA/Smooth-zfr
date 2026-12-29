@@ -34,6 +34,22 @@ pub fn system_short_date(day: smooth_core::date::Date) -> Option<String> {
     String::from_utf16(&buffer[..count - 1]).ok()
 }
 
+/// Read-only regional snapshot for the explicit bar-clock digit option. A
+/// caller with the option disabled never calls this function. Do not query
+/// arbitrary locale registry keys or alter Windows digit settings.
+pub fn regional_clock_digits()->Option<smooth_core::clock_digits::RegionalClockDigits>{
+    use windows::Win32::Globalization::{GetLocaleInfoEx,LOCALE_SISO639LANGNAME,LOCALE_IDIGITSUBSTITUTION,LOCALE_SNATIVEDIGITS};
+    let region=|what:u32|{
+        let mut buffer=[0u16;32];
+        let count=usize::try_from(unsafe{GetLocaleInfoEx(PCWSTR::null(),what,Some(&mut buffer))}).ok()?;
+        if count<=1||count>buffer.len()||buffer[count-1]!=0{return None;}
+        String::from_utf16(&buffer[..count-1]).ok()
+    };
+    let lang=region(LOCALE_SISO639LANGNAME)?;let mode=region(LOCALE_IDIGITSUBSTITUTION)?;
+    let native=region(LOCALE_SNATIVEDIGITS)?;
+    smooth_core::clock_digits::RegionalClockDigits::from_windows(&lang,&mode,&native)
+}
+
 /// Take over a string allocated by COM.
 pub fn take(p: PWSTR) -> String {
     unsafe {
@@ -218,10 +234,19 @@ pub fn typed_languages() -> Vec<String> {
     out
 }
 /// Use the input language of the foreground thread, independent of the shell locale.
-pub fn keyboard_language() -> u16 {
-    unsafe {
-        let tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
-        GetKeyboardLayout(tid).0 as usize as u16
+pub fn keyboard_language() -> u16 { keyboard_language_sample(false).0 }
+/// The already-demanded language observation, with optional read-only proof
+/// for the hint. A null foreground causes Windows' thread-0 fallback; it
+/// must never create a language-change notice. Default status label stays
+/// exactly as before. No extra layout observation or keyboard hooks.
+pub fn keyboard_language_sample(prove:bool)->(u16,bool){
+    unsafe{
+        let front=GetForegroundWindow();
+        let tid=GetWindowThreadProcessId(front,None);
+        let layout=GetKeyboardLayout(tid).0 as usize as u16;
+        let verified=prove&&!front.is_invalid()&&tid!=0&&layout!=0
+            &&GetForegroundWindow()==front&&GetWindowThreadProcessId(front,None)==tid;
+        (layout,verified)
     }
 }
 /// Only resolve a language name when its numeric identity actually changed.

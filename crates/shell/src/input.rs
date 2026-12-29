@@ -559,6 +559,26 @@ impl App {
         self.previews(hit, spot.map(|s| (s.act, s.tip)));
     }
 
+    /// Re-evaluate only a passive app hover preview, never a click/keyboard
+    /// chooser, media/shot popup, context menu, Alt+Tab or active OLE gesture.
+    pub(crate) fn reconcile_hover_previews(&mut self,changed:bool){
+        use smooth_core::config::HoverPreviews;
+        if !changed&&self.st.cfg.bar.hover_previews==HoverPreviews::Always{return;}
+        if self.shown.menu.is_some()||self.drag_hover.is_active()||!matches!(self.grab,Grab::None){return;}
+        let retire=self.soft&&self.shown.panel.as_ref().is_some_and(|p|matches!(&p.what,What::Windows(id) if !self.st.hover_previewed(id,p.monitor)));
+        if retire{self.cancel(Tick::Unhover);self.close(false);}
+        if changed{
+            let hit=self.hover.filter(|(_,slot,_)|matches!(slot,Slot::Bar(_)));
+            let spot=hit.and_then(|(w,s,p)|self.index(w).and_then(|n|self.screens[n].spot(s,p?)))
+                .filter(|(s,_)|matches!(s.act,Act::App(_))).map(|(s,_)|(s.act.clone(),s.tip.clone()));
+            if spot.is_some(){
+                // Do not touch an unrelated popup or its unhover timer on a
+                // setting change. Cancel only the now-stale app Tip wake.
+                self.cancel(Tick::Tip);
+                if self.shown.panel.is_none(){self.previews(hit,spot);}
+            }
+        }
+    }
     /// Tooltips, and pictures of an app's windows when pointing at it.
     fn previews(&mut self, hit: Option<(isize, Slot, Option<Place>)>, spot: Option<(Act, Option<String>)>) {
         self.hide_tip();
@@ -567,7 +587,7 @@ impl App {
         let rest = if calling { 450 } else { 285 };
         let windows = match (&spot, hit) {
             (Some((Act::App(id), _)), Some((w, Slot::Bar(_), _))) => self.index(w)
-                .filter(|&n| !self.st.windows_on(id, self.screens[n].m.id).is_empty()).map(|_| id.clone()),
+                .filter(|&n| self.st.hover_previewed(id,self.screens[n].m.id)).map(|_| id.clone()),
             _ => None,
         };
         if self.soft {
@@ -580,6 +600,11 @@ impl App {
                     self.cancel(Tick::Unhover);
                     self.after(Tick::Tip, 0);
                 }
+                // Several/Off may make the next app ineligible even while
+                // still on the same bar. Retire only the old passive picture
+                // instead of retaining another app's preview under its icon.
+                (None,Some(What::Windows(_))) if self.st.cfg.bar.hover_previews!=smooth_core::config::HoverPreviews::Always
+                    &&matches!(spot,Some((Act::App(_),_)))=>self.after(Tick::Unhover,260),
                 _ if over_it => self.cancel(Tick::Unhover),
                 _ => self.after(Tick::Unhover, 260),
             }
@@ -610,8 +635,14 @@ impl App {
         }
         let Some((s, r)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
         let mon = self.screens[n].m.id;
-        if let (Act::App(id), Slot::Bar(_)) = (&s.act, slot) {
-            if !self.st.windows_on(id, mon).is_empty() {
+        if let (Act::App(id), Slot::Bar(island)) = (&s.act, slot) {
+            // Recheck the new option and actual composed app membership at
+            // delayed delivery. Old default behavior remains unchanged.
+            let current=self.st.cfg.bar.hover_previews==smooth_core::config::HoverPreviews::Always
+                ||self.local_anchor_inputs_current()&&self.screens[n].profile_inputs_ready()&&self.screens[n].side.shows(island)&&self.st.bar_shows(mon,island)
+                    &&self.pointer.is_some_and(|(w,x,y)|w==win&&self.screens[n].hit(&self.st,x,y)==Some((slot,Some(place))));
+            if !current{return;}
+            if self.st.hover_previewed(id,mon) {
                 if self.soft || self.shown.panel.is_none() {
                     self.open_soft(What::Windows(id.clone()), mon, r);
                 }
@@ -2042,6 +2073,8 @@ impl App {
                 }
             }
             VK_TAB => return self.step(if shift { -1 } else { 1 }),
+            VK_LEFT | VK_RIGHT if searching&&!menu&&!ctrl&&!shift&&!win::held(VK_MENU)
+                &&!win::held(VK_LWIN)&&!win::held(VK_RWIN)&&self.search_result_side(k)=>return,
             VK_UP | VK_DOWN if menu => return self.step(if k == VK_UP { -1 } else { 1 }),
             VK_UP | VK_DOWN if searching && self.focus.is_none() => {
                 self.reveal = true;
@@ -2089,6 +2122,58 @@ impl App {
             VK_DOWN => self.go(0.0, 1.0),
             _ => {}
         }
+    }
+    /// Only plain Right beyond committed text (or the exact selected row)
+    /// enters the existing result actions. No synthetic invocation, caret
+    /// relocation, search reranking or changes to Enter/Tab/menu operations.
+    fn search_result_side(&mut self,k:VIRTUAL_KEY)->bool{
+        use crate::search_identity::{self,ArrowResultControl};
+        if !self.local_anchor_inputs_current()||self.shown.menu.is_some()
+            ||self.panel()!=Some(&What::Start)||!self.st.browsing||self.st.naming.is_some()
+            ||!matches!(self.grab,Grab::None){return false;}
+        let Some((n,slot))=self.front()else{return false;};
+        let screen=&self.screens[n];
+        // A queued key from a departed input HWND must not borrow keyboard
+        // focus back from a different foreground application.
+        if wins::foreground()!=screen.input{return false;}
+        let Some(surface)=screen.surface(slot).filter(|s|s.what==What::Start)else{return false;};
+        if surface.page.edit(Field::Search).is_none(){return false;}
+        let win=screen.input;
+        if let Some((h,s,p))=self.focus{
+            if h!=win||s!=slot{return false;}
+            let Some(spot)=surface.page.spot(p)else{return false;};
+            let key=search_identity::keyboard_key(&self.st,screen.m.id,slot,spot,None);
+            if key.is_none()||key!=self.focus_search{return false;}
+            let Some(kind)=search_identity::selected_arrow_control(&self.st,&spot.act,spot.role)else{return false;};
+            if kind!=ArrowResultControl::Row{
+                if k==VK_LEFT{
+                    // The editor retains its original caret and text. This
+                    // merely returns keyboard focus to the actual field.
+                    self.show_focus(None);
+                    self.set_field(Some(Field::Search));
+                    self.dirty|=topic::EDIT;
+                    return true;
+                }
+                return k==VK_RIGHT;
+            }
+        }else if k!=VK_RIGHT||self.st.field!=Some(Field::Search)
+            ||!self.st.drafts.get(&Field::Search).is_some_and(TextBox::at_end_without_selection){
+            return false;
+        }
+        if k!=VK_RIGHT{return false;}
+        // The wide primary/secondary card takes priority. Compact Start
+        // instead focuses that exact row's existing overflow/menu button.
+        let candidate=surface.page.order().into_iter().filter_map(|place|{
+            let spot=surface.page.spot(place)?;
+            let kind=search_identity::selected_arrow_control(&self.st,&spot.act,spot.role)?;
+            let rank=kind.priority()?;
+            if !spot.navigation_role(&self.st).focusable(){return None;}
+            let key=search_identity::keyboard_key(&self.st,screen.m.id,slot,spot,None)?;
+            Some((rank,place,key))
+        }).min_by_key(|(rank,_,_)|*rank);
+        let Some((_,place,key))=candidate else{return false;};
+        self.focus_on(n,slot,place);
+        self.focus==Some((win,slot,place))&&self.focus_search.as_ref()==Some(&key)
     }
     fn settings_page_key(&mut self,key:PageKey)->bool{
         let Some((n,slot))=self.front().filter(|(_,slot)|*slot==Slot::Sheet) else{return false;};

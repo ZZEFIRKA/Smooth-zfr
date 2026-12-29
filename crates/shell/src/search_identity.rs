@@ -209,6 +209,33 @@ pub fn resolve(st: &State, invocation: &Invocation) -> Option<(usize, Act)> {
     Some((index, action))
 }
 
+/// Classify only controls of the selected result actually rendered at the
+/// current index. Focusing this control is not authority to execute it:
+/// keyboard activation still resolves the immutable existing Invocation.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ArrowResultControl { Row,Primary,Secondary,Context }
+impl ArrowResultControl{
+    pub(crate) fn priority(self)->Option<u8>{match self{
+        Self::Primary=>Some(0),Self::Secondary=>Some(1),Self::Context=>Some(2),Self::Row=>None,
+    }}
+}
+pub(crate) fn selected_arrow_control(st:&State,act:&Act,role:crate::ui::Role)->Option<ArrowResultControl>{
+    use crate::ui::Role;
+    use ArrowResultControl::*;
+    let invocation=invocation(act)?;
+    // A changed result order must first be rendered again. In particular a
+    // selected-only card must not follow another row's stale index/label.
+    if invocation.binding.index!=st.selected{return None;}
+    let kind=match (&invocation.command,invocation.binding.selected_only,role){
+        (Command::Primary,true,Role::Button)=>Primary,
+        (Command::Secondary(_),true,Role::Button)=>Secondary,
+        (Command::Context(_),false,Role::Button)=>Context,
+        (Command::Primary,false,Role::Radio(true))=>Row,
+        _=>return None,
+    };
+    (resolve(st,invocation)?.0==st.selected).then_some(kind)
+}
+
 pub fn invocation(act: &Act) -> Option<&Invocation> {
     match act { Act::Result(v) => Some(v), _ => None }
 }
@@ -847,6 +874,33 @@ mod tests {
         st.net.wifi_adapter=Some(2);assert!(!st.wifi_prompt_current(&second));
         assert_eq!(st.field_for_action(&Act::Field(Field::WifiPassword)),None);
     }
+    #[test]
+    fn start_arrow_focus_is_only_the_selected_rendered_action_or_exact_compact_menu(){
+        use crate::ui::Role;
+        use ArrowResultControl::*;
+        let mut st=state();
+        let row=primary(&st,0,false);
+        let open=primary(&st,0,true);
+        let admin=secondary(&st,0,&Act::Admin("a".into()));
+        let compact=context(&st,0,&Menu::StartApp("a".into()));
+        let other=context(&st,1,&Menu::StartApp("b".into()));
+        assert_eq!(selected_arrow_control(&st,&row,Role::Radio(true)),Some(Row));
+        assert_eq!(selected_arrow_control(&st,&open,Role::Button),Some(Primary));
+        assert_eq!(selected_arrow_control(&st,&admin,Role::Button),Some(Secondary));
+        assert_eq!(selected_arrow_control(&st,&compact,Role::Button),Some(Context));
+        assert!(Primary.priority()<Secondary.priority()&&Secondary.priority()<Context.priority()&&Row.priority().is_none());
+        for v in [&other,&row,&Act::Admin("a".into())]{assert_eq!(selected_arrow_control(&st,v,Role::Button),None);}
+        st.results.swap(0,1);
+        for v in [&open,&admin,&compact]{assert_eq!(selected_arrow_control(&st,v,Role::Button),None);}
+        st.selected=1;
+        assert!(resolved(&st,&open).is_some()); // invocations may relocate, but focus never uses the stale row geometry.
+        assert_eq!(selected_arrow_control(&st,&open,Role::Button),None);
+        let fresh=primary(&st,1,true);
+        assert_eq!(selected_arrow_control(&st,&fresh,Role::Button),Some(Primary));
+        advance(&mut st);
+        assert_eq!(selected_arrow_control(&st,&fresh,Role::Button),None);
+    }
+
     #[test]
     fn stale_rendered_row_never_runs_the_new_action_at_its_old_index() {
         let mut st = state();

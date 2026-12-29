@@ -1022,7 +1022,7 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
         st.cfg.bar.spotify_only=true;
         let track=Track{
             app:"synthetic Spotify".into(),title:"A longer song".into(),artist:"Artist".into(),
-            cover:None,playing:true,position:60.0,duration:300.0,at:Instant::now(),
+            cover:None,playing:true,position:60.0,duration:300.0,at:Instant::now(),pill_progress:None,
             can_next:true,can_prev:true,can_toggle:true,can_seek:true,sources:2,
         };
         st.spotify.ready=true;

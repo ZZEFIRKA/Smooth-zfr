@@ -115,3 +115,33 @@ installation with synthetic local files and an already-installed OCR
 language. No production tag, installer, account, profile migration, or
 private Files changes; the previous Spotify internal-only volume contract
 stays intact.
+
+## Eighth cumulative checkpoint
+
+- Add optional running-app Lines or no ordinary markers. The old Dots,
+  positions, window actions and attention warning remain the default.
+  Separately hide the decorative edge glow without changing bar reveal,
+  reservation, wake timing or existing click targets.
+- Customize only passive task hover previews: legacy, several windows on
+  that display, or off. Explicit chooser and app/window commands stay
+  available. In Start search, plain Right from an exact confirmed field end
+  can focus the already-rendered selected result's actions; normal editing,
+  IME, Enter, Tab and launch behavior remain unchanged.
+- Optionally show Windows-observed regional digits on the taskbar clock and
+  date for the selected supported LTR locale. Off/unknown use the old ASCII
+  view. Calendar entries, timer, keystrokes, search, commands and input are
+  not transformed; this is not RTL support.
+- Optional song progress only paints the bottom of the existing media pill
+  from a fresh proved source, never requests playback data independently nor
+  introduces a new action. An optional measured keyboard-language hint uses
+  the existing layout poll and only a currently visible pill, after stronger
+  notices/timer priorities; existing keyboard operations are unchanged.
+- Add optional paired short/week and per-account compact AI meter modes for
+  already-observed seats. The legacy appearance and sampling are unchanged;
+  unreported or ambiguous observations are not turned into usage numbers.
+
+Astra's submitted vertical bar, native touch, graphics adapter stats and
+Windows 10/ARM64 review builds are independent correction lanes. None is
+part of this checkpoint or ready for a production rollout from source review
+alone. The optional Shift-click launcher also remains an isolated input
+candidate while touch ordering is evaluated.

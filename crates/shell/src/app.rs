@@ -49,6 +49,8 @@ pub enum Tick {BookSave, DragRestore,
     SpotifyVolumeExpiry,
     SpotifyVolumeDrag,
     MediaRefresh,
+    /// Visual-only progress repaint or expiry; never requests media.
+    PillProgress,
     LostTrack,
     Inbox,
     Second,
@@ -911,6 +913,8 @@ impl App {
             windows::core::Error::new(windows::Win32::Foundation::E_FAIL,tr("Smooth could not safely read or preserve settings. Your existing settings were not changed. Check file access and free space, then try again."))
         })?;
         media::SPOTIFY_ONLY.store(cfg.bar.spotify_only, std::sync::atomic::Ordering::Relaxed);
+        // No optional timeline properties before a real media pill is composed.
+        media::PILL_PROGRESS.store(false,std::sync::atomic::Ordering::Relaxed);
         let look = util::system_look();
         win::register()?;
         let host = win::host()?;
@@ -1071,6 +1075,7 @@ impl App {
         a.update_drop_access();
         a.tidy();
         a.look();
+        a.refresh_regional_clock_digits();
         a.windows();
         a.build()?;
         a.take_over();
@@ -1307,6 +1312,17 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 && surface.page.has_action(|a| matches!(a, Act::SwitchLayout))))
     }
 
+    /// Only the existing keyboard observer and an already composed normal
+    /// pill can grant this hint; never add a poll or show a hidden pill.
+    fn layout_hint_allowed(&self,layout_visible:bool)->bool{
+        layout_visible&&self.st.cfg.general.layout_language_hint&&self.visible&&!self.run.hands_off
+            &&!self.run.trial&&!self.quit&&!self.game&&!self.native_move_size&&self.native_editor.is_none()
+            &&self.display_focus_current()&&!matches!(self.st.field,Some(Field::CustomShortcut(_)))
+            &&self.screens.iter().any(|s|s.side==Side::Here&&s.profile_inputs_ready()&&!self.covered.contains(&s.m.id)
+                &&self.st.bar_shows(s.m.id,Island::Pill)&&s.surface(Slot::Bar(Island::Pill)).is_some_and(|p|p.what==What::Island(Island::Pill)))
+    }
+    fn clear_layout_hint(&mut self){if self.st.layout_hint.reset(){self.dirty|=topic::PILL;}}
+
     /// The comparison might be open through Settings search on another page.
     /// Check the actual composed refresh control; an unrelated search cannot
     /// accidentally start recurring Taskband COM reads.
@@ -1457,12 +1473,24 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     fn sync_media_refresh(&mut self, composed:bool) {
         let target=self.media_refresh_target();
         let changed=self.to.media_refresh.revise(target,composed);
-        if !self.to.media_refresh.active(){self.cancel(Tick::MediaRefresh);}
+        let active=self.to.media_refresh.active();
+        let wants_progress=active&&self.pill_progress_surface_visible()&&self.st.pill()==Pill::Media;
+        let previously=media::PILL_PROGRESS.swap(wants_progress,std::sync::atomic::Ordering::Relaxed);
+        if changed||previously&&!wants_progress{self.retire_pill_progress();}
+        if !active{self.cancel(Tick::MediaRefresh);}
         else if composed && (changed || !self.waiting(Tick::MediaRefresh)){self.later(Tick::MediaRefresh,0);}
         self.sync_spotify_demand(target.is_some(),composed);
     }
+    fn retire_pill_progress(&mut self){
+        if let Some(track)=&mut self.st.track{
+            if track.pill_progress.take().is_some()&&self.st.cfg.bar.song_progress{self.dirty|=topic::PILL;}
+        }
+        self.cancel(Tick::PillProgress);
+    }
     fn clear_media_refresh(&mut self) {
         self.to.media_refresh.revise(None,false);
+        media::PILL_PROGRESS.store(false,std::sync::atomic::Ordering::Relaxed);
+        self.retire_pill_progress();
         self.cancel(Tick::MediaRefresh);
     }
     fn refresh_media(&mut self) {
@@ -1502,12 +1530,31 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.after(Tick::DesktopIndex,1200);
     }
     /// Start and stop whatever costs something, depending on what is on show.
+    fn pill_progress_surface_visible(&self)->bool{
+        if !self.visible||self.run.hands_off||self.run.trial||self.quit||!self.display_focus_current()
+            ||!self.st.cfg.bar.song_progress{return false;}
+        let visible=|h|unsafe{IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
+        self.screens.iter().any(|s|s.side==Side::Here&&s.profile_inputs_ready()&&self.st.bar_shows(s.m.id,Island::Pill)
+            &&s.surface(Slot::Bar(Island::Pill)).is_some_and(|p|p.what==What::Island(Island::Pill))
+            &&visible(s.show)&&visible(s.input))
+    }
+    fn sync_pill_progress(&mut self,composed:bool){
+        let now=Instant::now();
+        let wake=(composed&&self.pill_progress_surface_visible()&&self.st.pill()==Pill::Media)
+            .then(||self.st.pill_progress(now).and_then(|p|p.next_paint(now))).flatten();
+        if let Some(wake)=wake{self.at(Tick::PillProgress,wake);}
+        else{self.cancel(Tick::PillProgress);}
+    }
+
     fn demand(&mut self, composed: bool) {
         self.sync_desktop_index(composed);
         self.sync_notification_demand();
         if composed { self.sync_stats_scope(true); self.sync_power_scope(true); self.sync_media_refresh(true); }
         else { self.clear_stats_scope(); self.clear_power_scope(); self.clear_media_refresh(); self.revoke_spotify_demand(); self.reset_spotify_control(); }
-        match idle_poll::layout_timer(self.keyboard_layout_visible(), self.waiting(Tick::KeyboardLayout)) {
+        self.sync_pill_progress(composed);
+        let layout_visible=self.keyboard_layout_visible();
+        if !composed||!self.layout_hint_allowed(layout_visible){self.clear_layout_hint();}
+        match idle_poll::layout_timer(layout_visible, self.waiting(Tick::KeyboardLayout)) {
             TimerDemand::Cancel => self.cancel(Tick::KeyboardLayout),
             TimerDemand::Keep => {},
             TimerDemand::Now => self.after(Tick::KeyboardLayout, 0),
@@ -1559,7 +1606,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         // When does what the pill shows run out?
         let now = Instant::now();
-        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until),self.st.lock_key_hint.map(|(_,until)|until)];
+        let ends = [self.st.volume_until, self.st.toast.as_ref().map(|t| t.until), self.st.code.as_ref().map(|c| c.until), self.st.shot.map(|s| s.until),self.st.lock_key_hint.map(|(_,until)|until),self.st.layout_hint.deadline()];
         if let Some(t) = ends.into_iter().flatten().filter(|t| *t > now).min() {
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
@@ -1593,6 +1640,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.after(Tick::Inbox, 3000);
             }
             Tick::MediaRefresh => self.refresh_media(),
+            Tick::PillProgress=>{
+                // Even if proof expired or the pill's current content has
+                // changed, erase the old line from the composed surface.
+                if self.pill_progress_surface_visible(){self.dirty|=topic::PILL;}
+            }
             Tick::LostTrack => {
                 let prior=self.st.spotify.connect_selected(self.st.track.is_some()).is_some();
                 let external=self.st.external_media();
@@ -1641,16 +1693,19 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Tick::GamePointer => self.update_game_pointer(),
             Tick::KeyboardLayout => {
                 if self.keyboard_layout_visible() {
-                    let lang = util::keyboard_language();
-                    if let Some(label) = self.keyboard_label.sample(lang, Instant::now(), util::layout_label) {
+                    let now=Instant::now();
+                    let show=self.layout_hint_allowed(true);
+                    let (lang,proof)=util::keyboard_language_sample(show);
+                    if let Some(label) = self.keyboard_label.sample(lang, now, util::layout_label) {
                         let code = label.unwrap_or_else(|| "—".into());
                         if self.st.layout_code != code {
                             self.st.layout_code = code;
                             self.dirty |= topic::CLOCK;
                         }
                     }
+                    if self.st.layout_hint.observe(proof&&show,lang,&self.st.layout_code,now){self.dirty|=topic::PILL;}
                     self.after(Tick::KeyboardLayout, 250);
-                }
+                }else{self.clear_layout_hint();}
             }
             Tick::BookSave => {self.book_save();}
             Tick::Minute => {
@@ -1712,6 +1767,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Tick::Pill => {
                 let now = Instant::now();
                 if self.st.lock_key_hint.is_some_and(|(_,until)|until<=now){self.st.lock_key_hint=None;}
+                self.st.layout_hint.expire(now);
                 if self.st.toast.as_ref().is_some_and(|t| t.until <= now) {
                     self.st.toast = None;
                 }
@@ -1993,7 +2049,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if self.st.cfg.feeds.clipboard { self.to.clips.request(); }
             }
             Ev::Settings(what) => {
-                if self.st.invalidate_status_date() { self.dirty |= topic::VIEW; }
+                if self.st.invalidate_status_date() { self.dirty |= topic::VIEW | topic::CLOCK; }
                 // SPI_SETDESKWALLPAPER
                 if what == 0x14 {
                     self.wallpaper();
@@ -2005,6 +2061,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.restyle();
                     self.wallpaper();
                 }
+                self.refresh_regional_clock_digits();
                 self.after(Tick::Display, 400);
             }
             Ev::Display => {
@@ -2013,6 +2070,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.after(Tick::Display, 400);
             }
             Ev::Resumed => {
+                self.refresh_regional_clock_digits();
                 self.invalidate_display_topology();
                 self.invalidate_brightness();
                 self.after(Tick::Display, 800);
@@ -2025,7 +2083,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
             Ev::Visible(on) => {
-                if !on { self.reset_weather_detail(); self.st.retire_timer_actions(); self.local_calendar_refresh.invalidate(); self.retire_clip_ocr(); }
+                if !on { self.clear_layout_hint(); self.reset_weather_detail(); self.st.retire_timer_actions(); self.local_calendar_refresh.invalidate(); self.retire_clip_ocr(); }
                 if !on && self.st.clip_qr.take().is_some() { self.dirty |= topic::CLIP_SELECTION; }
                 if !on {self.cancel_status_drag();self.retire_rollback_preview();}
                 if self.visible!=on{self.retire_battery_edits();}
@@ -2687,7 +2745,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         };
         let media::Update{source,track,transient}=update;
         if source<self.st.media_source{return;}
-        let track=track.filter(|t|!t.title.trim().is_empty());
+        let mut track=track.filter(|t|!t.title.trim().is_empty());
+        if !self.to.media_refresh.active()||!media::PILL_PROGRESS.load(std::sync::atomic::Ordering::Relaxed){
+            if let Some(t)=&mut track{t.pill_progress=None;}
+        }
         if self.st.cfg.bar.spotify_only && track.as_ref().is_some_and(|t|!media::spotify_source(&t.app)){return;}
         let same=media::transient_previous(self.st.media_source,source,transient);
         let source_changed=self.st.media_source!=source;
@@ -2703,6 +2764,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if track.is_none() && same && self.st.track.is_some() {
             // Keep at most the existing short grace period for the exact
             // same session. Repeated absence cannot postpone retirement.
+            if let Some(previous)=&mut self.st.track{
+                if previous.pill_progress.take().is_some()&&self.st.cfg.bar.song_progress{self.dirty|=topic::PILL;}
+            }
             if !self.waiting(Tick::LostTrack){self.after(Tick::LostTrack,2200);}
             return;
         }
@@ -2710,7 +2774,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // Keep a stable pill cheap. Normal event-driven refreshes retain
         // their existing provider/library behavior, but a supplemental native
         // metadata sample must not start a Spotify Web or local library read.
-        if self.st.track==track{return;}
+        if self.st.track==track{
+            // The old equality deliberately ignores small timeline changes.
+            // Rebind the passive progress proof on each accepted actual read
+            // without manufacturing a new song/cover or a Web request.
+            if let (Some(prior),Some(next))=(&mut self.st.track,&track){
+                let now=Instant::now();
+                let changed=prior.pill_progress.and_then(|p|p.fraction(now))!=next.pill_progress.and_then(|p|p.fraction(now));
+                prior.pill_progress=next.pill_progress;
+                if changed&&self.st.cfg.bar.song_progress{self.dirty|=topic::PILL;}
+            }
+            return;
+        }
         let music_ready=self.spotify_visible&&self.spotify_transition.is_none()&&self.spotify_initial_queue.is_none()&&self.spotify_music_composed();
         let st=&mut self.st;
         if !probe && music_ready && track.as_ref().is_none_or(|t|media::spotify_source(&t.app))
@@ -3487,6 +3562,27 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     // The desktop around.
 
+    /// Refresh only on explicit enable/language/Windows settings/resume. Do
+    /// not query native preferences during painting, previews or idle ticks.
+    fn refresh_regional_clock_digits(&mut self){
+        let language=self.st.cfg.general.language.resolve(self.st.look.language);
+        let enabled=self.st.cfg.general.regional_clock_digits&&!self.run.hands_off&&!self.run.trial
+            && smooth_core::clock_digits::RegionalClockDigits::supports(language);
+        let next=if enabled{util::regional_clock_digits().filter(|set|set.matches(language))}else{None};
+        if self.st.regional_clock_digits!=next{
+            self.st.regional_clock_digits=next;
+            self.st.invalidate_status_date();
+            self.st.retire_panel_merge();self.cancel_status_drag();
+            // The new glyph measurements can move a bar hit to another slot.
+            // Revoke old targets on every monitor before repainting the map.
+            for screen in &mut self.screens{screen.invalidate_profile_inputs();}
+            if self.hover.is_some_and(|(_,slot,_)|matches!(slot,Slot::Bar(_))){self.hover=None;self.shown.tip=None;self.cancel(Tick::Tip);}
+            if self.focus.is_some_and(|(_,slot,_)|matches!(slot,Slot::Bar(_))){self.show_focus(None);}
+            // Status does not subscribe to VIEW alone: equal-width native
+            // digits must repaint immediately, even in minute-only mode.
+            self.dirty|=topic::VIEW|topic::CLOCK;
+        }
+    }
     /// Everything about how it looks: language, colours, motion.
     pub fn look(&mut self) {
         let (cfg, sys) = (&self.st.cfg, self.st.look);
@@ -3570,6 +3666,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Observation::new(epoch,all.iter().map(|m|(m.id,Display{name:m.name.clone(),primary:m.primary,x:m.x,y:m.y,w:m.w,h:m.h,scale_bits:m.scale.to_bits()})).collect())
     }
     fn build(&mut self) -> Result<()> {
+        self.clear_layout_hint();
         self.revoke_desktop_index();
         keys::configure_system_tools(false,&[]);
         keys::configure_lock_hint(false);
@@ -3608,6 +3705,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
+        self.clear_layout_hint();
         self.calendar_wheel.reset();
         self.revoke_desktop_index();
         self.st.retire_timer_actions();
@@ -4299,6 +4397,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.after(Tick::Save, 1500);
         }
         self.activated();
+        self.reconcile_hover_previews(false);
         if let Some(p) = &self.passing {
             if let Some(h) = self.st.wins.iter().find(|w| !w.minimized && !p.known.contains(&w.hwnd)).map(|w| w.hwnd) {
                 self.pass_to(h);
@@ -4462,6 +4561,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.after(Tick::Look, 400);
             }
         }
+        if self.st.cfg.general.layout_language_hint&&!self.layout_hint_allowed(self.keyboard_layout_visible()){self.clear_layout_hint();}
         self.sync_media_refresh(false);
     }
     /// Has the pill something to say that is worth coming out for? Over a video only the volume is.
@@ -5217,6 +5317,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.return_keyboard();
             self.before = 0;
         }
+        self.reconcile_hover_previews(false);
         self.watch_outside();
     }
     /// The direct calls from a mouse press open passive context menus.
@@ -6291,12 +6392,18 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        if was.bar.edge_glow&&!self.st.cfg.bar.edge_glow {
+            for screen in &self.screens{screen.clear_edge_glow();}
+        }
+        if was.bar.hover_previews!=self.st.cfg.bar.hover_previews{self.reconcile_hover_previews(true);}
+        if was.general.layout_language_hint!=self.st.cfg.general.layout_language_hint{self.clear_layout_hint();}
         if !was.bar.locked&&self.st.cfg.bar.locked{self.cancel_locked_layout_drag();}
         if was.general.switch_this_screen!=self.st.cfg.general.switch_this_screen{
             self.cancel_switch_for_action();
         }
         self.st.theme_share_changed(&was);
-        let date_changed = was.general.status_date != self.st.cfg.general.status_date;
+        let date_changed = was.general.status_date != self.st.cfg.general.status_date
+            || was.general.regional_clock_digits != self.st.cfg.general.regional_clock_digits;
         let desktop_index_changed=was.bar.virtual_desktop_indicator!=self.st.cfg.bar.virtual_desktop_indicator;
         if desktop_index_changed{self.revoke_desktop_index();}
         if date_changed { self.st.invalidate_status_date(); }
@@ -6469,7 +6576,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _=self.to.net.send(net::Cmd::BluetoothDevices);
             }
         }
+        if was.bar.song_progress!=now.bar.song_progress{
+            media::PILL_PROGRESS.store(false,std::sync::atomic::Ordering::Relaxed);
+            self.retire_pill_progress();
+            self.dirty|=topic::PILL;
+        }
         if was.bar.spotify_only != now.bar.spotify_only {
+            self.retire_pill_progress();
             self.reset_spotify_control();
             media::SPOTIFY_ONLY.store(now.bar.spotify_only, std::sync::atomic::Ordering::Relaxed);
             if now.bar.spotify_only && self.st.track.as_ref().is_some_and(|t|!media::spotify_source(&t.app)){
@@ -6501,6 +6614,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             // Keep the colour preview responsive. Rebuild composition resources once
             // after the last slider update, not continuously while dragging.
             self.later(Tick::Restyle, 95);
+        }
+        if was.general.regional_clock_digits!=now.general.regional_clock_digits||was.general.language!=now.general.language{
+            self.refresh_regional_clock_digits();
         }
         let rebuild = was.general.interface_percent() != now.general.interface_percent()
             || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens;
@@ -6565,7 +6681,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if was.alerts.agents != now.alerts.agents {
             self.after(Tick::Agents, 0);
         }
-        if was.ai != now.ai {
+        if now.ai.refresh_after_edit(&was.ai) {
             self.after(Tick::Limits, 0);
         }
         if now.general.updates && !was.general.updates {

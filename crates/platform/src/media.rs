@@ -14,6 +14,9 @@ type Manager = GlobalSystemMediaTransportControlsSessionManager;
 
 #[path = "media_refresh.rs"]
 mod refresh;
+#[path="media_progress.rs"]
+mod progress;
+pub use progress::ProgressObservation;
 pub use refresh::{Consumer, RefreshGate, RefreshLease, RefreshTarget, transient_previous, transport_source, visible_consumer};
 use refresh::{ArtworkRetry, SongEvidence, ToggleMode, retry_explicit, toggle_mode};
 
@@ -47,6 +50,8 @@ pub struct Track {
     pub position: f64,
     pub duration: f64,
     pub at: Instant,
+    /// Optional passive timeline evidence; not the existing seek/control lease.
+    pub pill_progress:Option<ProgressObservation>,
     pub can_next: bool,
     pub can_prev: bool,
     pub can_toggle:bool,
@@ -356,6 +361,7 @@ fn read(s: &Session, song: &Song, sources: usize, live:impl Fn()->bool) -> Resul
     if !song.present { return Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL)); }
     let app=s.SourceAppUserModelId()?.to_string();
     require()?;
+    let started=Instant::now();
     let i = s.GetPlaybackInfo().ok();
     require()?;
     let c = i.as_ref().and_then(|i|i.Controls().ok());
@@ -371,15 +377,28 @@ fn read(s: &Session, song: &Song, sources: usize, live:impl Fn()->bool) -> Resul
     // Some desktop providers expose metadata/transport before publishing a
     // timeline (especially when minimized). Missing optional timing must not
     // suppress the actual title and controls; no timeline means no seek bar.
-    let timeline=(||->Result<(f64,f64)> {
+    let timeline=(||->Result<(f64,f64,Option<ProgressObservation>)> {
         let t=s.GetTimelineProperties()?;
-        let duration=(t.EndTime()?.Duration as f64 / TICKS-t.StartTime()?.Duration as f64 / TICKS).max(0.0);
+        let end=t.EndTime()?.Duration as f64/TICKS;
+        let start=t.StartTime()?.Duration as f64/TICKS;
+        let duration=(end-start).max(0.0);
         let stamp=t.LastUpdatedTime()?.UniversalTime as f64/TICKS-11_644_473_600.0;
+        let raw=t.Position()?.Duration as f64/TICKS;
+        let sampled=Instant::now();
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0,|d|d.as_secs_f64());
         let age=if playing&&stamp>1e9{(now-stamp).clamp(0.0,6.0*3600.0)}else{0.0};
-        Ok(((t.Position()?.Duration as f64/TICKS+age).max(0.0),duration))
+        // GSMTC Position is relative to the provider timeline, current as
+        // of LastUpdatedTime. The same already-read PlaybackInfo may report
+        // an optional actual rate. Do not guess its rate or seek capability.
+        let known_phase=matches!(phase,Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing|GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused));
+        let progress=if PILL_PROGRESS.load(Ordering::Relaxed)&&known_phase&&stamp>1e9{
+            let rate=if playing{i.as_ref().and_then(|v|v.PlaybackRate().ok()).and_then(|r|r.Value().ok())}else{None};
+            ProgressObservation::native(raw-start,duration,now-stamp,playing,rate,started,sampled)
+        }else{None};
+        // Existing Home/Spotify seek behavior remains exactly as before.
+        Ok(((raw+age).max(0.0),duration,progress))
     })().ok();
-    let (position,duration)=timeline.unwrap_or((0.0,0.0));
+    let (position,duration,pill_progress)=timeline.unwrap_or((0.0,0.0,None));
     require()?;
     Ok(Track {
         app,
@@ -389,6 +408,7 @@ fn read(s: &Session, song: &Song, sources: usize, live:impl Fn()->bool) -> Resul
         playing,
         position,duration,
         at: Instant::now(),
+        pill_progress,
         can_next: c.as_ref().is_some_and(|c|c.IsNextEnabled().unwrap_or(false)),
         can_prev: c.as_ref().is_some_and(|c|c.IsPreviousEnabled().unwrap_or(false)),
         can_toggle:c.as_ref().is_some_and(|c|toggle_mode(playing,c.IsPlayPauseToggleEnabled().unwrap_or(false),c.IsPlayEnabled().unwrap_or(false),c.IsPauseEnabled().unwrap_or(false)).is_some()),
@@ -398,6 +418,9 @@ fn read(s: &Session, song: &Song, sources: usize, live:impl Fn()->bool) -> Resul
 }
 
 pub static SPOTIFY_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Collection of optional passive timeline proof is off unless chosen; no
+/// new worker, poll interval or provider API call is introduced.
+pub static PILL_PROGRESS:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 pub fn spotify_source(id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
     lower == "spotify" || lower == "spotify.exe" || lower.ends_with("\\spotify.exe") || lower.starts_with("spotifyab.spotifymusic_") || lower == "spotify.spotify"
@@ -680,7 +703,7 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                 song=Default::default();
             }
             let now=watch.as_ref().and_then(|w|read(&w.session,&song,all.len(),||true).ok()).filter(|t|!t.title.trim().is_empty());
-            if now!=last {
+            if now!=last||now.as_ref().and_then(|t|t.pill_progress).is_some()!=last.as_ref().and_then(|t|t.pill_progress).is_some() {
                 last=now.clone();
                 let update=Update {source,transient:now.is_none() && watch.is_some(),track:now};
                 if let Some(l)=song.evidence.publish() {

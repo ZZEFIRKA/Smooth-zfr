@@ -818,6 +818,7 @@ pub enum Pill {
     Agents,
     Volume,
     LockKey(os::keys::LockKind,bool),
+    LayoutLanguage(String),
     Toast,
     Shot,
     Code,
@@ -848,6 +849,7 @@ pub struct State {
     pub discord:Option<crate::discord::Voice>,
     pub discord_hover:Option<isize>,
     pub layout_code:String,
+    pub layout_hint:smooth_core::idle_poll::LayoutHint,
     pub look: os::util::SystemLook,
     pub pal: Palette,
     /// Taken from the wallpaper.
@@ -877,6 +879,8 @@ pub struct State {
     /// Cache only the explicitly requested regional date, not the clock.
     /// The bounded refresh also picks up changes to Windows' regional format.
     status_short_date: RefCell<Option<(Date, i64, Option<String>)>>,
+    /// Current exact Windows observation for an explicit local display option.
+    pub(crate) regional_clock_digits: Option<smooth_core::clock_digits::RegionalClockDigits>,
     pub desktop_index: Option<os::desktop_index::Reading>,
     pub user: String,
     /// Only enabled by the real interactive shell, never by demo/off-screen rendering.
@@ -1075,6 +1079,7 @@ impl State {
         State {
             book:Default::default(),discord_speaking:false,discord:None,discord_hover:None,
             layout_code:os::util::layout_code(),
+            layout_hint:Default::default(),
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
             config_save_pending:false,
@@ -1103,6 +1108,7 @@ impl State {
             now,
             now_utc,
             status_short_date: Default::default(),
+            regional_clock_digits: None,
             desktop_index: None,
             user: String::new(),
             current_user_picture: false,
@@ -1257,9 +1263,18 @@ impl State {
     pub fn current_clock(&self) -> String {
         smooth_core::date::wall_clock(self.now, self.h24(), self.cfg.general.clock_seconds)
     }
+    pub(crate) fn bar_digits(&self)->Option<smooth_core::clock_digits::RegionalClockDigits>{
+        if !self.cfg.general.regional_clock_digits{return None;}
+        let language=self.cfg.general.language.resolve(self.look.language);
+        self.regional_clock_digits.filter(|set|set.matches(language))
+    }
+    pub(crate) fn bar_number_text(&self,text:String)->String{
+        if let Some(set)=self.bar_digits(){set.show(&text)}else{text}
+    }
+    pub(crate) fn bar_clock(&self)->String{self.bar_number_text(self.current_clock())}
     pub fn status_date(&self) -> String {
         let day = self.today();
-        smooth_core::date::status_date(day, self.cfg.general.status_date, || {
+        let date=smooth_core::date::status_date(day, self.cfg.general.status_date, || {
             let mut cache = self.status_short_date.borrow_mut();
             if let Some((cached_day, at, value)) = cache.as_ref() {
                 // The sample is stable throughout measurement and painting.
@@ -1270,7 +1285,8 @@ impl State {
             let value = os::util::system_short_date(day);
             *cache = Some((day, self.now_utc, value.clone()));
             value
-        })
+        });
+        self.bar_number_text(date)
     }
     pub fn invalidate_status_date(&self) -> bool {
         use smooth_core::config::DateShows;
@@ -1818,6 +1834,26 @@ impl State {
         }
         self.spotify.connect_selected(false).filter(|d|!d.title.trim().is_empty())
     }
+    /// Progress always belongs to the provider whose title the pill draws:
+    /// native GSMTC first, otherwise the exact actual Connect player. A
+    /// cached remote result or another computer/device cannot fill a native
+    /// player's missing timeline.
+    pub fn pill_progress(&self,now:Instant)->Option<os::media::ProgressObservation>{
+        if !self.cfg.bar.song_progress{return None;}
+        if let Some(track)=&self.track{
+            return (self.media_source!=0&&!track.title.trim().is_empty())
+                .then_some(track.pill_progress).flatten().filter(|p|p.fraction(now).is_some());
+        }
+        let q=&self.spotify;
+        let view=crate::spotify::view_epoch();
+        if q.control_view!=view||!q.provider.is_some_and(|p|p.web&&p.view==view)
+            ||!q.web_action_ready(now)||q.auth!=crate::spotify_web::connection()||crate::spotify_web::login_pending(){return None;}
+        let player=self.pill_connect()?;
+        if player.id.is_empty()||player.uri.as_ref().is_none_or(|uri|uri.is_empty()){return None;}
+        let (position,duration)=player.progress?;
+        os::media::ProgressObservation::measured_web(position,duration,q.player_observed_at?)
+            .filter(|p|p.fraction(now).is_some())
+    }
     pub fn spotify_control(&self)->Option<&(crate::spotify_volume::Source,u8)>{
         if self.external_media()||self.spotify.control_view!=crate::spotify::view_epoch()
             ||!self.spotify.provider.is_some_and(|p|p.web&&p.view==self.spotify.control_view)
@@ -1875,6 +1911,12 @@ impl State {
             .filter(|w| !self.own_only(monitor) || w.monitor == monitor)
             .collect()
     }
+    /// Only automatic hover eligibility. Explicit chooser/Window/drag and
+    /// Alt+Tab actions must continue to use the unchanged task membership.
+    pub(crate) fn hover_previewed(&self,id:&str,monitor:isize)->bool{
+        let policy=self.cfg.bar.hover_previews;
+        policy!=smooth_core::config::HoverPreviews::Never&&policy.allows(self.windows_on(id,monitor).len())
+    }
     pub(crate) fn discord_on_task(&self,id:&str,monitor:isize)->Option<crate::discord::Voice> {
         if unresolved_window(id)||!self.catalog_id_unambiguous(id){return None;}
         let voice=self.discord?;
@@ -1902,6 +1944,8 @@ impl State {
             Pill::Timer
         } else if let Some((event,_))=self.lock_key_hint.filter(|(event,until)|self.cfg.general.lock_key_hint&&*until>now&&os::keys::lock_hint_valid(event.sample.revision)){
             Pill::LockKey(event.kind,event.sample.on)
+        } else if let Some(code)=self.layout_hint.active(now).filter(|_|self.cfg.general.layout_language_hint){
+            Pill::LayoutLanguage(code.into())
         } else if self.track.is_some()||self.pill_connect().is_some() {
             Pill::Media
         } else if let Some(i) = self.next_event() {
@@ -2025,6 +2069,26 @@ mod tests {
         assert!(st.events.is_empty()&&st.own.is_empty());
         st.local_calendar.clear();
         assert!(st.agenda(day).is_empty());
+    }
+    #[test]
+    fn hover_preview_policy_counts_exact_display_members_without_changing_explicit_windows(){
+        use smooth_core::{config::{AppsOn,HoverPreviews::*},tasks::Task};
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        st.cfg.bar.all_screens=true;st.cfg.bar.apps_on=AppsOn::Own;st.main=1;
+        st.display_profiles.replace(vec![(1,"first".into()),(2,"second".into())]);
+        let window=|hwnd,pid,monitor|os::wins::Win{hwnd,pid,monitor,title:"fixture".into(),aumid:String::new(),exe:String::new(),minimized:false,extent:(100,100)};
+        st.wins=vec![window(10,1,1),window(20,2,2)];
+        st.tasks=vec![Task{id:"fixture".into(),windows:vec![10,20],pinned:true}];
+        assert!(st.hover_previewed("fixture",1));assert!(st.hover_previewed("fixture",2));
+        st.cfg.bar.hover_previews=Several;
+        assert!(!st.hover_previewed("fixture",1));assert!(!st.hover_previewed("fixture",2));
+        assert_eq!(st.windows_on("fixture",2).iter().map(|w|w.hwnd).collect::<Vec<_>>(),[20]);
+        st.cfg.bar.apps_on=AppsOn::Everywhere;
+        assert!(st.hover_previewed("fixture",1));assert!(st.hover_previewed("fixture",2));
+        st.cfg.bar.hover_previews=Never;
+        assert!(!st.hover_previewed("fixture",1));assert!(!st.hover_previewed("fixture",2));
+        assert_eq!(st.windows_on("fixture",1).iter().map(|w|w.hwnd).collect::<Vec<_>>(),[10,20]);
+        assert!(!st.hover_previewed("missing",1));
     }
     #[test]
     fn hsl_edits_keep_other_axes_even_at_black_and_grey(){

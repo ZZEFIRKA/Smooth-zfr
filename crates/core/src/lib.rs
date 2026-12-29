@@ -47,6 +47,7 @@ pub mod settings_display;
 pub mod settings_search;
 pub mod stash;
 pub mod clipboard_colour;
+pub mod clock_digits;
 pub mod switch_capture;
 pub mod store;
 pub mod tasks;

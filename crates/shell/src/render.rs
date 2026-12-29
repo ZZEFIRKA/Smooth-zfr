@@ -739,6 +739,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         position: 83.0,
         duration: 214.0,
         at: Instant::now(),
+        pill_progress: None,
         can_next: true,
         can_prev: true,
         can_toggle:true,

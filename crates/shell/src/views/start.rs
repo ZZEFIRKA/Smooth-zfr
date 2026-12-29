@@ -541,6 +541,10 @@ fn ui_polish_search_compact_keeps_launch_preview_and_complete_context_actions() 
                 if compact { assert!(area.w >= pw - 2.0 * PAD - 0.1); }
                 else { assert!(area.w < pw * 0.65); }
                 assert_eq!(ui.out.spots.iter().any(|s| crate::search_identity::invocation(&s.act).is_some_and(|a| a.is_primary() && a.index_hint() == 1)), !compact);
+                use crate::search_identity::{selected_arrow_control,ArrowResultControl};
+                let card=ui.out.spots.iter().filter_map(|s|selected_arrow_control(&st,&s.act,s.role))
+                    .any(|k|k==ArrowResultControl::Primary);
+                assert_eq!(card,!compact);
                 p.inner(rect(0.0, 0.0, area.w, total), |p| {
                     let mut ui = Ui::new(p, &st, ctx);
                     body(&mut ui);
@@ -556,6 +560,8 @@ fn ui_polish_search_compact_keeps_launch_preview_and_complete_context_actions() 
                     if !menus.is_empty() {
                         assert!(menus[0].label.contains(app_id));
                         assert!(menus[1].label.contains(file));
+                        assert_eq!(selected_arrow_control(&st,&menus[0].act,menus[0].role),None);
+                        assert_eq!(selected_arrow_control(&st,&menus[1].act,menus[1].role),Some(ArrowResultControl::Context));
                     }
                     for (i, spot) in ui.out.spots.iter().enumerate() {
                         let r = spot.r;

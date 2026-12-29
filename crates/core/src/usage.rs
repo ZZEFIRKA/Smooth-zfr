@@ -29,6 +29,28 @@ pub struct Plan {
     pub spare: u32,
 }
 
+/// A read-only bar presentation of a provider window. No inference of
+/// reset, balance, account identity or missing percentage is made here.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub enum LimitSample {
+    Absent,
+    Unmeasured,
+    Measured(f32),
+}
+impl LimitSample {
+    pub fn from_window(w:&Window,now:i64)->Self{
+        w.measured(now).map_or(Self::Unmeasured,Self::Measured)
+    }
+    pub fn used(self)->Option<f32>{
+        match self{Self::Measured(v)=>Some(v),_=>None}
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct LimitPair {
+    pub session:LimitSample,
+    pub week:LimitSample,
+}
+
 /// Something worth telling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Turn {
@@ -98,6 +120,22 @@ impl Plan {
     /// Local history is not proof of the current signed-in account.
     pub fn historical(&self) -> bool {
         matches!(self.id.as_str(), CLAUDE_HISTORY | CODEX_HISTORY)
+    }
+    /// Optional compact pair: a uniquely reported aggregate short rolling
+    /// session (a positive sub-day duration), and an exactly seven-day
+    /// window. Do not assign arbitrary monthly/model-specific/unknown
+    /// duration limits to either slot or duplicate a single reading.
+    pub fn bar_pair(&self,now:i64)->LimitPair{
+        fn one<'a>(mut windows:impl Iterator<Item=&'a Window>,now:i64)->LimitSample{
+            let Some(w)=windows.next()else{return LimitSample::Absent;};
+            if windows.next().is_some(){LimitSample::Unmeasured}else{LimitSample::from_window(w,now)}
+        }
+        if self.historical(){return LimitPair{session:LimitSample::Absent,week:LimitSample::Absent};}
+        let whole=||self.windows.iter().filter(|w|w.label.is_empty());
+        LimitPair{
+            session:one(whole().filter(|w|w.length>0&&w.length<DAY),now),
+            week:one(whole().filter(|w|w.length==7*DAY),now),
+        }
     }
     /// The one number that stands for the whole plan.
     pub fn main(&self, which: Number, now: i64) -> Option<Window> {
@@ -583,4 +621,55 @@ mod tests {
     fn says_it_once() {
         assert_eq!([turn(89.0, 91.0), turn(91.0, 95.0), turn(95.0, 89.0), turn(95.0, 0.0), turn(0.0, 10.0)], [Some(Turn::NearlyOut), None, None, Some(Turn::Fresh), None]);
     }
+    #[test]
+    fn paired_bar_limits_never_relabel_or_duplicate_an_unrelated_window(){
+        let mut model=win(99.0,200,7*DAY);model.label="Specific model".into();
+        let other=win(80.0,200,30*DAY);
+        let daily=win(70.0,200,DAY);
+        let unknown=win(60.0,0,0);
+        let p=Plan{windows:vec![model,other,daily,unknown,win(40.0,200,18000)],..Default::default()};
+        assert_eq!(p.bar_pair(100),LimitPair{session:LimitSample::Measured(40.0),week:LimitSample::Absent});
+        let p=Plan{windows:vec![win(23.0,300,7*DAY)],..Default::default()};
+        assert_eq!(p.bar_pair(100),LimitPair{session:LimitSample::Absent,week:LimitSample::Measured(23.0)});
+    }
+    #[test]
+    fn paired_bar_limits_respect_exact_reset_and_disambiguation(){
+        let short=win(0.0,100,18000);let week=win(100.0,200,7*DAY);
+        let mut p=Plan{windows:vec![week.clone(),short.clone()],..Default::default()};
+        assert_eq!(p.bar_pair(99),LimitPair{session:LimitSample::Measured(0.0),week:LimitSample::Measured(100.0)});
+        assert_eq!(p.bar_pair(100),LimitPair{session:LimitSample::Unmeasured,week:LimitSample::Measured(100.0)});
+        assert_eq!(p.bar_pair(200),LimitPair{session:LimitSample::Unmeasured,week:LimitSample::Unmeasured});
+        p.windows.push(win(5.0,300,14400));
+        assert_eq!(p.bar_pair(70).session,LimitSample::Unmeasured);
+        p.windows=vec![win(f32::NAN,300,18000),win(50.0,-1,7*DAY)];
+        assert_eq!(p.bar_pair(100),LimitPair{session:LimitSample::Unmeasured,week:LimitSample::Unmeasured});
+        p.id=CODEX_HISTORY.into();
+        assert_eq!(p.bar_pair(100),LimitPair{session:LimitSample::Absent,week:LimitSample::Absent});
+    }
+    #[test]
+    fn optional_ai_display_does_not_change_old_detail_seats_or_default_encoding(){
+        use crate::config::{BarLimits,Config,Detail};
+        let raw="[ai]\ndetail = 'names'\nnumber = 'week'\ncount = 'used'\n[ai.accounts]\n'private' = 'hidden'\n";
+        let cfg=Config::parse(raw);
+        assert!(!cfg.ai.both);assert_eq!(cfg.ai.bar_limits,BarLimits::Legacy);
+        assert_eq!(cfg.ai.detail,Detail::Names);
+        let encoded=toml::to_string(&cfg).unwrap();
+        let keys=encoded.parse::<toml::Table>().unwrap();
+        let ai=keys["ai"].as_table().unwrap();
+        assert!(!ai.contains_key("both")&&!ai.contains_key("bar_limits"));
+        let mut opt=cfg.clone();opt.ai.both=true;opt.ai.bar_limits=BarLimits::Marks;
+        let encoded=toml::to_string(&opt).unwrap();
+        assert_eq!(Config::parse(&encoded),opt);
+        assert!(Config::downgrade_profile(encoded.as_bytes().to_vec()));
+        assert!(!Config::downgrade_profile(encoded.replace("bar_limits = \"marks\"","bar_limits = \"future\"").into_bytes()));
+        assert!(!Config::downgrade_profile(encoded.replace("both = true","both = 'true'").into_bytes()));
+        assert_eq!(opt.ai.detail,cfg.ai.detail);assert_eq!(opt.ai.number,cfg.ai.number);
+        assert_eq!(opt.ai.accounts,cfg.ai.accounts);
+        assert!(!opt.ai.refresh_after_edit(&cfg.ai));
+        let mut source_changed=opt.ai.clone();source_changed.codex=!cfg.ai.codex;
+        assert!(source_changed.refresh_after_edit(&cfg.ai));
+        let p=Plan{id:"private".into(),..Default::default()};
+        assert_eq!(seats(&opt.ai,&[p]),[Seat::Hidden]);
+    }
+
 }
