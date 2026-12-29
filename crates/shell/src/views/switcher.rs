@@ -78,6 +78,55 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     ((cols as f32 * w + 2.0 * PAD).max(260.0), n.div_ceil(cols) as f32 * h + 2.0 * PAD + filter)
 }
 
+/// The stock grid may compute a zero-width tile when the number of window
+/// titles cannot fit into genuinely keyboard-reduced height. Check the actual
+/// glass, with filter space subtracted, before reusing the normal grid.
+pub(crate) fn grid_fits(st:&State,ctx:Ctx,glass:smooth_core::Rect)->bool{
+    let n=st.switch.len();let filter=if st.draft(Field::Filter).is_empty(){0.}else{40.};
+    let area=glass.inset(PAD,PAD);
+    if n==0{return area.w>=130.&&area.h>=90.+filter;}
+    let(cols,w,h)=grid(n,ctx);
+    w.is_finite()&&h.is_finite()&&w>=96.&&h>=66.
+        &&cols as f32*w<=area.w+0.1&&n.div_ceil(cols)as f32*h+filter<=area.h+0.1
+}
+/// A compact preview of the already selected HWND, not a second selection
+/// model. Alt+Tab, number, Left/Right and filter still traverse the complete
+/// existing switch session; Up/Down in this mode traverses it sequentially.
+/// Do not create a substitute selected handle if the state has no selection.
+pub(crate) fn draw_compact(ui:&mut Ui){
+    let(st,c)=(ui.st,ui.c);let mut area=ui.p.area().inset(12.,12.);
+    if area.w<100.||area.h<24.{return;}
+    let mut head=area.cut_top(24.);
+    let selected=st.switch.get(st.switch_selected).copied();
+    let count=if selected.is_some(){format!("{} / {}",st.switch_selected+1,st.switch.len())}else{format!("{}",st.switch.len())};
+    ui.right(&count,head.cut_right(68.),12.,600,c.dim);
+    ui.text(tr("Switch windows"),head,13.,600,c.text);
+    if !st.draft(Field::Filter).is_empty()&&area.h>=68.{
+        let mut f=area.cut_top(34.);area.cut_top(6.);
+        ui.p.icon(g::SEARCH,f.cut_left(28.),14.,c.dim);ui.edit(f,Field::Filter,"",14.);
+    }
+    let Some(win)=selected.and_then(|h|st.wins.iter().find(|w|w.hwnd==h))else{
+        if area.h>=22.{ui.center(if st.switch.is_empty(){tr("No windows")}else{tr("Switch windows")},area.cut_top(22.),12.,400,c.dim);}
+        return;
+    };
+    area.cut_top(4.);
+    if area.h<40.{return;}
+    let r=area;
+    let hit=ui.spot(r,&win.title,12.,Act::Window(win.hwnd));hit.role=Role::Radio(true);hit.glow=Some(12.);
+    ui.out.ring=Some((r,12.));
+    let id=st.owner.get(&win.hwnd).cloned().unwrap_or_default();
+    let mut line=area.cut_top(34.).inset(6.,4.);
+    if st.cfg.bar.switch_close{ui.icon_button(line.cut_right(26.).center(24.,24.),g::CLOSE,tr("Close"),Act::CloseWindow(win.hwnd));}
+    ui.picture(&IconRef::App(id.clone()),line.cut_left(22.).center(18.,18.));line.cut_left(6.);
+    ui.text(&win.title,line,12.5,600,c.text);
+    let shot=area.inset(7.,6.);
+    if shot.w>=20.&&shot.h>=20.{
+        ui.p.fill(shot,10.,c.card);
+        if win.minimized{let side=48.0_f32.min(shot.w).min(shot.h);ui.picture(&IconRef::App(id),shot.center(side,side));}
+        ui.out.thumbs.push((win.hwnd,shot));
+    }
+}
+
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area().inset(PAD, PAD);
@@ -212,6 +261,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mandatory_titles_can_exceed_a_keyboard_reduced_grid(){
+        let ctx=Ctx{apps:7,monitor:9,w:940.,h:240.};
+        assert_eq!(grid(45,ctx).1,0.,"the normal thumbnail-only grid has no viable card");
+        let full=Ctx{h:864.,..ctx};assert!(grid(45,full).1>0.);
+    }
     #[test]
     fn a_short_last_row_stands_in_the_middle() {
         let cells = |n, cols| (0..n).map(|i| cell(i, n, cols)).collect::<Vec<_>>();

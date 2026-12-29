@@ -522,13 +522,24 @@ fn revoke_strip_authority() {
         }
     }
 }
-fn begin_request(h:isize,window:u64,ticket:strip_model::Ticket)->Option<u64>{
+use smooth_core::vertical_geometry::Side as StripSide;
+// The helper can only apply the exact rectangle and edge published for this request.
+// Encode signed coordinates losslessly, reserving zero for a missing property.
+fn strip_proof(target:&strip_model::Target)->[(PCWSTR,u64);5]{
+    let [l,t,r,b]=target.rect().map(|n|u64::from(n as u32)+1);
+    let side=match target.side{StripSide::Left=>1,StripSide::Right=>2,StripSide::Top=>3,StripSide::Bottom=>4};
+    [(w!("SmoothZfrStripSide"),side),(w!("SmoothZfrStripLeft"),l),(w!("SmoothZfrStripTop"),t),
+     (w!("SmoothZfrStripRight"),r),(w!("SmoothZfrStripBottom"),b)]
+}
+fn begin_request(h:isize,window:u64,ticket:strip_model::Ticket,target:&strip_model::Target)->Option<u64>{
     let lease=strip_authority();
     if lease.get(&h)!=Some(&ticket.revision) || !owned_strip_window(h)
         || property_value(h,STRIP_WINDOW)!=Some(window)
         || property_value(h,STRIP_REVISION)!=Some(ticket.revision) || property_value(h,STRIP_EPOCH)!=Some(ticket.epoch)
         || ready_epoch()!=Some(ticket.epoch)||!hidden(){return None;}
     let nonce=next_cookie()?;
+    if property_value(h,STRIP_REQUEST).is_some(){return None;}
+    for (name,value) in strip_proof(target){if !set_value(h,name,value){return None;}}
     set_value(h,STRIP_REQUEST,nonce).then_some(nonce)
 }
 fn revoke_request(h:isize,window:u64,nonce:u64){
@@ -580,7 +591,7 @@ fn observe_strip(target: &strip_model::Target) -> strip_model::Observation {
         return strip_model::Observation::Unknown;
     }
     let coords = |r: RECT| [r.left,r.top,r.right,r.bottom];
-    target.observe(&crate::util::text(&info.szDevice), coords(info.monitorInfo.rcMonitor), coords(info.monitorInfo.rcWork))
+    target.observe(target.monitor,&crate::util::text(&info.szDevice), coords(info.monitorInfo.rcMonitor), coords(info.monitorInfo.rcWork))
 }
 fn retry_current(ticket: strip_model::Ticket, h:isize, active:&AtomicBool, revision:&AtomicU64) -> bool {
     let a=active.load(SeqCst);
@@ -637,8 +648,11 @@ impl Strip {
             budget: Default::default(), submitted: Instant::now() }
     }
     pub fn set(&mut self, m: &crate::util::Monitor, top: bool, height: i32) {
+        self.set_side(m,if top{StripSide::Top}else{StripSide::Bottom},height);
+    }
+    pub fn set_side(&mut self,m:&crate::util::Monitor,side:StripSide,depth:i32){
         if self.window==0{return;}
-        let Some(target) = strip_model::Target::new(m.id,m.name.clone(),m.x,m.y,m.w,m.h,top,height) else { return; };
+        let Some(target)=strip_model::Target::new(m.id,&m.name,m.x,m.y,m.w,m.h,side,depth) else{return;};
         if self.desired.as_ref() == Some(&target) { return; }
         let Some(rev)=claim_strip_revision(self.hwnd) else {
             // Do not allow an earlier request to apply a now-unproved strip.
@@ -736,12 +750,12 @@ fn send_out(h:isize,window:u64,target:&strip_model::Target,ticket:strip_model::T
     let owner=unsafe{GetCurrentProcessId()};
     let Some(birth)=process_birth(owner) else{return;};
     let Ok(exe) = std::env::current_exe() else { return };
-    let Some(nonce)=begin_request(h,window,ticket) else{return;};
+    let Some(nonce)=begin_request(h,window,ticket,target) else{return;};
     let (x,y,w,height,reserved)=target.geometry();
     let args=[h as i64,owner as i64,birth as i64,ticket.epoch as i64,ticket.revision as i64,window as i64,nonce as i64,
         ticket.explorer.0 as i64,ticket.explorer.1 as i64,target.monitor as i64,
-        x as i64,y as i64,w as i64,height as i64,if target.top(){1}else{0},reserved as i64];
-    let child=Command::new(exe).arg(PLACE).args(args.map(|n|n.to_string())).arg(&target.name)
+        x as i64,y as i64,w as i64,height as i64];
+    let child=Command::new(exe).arg(PLACE).args(args.map(|n|n.to_string())).arg(strip_model::edge_code(target.side)).arg(reserved.to_string()).arg(&target.name)
         .creation_flags(CREATE_NO_WINDOW.0).spawn();
     let Ok(mut child)=child else{revoke_request(h,window,nonce);return;};
     let since=Instant::now();
@@ -783,8 +797,8 @@ pub fn place(args:&[String]) {
         let birth=birth.parse::<u64>().ok()?;
         let ticket=strip_model::Ticket{epoch:epoch.parse().ok()?,revision:revision.parse().ok()?,
             explorer:(ex.parse().ok()?,ep.parse().ok()?)};
-        let top=match top.as_str(){"1"=>true,"0"=>false,_=>return None};
-        let target=strip_model::Target::new(m.parse().ok()?,name.clone(),x.parse().ok()?,y.parse().ok()?,
+        let top=strip_model::parse_edge(top)?;
+        let target=strip_model::Target::new(m.parse().ok()?,name,x.parse().ok()?,y.parse().ok()?,
             w.parse().ok()?,height.parse().ok()?,top,reserved.parse().ok()?)?;
         Some((h,strip_model::ChildProof{owner,birth,ticket,window:window.parse().ok()?,request:request.parse().ok()?},target))
     };
@@ -793,6 +807,7 @@ pub fn place(args:&[String]) {
         if !hidden() || property_value(h,STRIP_WINDOW)!=Some(proof.window)
             || property_value(h,STRIP_REVISION)!=Some(proof.ticket.revision)
             || property_value(h,STRIP_EPOCH)!=Some(proof.ticket.epoch) || property_value(h,STRIP_REQUEST)!=Some(proof.request) {return false;}
+        if !strip_proof(&target).iter().all(|&(key,v)|property_value(h,key)==Some(v)){return false;}
         let parent=actual_parent();
         if parent!=Some(proof.owner) || strip_window_owner(h)!=parent {return false;}
         let same_image=crate::util::process_path(proof.owner).zip(crate::util::process_path(unsafe{GetCurrentProcessId()}))
@@ -802,9 +817,9 @@ pub fn place(args:&[String]) {
             primary_identity(),hidden(),actual_monitor_matches(h,&target))
     };
     if !live(){return;}
-    let [left,top,right,bottom]=target.rectangle();
+    let [left,top,right,bottom]=target.rect();
     let mut d=data(crate::util::hwnd(h));
-    d.uEdge=if target.top(){ABE_TOP}else{ABE_BOTTOM};
+    d.uEdge=match target.side{StripSide::Top=>ABE_TOP,StripSide::Bottom=>ABE_BOTTOM,StripSide::Left=>ABE_LEFT,StripSide::Right=>ABE_RIGHT};
     d.rc=RECT{left,top,right,bottom};
     // No ABM_QUERYPOS: fixed reservation only, on this checked child.
     if live(){unsafe{SHAppBarMessage(ABM_SETPOS,&mut d)};}

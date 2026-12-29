@@ -201,3 +201,55 @@ mod tests {
         assert_eq!(v, [2, 3, 1, 4]);
     }
 }
+
+/// How much of a screen's height is left above the keyboard on it, both as `left, top, right, bottom`.
+/// A small keyboard that floats somewhere, or one on another screen, takes nothing.
+pub fn above_keyboard(screen: (i32, i32, i32, i32), keyboard: (i32, i32, i32, i32)) -> i32 {
+    let (left, top, right, bottom) = (i64::from(screen.0),i64::from(screen.1),i64::from(screen.2),i64::from(screen.3));
+    let whole=(bottom-top).clamp(0,i64::from(i32::MAX));
+    let (kl,kt,kr,kb)=(i64::from(keyboard.0),i64::from(keyboard.1),i64::from(keyboard.2),i64::from(keyboard.3));
+    let across=kr.min(right)-kl.max(left);
+    let docked=right>left&&kr>kl&&kb>kt&&kb>top&&kt<bottom&&kb>=bottom-8&&across*2>right-left;
+    if docked {
+        (kt-top).clamp(0,whole) as i32
+    } else {
+        whole as i32
+    }
+}
+
+/// A temporary docked keyboard with little or no real workspace cannot
+/// host our full floating editors. Budget for the largest admitted
+/// horizontal strip and one whole Start row with header/footer intact.
+/// This never imposes a limit on stock mode or measures unavailable pixels.
+pub const TOUCH_EDITOR_MIN_HEIGHT: f32=420.0;
+pub fn touch_workspace_blocked(height:Option<f32>)->bool {
+    height.is_some_and(|h|!h.is_finite()||h<TOUCH_EDITOR_MIN_HEIGHT)
+}
+
+#[cfg(test)]
+mod touch_keyboard_tests {
+    use super::*;
+    #[test]
+    fn a_docked_keyboard_takes_room_and_a_floating_one_does_not() {
+        let screen = (0, 0, 2880, 1920);
+        assert_eq!(above_keyboard(screen, (0, 1100, 2880, 1920)), 1100);
+        assert_eq!(above_keyboard(screen, (1800, 1300, 2700, 1800)), 1920);
+        assert_eq!(above_keyboard(screen, (0, 200, 2880, 1920)), 200);
+        assert_eq!(above_keyboard(screen, (0, 0, 2880, 1920)), 0);
+        assert_eq!(above_keyboard(screen, (0,-60, 2880, 1920)), 0);
+        assert_eq!(above_keyboard((0,0,640,480),(0,160,640,480)),160);
+        assert!(touch_workspace_blocked(Some(160./2.0)));
+        assert!(touch_workspace_blocked(Some(0.)));
+        assert!(touch_workspace_blocked(Some(240.)));
+        assert!(touch_workspace_blocked(Some(419.)));
+        assert!(!touch_workspace_blocked(Some(420.)));
+        assert!(!touch_workspace_blocked(None));
+        // Hidden below the edge, and on the screen next to it.
+        assert_eq!(above_keyboard(screen, (0, 1920, 2880, 2700)), 1920);
+        assert_eq!(above_keyboard(screen, (2880, 1100, 5760, 1920)), 1920);
+        assert_eq!(above_keyboard((-1920, -200, 0, 880), (-1920, 500, 0, 880)), 700);
+        assert_eq!(above_keyboard(screen,(2880,1100,0,1920)),1920);
+        assert_eq!(above_keyboard(screen,(0,1100,2880,900)),1920);
+        assert_eq!(above_keyboard((i32::MIN,i32::MIN,i32::MAX,i32::MAX),(i32::MIN,0,i32::MAX,i32::MAX)),i32::MAX);
+    }
+}

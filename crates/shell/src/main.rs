@@ -46,6 +46,7 @@ mod diagnostics;
 mod render;
 mod search;
 mod search_identity;
+mod seek_preview;
 mod scrollbar;
 mod resume;
 mod discord;

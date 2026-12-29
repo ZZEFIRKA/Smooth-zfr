@@ -15,12 +15,15 @@ use windows::core::w;
 mod model;
 use model::{Backend, Binding, Connector, HdrAddress, Identity, Path, Registry, WriteResult};
 pub use model::{Group,GroupRequest,GroupResult,Screen, Target, merge_preview, screen_for_monitor};
+#[path="power_brightness_group_view.rs"]
+mod group_view;
+pub use group_view::GroupView;
 
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Refresh,
     Set(Target, f32),
-    SetGroup(GroupRequest),
+    SetGroup(GroupRequest,GroupView),
 }
 
 /// Topology epoch accompanies even an empty snapshot, so a queued reply from
@@ -317,11 +320,11 @@ pub fn brightness(post: Post<Snapshot>) -> Controller {
                     Cmd::Set(target,v)=>{
                         // Preserve the old single-slider coalescing, but never
                         // reorder an independent edit across an explicit group.
-                        let start=set.iter().rposition(|c|matches!(c,Cmd::SetGroup(_))).map_or(0,|i|i+1);
+                        let start=set.iter().rposition(|c|matches!(c,Cmd::SetGroup(..))).map_or(0,|i|i+1);
                         if let Some(i)=set[start..].iter().position(|c|matches!(c,Cmd::Set(t,_) if *t==target)){set.remove(start+i);}
                         set.push(Cmd::Set(target,v));
                     }
-                    Cmd::SetGroup(group)=>set.push(Cmd::SetGroup(group)),
+                    Cmd::SetGroup(group,view)=>set.push(Cmd::SetGroup(group,view)),
                 }
             }
             // On real display/resume invalidation, revoke old tickets even
@@ -338,10 +341,11 @@ pub fn brightness(post: Post<Snapshot>) -> Controller {
             for cmd in set {
                 match cmd {
                     Cmd::Set(target,v)=>{let _=registry.set(target,v,|b|live()&&current(b),|b,v|write(b,v,&live));}
-                    Cmd::SetGroup(group) if group.serial>last_group&&group.serial!=u64::MAX=>{
+                    Cmd::SetGroup(group,view) if group.serial>last_group&&group.serial!=u64::MAX=>{
                         last_group=group.serial;
                         let token=group.lease;
-                        let group_live=||live()&&token!=0&&token!=u64::MAX&&group_worker.load(Ordering::Acquire)==token;
+                        let group_live=||live()&&token!=0&&token!=u64::MAX&&group_worker.load(Ordering::Acquire)==token
+                            &&view.current()&&live()&&group_worker.load(Ordering::Acquire)==token;
                         group_result=Some(registry.set_group(group,registered_epoch,group_live,current,|b,v|write(b,v,&group_live)));
                     }
                     _=>{}

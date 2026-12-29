@@ -71,7 +71,9 @@ impl BuiltIn {
             Island::Apps=>Self::Apps,Island::Memory=>Self::Memory,Island::Cpu=>Self::Cpu,
             Island::Disk=>Self::Disk,Island::Network=>Self::Network,Island::Ai=>Self::Ai,
             Island::Github=>Self::Github,Island::ScreenTime=>Self::ScreenTime,Island::Wallpaper=>Self::Wallpaper,
-            Island::TrayGroup(_)=>return None,
+            // GPU is an opt-in local hardware integration. Preserve its
+            // local slot; do not capture its activation or adapter identity.
+            Island::Gpu|Island::TrayGroup(_)=>return None,
         })
     }
     fn island(self)->Island {
