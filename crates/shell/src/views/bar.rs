@@ -1979,11 +1979,22 @@ mod tests {
         assert_eq!(size(&st,&gfx.shared,ctx,Island::Gpu),gpu_full);
         assert_ne!(gpu_value(&st),"0%");
         for (island,(w,h)) in [(Island::Cpu,cpu_full),(Island::Gpu,gpu_full)]{
-            gfx.offscreen((w*1.5).ceil()as u32,(h*1.5).ceil()as u32,1.5,|p|{
+            let scale=1.5;
+            let (pw,ph)=((w*scale).ceil()as u32,(h*scale).ceil()as u32);
+            let verify=|p:&mut smooth_compose::Painter<'_>,area:Rect|{
+                assert_eq!(p.area(),area,"paint area for {island:?}");
                 let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,island);
-                assert!(ui.out.spots.iter().any(|s|matches!(&s.act,Act::Toggle(What::Widget(i)) if *i==island)
-                    &&s.r.w<=w+0.1&&s.r.h<=h+0.1));
-            })?;
+                let mut targets=ui.out.spots.iter().filter(|s|matches!(&s.act,Act::Toggle(What::Widget(i)) if *i==island));
+                assert_eq!(targets.next().map(|s|s.r),Some(area),"full native hit area for {island:?}");
+                assert!(targets.next().is_none(),"duplicate widget action for {island:?}");
+            };
+            // The real Layer paints the nominal DIP area onto whole physical pixels.
+            gfx.layer()?.paint(w,h,scale,|p|verify(p,rect(0.,0.,w,h)))?;
+            // The test raster instead exposes its whole-pixel area back in DIPs.
+            let raster=rect(0.,0.,pw as f32/scale,ph as f32/scale);
+            let one_pixel=1./scale;
+            assert!(raster.w>=w-0.001&&raster.h>=h-0.001&&raster.w-w<one_pixel+0.001&&raster.h-h<one_pixel+0.001);
+            gfx.offscreen(pw,ph,scale,|p|verify(p,raster))?;
         }
         Ok(())
     }
