@@ -1,10 +1,8 @@
-name: Windows native review gate
-
-# One isolated review-branch creation; no PR, schedule, dispatch, or main trigger.
+name: 1.9 rebuild native review gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9.0-rebuild-from-1.8.3
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -12,40 +10,43 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-review
-  cancel-in-progress: true
+  group: zfr-190-review-native-first
+  cancel-in-progress: false
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9.0-rebuild-from-1.8.3' && github.event.created }}
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
     steps:
-      - name: Checkout exact review commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Checkout only the exact reviewed source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          ref: abe89effb980fd521cb2a641930e37463ffb5fea
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Install pinned Rust MSVC toolchain
-        shell: pwsh
+      - name: Verify source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "abe89effb980fd521cb2a641930e37463ffb5fea"
+          test "$(git rev-parse 'HEAD^{tree}')" = "62f59747522716234b1811c9b789c3fe45b42668"
+          git log -1 --format='%H %T %s'
+      - name: Prepare pinned Windows MSVC toolchain
         run: |
           rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc +1.90.0-x86_64-pc-windows-msvc --version
-
-      - name: Check all Windows-native targets
-        shell: pwsh
-        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --jobs 2
-
-      # Default tests only. The opt-in native desktop, account, hardware and
-      # live Spotify probes stay ignored. Fixtures use memory, loopback HTTP,
-      # uniquely named private kernel objects, and disposable child/files.
-      - name: Run default Windows-native tests
-        shell: pwsh
+      - name: Check Windows-native targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --no-default-features --jobs 2
+      - name: Run default tests only
+        run: SMOOTH_HOME="$RUNNER_TEMP/smooth190-tests" cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --no-default-features --jobs 2 -- --test-threads=1
+      - name: Run selected isolated offscreen Settings and Start fixtures
         run: |
-          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
-          cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-offscreen"
+          for test in settings_sidebar_search_reaches_fork_controls_at_each_size ui_polish_settings_all_pages_reachable_and_layout_measure_matches_paint ui_polish_start_categories_hide_independently_without_repinning; do
+            cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --locked --no-default-features --jobs 2 "$test" -- --ignored --test-threads=1
+          done
