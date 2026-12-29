@@ -6,7 +6,8 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, BarLimits, Count, Detail, DiskShows, Island, APP_ICON_MIN, APP_ICON_MAX};
+use smooth_core::config::{Ai, BarLimits, Count, Detail, DiskShows, Island, Meters, APP_ICON_MIN, APP_ICON_MAX};
+use smooth_core::meter_model as meter;
 use smooth_core::usage::{LimitSample,Plan};
 use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
@@ -90,10 +91,14 @@ pub fn draw(ui: &mut Ui, i: Island) {
             Island::TrayGroup(id) => Menu::TrayGroup(id),
             _ => Menu::Bar,
         }));
-        s.detail = detail(st, i);
+        // F9 has horizontal bars only. Future upright admission must pass
+        // the actual display axis to meters_for; no side preview claim here.
+        let compact=st.cfg.bar.meters_for(i,true)!=Meters::Full;
+        s.detail=if compact{compact_reading(st,i).map_or_else(||detail(st,i),|r|r.detail())}else{detail(st,i)};
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
-        s.tip = if i == Island::Clipboard { Some(format!("{}  ·  Win + V", tr("Stash"))) }
+        s.tip = if compact{Some(format!("{} · {}",s.label,s.detail))}
+            else if i == Island::Clipboard { Some(format!("{}  ·  Win + V", tr("Stash"))) }
             else if i==Island::Ai&&alternate_ai(&st.cfg.ai){(!s.detail.is_empty()).then(||s.detail.clone())}
             else { (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone()) };
     }
@@ -344,6 +349,103 @@ fn gauge(f: &mut Flow, v: f32, glyph: char) {
     });
 }
 
+/// Optional display data for the exact four existing metric kinds. Neither
+/// measuring nor painting this readout can poll a provider or enable a bar.
+enum CompactReading{
+    Gauge{glyph:char,load:Option<f32>,value:String,reserve:String,detail:String},
+    Rates{down:Option<f64>,up:Option<f64>},
+}
+impl CompactReading{
+    fn detail(&self)->String{
+        match self{
+            Self::Gauge{detail,..}=>detail.clone(),
+            Self::Rates{down,up}=>{
+                let text=|v:Option<f64>|v.map(speed).unwrap_or_else(||tr("Awaiting refresh").into());
+                format!("{} {}, {} {}",tr("Download"),text(*down),tr("Upload"),text(*up))
+            }
+        }
+    }
+}
+fn compact_reading(st:&State,i:Island)->Option<CompactReading>{
+    let s=&st.stats;
+    let missing=||tr("Awaiting refresh").to_owned();
+    let percent_reading=|glyph,load:Option<f32>,detail:Option<String>|{
+        let value=load.map(percent).unwrap_or_else(||"—".into());
+        CompactReading::Gauge{glyph,load,value:value.clone(),reserve:percent(1.0),
+            detail:detail.unwrap_or_else(||if load.is_some(){value}else{missing()})}
+    };
+    Some(match i{
+        Island::Cpu=>percent_reading(g::CPU,meter::observed_fraction(s.cpu_observed),None),
+        Island::Memory=>{
+            let load=meter::fraction(s.mem_used,s.mem_total);
+            let detail=load.map(|v|format!("{} · {} / {}",percent(v),bytes(s.mem_used),bytes(s.mem_total)));
+            percent_reading(g::MEMORY,load,detail)
+        }
+        Island::Disk=>{
+            let disk=s.disks.first();
+            match st.cfg.bar.disk{
+                DiskShows::Free=>{
+                    let load=disk.and_then(|d|meter::used_from_free(d.free,d.total));
+                    let value=disk.filter(|_|load.is_some()).map(|d|bytes(d.free)).unwrap_or_else(||"—".into());
+                    // Keep the actual free-space value's width, just as
+                    // the earlier full mode; do not reserve an unused total.
+                    let reserve=value.clone();
+                    let detail=disk.filter(|_|load.is_some()).map_or_else(missing,|d|format!("{}: {} {} / {}",d.letter,value,tr("free"),bytes(d.total)));
+                    CompactReading::Gauge{glyph:g::DISK,load,value,reserve,detail}
+                }
+                DiskShows::Activity=>{
+                    let load=disk.and_then(|d|meter::observed_fraction(d.busy));
+                    let detail=disk.map(|d|format!("{}: {}",d.letter,disk_activity(load)));
+                    percent_reading(g::DISK,load,detail)
+                }
+            }
+        }
+        Island::Network=>CompactReading::Rates{down:meter::observed_rate(s.down),up:meter::observed_rate(s.up)},
+        _=>return None,
+    })
+}
+fn compact_metric_island(f:&mut Flow,mode:Meters,reading:CompactReading){
+    let c=f.c;
+    let paired=matches!(&reading,CompactReading::Rates{..});
+    f.gap(if mode==Meters::Compact||paired{8.0}else{10.0});
+    match reading{
+        CompactReading::Gauge{glyph,load,value,reserve,..}=>{
+            if mode==Meters::Compact{
+                if let Some(v)=load{
+                    gauge(f,v,glyph);
+                }else{
+                    // No fake empty ring for an unmeasured adapter/drive.
+                    f.add(24.0,|ui,r|ui.p.icon(glyph,r,13.0,c.dim));
+                }
+                f.gap(6.0);
+            }
+            let col=match load{
+                Some(v) if mode==Meters::Number&&v>0.8=>load_color(&c,v),
+                Some(_)=>c.text,None=>c.dim,
+            };
+            f.sized(&value,&reserve,13.0,600,col);
+        }
+        CompactReading::Rates{down,up}=>{
+            // There is no measured link-capacity denominator. Never invent
+            // a network ring: retain both actual directions in two short rows
+            // for either compact presentation.
+            let line=|v:Option<f64>|v.map(speed).unwrap_or_else(||"—".into());
+            let lines=[("↑",line(up),up.is_some()),("↓",line(down),down.is_some())];
+            let reserve=speed(88.8*1024.0*1024.0);
+            let width=lines.iter().map(|(_,text,_)|f.sh.measure(text,11.5,400,None).0)
+                .fold(f.sh.measure(&reserve,11.5,400,None).0,f32::max).ceil()+1.0;
+            f.add(13.0+width,|ui,r|{
+                for (n,(arrow,text,known)) in lines.iter().enumerate(){
+                    let row=rect(r.x,r.cy()-14.0+14.0*n as f32,r.w,14.0);
+                    ui.text(arrow,rect(row.x,row.y,13.0,row.h),11.5,600,c.accent);
+                    ui.text(text,rect(row.x+13.0,row.y,width,row.h),11.5,400,if *known{c.text}else{c.dim});
+                }
+            });
+        }
+    }
+    f.gap(if mode==Meters::Compact||paired{11.0}else{10.0});
+}
+
 pub fn sky_glyph(s: Sky, day: bool) -> &'static str {
     match s {
         Sky::Clear if day => "☀️",
@@ -419,6 +521,13 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             return;
         }
         _ => {}
+    }
+    let meter_mode=st.cfg.bar.meters_for(i,true);
+    if meter_mode!=Meters::Full{
+        if let Some(reading)=compact_reading(st,i){
+            compact_metric_island(f,meter_mode,reading);
+            return;
+        }
     }
     f.gap(10.0);
     match i {
@@ -1011,6 +1120,47 @@ pub fn shot_place(st: &State) -> Option<Rect> {
 fn lock_key_name(kind:smooth_platform::keys::LockKind)->&'static str{
     match kind{smooth_platform::keys::LockKind::Caps=>"Caps Lock",smooth_platform::keys::LockKind::Num=>"Num Lock"}
 }
+/// New resting choices never become a different scene. Retain the old
+/// whole-pills hit area and fixed width, including an upcoming event that
+/// would already have appeared in the legacy idle presentation.
+fn idle_alternative(ui:&mut Ui,r:Rect,mode:smooth_core::config::IdlePill){
+    use smooth_core::config::IdlePill;
+    let (st,c)=(ui.st,ui.c);
+    let body=r.inset(13.,3.);
+    match mode{
+        IdlePill::Legacy=>{},
+        IdlePill::Greeting=>ui.center(&greeting(st),body,13.5,600,c.text),
+        IdlePill::Date=>{
+            let day=st.today();let label=smooth_core::i18n::weekday(day.weekday());
+            ui.center(label,rect(body.x,body.cy()-18.,body.w,18.),13.5,600,c.text);
+            ui.center(&st.bar_number_text(day.key()),rect(body.x,body.cy(),body.w,17.),11.5,400,c.dim);
+        }
+        IdlePill::Weather=>{
+            // Reuse only the already-selected town and its recent, accepted
+            // forecast sample. This setting neither chooses a town nor
+            // introduces a request or polling cadence.
+            let weather=st.weather.as_ref().zip(st.cfg.weather.town.as_ref()).filter(|(w,_)|w.temp.is_finite()&&
+                st.diagnostics.weather.and_then(|seen|std::time::Instant::now().checked_duration_since(seen))
+                    .is_some_and(|age|age<std::time::Duration::from_secs(3600)));
+            if let Some((w,town))=weather{
+                let mut area=body;let icon=area.cut_left(34.);
+                ui.p.text(sky_glyph(w.sky,w.day),icon,Ui::style(19.,400,c.text,Align::Center));
+                ui.center(&degrees(st,w.temp),rect(area.x,area.cy()-18.,area.w,18.),13.5,600,c.text);
+                ui.center(&IdlePill::text(&town.name),rect(area.x,area.cy(),area.w,17.),11.5,400,c.dim);
+            }else{
+                ui.center(tr("Weather unavailable"),body,13.,500,c.dim);
+            }
+        }
+        IdlePill::Words=>{
+            let text=IdlePill::text(&st.cfg.bar.idle_pill_text);
+            if text.is_empty(){ui.center(&greeting(st),body,13.5,600,c.text);}
+            else{ui.center(&text,body,13.5,600,c.text);}
+        }
+        IdlePill::Dot=>ui.p.circle(r.cx(),r.cy(),3.5,c.accent),
+        IdlePill::Blank=>{},
+    }
+}
+
 fn pill(f: &mut Flow, st: &State) {
     let c = f.c;
     match st.pill() {
@@ -1036,14 +1186,18 @@ fn pill(f: &mut Flow, st: &State) {
         }
         Pill::Idle => {
             f.add(st.cfg.bar.player_width.clamp(224, 320) as f32, |ui, r| {
+                let day=st.today();
+                let next=st.agenda(day).into_iter().find(|e| !e.all_day && e.start>=st.now);
+                let mode=st.cfg.bar.idle_pill.when_idle(next.is_some());
+                if mode!=smooth_core::config::IdlePill::Legacy{
+                    idle_alternative(ui,r,mode);return;
+                }
                 let mut box_ = r.inset(13.0, 3.0);
                 let ring = box_.cut_left(32.0);
-                let day = st.today();
                 let first = Date::new(day.y, 1, 1).days();
                 let count = day.days() - first + 1;
                 let total = Date::new(day.y + 1, 1, 1).days() - first;
                 ui.p.ring(ring.cx() - 3.0, ring.cy(), 10.5, 2.5, count as f32 / total as f32, c.accent, c.track);
-                let next=st.agenda(day).into_iter().find(|e| !e.all_day && e.start>=st.now);
                 let (title, sub) =
                     next.map_or_else(
                         || (greeting(st), format!("{}   ·   {}", day.y, tr("Day {count} of {total}").replace("{count}", &count.to_string()).replace("{total}", &total.to_string()))),
@@ -1423,6 +1577,106 @@ mod tests {
                 assert_eq!(choices.len(),3);
                 let pair=ui.out.spots.iter().find(|s|s.label==tr("Session and week together")).unwrap();
                 assert_eq!(pair.role,Role::Toggle(false));
+            })?;
+        }
+        Ok(())
+    }
+
+    fn meters_fixture()->State{
+        use smooth_core::config::Lang;
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.stats.cpu=0.41;st.stats.cpu_observed=Some(0.41);
+        st.stats.mem_used=27*1024*1024*1024;st.stats.mem_total=32*1024*1024*1024;
+        st.stats.disks=vec![smooth_platform::stats::Disk{letter:'C',label:"Fixture".into(),free:296*1024*1024*1024,
+            total:953*1024*1024*1024,busy:Some(0.72)}];
+        st.stats.down=Some(1.4e6);st.stats.up=Some(92_000.0);
+        st.cpu.extend([0.3,0.2,0.45,0.41]);
+        st
+    }
+
+    #[test]
+    fn compact_metric_renderer_never_calls_an_unmeasured_value_zero(){
+        let mut st=meters_fixture();
+        let sample=|st:&State,i|match compact_reading(st,i).unwrap(){
+            CompactReading::Gauge{load,value,detail,..}=>(load,value,detail),
+            _=>panic!("expected a sampled scalar"),
+        };
+        // The legacy first/failure scalar is zero, but it is not an observed CPU interval.
+        st.stats.cpu=0.0;st.stats.cpu_observed=None;
+        assert_eq!(sample(&st,Island::Cpu),(None,"—".into(),tr("Awaiting refresh").into()));
+        st.stats.cpu_observed=Some(0.0);
+        assert_eq!(sample(&st,Island::Cpu).0,Some(0.0));
+        assert_eq!(sample(&st,Island::Cpu).1,percent(0.0));
+        st.stats.mem_total=0;st.stats.mem_used=0;
+        assert_eq!(sample(&st,Island::Memory).0,None);
+        st.stats.mem_total=8;st.stats.mem_used=9;
+        assert_eq!(sample(&st,Island::Memory).1,"—");
+        let d=&mut st.stats.disks[0];d.total=0;d.free=0;
+        assert_eq!(sample(&st,Island::Disk).0,None);
+        st.cfg.bar.disk=DiskShows::Activity;st.stats.disks[0].busy=None;
+        assert_eq!(sample(&st,Island::Disk).1,"—");
+        st.stats.disks[0].busy=Some(0.0);
+        assert_eq!(sample(&st,Island::Disk).0,Some(0.0));
+        st.stats.down=Some(1234.0);st.stats.up=Some(f64::NAN);
+        let rates=compact_reading(&st,Island::Network).unwrap();
+        assert!(matches!(&rates,CompactReading::Rates{down:Some(v),up:None} if *v==1234.0));
+        assert!(rates.detail().contains(&speed(1234.0))&&rates.detail().contains(tr("Awaiting refresh")));
+        assert!(compact_reading(&st,Island::Ai).is_none());
+    }
+
+    #[test]
+    #[ignore="Windows native offscreen metric forms and settings geometry"]
+    fn compact_meters_are_smaller_keep_existing_click_and_restore_full_pixels()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::compact_meters_are_smaller_keep_existing_click_and_restore_full_pixels")){return Ok(());}
+        use smooth_core::config::Lang;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);gfx.shared.set_locale(smooth_core::i18n::tag());
+            let mut st=meters_fixture();
+            let original=st.cfg.clone();
+            for scale in [1.0_f32,1.5,2.0]{
+                let ctx=Ctx{apps:0,monitor:1,w:860.,h:740.};
+                let render=|st:&State,i:Island|->windows::core::Result<_>{
+                    let (w,h)=size(st,&gfx.shared,ctx,i);
+                    assert!(w>0.0&&w<ctx.w);
+                    let pixels=gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                        let mut ui=Ui::new(p,st,ctx);draw(&mut ui,i);
+                        let spot=ui.out.spots.iter().find(|s|matches!(s.act,Act::Toggle(What::Widget(old)) if old==i)).unwrap();
+                        assert!(matches!(spot.alt,Act::Open(What::Menu(Menu::Bar))));
+                        if st.cfg.bar.meters!=Meters::Full{
+                            assert_eq!(spot.detail,compact_reading(st,i).unwrap().detail());
+                            assert!(spot.tip.as_ref().is_some_and(|t|t.contains(&spot.detail)));
+                        }else{assert!(spot.tip.is_none());}
+                    })?;
+                    Ok((w,h,pixels))
+                };
+                for (i,disk) in [(Island::Cpu,DiskShows::Free),(Island::Memory,DiskShows::Free),
+                    (Island::Disk,DiskShows::Free),(Island::Disk,DiskShows::Activity),(Island::Network,DiskShows::Free)]{
+                    st.cfg.bar.disk=disk;
+                    st.cfg.bar.meters=Meters::Full;let full=render(&st,i)?;
+                    st.cfg.bar.meters=Meters::Compact;let compact=render(&st,i)?;
+                    st.cfg.bar.meters=Meters::Number;let number=render(&st,i)?;
+                    assert!(compact.0<full.0,"{i:?} {disk:?} {lang:?}: {} < {}",compact.0,full.0);
+                    if i==Island::Network{assert_eq!(number.0,compact.0);}else{assert!(number.0<compact.0);}
+                    assert_eq!(compact.1,full.1);assert_eq!(number.1,full.1);
+                    st.cfg.bar.meters=Meters::Full;let restored=render(&st,i)?;
+                    assert_eq!((restored.0,restored.1),(full.0,full.1));
+                    assert!(restored.2==full.2,"{i:?} original pixels restored");
+                    assert_eq!(st.cfg.bar.order,original.bar.order);
+                    assert_eq!(st.cfg.bar.displays,original.bar.displays);
+                }
+            }
+            st.cfg=original;
+            st.drafts.insert(Field::SettingsSearch,smooth_core::edit::TextBox::new(tr("Metric display")));
+            gfx.offscreen(440,1800,1.0,|p|{
+                let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:860.,h:740.});
+                crate::views::settings::body(&mut ui,Page::Bar);
+                let choices:Vec<_>=ui.out.spots.iter().filter(|s|matches!(s.role,Role::Radio(_))&&s.detail==tr("Metric display")).collect();
+                assert_eq!(choices.len(),3);
             })?;
         }
         Ok(())
@@ -2087,6 +2341,78 @@ mod tests {
         })?;
         assert_eq!(Some(missing),before);
         Ok(())
+    }
+
+    #[test]
+    #[ignore="Windows native offscreen resting pill choices; run alone"]
+    fn idle_pill_choices_preserve_existing_geometry_and_active_content()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::idle_pill_choices_preserve_existing_geometry_and_active_content")){return Ok(());}
+        use smooth_core::{config::{IdlePill,Lang},store::OwnEvent,feeds::{Town,Weather}};
+        use std::time::{Duration,Instant};
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        let ctx=Ctx{apps:0,monitor:0,w:800.,h:600.};
+        let day=Date::new(2026,12,29);
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);
+            let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:lang});
+            st.now=day.at(8*60);st.now_utc=st.now;
+            st.cfg.bar.idle_pill_text="Synthetic idle message".into();
+            assert_eq!(st.pill(),Pill::Idle);
+            for compact in [true,false]{
+                st.cfg.look.compact=compact;
+                for width in [224,320]{
+                    st.cfg.bar.player_width=width;
+                    let (w,h)=(f32::from(width),pill_rest(&st));
+                    let render=|st:&State|->windows::core::Result<Vec<u8>>{
+                        assert_eq!(size(st,&gfx.shared,ctx,Island::Pill),(w,h));
+                        gfx.offscreen(w as u32,h as u32,1.,|p|{
+                            let mut ui=Ui::new(p,st,ctx);draw(&mut ui,Island::Pill);
+                            let whole=&ui.out.spots[0];
+                            assert_eq!(whole.r,rect(0.,0.,w,h));
+                            assert!(matches!(whole.alt,Act::Open(What::Menu(Menu::Bar))));
+                            if matches!(st.pill(),Pill::Idle){
+                                assert_eq!(ui.out.spots.len(),1);
+                                assert!(matches!(whole.act,Act::Toggle(What::Music|What::Home)));
+                            }
+                        })
+                    };
+                    st.cfg.bar.idle_pill=IdlePill::Legacy;
+                    let before=render(&st)?;
+                    assert_eq!(crate::views::live_topics(&st,&What::Island(Island::Pill),0)&crate::views::topic::WEATHER,0);
+                    for &mode in IdlePill::ALL.iter().skip(1){
+                        st.cfg.bar.idle_pill=mode;
+                        assert_ne!(render(&st)?,before,"{lang:?} {mode:?}");
+                    }
+                    st.own.push(OwnEvent::on_day("Synthetic later agenda".into(),day,Some(12*60)));
+                    assert_eq!(st.pill(),Pill::Idle);
+                    let later=render(&st)?; // blank mode still keeps the original later agenda
+                    st.cfg.bar.idle_pill=IdlePill::Legacy;assert_eq!(render(&st)?,later);
+                    st.own[0].start=st.now+300;
+                    assert!(matches!(st.pill(),Pill::Next(_)));
+                    let upcoming=render(&st)?;
+                    st.cfg.bar.idle_pill=IdlePill::Blank;assert_eq!(render(&st)?,upcoming);
+                    st.own.clear();
+                    let now=Instant::now();let mut timer=Timer::stopwatch(now);timer.toggle_pause(now);
+                    st.timer=Some(timer);assert_eq!(st.pill(),Pill::Timer);
+                    let running=render(&st)?;
+                    st.cfg.bar.idle_pill=IdlePill::Greeting;assert_eq!(render(&st)?,running);
+                    st.timer=None;
+                    st.cfg.bar.idle_pill=IdlePill::Weather;
+                    assert_eq!(crate::views::live_topics(&st,&What::Island(Island::Pill),0)&crate::views::topic::WEATHER,crate::views::topic::WEATHER);
+                    let unavailable=render(&st)?;
+                    st.cfg.weather.town=Some(Town{name:"Synthetic town".into(),region:String::new(),lat:1.,lon:2.});
+                    st.weather=Some(Weather{today:day,temp:12.,feels:12.,wind:1.,humidity:50.,sky:Sky::Clear,day:true,hours:vec![],days:vec![],drilldown:vec![],daily_details:vec![]});
+                    st.diagnostics.weather=Some(now);assert_ne!(render(&st)?,unavailable);
+                    st.diagnostics.weather=now.checked_sub(Duration::from_secs(3601));assert_eq!(render(&st)?,unavailable);
+                    st.cfg.weather.town=None;st.weather=None;st.diagnostics.weather=None;
+                }
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
     }
 
     #[test]

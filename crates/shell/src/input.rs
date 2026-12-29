@@ -13,6 +13,7 @@ use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
 use smooth_core::layout::{drop_index, move_item};
 use smooth_core::status_order::Item as StatusItem;
+use smooth_core::shift_click::{Chord as MouseChord,Press as ShiftPress,Proof as ShiftProof,Decision as ShiftDecision};
 use smooth_core::display_profiles::{StatusTarget,LocalAnchorTarget};
 use smooth_core::{rect, Rect};
 use smooth_platform::{audio, clipboard, keys, util, wins};
@@ -41,6 +42,7 @@ pub enum Grab {
         layout_origin:Option<f32>,
         status: Option<StatusItem>,
         take: Option<u64>,
+        shift_click:ShiftPress,
     },
     /// The slider and its box, and whether it is one of the thick ones.
     Slide(Slide, Rect, bool),
@@ -273,8 +275,8 @@ impl App {
                     }
                 }
             }
-            Ev::Press(h,b,x,y,native)=>self.press(h,b,x,y,native),
-            Ev::Release(h,b,x,y,native)=>self.release(h,b,x,y,native),
+            Ev::Press(h,b,x,y,native,modifier)=>self.press(h,b,x,y,native,modifier),
+            Ev::Release(h,b,x,y,native,modifier)=>self.release(h,b,x,y,native,modifier),
             // Letting go ourselves also reports this, perhaps after the next press.
             Ev::Lost if !win::captured() => self.let_go(),
             Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
@@ -309,6 +311,9 @@ impl App {
         }
         self.at_the_edge(n);
         let (x, y) = self.screens[n].point(x, y);
+        if let Grab::Press{x:px,y:py,shift_click,..}=&mut self.grab{
+            if (x-*px).hypot(y-*py)>APP_DRAG{shift_click.moved();}
+        }
         if self.grab.locked_cancel_at(self.st.cfg.bar.locked,x,y,self.panel()==Some(&What::Quick(Quick::Tray)),self.shown.panel.is_none()||self.soft){
             // A blocked drag must not become a launch merely because the
             // pointer later comes back over the original app/widget.
@@ -661,7 +666,20 @@ impl App {
         }
     }
 
-    fn press(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayDown>) {
+    fn shift_click_proof(&self,n:usize,slot:Slot,act:&Act)->Option<ShiftProof>{
+        if slot!=Slot::Bar(Island::Apps)||!self.local_anchor_inputs_current(){return None;}
+        let Act::App(id)=act else{return None;};
+        let s=self.screens.get(n)?;
+        if !s.profile_inputs_ready()||!s.side.shows(Island::Apps)||!self.st.bar_shows(s.m.id,Island::Apps)
+            ||!s.surface(slot).is_some_and(|p|p.what==What::Island(Island::Apps)){return None;}
+        let launcher=self.st.shift_click_launcher(id,s.m.id)?;
+        let proof=ShiftProof{id:id.clone(),launcher,monitor:s.m.id,input:s.input,epoch:win::display_epoch()};
+        (proof.valid()&&self.local_anchor_inputs_current()).then_some(proof)
+    }
+    pub(crate) fn retire_shift_click(&mut self){
+        if let Grab::Press{shift_click,..}=&mut self.grab{shift_click.retire();}
+    }
+    fn press(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayDown>,modifier:MouseChord) {
         let Some(n)=self.index(h)else{return;};
         if self.cancel_status_drag(){return;}
         self.before_tray_pointer(h,button,x,y,native);
@@ -826,8 +844,14 @@ impl App {
                 let drag=if spot.native_tray_current(&self.st){spot.drag.clone()}else{None};
                 let layout_origin=layout_press_threshold(slot,button,drag.is_some(),spot.status.is_some(),spot.take.is_some(),
                     self.panel()==Some(&What::Quick(Quick::Tray)),self.shown.panel.is_none()||self.soft);
+                let shift_app=button==Button::Left&&slot==Slot::Bar(Island::Apps)&&matches!(&spot.act,Act::App(_));
+                let shift_enabled=self.st.cfg.bar.shift_click_new_window;
+                let proof=if shift_enabled&&shift_app&&modifier==MouseChord::ShiftMouse&&util::id(unsafe{GetCapture()})==h{
+                    self.shift_click_proof(n,slot,&spot.act)
+                }else{None};
+                let shift_click=ShiftPress::begin(shift_enabled,shift_app,modifier,proof);
                 Grab::Press { win:h,slot,place,label:spot.label.clone(),search:crate::search_identity::pointer_key(&self.st,self.screens[n].m.id,slot,&spot,self.search_menu_for(slot)),
-                    button,x,y,drag,layout_origin,status:spot.status.clone(),take:spot.take,tray,local_headset_menu }
+                    button,x,y,drag,layout_origin,status:spot.status.clone(),take:spot.take,tray,local_headset_menu,shift_click }
             }
         };
         self.watch_outside();
@@ -870,14 +894,14 @@ impl App {
         }
     }
 
-    fn release(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayUp>) {
+    fn release(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayUp>,modifier:MouseChord) {
         if button!=Button::Left&&matches!(self.grab,Grab::Scrollbar{..}|Grab::Status(_)|Grab::LocalIsland(_)){return;}
-        self.release_inner(h,button,x,y,native);
+        self.release_inner(h,button,x,y,native,modifier);
         self.clear_tray_release();
         self.finish_click_activation();
     }
 
-    fn release_inner(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayUp>) {
+    fn release_inner(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayUp>,modifier:MouseChord) {
         let Some(n) = self.index(h) else { return };
         if matches!(self.grab, Grab::Window) {
             self.moved(h, x, y);
@@ -894,10 +918,11 @@ impl App {
             if *win == h && util::id(unsafe { GetCapture() }) == h);
         let status_captured=matches!(&self.grab,Grab::Status(drag) if drag.win==h&&self.status_drag_current(drag));
         let local_captured=matches!(&self.grab,Grab::LocalIsland(drag) if drag.frame.input==h&&self.local_anchor_drag_current(drag));
+        let shift_captured=matches!(&self.grab,Grab::Press{win,shift_click,..} if *win==h&&shift_click.armed())&&util::id(unsafe{GetCapture()})==h;
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press {win,slot,place,label,search,button:b,tray,local_headset_menu,status,..} if win==h&&b==button=>{
+            Grab::Press {win,slot,place,label,search,button:b,tray,local_headset_menu,status,shift_click,x:px,y:py,..} if win==h&&b==button=>{
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
@@ -917,7 +942,14 @@ impl App {
                 }
                 let at = At { monitor, slot, from, x, y, keyboard: false };
                 match button {
-                    Button::Left => self.act(spot.act, at),
+                    Button::Left => {
+                        let proof=if shift_click.armed()&&modifier==MouseChord::ShiftMouse&&shift_captured{self.shift_click_proof(n,slot,&spot.act)}else{None};
+                        match shift_click.finish(modifier,proof,(x-px).hypot(y-py)<=APP_DRAG,shift_captured){
+                            ShiftDecision::Ordinary=>self.act(spot.act,at),
+                            ShiftDecision::Launch(id)=>self.act(Act::NewWindow(id),at),
+                            ShiftDecision::Cancel=>{},
+                        }
+                    }
                     Button::Right => {
                         // The menu is about this one, so the card next to the results should be too.
                         if let Act::Result(invocation) = &spot.act {
@@ -1736,7 +1768,7 @@ impl App {
         matches!(f,Field::CustomShortcut(_))&&self.settings_policy_field_current(f)
     }
     pub(crate) fn settings_policy_field_current(&self,f:Field)->bool{
-        if !matches!(f,Field::CustomShortcut(_)|Field::CalendarLead)||self.run.hands_off||self.run.trial
+        if !matches!(f,Field::CustomShortcut(_)|Field::CalendarLead|Field::TimerPresetMinutes)||self.run.hands_off||self.run.trial
             ||self.shown.menu.is_some()||!win::display_inputs_current()||self.st.display_profiles.pending()
             ||!matches!(self.panel(),Some(What::Settings(_))){return false;}
         let Some((n,Slot::Sheet))=self.front()else{return false;};
@@ -1758,10 +1790,10 @@ impl App {
     /// A queued field request may still match the old action while the
     /// setting itself is no longer the current field on this surface.
     fn custom_field_source_current(&self,n:usize,slot:Slot,f:Field)->bool{
-        !matches!(f,Field::CustomShortcut(_)|Field::CalendarLead)||self.front()==Some((n,slot))
+        !matches!(f,Field::CustomShortcut(_)|Field::CalendarLead|Field::TimerPresetMinutes)||self.front()==Some((n,slot))
     }
     fn custom_field_interaction_current(&self,n:usize,slot:Slot,f:Field)->bool{
-        !matches!(f,Field::CustomShortcut(_)|Field::CalendarLead)||self.st.field==Some(f)
+        !matches!(f,Field::CustomShortcut(_)|Field::CalendarLead|Field::TimerPresetMinutes)||self.st.field==Some(f)
             &&self.custom_field_source_current(n,slot,f)&&self.settings_policy_field_current(f)
     }
     pub(crate) fn composing(&self) -> bool {
@@ -1780,7 +1812,7 @@ impl App {
         }
     }
     pub fn set_field(&mut self, f: Option<Field>) {
-        if let Some(field@(Field::CustomShortcut(_)|Field::CalendarLead))=f{
+        if let Some(field@(Field::CustomShortcut(_)|Field::CalendarLead|Field::TimerPresetMinutes))=f{
             if !self.settings_policy_field_current(field){
                 if self.st.field==Some(field){self.set_field(None);}
                 return;
@@ -2960,7 +2992,7 @@ mod tests {
     fn locked_layout_rejects_only_existing_drag_gestures_not_clicks_or_start() {
         let press=|slot,button,drag,status:Option<StatusItem>,take|Grab::Press{
             win:1,slot,place:Place::Body(0),label:"fixture".into(),search:None,tray:None,local_headset_menu:false,
-            button,x:0.,y:0.,drag:if drag{Some("drag-key".into())}else{None},layout_origin:None,status,take,
+            button,x:0.,y:0.,drag:if drag{Some("drag-key".into())}else{None},layout_origin:None,status,take,shift_click:ShiftPress::Ordinary,
         };
         let watched=[
             (press(Slot::Bar(Island::Apps),Button::Left,true,None,None),false,true,APP_DRAG),

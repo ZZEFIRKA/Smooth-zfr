@@ -184,6 +184,28 @@ pub fn seats(cfg: &Ai, plans: &[Plan]) -> Vec<Seat> {
         .collect()
 }
 
+/// Pure presentation grouping of the already visible panel rows. Exact
+/// producer-supplied maker names only (no casefold, substring, guesses or
+/// account merging). Local-history rows are explicitly unverified accounts
+/// and remain their own cards, as do missing/ambiguous service names.
+/// First appearance of each service and account order within it are stable.
+pub fn panel_groups<'a>(cfg:&Ai,plans:&'a [Plan])->Vec<Vec<&'a Plan>>{
+    fn shareable(p:&Plan)->bool{
+        !p.historical()&&!p.maker.trim().is_empty()&&!p.maker.chars().any(char::is_control)
+    }
+    let mut groups:Vec<Vec<&Plan>>=vec![];
+    for (p,seat) in plans.iter().zip(seats(cfg,plans)){
+        if seat==Seat::Hidden{continue;}
+        if cfg.grouped&&shareable(p){
+            if let Some(group)=groups.iter_mut().find(|g|shareable(g[0])&&g[0].maker==p.maker){
+                group.push(p);continue;
+            }
+        }
+        groups.push(vec![p]);
+    }
+    groups
+}
+
 /// The same account can be read in more than one way: keep the newest numbers, in the order of first sight.
 pub fn merge(all: Vec<Plan>) -> Vec<Plan> {
     let mut out: Vec<Plan> = vec![];
@@ -670,6 +692,49 @@ mod tests {
         assert!(source_changed.refresh_after_edit(&cfg.ai));
         let p=Plan{id:"private".into(),..Default::default()};
         assert_eq!(seats(&opt.ai,&[p]),[Seat::Hidden]);
+    }
+
+    #[test]
+    fn grouped_panel_uses_exact_existing_service_rows_without_merging_or_moving_history(){
+        let mut cfg=Ai::default();
+        let p=|id:&str,name:&str,maker:&str,used|Plan{id:id.into(),name:name.into(),maker:maker.into(),
+            windows:vec![win(used,200,18000)],..Default::default()};
+        let plans=vec![p("a1","Account","Claude",40.0),p("b","Personal","Codex",20.0),
+            p("a2","Account","Claude",0.0),p(CLAUDE_HISTORY,"Recorded","Claude",99.0),
+            p("unknown1","Unknown","",1.0),p("unknown2","Unknown","",2.0),
+            p("different","Case-distinct","claude",50.0),p("hidden","Hidden","Claude",75.0)];
+        cfg.accounts.insert("hidden".into(),Seat::Hidden);
+        let id_groups=|c:&Ai|panel_groups(c,&plans).iter().map(|g|g.iter().map(|p|p.id.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let original=plans.clone();
+        let separate=id_groups(&cfg);
+        assert_eq!(separate.len(),7);assert!(separate.iter().all(|g|g.len()==1));
+        assert_eq!(separate.concat(),original[..7].iter().map(|p|p.id.clone()).collect::<Vec<_>>());
+        cfg.grouped=true;
+        let grouped=panel_groups(&cfg,&plans);
+        assert_eq!(grouped.iter().map(|g|g.len()).collect::<Vec<_>>(),[2,1,1,1,1,1]);
+        assert_eq!(grouped[0].iter().map(|p|p.id.as_str()).collect::<Vec<_>>(),["a1","a2"]);
+        assert_eq!(grouped[0][0].windows[0].used,40.0);
+        assert_eq!(grouped[0][1].windows[0].used,0.0);
+        assert_eq!(grouped[2][0].id,CLAUDE_HISTORY);
+        assert_eq!(plans,original);
+        assert!(!grouped.iter().flatten().any(|p|p.id=="hidden"));
+    }
+    #[test]
+    fn grouping_is_a_visual_only_default_omitted_rollback_option(){
+        use crate::config::Config;
+        let cfg=Config::parse("[ai]\nnumber='week'\ndetail='names'\n[ai.accounts]\n'keep'='panel'\n");
+        assert!(!cfg.ai.grouped);
+        let old=toml::to_string(&cfg).unwrap();
+        assert!(!old.parse::<toml::Table>().unwrap()["ai"].as_table().unwrap().contains_key("grouped"));
+        let mut grouped=cfg.clone();grouped.ai.grouped=true;
+        let new=toml::to_string(&grouped).unwrap();
+        assert_eq!(Config::parse(&new),grouped);
+        assert!(Config::downgrade_profile(new.as_bytes().to_vec()));
+        assert!(!Config::downgrade_profile(new.replace("grouped = true","grouped = 'true'").into_bytes()));
+        assert!(!grouped.ai.refresh_after_edit(&cfg.ai));
+        let mut source=grouped.ai.clone();source.t3=!source.t3;assert!(source.refresh_after_edit(&cfg.ai));
+        assert_eq!(grouped.ai.accounts,cfg.ai.accounts);
+        assert_eq!(grouped.ai.detail,cfg.ai.detail);
     }
 
 }

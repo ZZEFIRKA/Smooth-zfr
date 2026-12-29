@@ -167,6 +167,64 @@ impl App {
         if changed{self.dirty|=topic::WEATHER;}
     }
 
+    /// One exact, still-visible Home/chooser or Settings action. An old
+    /// click cannot replace a running countdown, restore removed presets,
+    /// or use the same row number after its content changes.
+    fn timer_preset_action(&mut self,action:Act,at:At){
+        if !self.local_anchor_inputs_current(){return;}
+        let Some(panel)=self.shown.panel.as_ref().filter(|p|p.monitor==at.monitor)else{return;};
+        let expected=match &action{
+            Act::OpenTimerPresets(revision) if panel.what==What::Home&&self.shown.menu.is_none()&&self.st.timer_preset_menu_current(*revision)=>What::Home,
+            Act::TimerPreset(target) if panel.what==What::Home&&self.st.timer_preset_current(*target)=>{
+                if target.menu{
+                    let menu=What::Menu(Menu::TimerPresets(target.revision));
+                    if at.slot!=Slot::Menu||!self.shown.menu.as_ref().is_some_and(|p|p.monitor==at.monitor&&p.what==menu){return;}
+                    menu
+                }else{if self.shown.menu.is_some(){return;}What::Home}
+            }
+            Act::TimerPresetEdit(edit) if at.slot==Slot::Sheet&&matches!(panel.what,What::Settings(_))&&self.shown.menu.is_none()
+                &&edit.apply(&self.st.cfg.home.timer_presets).is_some()=>panel.what.clone(),
+            _=>return,
+        };
+        let visible=|h|unsafe{
+            use windows::Win32::UI::WindowsAndMessaging::{IsIconic,IsWindowVisible};
+            IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()
+        };
+        let Some(surface)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone&&visible(s.show)&&visible(s.input))
+            .and_then(|s|s.surface(at.slot)).filter(|surface|surface.what==expected)else{return;};
+        let rendered=surface.page.order().into_iter().any(|place|{
+            let (Some(spot),Some(r))=(surface.page.spot(place),surface.page.place(place))else{return false;};
+            (match (&spot.act,&action){
+                (Act::OpenTimerPresets(a),Act::OpenTimerPresets(b))=>a==b,
+                (Act::TimerPreset(a),Act::TimerPreset(b))=>a==b,
+                (Act::TimerPresetEdit(a),Act::TimerPresetEdit(b))=>a==b,
+                _=>false,
+            })&&(!matches!(place,crate::surface::Place::Body(_))||surface.page.in_view(r))&&r.offset(surface.rect.x,surface.rect.y)==at.from
+        });
+        if !rendered{return;}
+        match action{
+            Act::OpenTimerPresets(_)=>{
+                // A new chooser gets a fresh receipt, even when its values
+                // and exact monitor geometry are identical to the last one.
+                self.st.retire_timer_actions();let revision=self.st.timer_revision;
+                if self.st.timer_preset_menu_current(revision){
+                    self.open_menu_with_keyboard(What::Menu(Menu::TimerPresets(revision)),at.monitor,at.x,at.y,at.keyboard);
+                    self.dirty|=topic::TIMER;
+                }
+            }
+            Act::TimerPreset(target)=>{
+                if self.st.timer_preset_current(target){
+                    self.timer(i64::from(target.minutes)*60,false);
+                    if target.menu{self.close_menu();}
+                }
+            }
+            Act::TimerPresetEdit(edit)=>{
+                if let Some(next)=edit.apply(&self.st.cfg.home.timer_presets){self.set(|c|c.home.timer_presets=next);}
+            }
+            _=>{},
+        }
+    }
+
     pub fn act(&mut self, a: Act, at: At) {
         // A retiring island or the hidden Start control is not a target,
         // even before the next composition rebuilds pointer/UIA maps.
@@ -176,6 +234,9 @@ impl App {
                 matches!(&a,Act::Toggle(What::Start)|Act::Open(What::Start)|Act::Open(What::Menu(Menu::Power))) {return;}
         }
         if !matches!(&a,Act::Tray(_)){self.cancel_pending_tray_toggle();}
+        if matches!(&a,Act::OpenTimerPresets(_)|Act::TimerPreset(_)|Act::TimerPresetEdit(_)){
+            self.timer_preset_action(a,at);return;
+        }
         // Voice controls from a taskbar button inherit that exact app and
         // live native window, not whichever Discord client the next probe sees.
         let menu = self.shown.menu.as_ref().map(|p|(&p.what,p.monitor));
@@ -544,6 +605,9 @@ impl App {
                 if c==media::Cmd::Other{let _=self.to.media.send(c);}
             }
             Act::Timer(s) => self.timer(s, false),
+            // Checked against the exact rendered surface before the generic
+            // menu-closing boundary at the start of this dispatch.
+            Act::OpenTimerPresets(_)|Act::TimerPreset(_)|Act::TimerPresetEdit(_)=>{},
             Act::Focus => self.timer(self.st.cfg.home.focus_minutes * 60, true),
             Act::Stopwatch => {
                 if self.st.timer.is_none() {
@@ -1462,6 +1526,17 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                     Err(BindError::Duplicate)=>self.say(tr("Shortcut already assigned"),tr("Choose a different combination.")),
                 }
             },
+            Field::TimerPresetMinutes=>{
+                if self.st.field!=Some(f)||!self.settings_policy_field_current(f){return;}
+                let Some(minutes)=smooth_core::timer_presets::parse(&text)else{
+                    if !text.is_empty(){self.say(tr("Invalid timer preset"),tr("Enter a whole number from 1 to 1440 minutes."));}return;
+                };
+                let mut next=self.st.cfg.home.timer_presets.clone();
+                if !smooth_core::timer_presets::add(&mut next,minutes){
+                    self.say(tr("Could not add timer preset"),tr("Use a unique duration and at most 16 presets."));return;
+                }
+                self.set(|c|c.home.timer_presets=next);clear(self);self.set_field(None);
+            },
             Field::CalendarLead=>{
                 if self.st.field!=Some(f)||!self.settings_policy_field_current(f)||!self.st.cfg.alerts.calendar_reminders.enabled{return;}
                 let Some(minutes)=smooth_core::calendar_reminders::parse_lead(&text) else {
@@ -1576,7 +1651,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                     self.say(tr("There is no such file"), &from);
                 }
             }
-            Field::Background | Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::Background | Field::Name | Field::Font | Field::Github | Field::IdlePillText => self.set_field(None),
         }
     }
     fn save_workspace(&mut self) {
@@ -1628,6 +1703,11 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 }
             }
             Field::Name => self.set(|c| c.general.name = t),
+            Field::IdlePillText=>{
+                let text=smooth_core::config::IdlePill::text(&t);
+                self.st.drafts.insert(f,TextBox::new(&text));
+                self.set(|c|c.bar.idle_pill_text=text);
+            },
             Field::Font => self.set(|c| c.look.font = t),
             Field::Github => {
                 // A pasted address of the profile is fine too.

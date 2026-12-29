@@ -177,6 +177,9 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             ]);
             v
         }
+        // A compact grid is rendered separately below, not sixteen
+        // unscrollable menu rows.
+        Menu::TimerPresets(_)=>vec![],
         Menu::SystemTools => {
             use smooth_platform::system_tools::{self,Tool};
             if !st.cfg.general.system_tools_key {return vec![];}
@@ -247,7 +250,33 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
     }
 }
 
+fn timer_grid(st:&State,ctx:Ctx,revision:u64)->(f32,f32,usize,f32){
+    let n=if st.timer_preset_menu_current(revision){st.cfg.home.timer_presets.len()}else{0};
+    let room=(ctx.w-24.).max(60.);
+    let cols=(((room-14.)/60.).floor().max(1.)as usize).min(4).min(n.max(1));
+    let rows=n.max(1).div_ceil(cols);
+    let width=(cols as f32*76.+14.).max(154.).min(room);
+    let step=((ctx.h-100.-38.)/rows as f32).clamp(26.,38.);
+    (width,rows as f32*step+38.,cols,step)
+}
+fn draw_timer_presets(ui:&mut Ui,revision:u64){
+    let (st,area)=(ui.st,ui.p.area());
+    if !st.timer_preset_menu_current(revision){
+        ui.center(tr("Timer presets changed"),area.inset(7.,7.),12.5,500,ui.c.dim);return;
+    }
+    let (_,_,cols,step)=timer_grid(st,ui.ctx,revision);
+    let mut body=area.inset(7.,7.);
+    ui.center(tr("Minutes"),body.cut_top(24.),12.5,500,ui.c.dim);
+    let width=body.w/cols as f32;
+    for (i,&m) in st.cfg.home.timer_presets.iter().enumerate(){
+        let Some(target)=st.timer_preset(m,true)else{return;};
+        let r=rect(body.x+(i%cols)as f32*width,body.y+(i/cols)as f32*step,width,step).inset(2.,2.);
+        ui.button(r,None,&m.to_string(),Kind::Normal,Act::TimerPreset(target)).label=format!("{} {m} {}",tr("Timer"),tr("min"));
+    }
+}
+
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
+    if let Menu::TimerPresets(revision)=m{let(w,h,_,_)=timer_grid(st,ctx,*revision);return(w,h);}
     let v = items(st, ctx.monitor, m);
     let w = v.iter().flatten().map(|i| sh.measure(&i.label, 13.0, if i.glyph == QUESTION { 600 } else { 400 }, None).0 - if i.glyph == QUESTION { 28.0 } else { 0.0 });
     let w = w.fold(120.0, f32::max).min(320.0);
@@ -255,6 +284,7 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
 }
 
 pub fn draw(ui: &mut Ui, m: &Menu) {
+    if let Menu::TimerPresets(revision)=m{draw_timer_presets(ui,*revision);return;}
     let c = ui.c;
     let mut a = ui.p.area().inset(7.0, 7.0);
     for i in items(ui.st, ui.ctx.monitor, m) {
@@ -275,6 +305,46 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
         q.cut_left(12.0);
         ui.text(&i.label, q, 13.0, 400, col);
     }
+}
+
+#[test]
+#[ignore="Windows native offscreen compact timer preset chooser; run alone"]
+fn timer_preset_grid_fits_all_sixteen_and_retires_old_receipts()->windows::core::Result<()>{
+    if crate::isolated_graphics_test(concat!(module_path!(),"::timer_preset_grid_fits_all_sixteen_and_retires_old_receipts")){return Ok(());}
+    use smooth_core::config::{Config,Lang};
+    use smooth_platform::util::SystemLook;
+    use windows::Win32::System::WinRT::*;
+    unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+    let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+        threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+    let gfx=smooth_compose::Gfx::new()?;
+    for language in [Lang::En,Lang::Ru,Lang::Pl]{
+        smooth_core::i18n::set_language(language);
+        let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language});
+        st.cfg.home.timer_presets=(1..=15).chain([1440]).collect();st.retire_timer_actions();
+        let revision=st.timer_revision;
+        let menu=Menu::TimerPresets(revision);
+        for (screen_w,screen_h) in [(240.,330.),(416.,330.),(800.,600.)]{
+            let ctx=Ctx{apps:0,monitor:0,w:screen_w,h:screen_h};
+            let (w,h)=size(&st,&gfx.shared,ctx,&menu);
+            assert!(w<=screen_w-24.&&h<=screen_h-70.);
+            gfx.offscreen(w.ceil()as u32,h.ceil()as u32,1.,|p|{
+                let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,&menu);
+                assert_eq!(ui.out.spots.len(),16);
+                for (i,s) in ui.out.spots.iter().enumerate(){
+                    let Act::TimerPreset(t)=s.act else{panic!("only validated preset actions")};
+                    assert_eq!(t.minutes,st.cfg.home.timer_presets[i]);assert!(t.menu&&st.timer_preset_current(t));
+                    assert!(crate::search_identity::activation_key(&s.act,None).is_some());
+                    let a=s.r;assert!(a.x>=0.&&a.y>=0.&&a.right()<=w+0.1&&a.bottom()<=h+0.1&&a.w>0.&&a.h>0.);
+                    for prev in &ui.out.spots[..i]{let b=prev.r;assert!(a.right()<=b.x||b.right()<=a.x||a.bottom()<=b.y||b.bottom()<=a.y);}
+                }
+            })?;
+        }
+        let last=st.timer_preset(1440,true).unwrap();st.retire_timer_actions();assert!(!st.timer_preset_current(last));
+        let ctx=Ctx{apps:0,monitor:0,w:416.,h:330.};let(w,h)=size(&st,&gfx.shared,ctx,&menu);
+        gfx.offscreen(w.ceil()as u32,h.ceil()as u32,1.,|p|{let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,&menu);assert!(ui.out.spots.is_empty());})?;
+    }
+    smooth_core::i18n::set_language(Lang::En);Ok(())
 }
 
 #[test]

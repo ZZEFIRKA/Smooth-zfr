@@ -3,7 +3,7 @@
 use smooth_platform::util::{hwnd, id};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use smooth_core::Rect;
+use smooth_core::{Rect,shift_click::{self,Chord as MouseChord}};
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -11,6 +11,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::*;
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::UI::Input::{GetCurrentInputMessageSource,INPUT_MESSAGE_SOURCE,IMDT_MOUSE,IMO_HARDWARE};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -37,8 +38,8 @@ pub enum Ime {
 pub enum Ev {
     Move(isize, i32, i32),
     Leave(isize),
-    Press(isize, Button, i32, i32, Option<NativeTrayDown>),
-    Release(isize, Button, i32, i32, Option<NativeTrayUp>),
+    Press(isize, Button, i32, i32, Option<NativeTrayDown>, MouseChord),
+    Release(isize, Button, i32, i32, Option<NativeTrayUp>, MouseChord),
     /// The mouse was taken away in the middle of a drag.
     Lost,
     Wheel(isize, i32, i32, i32),
@@ -589,23 +590,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 push(Ev::Leave(me));
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let modifier=mouse_chord(w);
                 let native=tray_down(me,Button::Left,x,y);
                 click_foreground_if_requested(h,Button::Left,x,y,native);
-                push(Ev::Press(me,Button::Left,x,y,native));
+                push(Ev::Press(me,Button::Left,x,y,native,modifier));
             }
             WM_RBUTTONDOWN => {
                 let native=tray_down(me,Button::Right,x,y);
                 click_foreground_if_requested(h,Button::Right,x,y,native);
-                push(Ev::Press(me,Button::Right,x,y,native));
+                push(Ev::Press(me,Button::Right,x,y,native,MouseChord::Ordinary));
             }
             WM_MBUTTONDOWN => {
                 TRAY_DOWN.set(None);
                 click_foreground_if_requested(h,Button::Middle,x,y,None);
-                push(Ev::Press(me,Button::Middle,x,y,None));
+                push(Ev::Press(me,Button::Middle,x,y,None,MouseChord::Ordinary));
             }
-            WM_LBUTTONUP=>push(Ev::Release(me,Button::Left,x,y,tray_up(me,Button::Left,x,y))),
-            WM_RBUTTONUP=>push(Ev::Release(me,Button::Right,x,y,tray_up(me,Button::Right,x,y))),
-            WM_MBUTTONUP=>{TRAY_DOWN.set(None);push(Ev::Release(me,Button::Middle,x,y,None));},
+            WM_LBUTTONUP=>{let modifier=mouse_chord(w);push(Ev::Release(me,Button::Left,x,y,tray_up(me,Button::Left,x,y),modifier));},
+            WM_RBUTTONUP=>push(Ev::Release(me,Button::Right,x,y,tray_up(me,Button::Right,x,y),MouseChord::Ordinary)),
+            WM_MBUTTONUP=>{TRAY_DOWN.set(None);push(Ev::Release(me,Button::Middle,x,y,None,MouseChord::Ordinary));},
             WM_CAPTURECHANGED=>{TRAY_DOWN.set(None);push(Ev::Lost);},
             WM_MOUSEWHEEL => {
                 let mut p = POINT { x, y };
@@ -906,6 +908,20 @@ pub fn mouse_buttons() -> u8 {
 }
 pub fn held(k: VIRTUAL_KEY) -> bool {
     unsafe { GetKeyState(k.0 as i32) < 0 }
+}
+/// Capture the documented mouse-message modifiers before any click-triggered
+/// foreground change. Do not query another process or install an input hook.
+/// Windows classifies hardware AND trusted UIAccess injection together;
+/// ordinary injected, unavailable, system and touch/pen sources do not arm
+/// the optional mouse shortcut. This is not a hardware attestation.
+fn mouse_chord(w:WPARAM)->MouseChord{
+    if !shift_click::requested(w.0,false){return MouseChord::Ordinary;}
+    let alt_or_win=[VK_MENU,VK_LWIN,VK_RWIN].into_iter().any(held);
+    if alt_or_win{return MouseChord::Ordinary;}
+    let mut source=INPUT_MESSAGE_SOURCE::default();
+    let hardware_class=unsafe{GetCurrentInputMessageSource(&mut source)}.is_ok()
+        &&source.deviceType==IMDT_MOUSE&&source.originId==IMO_HARDWARE;
+    shift_click::chord(w.0,alt_or_win,hardware_class)
 }
 unsafe fn ime_string(c: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String> {
     unsafe {

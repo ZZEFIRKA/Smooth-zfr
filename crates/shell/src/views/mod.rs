@@ -72,6 +72,7 @@ pub fn title(st: &State, w: &What) -> String {
         What::Welcome(_) => smooth_core::APP.into(),
         What::Switcher => tr("Switch windows").into(),
         What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
+        What::Menu(Menu::TimerPresets(_))=>tr("Timer presets").into(),
         What::Menu(_) => tr("Menu").into(),
         What::Tip(t) => t.clone(),
         What::Island(i) | What::Widget(i) => settings::island_name(*i).into(),
@@ -109,6 +110,7 @@ pub fn topics(w: &What) -> u32 {
         What::AppVolume(..)=> SOUND | APPS,
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
         What::Carried(_) => APPS | ICONS,
+        What::Menu(Menu::TimerPresets(_))=>VIEW|TIMER,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
         What::Settings(Page::Alerts) => VIEW | EDIT | ICONS | UPDATE | NOTES,
@@ -119,7 +121,10 @@ pub fn topics(w: &What) -> u32 {
 /// Do not repaint unrelated status/tray islands on each second just because
 /// one of their siblings contains the actual clock.
 pub fn live_topics(st: &State, what: &What, monitor:isize) -> u32 {
-    let all = topics(what);
+    let mut all = topics(what);
+    if matches!(what,What::Island(smooth_core::config::Island::Pill))&&st.cfg.bar.idle_pill==smooth_core::config::IdlePill::Weather&&st.pill()==Pill::Idle{
+        all|=topic::WEATHER;
+    }
     if matches!(what, What::Island(i) if !bar::clock_island_on(st, *i,monitor)) { all & !topic::CLOCK_SECONDS }
     else { all }
 }

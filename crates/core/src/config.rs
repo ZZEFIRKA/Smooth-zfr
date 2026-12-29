@@ -21,6 +21,22 @@ macro_rules! choice {
 choice!(Edge { Bottom, Top });
 choice!(IslandAnchor { Center, Left, Right });
 choice!(
+    /// Existing idle agenda/ring by default; alternatives affect only truly
+    /// idle content, not the pill's presence, priority, size or click action.
+    IdlePill { Legacy, Greeting, Date, Weather, Words, Dot, Blank }
+);
+impl IdlePill {
+    fn is_default(&self)->bool{*self==Self::Legacy}
+    pub fn when_idle(self,upcoming:bool)->Self{if upcoming{Self::Legacy}else{self}}
+    /// A short, single visible line. Do not copy markup, controls or bidi
+    /// overrides into the resting desktop label.
+    pub fn text(raw:&str)->String{
+        raw.chars().filter(|&ch|!ch.is_control()&&!matches!(ch,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+            .take(64).collect::<String>().trim().to_owned()
+    }
+}
+
+choice!(
     /// Existing open-app marker or one of two explicitly chosen alternatives.
     AppMarks { Dots, Lines, None }
 );
@@ -73,6 +89,10 @@ choice!(
 choice!(
     /// What the disk island tells: the space that is left, or how busy the drive is.
     DiskShows { Free, Activity }
+);
+choice!(
+    /// Visual format of the four existing bar metrics only.
+    Meters { Full, Compact, Number }
 );
 choice!(Glass { Live, Wallpaper, Solid });
 choice!(Theme { Dark, Light, Auto });
@@ -399,8 +419,13 @@ pub struct Bar {
 
     pub magnify: bool,
     pub middle_click_closes: bool,
+    /// Existing exact launch route, optional Shift+physical mouse click only.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub shift_click_new_window:bool,
     pub labels: bool,
     pub disk: DiskShows,
+    #[serde(skip_serializing_if="meters_full")]
+    pub meters:Meters,
     /// Explicit custom dock app IDs. Native Windows taskbar following is opt-in.
     pub pins: Option<Vec<String>>,
     /// Local unpins of imported dock pins. These do not hide running windows.
@@ -443,6 +468,10 @@ pub struct Bar {
     pub spotify_only: bool,
     #[serde(skip_serializing_if="switch_screen_off")]
     pub song_progress: bool,
+    #[serde(skip_serializing_if="IdlePill::is_default")]
+    pub idle_pill: IdlePill,
+    #[serde(skip_serializing_if="String::is_empty")]
+    pub idle_pill_text: String,
     /// All independently selected device batteries, in the user's pin order.
     pub battery_pins: Vec<BatteryPin>,
     /// Migration-only old single battery fields. Clear after migration so
@@ -507,6 +536,8 @@ pub struct Home {
     pub notifications: bool,
     pub calendar: bool,
     pub focus_minutes: i64,
+    #[serde(skip_serializing_if="crate::timer_presets::is_default")]
+    pub timer_presets:Vec<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -581,6 +612,10 @@ pub struct Ai {
     pub detail: Detail,
     #[serde(skip_serializing_if="ai_bar_limits_legacy")]
     pub bar_limits: BarLimits,
+    /// Optional visual grouping in the full AI panel. Existing seats and
+    /// individual observations remain independent; there is no new source.
+    #[serde(skip_serializing_if="ai_grouped_off")]
+    pub grouped:bool,
     pub warn: bool,
     /// By account. For the others see `usage::seats`.
     pub accounts: BTreeMap<String, Seat>,
@@ -589,8 +624,10 @@ pub struct Ai {
 fn switch_screen_off(value:&bool)->bool{!*value}
 fn quick_slider_percent_off(value:&bool)->bool{!*value}
 fn bar_lock_off(value:&bool)->bool{!*value}
+fn meters_full(value:&Meters)->bool{*value==Meters::Full}
 fn edge_glow_on(value:&bool)->bool{*value}
 fn ai_both_off(value:&bool)->bool{!*value}
+fn ai_grouped_off(value:&bool)->bool{!*value}
 fn ai_bar_limits_legacy(value:&BarLimits)->bool{*value==BarLimits::Legacy}
 
 impl Default for General {
@@ -804,8 +841,10 @@ impl Default for Bar {
 
             magnify: true,
             middle_click_closes: false,
+            shift_click_new_window:false,
             labels: true,
             disk: DiskShows::Free,
+            meters:Meters::Full,
             pins: None,
             dock_unpinned: vec![],
             icons: BTreeMap::new(),
@@ -830,6 +869,8 @@ impl Default for Bar {
             app_marks: AppMarks::Dots,
             spotify_only: false,
             song_progress:false,
+            idle_pill:IdlePill::Legacy,
+            idle_pill_text:String::new(),
             battery_pins: vec![],
             headset_battery: None,
             headset_battery_id: None,
@@ -868,6 +909,13 @@ impl Default for Bar {
     }
 }
 impl Bar {
+    /// This mode neither enables islands nor changes their order/anchors.
+    /// The caller must pass its actual horizontal-axis proof; an independent
+    /// vertical layout has no compact-format admission from this change.
+    pub fn meters_for(&self,island:Island,horizontal:bool)->Meters{
+        if horizontal&&matches!(island,Island::Cpu|Island::Memory|Island::Disk|Island::Network){self.meters}
+        else{Meters::Full}
+    }
     pub fn default_status_order(&self)->Vec<crate::status_order::Item>{
         use crate::status_order::Item;
         let mut order=Item::defaults(self.battery_pins.iter().map(|pin|Item::battery(pin.id.as_deref(),&pin.name)));
@@ -1016,7 +1064,7 @@ impl Bar {
 
 impl Default for Home {
     fn default() -> Self {
-        Self { center_rows:7, media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
+        Self { center_rows:7, media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25, timer_presets:crate::timer_presets::defaults() }
     }
 }
 impl Default for WeatherCfg {
@@ -1048,7 +1096,7 @@ impl Default for Feeds {
 
 impl Default for Ai {
     fn default() -> Self {
-        Self { t3: true, claude: true, claude_desktop: false, codex: true, sources: vec![], number: Number::Fullest, both:false, count: Count::Left, detail: Detail::Rings, bar_limits:BarLimits::Legacy, warn: true, accounts: BTreeMap::new() }
+        Self { t3: true, claude: true, claude_desktop: false, codex: true, sources: vec![], number: Number::Fullest, both:false, count: Count::Left, detail: Detail::Rings, bar_limits:BarLimits::Legacy, grouped:false, warn: true, accounts: BTreeMap::new() }
     }
 }
 impl Ai {
@@ -1058,6 +1106,7 @@ impl Ai {
         let mut previous=previous.clone();
         previous.both=self.both;
         previous.bar_limits=self.bar_limits;
+        previous.grouped=self.grouped;
         &previous!=self
     }
     /// What to show for a limit of which this share, 0–1, is used.
@@ -1239,6 +1288,7 @@ impl Config {
         self.look.outline_width = self.look.outline_width.clamp(1, 5);
         self.bar.icon_size = self.bar.icon_size.clamp(APP_ICON_MIN, APP_ICON_MAX);
         self.bar.player_width = self.bar.player_width.clamp(224, 320);
+        self.bar.idle_pill_text=IdlePill::text(&self.bar.idle_pill_text);
         self.bar.background_opacity = self.bar.background_opacity.min(100);
         self.bar.background_blur = self.bar.background_blur.min(30);
         self.bar.background_frost=self.bar.background_frost.min(100);
@@ -1256,6 +1306,7 @@ impl Config {
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
+        crate::timer_presets::repair(&mut self.home.timer_presets);
     }
     fn fresh_profile() -> Config {
         let mut c=Config::default();
@@ -1324,6 +1375,14 @@ impl Config {
             for reviewed in ["locked","song_progress"]{
                 if let Some(extra)=bar.remove(reviewed){if extra.as_bool().is_none(){return false;}}
             }
+            // Idle appearance is strictly global and additive. Preserve the
+            // exact raw backup; reject unreviewed shapes/malformed text.
+            if let Some(idle)=bar.remove("idle_pill"){
+                if !matches!(idle.as_str(),Some("legacy"|"greeting"|"date"|"weather"|"words"|"dot"|"blank")){return false;}
+            }
+            if let Some(text)=bar.remove("idle_pill_text"){
+                if text.as_str().is_none_or(|s|IdlePill::text(s)!=s){return false;}
+            }
             // Only this explicitly reviewed global visual choice is absent
             // from 1.8.3. Preserve the exact raw source in its existing backup.
             if let Some(marks)=bar.remove("app_marks"){
@@ -1339,15 +1398,27 @@ impl Config {
             if let Some(previews)=bar.remove("hover_previews"){
                 if !matches!(previews.as_str(),Some("always"|"several"|"never")){return false;}
             }
+            if let Some(shift)=bar.remove("shift_click_new_window"){if shift.as_bool().is_none(){return false;}}
+            if let Some(meters)=bar.remove("meters"){
+                if !matches!(meters.as_str(),Some("full"|"compact"|"number")){return false;}
+            }
         }
         // A 1.8.3 reader keeps the earlier ai.detail and ai.number;
         // it cannot honor these source-only, strictly visual controls.
-        // Only the two exact scalar types may be projected out, while
+        // Only these reviewed exact scalar types may be projected out, while
         // retaining the untouched raw backup and frozen old schema.
         if let Some(Table(ai))=original.get_mut("ai"){
             if let Some(both)=ai.remove("both"){if both.as_bool().is_none(){return false;}}
+            if let Some(grouped)=ai.remove("grouped"){if grouped.as_bool().is_none(){return false;}}
             if let Some(style)=ai.remove("bar_limits"){
                 if !matches!(style.as_str(),Some("legacy"|"apart"|"marks")){return false;}
+            }
+        }
+        if let Some(Table(home))=original.get_mut("home"){
+            if let Some(presets)=home.remove("timer_presets"){
+                let Some(values)=presets.as_array() else{return false;};
+                let Some(minutes)=values.iter().map(|x|u16::try_from(x.as_integer()?).ok()).collect::<Option<Vec<_>>>() else{return false;};
+                if !crate::timer_presets::valid(&minutes){return false;}
             }
         }
         if let Some(Table(search))=original.get_mut("search"){
@@ -1479,6 +1550,51 @@ fn media_pill_progress_is_opt_in_and_reviewed_for_old_stable_rollback(){
     assert!(Config::downgrade_profile(b"[bar]\nsong_progress=false\n".to_vec()));
     assert!(!Config::downgrade_profile(b"[bar]\nsong_progress=0\n".to_vec()));
     assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nsong_progress=true\n".to_vec()));
+}
+
+#[cfg(test)]
+#[test]
+fn quick_timer_presets_preserve_old_defaults_and_only_reviewed_global_values(){
+    use crate::timer_presets::{self,DEFAULT};
+    let old=Config::parse("[home]\nfocus_minutes=45\n");
+    assert_eq!(old.home.timer_presets,DEFAULT);
+    assert!(!toml::to_string(&old).unwrap().contains("timer_presets"));
+    for values in [vec![],vec![3,8],vec![1440,7,30]]{
+        let mut edited=old.clone();edited.home.timer_presets=values.clone();
+        let text=toml::to_string_pretty(&edited).unwrap();let next=Config::parse(&text);
+        assert_eq!(next.home.timer_presets,values);assert_eq!(next.home.focus_minutes,45);
+        assert!(Config::downgrade_profile(text.into_bytes()));
+    }
+    let malformed=Config::parse("[home]\ntimer_presets=[0,5,5,1441,1440]\n");
+    assert_eq!(malformed.home.timer_presets,vec![5,1440]);assert!(timer_presets::valid(&malformed.home.timer_presets));
+    for raw in ["[home]\ntimer_presets=3\n","[home]\ntimer_presets=[5,5]\n","[home]\ntimer_presets=[0]\n","[home]\ntimer_presets=[1441]\n","[home.child]\ntimer_presets=[]\n"]{
+        assert!(!Config::downgrade_profile(raw.as_bytes().to_vec()));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn idle_pill_options_are_additive_typed_and_keep_upcoming_agenda(){
+    let old=Config::parse("[bar]\nplayer_width=254\n");
+    assert_eq!(old.bar.idle_pill,IdlePill::Legacy);
+    assert!(old.bar.idle_pill_text.is_empty());
+    assert!(!toml::to_string(&old).unwrap().contains("idle_pill"));
+    for &mode in IdlePill::ALL{
+        assert_eq!(mode.when_idle(true),IdlePill::Legacy);
+        assert_eq!(mode.when_idle(false),mode);
+        let mut choice=old.clone();choice.bar.idle_pill=mode;choice.bar.idle_pill_text="Back at two".into();
+        let serialized=toml::to_string(&choice).unwrap();
+        let parsed=Config::parse(&serialized);
+        assert_eq!(parsed.bar.idle_pill,mode);assert_eq!(parsed.bar.idle_pill_text,"Back at two");
+        assert_eq!(parsed.bar.player_width,254);
+        assert!(Config::downgrade_profile(serialized.into_bytes()));
+    }
+    assert_eq!(IdlePill::text("\n  hi\u{202e} there\r  "),"hi there");
+    assert_eq!(IdlePill::text(&"я".repeat(80)).chars().count(),64);
+    assert!(!Config::downgrade_profile(b"[bar]\nidle_pill=7\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[bar]\nidle_pill=\"invisible\"\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[bar]\nidle_pill_text=44\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nidle_pill=\"dot\"\n".to_vec()));
 }
 
 #[cfg(test)]
@@ -2124,6 +2240,17 @@ mod tests {
         assert!(!Config::downgrade_profile(b"[bar]\nhover_previews=\"unknown\"\n".to_vec()));
         assert!(!Config::downgrade_profile(b"[bar]\nhover_previews=false\n".to_vec()));
         assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nhover_previews=\"never\"\n".to_vec()));
+    }
+    #[test]
+    fn shift_click_new_window_opt_in_is_omitted_and_pin_layout_is_unchanged(){
+        let old=Config::parse("[bar]\nmiddle_click_closes=true\npins=[\"a\",\"b\"]\n");
+        assert!(!old.bar.shift_click_new_window&&old.bar.middle_click_closes);
+        assert!(!toml::to_string_pretty(&old).unwrap().contains("shift_click_new_window"));
+        let mut next=old.clone();next.bar.shift_click_new_window=true;
+        let text=toml::to_string_pretty(&next).unwrap();assert_eq!(Config::parse(&text),next);assert!(Config::downgrade_profile(text.as_bytes().to_vec()));
+        assert!(!Config::downgrade_profile(text.replace("shift_click_new_window = true","shift_click_new_window = 1").into_bytes()));
+        assert!(!Config::downgrade_profile(b"[bar.displays.fake]\nshift_click_new_window=true\n".to_vec()));
+        next.bar.shift_click_new_window=false;assert_eq!(next,old);
     }
     #[test]
     fn one_bad_value_costs_one_value() {

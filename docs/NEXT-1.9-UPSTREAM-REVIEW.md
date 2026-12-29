@@ -145,3 +145,32 @@ Windows 10/ARM64 review builds are independent correction lanes. None is
 part of this checkpoint or ready for a production rollout from source review
 alone. The optional Shift-click launcher also remains an isolated input
 candidate while touch ordering is evaluated.
+
+## Ninth cumulative checkpoint
+
+- Optionally use Shift-click on an exact known taskbar app to request its
+  existing normal new-window action. Ordinary clicks, menus, Start pins and
+  app drag remain unchanged. No elevation, alternate command or guessed
+  executable; a single-instance app can still reuse its own window.
+- Optionally group existing AI panel rows by exact service, keeping
+  measurements, labels, warnings and reset times separate per account.
+  Existing individual panel cards remain the default. Grouping adds no
+  account, read, request, refresh, or derived total.
+- Choose fixed-width content only for the resting pill. Preserve calendar
+  agenda, player, notifications, timers and existing priority. Show the
+  existing greeting/year by default; alternative date, greeting, recent
+  already-observed weather, short local text, dot and blank do not change
+  its space or actions and do not request additional data.
+- Optional compact/numeric forms for existing CPU/memory/disk/network
+  meters use actual already-observed values, distinguish absence from zero,
+  and leave each current popup and click action unchanged. The stock forms
+  remain exact and no GPU, driver or adapter probe is part of this block.
+- Edit the two original 5/15-minute Home buttons, add up to sixteen timed
+  presets or turn presets off. Only an exact current idle control can start
+  a countdown; never replace an active Focus, countdown or Stopwatch.
+  Long/multiple choices use a bounded menu. Manual entry, +5 and Focus stay.
+
+Astra experimental touch, vertical bar, graphics and platform diagnostics
+stay independent from this checkpoint. The user PC and release metadata
+remain untouched; physical acceptance, rollout and any new release require
+a separate explicit decision.

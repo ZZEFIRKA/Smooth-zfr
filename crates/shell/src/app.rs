@@ -5194,7 +5194,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.to.radio_devices.request(&self.headsetcontrol, false);
                 }
                 let c = &self.st.cfg;
-                for (f, t) in [(Field::Background, &c.look.background), (Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github)] {
+                for (f, t) in [(Field::Background, &c.look.background), (Field::Name, &c.general.name), (Field::Font, &c.look.font), (Field::Github, &c.feeds.github), (Field::IdlePillText, &c.bar.idle_pill_text)] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
                 for action in smooth_core::custom_shortcuts::Action::ALL{
@@ -5303,7 +5303,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     fn clear_menu(&mut self) -> bool {
         self.search_menu_guard = None;
-        if self.shown.menu.take().is_some() {
+        if let Some(menu)=self.shown.menu.take(){
+            if matches!(menu.what,What::Menu(Menu::TimerPresets(_))){self.st.retire_timer_actions();self.dirty|=topic::TIMER;}
             self.retire_battery_edits();
             self.focus = None;
             self.dirty |= topic::VIEW;
@@ -6392,11 +6393,17 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let was = self.st.cfg.clone();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        if was.home.timer!=self.st.cfg.home.timer||was.home.timer_presets!=self.st.cfg.home.timer_presets{
+            self.st.retire_timer_actions();
+            if self.shown.menu.as_ref().is_some_and(|p|matches!(p.what,What::Menu(Menu::TimerPresets(_)))){self.close_menu();}
+            self.dirty|=topic::TIMER|topic::VIEW;
+        }
         if was.bar.edge_glow&&!self.st.cfg.bar.edge_glow {
             for screen in &self.screens{screen.clear_edge_glow();}
         }
         if was.bar.hover_previews!=self.st.cfg.bar.hover_previews{self.reconcile_hover_previews(true);}
         if was.general.layout_language_hint!=self.st.cfg.general.layout_language_hint{self.clear_layout_hint();}
+        if was.bar.shift_click_new_window!=self.st.cfg.bar.shift_click_new_window{self.retire_shift_click();}
         if !was.bar.locked&&self.st.cfg.bar.locked{self.cancel_locked_layout_drag();}
         if was.general.switch_this_screen!=self.st.cfg.general.switch_this_screen{
             self.cancel_switch_for_action();
@@ -6576,6 +6583,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _=self.to.net.send(net::Cmd::BluetoothDevices);
             }
         }
+        if was.bar.idle_pill!=now.bar.idle_pill||was.bar.idle_pill_text!=now.bar.idle_pill_text{self.dirty|=topic::PILL;}
         if was.bar.song_progress!=now.bar.song_progress{
             media::PILL_PROGRESS.store(false,std::sync::atomic::Ordering::Relaxed);
             self.retire_pill_progress();

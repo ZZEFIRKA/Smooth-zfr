@@ -305,9 +305,18 @@ fn timer(ui: &mut Ui, r: Rect) {
     let m = st.cfg.home.focus_minutes;
     ui.button(focus, Some(g::FOCUS), &format!("{} {m}", tr("Focus")), Kind::Primary, Act::Focus);
     a.cut_right(8.0);
-    for n in [15, 5] {
-        ui.button(a.cut_right(if n > 9 { 62.0 } else { 55.0 }), None, &format!("{n} {}", tr("min")), Kind::Normal, Act::Timer(n * 60)).label = format!("{} {n} {}", tr("Timer"), tr("min"));
-        a.cut_right(6.0);
+    let presets=&st.cfg.home.timer_presets;
+    if st.timer_preset_menu_current(st.timer_revision){
+        // The same space as the original two buttons. All extra/long presets
+        // fit in an explicit compact chooser; editing never starts a timer.
+        ui.button(a.cut_right(123.),None,tr("Presets"),Kind::Normal,Act::OpenTimerPresets(st.timer_revision));
+        a.cut_right(6.);
+    }else{
+        for &n in presets.iter().rev(){
+            let Some(target)=st.timer_preset(n,false)else{continue;};
+            ui.button(a.cut_right(if n>9{62.}else{55.}),None,&format!("{n} {}",tr("min")),Kind::Normal,Act::TimerPreset(target)).label=format!("{} {n} {}",tr("Timer"),tr("min"));
+            a.cut_right(6.);
+        }
     }
     let stopwatch = a.cut_left(20.0);
     ui.p.icon(g::TIMER, stopwatch, 15.0, c.dim);
@@ -356,6 +365,58 @@ fn timer_extension_is_only_rendered_for_the_exact_live_countdown()->windows::cor
         })?;
     }
     Ok(())
+}
+
+#[test]
+#[ignore="Windows native offscreen quick timer choices; run alone"]
+fn quick_timer_presets_keep_default_buttons_and_never_appear_for_active_timer()->windows::core::Result<()>{
+    if crate::isolated_graphics_test(concat!(module_path!(),"::quick_timer_presets_keep_default_buttons_and_never_appear_for_active_timer")){return Ok(());}
+    use smooth_core::config::{Config,Lang};
+    use smooth_platform::util::SystemLook;
+    use windows::Win32::System::WinRT::*;
+    unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+    let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+        threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+    let gfx=smooth_compose::Gfx::new()?;
+    for language in [Lang::En,Lang::Ru,Lang::Pl]{
+        smooth_core::i18n::set_language(language);
+        let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language});
+        let ctx=Ctx{apps:0,monitor:0,w:800.,h:700.};
+        let render=|st:&State,verify:&mut dyn FnMut(&[Spot])|gfx.offscreen(420,52,1.,|p|{
+            let mut ui=Ui::new(p,st,ctx);timer(&mut ui,rect(0.,0.,420.,52.));verify(&ui.out.spots);
+        });
+        render(&st,&mut|spots|{
+            let presets:Vec<_>=spots.iter().filter_map(|s|if let Act::TimerPreset(t)=s.act{Some((s.r,t))}else{None}).collect();
+            assert_eq!(presets.len(),2);
+            assert_eq!(presets[0].0,rect(222.,9.,62.,34.));assert_eq!(presets[0].1.minutes,15);
+            assert_eq!(presets[1].0,rect(161.,9.,55.,34.));assert_eq!(presets[1].1.minutes,5);
+            assert!(presets.iter().all(|(_,t)|st.timer_preset_current(*t)&&!t.menu));
+            assert!(spots.iter().any(|s|matches!(s.act,Act::Focus)&&s.r==rect(292.,9.,118.,34.)));
+            assert!(spots.iter().any(|s|matches!(s.act,Act::Field(Field::Timer))&&s.r==rect(36.,9.,119.,34.)));
+        })?;
+        let old=st.timer_preset(5,false).unwrap();
+        st.cfg.home.timer_presets=vec![3,8,90,1440];st.retire_timer_actions();assert!(!st.timer_preset_current(old));
+        render(&st,&mut|spots|{
+            let presets:Vec<_>=spots.iter().filter(|s|matches!(s.act,Act::OpenTimerPresets(_))).collect();
+            assert_eq!(presets.len(),1);assert_eq!(presets[0].r,rect(161.,9.,123.,34.));
+            assert!(crate::ui::action_available(&st,&presets[0].act));assert!(crate::search_identity::activation_key(&presets[0].act,None).is_some());
+            assert!(!spots.iter().any(|s|matches!(s.act,Act::TimerPreset(_))));
+            assert!(spots.iter().any(|s|matches!(s.act,Act::Field(Field::Timer))&&s.r==rect(36.,9.,119.,34.)));
+        })?;
+        let current=st.timer_preset(1440,true).unwrap();
+        let now=std::time::Instant::now();st.timer=Some(Timer{total:900,ends:now+std::time::Duration::from_secs(900),paused:None,focus:false});st.retire_timer_actions();
+        assert!(!st.timer_preset_current(current));
+        render(&st,&mut|spots|{
+            assert!(!spots.iter().any(|s|matches!(s.act,Act::OpenTimerPresets(_)|Act::TimerPreset(_))));
+            assert!(spots.iter().any(|s|matches!(s.act,Act::TimerExtend(_))));
+        })?;
+        st.timer=None;st.retire_timer_actions();st.cfg.home.timer_presets.clear();
+        render(&st,&mut|spots|{
+            assert!(!spots.iter().any(|s|matches!(s.act,Act::OpenTimerPresets(_)|Act::TimerPreset(_))));
+            assert!(spots.iter().any(|s|matches!(s.act,Act::Field(Field::Timer))));
+        })?;
+    }
+    smooth_core::i18n::set_language(Lang::En);Ok(())
 }
 
 fn rows(st: &State, t: Tab) -> usize {

@@ -75,6 +75,7 @@ pub enum Menu {
     Bar,
     Power,
     SystemTools,
+    TimerPresets(u64),
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(u32),
@@ -118,6 +119,7 @@ pub enum Rank {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
     SettingsSearch,
+    IdlePillText,
     CustomShortcut(smooth_core::custom_shortcuts::Action),
     PaletteCode,
     WorkspaceName,
@@ -131,6 +133,7 @@ pub enum Field {
     Todo,
     Agenda,
     CalendarLead,
+    TimerPresetMinutes,
     Timer,
     WifiPassword,
     Town,
@@ -164,6 +167,8 @@ pub enum SettingsChoice {
     Themes,
     Language,
     StatusDate,
+    IdlePill,
+    TimerPresets,
     QuickTileOrder,
     Colour(ColourSetting),
 }
@@ -426,6 +431,9 @@ pub enum Act {
     CloseWindow(isize),
     Media(os::media::Cmd),
     Timer(i64),
+    OpenTimerPresets(u64),
+    TimerPreset(smooth_core::timer_presets::Start),
+    TimerPresetEdit(smooth_core::timer_presets::Edit),
     Stopwatch,
     ForecastDay(smooth_core::feeds::ForecastDay),
     ForecastWeek(smooth_core::feeds::ForecastWeek),
@@ -1048,6 +1056,16 @@ fn cached_native_start(bar: &smooth_core::config::Bar) -> Option<smooth_core::pi
 
 impl State {
     pub fn retire_timer_actions(&mut self){self.timer_revision=self.timer_revision.wrapping_add(1);}
+    pub fn timer_preset(&self,minutes:u16,menu:bool)->Option<smooth_core::timer_presets::Start>{
+        smooth_core::timer_presets::Start::bind(&self.cfg.home.timer_presets,self.cfg.home.timer,self.timer.is_some(),self.timer_revision,minutes,menu)
+    }
+    pub fn timer_preset_current(&self,target:smooth_core::timer_presets::Start)->bool{
+        self.timer_preset(target.minutes,target.menu)==Some(target)
+    }
+    pub fn timer_preset_menu_current(&self,revision:u64)->bool{
+        let values=&self.cfg.home.timer_presets;
+        self.cfg.home.timer&&self.timer.is_none()&&self.timer_revision==revision&&smooth_core::timer_presets::valid(values)&&smooth_core::timer_presets::uses_menu(values)
+    }
     pub fn timer_extension(&self,now:Instant)->Option<TimerExtension>{
         self.timer.as_ref()?.extension(self.timer_revision,now)
     }
@@ -1911,6 +1929,17 @@ impl State {
             .filter(|w| !self.own_only(monitor) || w.monitor == monitor)
             .collect()
     }
+    /// New opt-in Shift-click only: a current complete native catalog row
+    /// proves an ordinary launcher, never an inferred executable from HWND.
+    /// Existing launch, middle click, keyboard and window focus stay intact.
+    pub(crate) fn shift_click_launcher(&self,id:&str,monitor:isize)->Option<[String;5]>{
+        if !self.cfg.bar.shift_click_new_window||self.catalog_native_partial||unresolved_window(id)||self.known_browser_profile(id)
+            ||!self.tasks_on(monitor).iter().any(|t|t.id==id)||!matches!(self.browser_launch(id),os::apps::ProfileLaunch::NotProfile){return None;}
+        let app=self.app_action(id)?;
+        let p=&app.native;
+        if app.browser_profile_hint()||!smooth_core::shift_click::ordinary_launcher(id,&p.id,&p.model,&p.target,&p.arguments){return None;}
+        Some(app.catalog_identity())
+    }
     /// Only automatic hover eligibility. Explicit chooser/Window/drag and
     /// Alt+Tab actions must continue to use the unchanged task membership.
     pub(crate) fn hover_previewed(&self,id:&str,monitor:isize)->bool{
@@ -2069,6 +2098,25 @@ mod tests {
         assert!(st.events.is_empty()&&st.own.is_empty());
         st.local_calendar.clear();
         assert!(st.agenda(day).is_empty());
+    }
+    #[test]
+    fn shift_click_ordinary_launcher_requires_the_actual_current_task_and_native_catalog(){
+        use smooth_core::{config::AppsOn,tasks::Task,pins::NativePin};
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        st.cfg.bar.all_screens=true;st.cfg.bar.apps_on=AppsOn::Own;st.main=1;st.display_profiles.replace(vec![(1,"first".into()),(2,"second".into())]);
+        let id="known";
+        let target=r"C:\Fixture\known.exe";
+        st.apps=vec![os::apps::App{id:id.into(),target:target.into(),native:NativePin{id:id.into(),model:id.into(),target:target.into(),..Default::default()},..Default::default()}];
+        let w=os::wins::Win{hwnd:10,pid:1,monitor:1,title:"Fixture".into(),aumid:id.into(),exe:target.into(),minimized:false,extent:(100,100)};
+        st.wins=vec![w];st.tasks=vec![Task{id:id.into(),windows:vec![10],pinned:false}];
+        assert!(st.shift_click_launcher(id,1).is_none());
+        st.cfg.bar.shift_click_new_window=true;
+        assert!(st.shift_click_launcher(id,1).is_some());assert!(st.shift_click_launcher(id,2).is_none());
+        assert!(st.shift_click_launcher("unknown",1).is_none());assert!(st.shift_click_launcher("smooth:unresolved-window:10",1).is_none());
+        st.catalog_native_partial=true;assert!(st.shift_click_launcher(id,1).is_none());st.catalog_native_partial=false;
+        st.apps[0].native.arguments="--unsafe-wrapper".into();assert!(st.shift_click_launcher(id,1).is_none());st.apps[0].native.arguments.clear();
+        st.apps.push(st.apps[0].clone());assert!(st.shift_click_launcher(id,1).is_none());
+        assert_eq!(st.tasks_on(1)[0].id,id);assert_eq!(st.windows_on(id,1)[0].hwnd,10);
     }
     #[test]
     fn hover_preview_policy_counts_exact_display_members_without_changing_explicit_windows(){

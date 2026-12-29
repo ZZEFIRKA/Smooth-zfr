@@ -27,6 +27,10 @@ pub struct Disk {
 pub struct Stats {
     /// 0–1.
     pub cpu: f32,
+    /// The same collected system-time interval, but only when both counter
+    /// observations establish a real monotonic measured fraction. Legacy
+    /// full-mode consumers retain the existing cpu field unchanged.
+    pub cpu_observed:Option<f32>,
     /// Seconds since Windows boot, sampled only with the existing statistics.
     pub uptime: Option<i64>,
     pub mem_used: u64,
@@ -63,7 +67,6 @@ fn measured_cpu_times() -> Option<(u64, u64)> {
     let total = ft(k).checked_add(ft(u))?;
     (total > 0 && idle <= total).then_some((idle, total))
 }
-fn cpu_times() -> (u64, u64) { measured_cpu_times().unwrap_or_default() }
 
 impl Sampler {
     pub fn sample(&mut self) -> Stats {
@@ -79,7 +82,10 @@ impl Sampler {
     /// open a provider query when the disk data itself is not requested.
     pub fn sample_for(&mut self, capacity: bool, activity: bool) -> Stats {
         let activity = capacity && activity;
-        let (idle, total) = cpu_times();
+        // A single existing GetSystemTimes call serves both views.
+        let current=measured_cpu_times();
+        let cpu_observed=smooth_core::meter_model::cpu_delta(self.cpu,current);
+        let (idle,total)=current.unwrap_or_default();
         let (di, dt) = (idle.saturating_sub(self.cpu.0), total.saturating_sub(self.cpu.1));
         let first = self.cpu.1 == 0;
         self.cpu = (idle, total);
@@ -93,7 +99,7 @@ impl Sampler {
         if activity { self.measure_disks(&mut disks, mounts); }
         else { self.clear_disk_activity(); }
         let uptime = Some((unsafe { GetTickCount64() } / 1000) as i64);
-        Stats { uptime, cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks, down, up }
+        Stats { uptime, cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, cpu_observed, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks, down, up }
     }
 
     /// Close PDH and drop every baseline when activity is no longer demanded,

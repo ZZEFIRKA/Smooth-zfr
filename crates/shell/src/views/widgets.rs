@@ -5,7 +5,7 @@ use crate::ui::*;
 use smooth_core::config::{Count, Island, Seat};
 use smooth_core::date::{span, Date, DAY};
 use smooth_core::i18n::{capital, plural, tr, weekday, weekday_short};
-use smooth_core::usage::{seats, Plan, Window};
+use smooth_core::usage::{panel_groups,seats, Plan, Window};
 use smooth_core::{rect, Rect};
 use smooth_platform::media::{Button, Cmd, Player};
 use smooth_platform::wins::Win;
@@ -450,8 +450,31 @@ fn plan_height(p: &Plan, now: i64) -> f32 {
     let lines = trouble(p, now).is_some() as u8 + (p.spare > 0) as u8  + 2 * p.historical() as u8;
     26.0 + HEAD + p.windows.len() as f32 * LIMIT + lines as f32 * LINE + 10.0
 }
+const GROUP_HEAD:f32=24.0;
+const GROUP_ACCOUNT:f32=22.0;
+const GROUP_LIMIT:f32=38.0;
+const GROUP_NEXT:f32=6.0;
+/// A dynamic pace warning can appear/disappear while a panel is scrolled.
+/// Reserve its line in grouped accounts using static window evidence so
+/// measuring and painting the compact group never disagree at a reset.
+fn group_warning_slot(p:&Plan)->bool{
+    !p.historical()&&p.windows.iter().any(|w|w.length>0&&w.resets_at>0
+        &&w.observed().is_some_and(|used|used>1.0&&used<99.5))
+}
+fn grouped_height(group:&[&Plan],now:i64)->f32{
+    let Some(first)=group.first()else{return 0.0;};
+    if group.len()==1{return plan_height(first,now);}
+    let accounts=group.iter().map(|p|{
+        let notes=usize::from(group_warning_slot(p))+usize::from(p.spare>0);
+        GROUP_ACCOUNT+p.windows.len() as f32*GROUP_LIMIT+notes as f32*LINE
+    }).sum::<f32>();
+    // Same trailing gap convention as the existing card layout.
+    16.0+GROUP_HEAD+accounts+GROUP_NEXT*(group.len()-1) as f32+10.0
+}
 fn plans_height(st: &State) -> f32 {
-    plans(st).map(|p| plan_height(p, utc(st))).sum()
+    if !st.cfg.ai.grouped{return plans(st).map(|p|plan_height(p,utc(st))).sum();}
+    let now=utc(st);
+    panel_groups(&st.cfg.ai,&st.accounts).iter().map(|g|grouped_height(g,now)).sum()
 }
 
 fn limits(ui: &mut Ui, mut a: Rect) {
@@ -500,8 +523,27 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
         let old=format!("{} {}",tr("Last seen"),span(now.saturating_sub(p.seen).max(0)));
         ui.text(&old,q.cut_top(LINE),11.5,400,c.faint);
     }
+    account_limits(ui,&mut q,p,now,LIMIT,false);
+}
+
+/// Read-only tooltip/accessibility label for long account/limit text in the
+/// grouped view. It neither performs nor exposes a new action.
+fn readonly_info(ui:&mut Ui,r:Rect,name:&str,detail:&str){
+    let s=ui.spot(r,name,0.0,Act::None);
+    s.role=Role::Label;
+    s.glow=None;
+    s.detail=detail.into();
+    s.tip=Some(if detail.is_empty(){name.into()}else{format!("{name} · {detail}")});
+}
+
+/// The original full-width limit renderer, reused without changing its
+/// old geometry, semantics, warnings or default action surface. In grouped
+/// cards only the vertical row spacing and read-only labels are different.
+fn account_limits(ui:&mut Ui,q:&mut Rect,p:&Plan,now:i64,row_height:f32,grouped:bool){
+    let (st,c)=(ui.st,ui.c);
     for w in &p.windows {
-        let mut l = q.cut_top(LIMIT);
+        let row=q.cut_top(row_height);
+        let mut l=row;
         let v = (if p.historical(){w.observed()}else{w.measured(now)}).map(|used| used / 100.0);
         let shown = v.map(|v| if p.historical(){v}else{st.cfg.ai.shown(v)});
         let mut t = l.cut_top(20.0);
@@ -518,7 +560,8 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
         };
         let long = ui.p.measure(&when, 12.0, 400) + 6.0;
         ui.right(&when, t.cut_right(long), 12.0, 400, c.faint);
-        ui.text(&window_name(w), t, 13.0, 400, c.dim);
+        let name=window_name(w);
+        ui.text(&name, t, 13.0, 400, c.dim);
         let bar = rect(l.x, l.y + 5.0, l.w, 7.0);
         ui.p.fill(bar, 3.5, v.map_or(c.track, |v| load_track(&c, v)));
         if let (Some(v), Some(shown)) = (v, shown.filter(|s| *s > 0.0)) {
@@ -529,18 +572,55 @@ fn plan(ui: &mut Ui, r: Rect, p: &Plan) {
             let x = bar.x + bar.w * st.cfg.ai.shown(g);
             ui.p.fill(rect(x.clamp(bar.x + 1.0, bar.right() - 3.0), bar.y - 2.0, 2.0, 11.0), 1.0, c.text.alpha(0.55));
         }
+        if grouped{
+            let count=if st.cfg.ai.count==Count::Left{tr("what is left")}else{tr("what is used")};
+            let detail=format!("{count}: {value}{}",if when.is_empty(){String::new()}else{format!(" · {when}")});
+            readonly_info(ui,row,&format!("{} · {name}",p.name),&detail);
+        }
     }
     if let Some(t) = trouble(p, now) {
-        ui.text(&t, q.cut_top(LINE), 12.0, 400, c.warn);
+        let row=q.cut_top(LINE);
+        ui.text(&t,row,12.0,400,c.warn);
+        if grouped{readonly_info(ui,row,&p.name,&t);}
+    }else if grouped&&group_warning_slot(p){
+        q.cut_top(LINE);
     }
     if p.spare > 0 {
-        ui.text(
-            &plural(p.spare as u64, "reset left to use", "resets left to use", ["reset do wykorzystania", "resety do wykorzystania", "resetów do wykorzystania"], ["доступный сброс", "доступных сброса", "доступных сбросов"]),
-            q.cut_top(LINE),
-            12.0,
-            400,
-            c.dim,
-        );
+        let message=plural(p.spare as u64, "reset left to use", "resets left to use", ["reset do wykorzystania", "resety do wykorzystania", "resetów do wykorzystania"], ["доступный сброс", "доступных сброса", "доступных сбросов"]);
+        let row=q.cut_top(LINE);
+        ui.text(&message,row,12.0,400,c.dim);
+        if grouped{readonly_info(ui,row,&p.name,&message);}
+    }
+}
+
+/// One compact service card, each account still owns all its original
+/// windows and status. Historical and single-account cards use plan().
+fn group_plan(ui:&mut Ui,r:Rect,group:&[&Plan],now:i64){
+    let Some(first)=group.first()else{return;};
+    if group.len()==1{plan(ui,r,first);return;}
+    let c=ui.c;
+    ui.card(r);
+    let mut q=r.inset(12.0,8.0);
+    let service=q.cut_top(GROUP_HEAD);
+    let mut head=service;
+    let icon=head.cut_left(20.0).center(19.0,19.0);
+    letter(ui.p,&c,&first.maker,icon);
+    head.cut_left(8.0);
+    ui.text(&first.maker,head,14.0,600,c.text);
+    readonly_info(ui,service,&first.maker,"");
+    for (n,p) in group.iter().enumerate(){
+        let row=q.cut_top(GROUP_ACCOUNT);
+        let mut h=row;
+        let old=(p.seen>0&&now.saturating_sub(p.seen)>1800)
+            .then(||format!("{} {}",tr("Last seen"),span(now.saturating_sub(p.seen))));
+        if let Some(age)=old.as_ref(){
+            let w=(ui.p.measure(age,11.5,400)+4.0).min(h.w*0.52);
+            ui.right(age,h.cut_right(w),11.5,400,c.faint);
+        }
+        ui.text(&p.name,h,13.0,600,c.text);
+        readonly_info(ui,row,&p.name,old.as_deref().unwrap_or(""));
+        account_limits(ui,&mut q,p,now,GROUP_LIMIT,true);
+        if n+1<group.len(){q.cut_top(GROUP_NEXT);}
     }
 }
 
@@ -732,6 +812,14 @@ pub fn body(ui: &mut Ui, w: &What) {
     let st = ui.st;
     let mut a = ui.p.area();
     if *w == What::Widget(Island::Ai) {
+        if st.cfg.ai.grouped{
+            let now=utc(st);
+            for group in panel_groups(&st.cfg.ai,&st.accounts){
+                let r=a.cut_top(grouped_height(&group,now));
+                group_plan(ui,rect(r.x,r.y,r.w,r.h-10.0),&group,now);
+            }
+            return;
+        }
         let all: Vec<_> = plans(st).cloned().collect();
         for p in &all {
             let r = a.cut_top(plan_height(p, utc(st)));
@@ -767,6 +855,108 @@ mod tests {
             st.players.push(Player { key, app: app.into(), playing: key == 1, can_play_pause: true, can_prev: false, can_next: false });
         }
         st
+    }
+
+    fn grouped_limits_fixture()->State{
+        use smooth_core::usage::CLAUDE_HISTORY;
+        let mut st=example();
+        // A fixed age well inside an hourly bucket prevents Last seen text
+        // from changing between offscreen comparisons across a few seconds.
+        let seen=utc(&st)-30*DAY-2*3600-17*60;
+        let win=|used,resets_at,length|Window{label:String::new(),used,resets_at,length};
+        let p=|id:&str,name:&str,windows:Vec<Window>,spare|Plan{id:id.into(),name:name.into(),maker:"Same provider".into(),windows,seen,spare};
+        st.accounts=vec![
+            p("a","Account A",vec![win(25.0,0,18000),win(99.0,1,7*DAY)],1),
+            p("b","Account B",vec![win(0.0,0,18000),win(-1.0,0,7*DAY)],0),
+            p(CLAUDE_HISTORY,"Recorded history",vec![win(12.0,1,18000)],0),
+            p("hidden","Hidden fixture",vec![win(50.0,0,18000)],0),
+        ];
+        st.cfg.ai.accounts.insert("hidden".into(),Seat::Hidden);
+        st
+    }
+
+    #[test]
+    fn grouped_height_is_compact_stable_and_keeps_standalone_history(){
+        let mut st=grouped_limits_fixture();
+        let before=plans_height(&st);
+        st.cfg.ai.grouped=true;
+        let groups=panel_groups(&st.cfg.ai,&st.accounts);
+        assert_eq!(groups.iter().map(|g|g.len()).collect::<Vec<_>>(),[2,1]);
+        let now=utc(&st);
+        assert!(plans_height(&st)<before);
+        assert_eq!(grouped_height(&groups[1],now),plan_height(groups[1][0],now));
+        // Change only a provider observation for this synthetic geometry
+        // fixture: a pace warning appears/disappears across reset without
+        // moving the group's scroll extent or cutting off its last account.
+        st.accounts[0].windows[0]=Window{label:String::new(),used:80.0,resets_at:18000,length:18000};
+        let g=panel_groups(&st.cfg.ai,&st.accounts);
+        assert!(trouble(g[0][0],9000).is_some());
+        assert!(trouble(g[0][0],18000).is_none());
+        assert_eq!(grouped_height(&g[0],9000),grouped_height(&g[0],18000));
+        assert!(group_warning_slot(g[0][0]));
+    }
+
+    #[test]
+    #[ignore="Windows native offscreen grouped panel and settings geometry"]
+    fn grouped_ai_accounts_retain_every_window_label_and_restore_legacy_pixels()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::grouped_ai_accounts_retain_every_window_label_and_restore_legacy_pixels")){return Ok(());}
+        use smooth_core::config::Lang;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        let what=What::Widget(Island::Ai);
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);gfx.shared.set_locale(smooth_core::i18n::tag());
+            let mut st=grouped_limits_fixture();
+            let original=st.cfg.clone();
+            for scale in [1.0_f32,1.5,2.0]{
+                let ctx=Ctx{apps:0,monitor:1,w:860.,h:740.};
+                let render_body=|st:&State|->windows::core::Result<_>{
+                    let (w,h)=(368.0_f32,plans_height(st));
+                    let pixels=gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                        let mut ui=Ui::new(p,st,ctx);body(&mut ui,&what);
+                        if st.cfg.ai.grouped{
+                            let spots=&ui.out.spots;
+                            assert!(spots.iter().all(|s|matches!(s.act,Act::None)&&s.role==Role::Label&&s.glow.is_none()));
+                            for account in ["Account A","Account B"]{
+                                for label in [tr("Session"),tr("Week")]{
+                                    let row=spots.iter().find(|s|s.label==format!("{account} · {label}")).unwrap();
+                                    assert!(row.r.bottom()<=h);
+                                    if label==tr("Week"){assert!(row.detail.contains(tr("Awaiting refresh"))&&row.detail.contains("—"));}
+                                }
+                            }
+                            assert!(!spots.iter().any(|s|s.label.contains("Hidden fixture")));
+                            assert!(spots.iter().any(|s|s.label=="Same provider"));
+                        }else{assert!(ui.out.spots.is_empty());}
+                    })?;
+                    Ok((h,pixels))
+                };
+                let original_body=render_body(&st)?;
+                st.cfg.ai.grouped=true;
+                let compact_body=render_body(&st)?;
+                assert!(compact_body.0<original_body.0);
+                let (w,h)=size(&st,ctx,&what);
+                gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                    let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,&what);
+                    assert_eq!(ui.out.body.unwrap().1,compact_body.0);
+                    assert!(ui.out.spots.iter().any(|s|matches!(s.act,Act::Open(What::Settings(Page::Ai)))));
+                })?;
+                st.cfg.ai.grouped=false;
+                let restored=render_body(&st)?;
+                assert_eq!(restored.0,original_body.0);
+                assert!(restored.1==original_body.1,"default card pixels must return unchanged");
+                assert_eq!(st.cfg,original);
+            }
+            gfx.offscreen(440,1800,1.0,|p|{
+                let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:860.,h:740.});
+                crate::views::settings::body(&mut ui,Page::Ai);
+                let toggle=ui.out.spots.iter().find(|s|s.label==tr("Accounts of one service together")).unwrap();
+                assert_eq!(toggle.role,Role::Toggle(false));
+            })?;
+        }
+        Ok(())
     }
 
     fn for_app<'a>(st: &'a State, id: &str) -> Option<&'a Player> {

@@ -504,6 +504,9 @@ enum TypedControl {
     ForecastDay(smooth_core::feeds::ForecastDay),
     ForecastWeek(smooth_core::feeds::ForecastWeek),
     TimerExtend(TimerExtension),
+    OpenTimerPresets(u64),
+    TimerPreset(smooth_core::timer_presets::Start),
+    TimerPresetEdit(smooth_core::timer_presets::Edit),
 }
 impl TypedControl{
     fn of(act:&Act)->Option<Self>{
@@ -541,6 +544,9 @@ impl TypedControl{
             Act::ForecastDay(day)=>Self::ForecastDay(*day),
             Act::ForecastWeek(view)=>Self::ForecastWeek(*view),
             Act::TimerExtend(target)=>Self::TimerExtend(*target),
+            Act::OpenTimerPresets(revision)=>Self::OpenTimerPresets(*revision),
+            Act::TimerPreset(target)=>Self::TimerPreset(*target),
+            Act::TimerPresetEdit(edit)=>Self::TimerPresetEdit(edit.clone()),
             _=>return None,
         })
     }

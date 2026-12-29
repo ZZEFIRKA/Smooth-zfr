@@ -763,6 +763,7 @@ fn page_rows(l: &mut List, p: Page) {
                 tr("Dots")=>AppMarks::Dots,tr("Lines")=>AppMarks::Lines,tr("Off")=>AppMarks::None));
             l.slider(tr("Player width"), tr("Also applies to screenshot previews"), SettingSlider::PlayerWidth);
             l.toggle(tr("Song progress"),tr("A thin line on the music pill"),cfg.bar.song_progress,|c|c.bar.song_progress^=true);
+            idle_pill(l);
             l.toggle(tr("Lock key indicator"),tr("Briefly show Caps Lock or Num Lock on the visible pill"),cfg.general.lock_key_hint,|c|c.general.lock_key_hint^=true);
             l.toggle(tr("Keyboard language hint"),tr("Show a measured language change only on the visible pill"),cfg.general.layout_language_hint,|c|c.general.layout_language_hint^=true);
             l.toggle(tr("Separate audio button"), "", cfg.bar.split_controls, |c| c.bar.split_controls ^= true);
@@ -772,6 +773,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.pick(tr("Hover previews"),tr("Only when pointing at apps"),picks!(cfg.bar.hover_previews,bar.hover_previews;tr("Always")=>HoverPreviews::Always,tr("Several windows")=>HoverPreviews::Several,tr("Off")=>HoverPreviews::Never));
             l.pick(tr("Drag to restore"),tr("Hold a file over an app icon"),picks!(cfg.bar.drag_delay,bar.drag_delay;tr("Off")=>0,tr("250 ms")=>250,tr("450 ms")=>450,tr("800 ms")=>800));
             l.slider(tr("Hover delay"), tr("Time before a preview appears"), SettingSlider::PreviewDelay);
+            l.toggle(tr("Shift + click opens new window"),tr("Only ordinary known taskbar apps"),cfg.bar.shift_click_new_window,|c|c.bar.shift_click_new_window^=true);
             l.toggle(tr("Magnify icons"), "", cfg.bar.magnify, |c| c.bar.magnify ^= true);
             l.toggle(tr("Show names while pointing"), "", cfg.bar.labels, |c| c.bar.labels ^= true);
             let show=st.settings_choice==Some(SettingsChoice::PinReview);
@@ -840,6 +842,8 @@ fn page_rows(l: &mut List, p: Page) {
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
             }
+            l.pick(tr("Metric display"),tr("CPU, memory, disks and network only"),
+                picks!(cfg.bar.meters, bar.meters; tr("Full")=>Meters::Full,tr("Compact")=>Meters::Compact,tr("Number only")=>Meters::Number));
             l.section(tr("Apps"));
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
             l.section(tr("Background app panels"));
@@ -866,6 +870,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.button(tr("Notes"),"",tr("Open"),Act::Open(What::Notebook));
             l.toggle(tr("Music"), "", cfg.home.media, |c| c.home.media ^= true);
             l.toggle(tr("Timer and focus"), "", cfg.home.timer, |c| c.home.timer ^= true);
+            timer_presets(l);
             l.toggle(tr("Stash"), tr("Remembers what you copied"), cfg.home.stash, |c| c.home.stash ^= true);
             l.toggle(tr("To do"), "", cfg.home.todo, |c| c.home.todo ^= true);
             l.toggle(tr("Notifications"), "", cfg.home.notifications, |c| c.home.notifications ^= true);
@@ -1151,6 +1156,8 @@ fn page_rows(l: &mut List, p: Page) {
             }
             let on = cfg.bar.order.contains(&Island::Ai);
             l.switch(tr("Show this island"), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != Island::Ai) } else { c.bar.order.push(Island::Ai) })));
+            l.section(tr("In the panel"));
+            l.toggle(tr("Accounts of one service together"),tr("Each account keeps its own limits"),cfg.ai.grouped,|c|c.ai.grouped^=true);
             l.section(tr("Notifications"));
             l.toggle(tr("Tell me about my limits"), tr("When one is nearly used up, and when it is back"), cfg.ai.warn, |c| c.ai.warn ^= true);
         }
@@ -1396,6 +1403,28 @@ fn quick_tile_order(l: &mut List) {
     if order!=DEFAULT{
         l.button(title,"",tr("Reset"),Act::Set(Rc::new(move |c|c.general.quick_tile_order.reset(order))));
     }
+    l.query=query;
+}
+
+fn timer_presets(l:&mut List){
+    use smooth_core::timer_presets::{Edit,MAX};
+    let st=l.ui.st;let values=&st.cfg.home.timer_presets;
+    let choice=SettingsChoice::TimerPresets;
+    let open=st.settings_choice==Some(choice);
+    let title=tr("Timer presets");let help=tr("Choose the quick timers shown in Home");
+    l.button(title,help,if open{tr("Hide")}else{tr("Show")},Act::SettingsChoice(choice));
+    if !(open||!l.query.is_empty())||!l.matches(title,help){return;}
+    // Searching for the parent reveals the complete set of controls rather
+    // than hiding its numeric input or removal buttons by their own labels.
+    let query=std::mem::take(&mut l.query);
+    for &m in values{
+        let Some(edit)=Edit::remove(values,m)else{continue;};
+        l.button(&format!("{m} {}",tr("min")),title,tr("Remove"),Act::TimerPresetEdit(edit));
+    }
+    if values.len()<MAX{
+        l.field(tr("Add timer preset"),tr("Enter 1–1440 minutes and press Enter"),Field::TimerPresetMinutes,tr("Minutes"));
+    }else{l.note(tr("Use a unique duration and at most 16 presets."));}
+    if let Some(edit)=Edit::reset(values){l.button(title,"",tr("Reset"),Act::TimerPresetEdit(edit));}
     l.query=query;
 }
 
@@ -1956,6 +1985,32 @@ fn themes(l:&mut List) {
     l.button(tr("Reset appearance"),tr("Keep your saved themes and layout"),tr("Reset"),Act::Set(Rc::new(|c|Appearance::default().apply(c))));
 }
 
+fn idle_label(mode:IdlePill)->&'static str{
+    match mode{
+        IdlePill::Legacy=>tr("Greeting + year progress"),IdlePill::Greeting=>tr("Greeting"),
+        IdlePill::Date=>tr("Date"),IdlePill::Weather=>tr("Weather"),IdlePill::Words=>tr("Custom text"),
+        IdlePill::Dot=>tr("Only a dot"),IdlePill::Blank=>tr("Blank (keep space)"),
+    }
+}
+fn idle_pill(l:&mut List){
+    let mode=l.ui.st.cfg.bar.idle_pill;
+    let choice=SettingsChoice::IdlePill;
+    let open=l.ui.st.settings_choice==Some(choice);
+    let title=tr("Idle pill");let help=tr("Only when there is no music, timer, reminder or other activity");
+    l.button(title,help,&format!("{}  {}",idle_label(mode),if open{"⌃"}else{"⌄"}),Act::SettingsChoice(choice));
+    if open&&l.matches(title,help){
+        for &candidate in IdlePill::ALL{
+            let r=l.a.cut_top(34.).inset(16.,2.);
+            if !l.dry{
+                let selected=candidate==mode;
+                let s=l.ui.button(r,None,idle_label(candidate),if selected{Kind::Primary}else{Kind::Normal},Act::Set(Rc::new(move|c|c.bar.idle_pill=candidate)));
+                s.role=Role::Radio(selected);s.detail=title.into();
+            }
+        }
+    }
+    if mode==IdlePill::Words{l.field(tr("Custom idle text"),tr("Up to 64 characters; empty uses greeting"),Field::IdlePillText,tr("Enter a short line"));}
+}
+
 fn date_format(l: &mut List) {
     let label = |mode: DateShows| match mode {
         DateShows::Day => tr("Weekday + day"),
@@ -2135,6 +2190,71 @@ mod tests {
         let action=Act::WorkspaceSuggestion(Action::Apply(plan));assert!(workspace_suggestion_action_current(&st,&action));
         st.display_profiles.invalidate();assert!(!workspace_suggestion_action_current(&st,&action));
     }
+    #[test]
+    #[ignore="Windows native offscreen timer preset editing controls"]
+    fn timer_preset_editor_keeps_all_controls_reachable_in_settings_search()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::timer_preset_editor_keeps_all_controls_reachable_in_settings_search")){return Ok(());}
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;
+        let ctx=Ctx{apps:0,monitor:1,w:416.,h:330.};
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);
+            let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:lang});
+            st.settings_choice=Some(SettingsChoice::TimerPresets);
+            st.drafts.insert(Field::SettingsSearch,smooth_core::edit::TextBox::new(tr("Timer presets")));
+            for count in [0u16,3,16]{
+                st.cfg.home.timer_presets=(1..=count).collect();
+                gfx.offscreen(416,330,1.,|p|{
+                    let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Page::Home);
+                    let (area,total)=ui.out.body.expect("scrollable timer preset controls");
+                    p.inner(rect(0.,0.,area.w,total),|p|{
+                        let mut ui=Ui::new(p,&st,ctx);body(&mut ui,Page::Home);
+                        let edits:Vec<_>=ui.out.spots.iter().filter(|s|matches!(&s.act,Act::TimerPresetEdit(_))).collect();
+                        assert_eq!(edits.len(),usize::from(count)+1); // every removal and restore default
+                        for s in edits{assert!(crate::ui::action_available(&st,&s.act)&&s.r.h>0.&&s.r.w>0.&&s.r.bottom()<=total+0.1);}
+                        assert_eq!(ui.out.spots.iter().any(|s|matches!(s.act,Act::Field(Field::TimerPresetMinutes))),count<16);
+                        assert!(!ui.out.spots.iter().any(|s|matches!(s.act,Act::TimerPreset(_)|Act::OpenTimerPresets(_))));
+                    });
+                })?;
+                assert!(st.timer.is_none());
+            }
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
+    }
+
+    #[test]
+    #[ignore="Windows offscreen idle pill choices in compact Settings"]
+    fn idle_pill_choices_are_all_reachable_with_one_selected()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::idle_pill_choices_are_all_reachable_with_one_selected")){return Ok(());}
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);
+            let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:lang});
+            st.cfg.bar.idle_pill=IdlePill::Words;st.settings_choice=Some(SettingsChoice::IdlePill);
+            st.drafts.insert(Field::IdlePillText,smooth_core::edit::TextBox::new("Synthetic words"));
+            let ctx=Ctx{apps:0,monitor:1,w:416.,h:330.};
+            gfx.offscreen(416,330,1.,|p|{
+                let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Page::Bar);
+                let (area,total)=ui.out.body.expect("scrollable idle choices");assert!(total>area.h);
+                p.inner(rect(0.,0.,area.w,total),|p|{
+                    let mut ui=Ui::new(p,&st,ctx);body(&mut ui,Page::Bar);
+                    let options:Vec<_>=ui.out.spots.iter().filter(|s|s.detail==tr("Idle pill")&&matches!(s.role,Role::Radio(_))).collect();
+                    assert_eq!(options.len(),IdlePill::ALL.len());
+                    assert_eq!(options.iter().filter(|s|s.role==Role::Radio(true)).count(),1);
+                    for &mode in IdlePill::ALL{assert!(options.iter().any(|s|s.label==idle_label(mode)&&s.role==Role::Radio(mode==IdlePill::Words)));}
+                    assert!(options.iter().all(|s|s.r.w>0.&&s.r.h>0.&&s.r.y>=0.&&s.r.bottom()<=total+0.1));
+                    assert!(ui.out.spots.iter().any(|s|matches!(s.act,Act::Field(Field::IdlePillText))&&s.r.bottom()<=total+0.1));
+                });
+            })?;
+        }
+        smooth_core::i18n::set_language(Lang::En);Ok(())
+    }
+
     #[test]
     #[ignore="Windows synthetic off-screen profile suggestion editor"]
     fn workspace_suggestion_editor_stays_off_and_renders_exact_explicit_actions()->windows::core::Result<()> {
