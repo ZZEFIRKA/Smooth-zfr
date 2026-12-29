@@ -350,6 +350,16 @@ macro_rules! supplemental_texts {
 }
 
 supplemental_texts! {
+        "Graphics card" => ("Видеокарта", "Karta graficzna"),
+        "GPU data unavailable" => ("Данные видеокарты недоступны", "Brak danych karty graficznej"),
+        "Dedicated GPU memory" => ("Память видеокарты", "Pamięć dedykowana GPU"),
+        "Shared GPU memory" => ("Общая память GPU", "Pamięć współdzielona GPU"),
+        "On the graphics card island" => ("На островке видеокарты", "Na wyspie karty graficznej"),
+        "Card to show" => ("Показывать видеокарту", "Karta do pokazania"),
+        "Load" => ("Нагрузка", "Obciążenie"),
+        "Show the graphics card island on a display to list adapters." => ("Покажите островок видеокарты на одном из экранов.", "Pokaż wyspę karty graficznej na ekranie, aby wyświetlić karty."),
+        "Selected graphics card unavailable" => ("Выбранная видеокарта недоступна", "Wybrana karta graficzna jest niedostępna"),
+
         "Last known value" => ("Последнее значение", "Ostatni odczyt"),
         "Spotify denied volume (HTTP 403)" => ("Spotify отклонил изменение громкости (HTTP 403)", "Spotify odmówił zmiany głośności (HTTP 403)"),
         "Spotify Connect refused volume changes (HTTP 403)." => ("Spotify Connect отклонил изменение громкости (HTTP 403).", "Spotify Connect odmówił zmiany głośności (HTTP 403)."),

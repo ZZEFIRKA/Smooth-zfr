@@ -441,6 +441,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Apps => tr("Apps"),
         Island::Memory => tr("Memory"),
         Island::Cpu => tr("Processor"),
+        Island::Gpu => tr("Graphics card"),
         Island::Disk => tr("Disks"),
         Island::Network => tr("Network"),
         Island::Ai => tr("AI limits"),
@@ -825,6 +826,23 @@ fn page_rows(l: &mut List, p: Page) {
             }
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
+            }
+            if cfg.bar.order.contains(&Island::Gpu) {
+                use smooth_core::gpu::Selection;
+                l.pick(tr("On the graphics card island"), "", picks!(cfg.bar.gpu_shows, bar.gpu_shows; tr("Load") => GpuShows::Load, tr("Dedicated GPU memory") => GpuShows::Memory));
+                l.section(tr("Card to show"));
+                l.switch(tr("Automatic"), "", cfg.bar.gpu == Selection::Automatic,
+                    Act::Set(Rc::new(|cfg| cfg.bar.gpu = Selection::Automatic)));
+                for card in &st.gpu.cards {
+                    if st.gpu.cards.iter().filter(|other| other.key == card.key).count() != 1 { continue; }
+                    let pick = Selection::Card(card.key);
+                    l.switch(&card.name, "", cfg.bar.gpu == pick, Act::Set(Rc::new(move |cfg| cfg.bar.gpu = pick)));
+                }
+                if st.gpu.cards.is_empty() {
+                    l.note(tr("Show the graphics card island on a display to list adapters."));
+                } else if matches!(cfg.bar.gpu, Selection::Card(_)) && st.gpu.chosen().is_none() {
+                    l.note(tr("Selected graphics card unavailable"));
+                }
             }
             l.section(tr("Apps"));
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);

@@ -53,6 +53,8 @@ choice!(
     /// What the disk island tells: the space that is left, or how busy the drive is.
     DiskShows { Free, Activity }
 );
+choice!(GpuShows { Load, Memory });
+fn gpu_load(show: &GpuShows) -> bool { *show == GpuShows::Load }
 choice!(Glass { Live, Wallpaper, Solid });
 choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Springy, Calm, Instant });
@@ -133,6 +135,7 @@ pub enum Island {
     Apps,
     Memory,
     Cpu,
+    Gpu,
     Disk,
     Network,
     Ai,
@@ -187,7 +190,7 @@ impl DisplayPanels {
 
 impl Island {
     pub const ALL: &'static [Island] =
-        &[Island::Status, Island::Clipboard, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper];
+        &[Island::Status, Island::Clipboard, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Gpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper];
     /// The pill and the apps are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill | Island::Apps | Island::Status)
@@ -344,6 +347,10 @@ pub struct Bar {
     pub middle_click_closes: bool,
     pub labels: bool,
     pub disk: DiskShows,
+    #[serde(skip_serializing_if = "crate::gpu::automatic")]
+    pub gpu: crate::gpu::Selection,
+    #[serde(skip_serializing_if = "gpu_load")]
+    pub gpu_shows: GpuShows,
     /// Explicit custom dock app IDs. Native Windows taskbar following is opt-in.
     pub pins: Option<Vec<String>>,
     /// Local unpins of imported dock pins. These do not hide running windows.
@@ -723,6 +730,8 @@ impl Default for Bar {
             middle_click_closes: false,
             labels: true,
             disk: DiskShows::Free,
+            gpu: Default::default(),
+            gpu_shows: GpuShows::Load,
             pins: None,
             dock_unpinned: vec![],
             icons: BTreeMap::new(),

@@ -51,7 +51,7 @@ pub enum Msg {
     Notes(u64, os::notify::Event),
     Tray(os::tray::Event),
     Windows(os::wins::Change),
-    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>, crate::stats_scope::Scope),
+    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>, Option<os::gpu::Reading>, crate::stats_scope::Scope),
     Copied(Capture),
     PictureEdit(Result<(), &'static str>),
     /// The pointer moves with something dragged out of the stash.
@@ -324,11 +324,12 @@ pub enum StatsRequest {
 
 /// Measure only when asked. Visibility commands release old provider queries
 /// and process timing epochs even when the last visible stats timer stops.
-pub fn stats(link: &Link) -> Sender<StatsRequest> {
+pub fn stats(link: &Link, gpu_lease: Arc<AtomicU64>) -> Sender<StatsRequest> {
     let (tx, rx) = channel();
     let link = link.clone();
     thread("stats", move || {
         let mut s = os::stats::Sampler::default();
+        let mut cards = os::gpu::Cards::default();
         let mut current = crate::stats_scope::Scope::default();
         while let Ok(first) = rx.recv() {
             let mut selected = false;
@@ -339,6 +340,7 @@ pub fn stats(link: &Link) -> Sender<StatsRequest> {
                     StatsRequest::Visibility(scope) if scope != current => {
                         if current.activity != scope.activity || current.capacity != scope.capacity { s.clear_disk_activity(); }
                         if current.top != scope.top { s.clear_top(); }
+                        if current.gpu != scope.gpu { cards = Default::default(); }
                         current = scope;
                         // The timer for the new surface has its own request.
                         selected = false;
@@ -348,7 +350,11 @@ pub fn stats(link: &Link) -> Sender<StatsRequest> {
             }
             if !selected { continue; }
             let now = s.sample_for(current.capacity.is_some(), current.activity.is_some());
-            link.send(Msg::Stats(now, current.top.map(|(_, memory)| s.top(6, memory)), current));
+            let graphics = current.gpu.and_then(|(lease, demand)| {
+                let live = || gpu_lease.load(std::sync::atomic::Ordering::Acquire) == lease;
+                live().then(|| cards.sample(lease, demand, live))
+            });
+            link.send(Msg::Stats(now, current.top.map(|(_, memory)| s.top(6, memory)), graphics, current));
         }
     });
     tx

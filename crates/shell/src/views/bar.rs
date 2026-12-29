@@ -103,6 +103,10 @@ fn detail(st: &State, i: Island) -> String {
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
         Island::Cpu => percent(s.cpu),
+        Island::Gpu => st.gpu.chosen().map_or_else(
+            || tr("GPU data unavailable").into(),
+            |card| format!("{} · {}",card.name,gpu_value(st)),
+        ),
         Island::Disk => s.disks.first().map_or_else(|| tr("Awaiting refresh").into(), |d| match st.cfg.bar.disk {
             DiskShows::Free => format!("{}: {} {}", d.letter, bytes(d.free), tr("free")),
             DiskShows::Activity => format!("{}: {}", d.letter, disk_activity(d.busy)),
@@ -162,6 +166,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         Island::Clipboard => Some((format!("{} · Win + V", tr("Stash")), Act::Toggle(What::Clips))),
         Island::Memory => w("Memory"),
         Island::Cpu => w("Processor"),
+        Island::Gpu => w("Graphics card"),
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
         Island::Ai => w("AI limits"),
@@ -177,6 +182,14 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
 fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth_core::usage::Window)> {
     let seats = smooth_core::usage::seats(&st.cfg.ai, &st.accounts);
     st.accounts.iter().zip(seats).filter(|x| x.1 == smooth_core::config::Seat::Bar).filter_map(|(p, _)| Some((p, p.main(st.cfg.ai.number, utc(st))?)))
+}
+
+fn gpu_value(st: &State) -> String {
+    use smooth_core::config::GpuShows;
+    st.gpu.chosen().and_then(|card| match st.cfg.bar.gpu_shows {
+        GpuShows::Load => card.load.map(percent),
+        GpuShows::Memory => card.memory.map(|(dedicated, _)| bytes(dedicated)),
+    }).unwrap_or_else(|| "—".into())
 }
 
 pub fn percent(v: f32) -> String {
@@ -325,6 +338,23 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 }
                 ui.p.chart(rect(r.x, 11.0, r.w, r.h - 22.0), &h[h.len() - 30..], 1.6, load_color(&c, v), true);
             });
+        }
+        Island::Gpu => {
+            f.icon(g::SCREEN, 15.0, c.dim);
+            f.gap(7.0);
+            let value = gpu_value(st);
+            f.sized(&value, if st.cfg.bar.gpu_shows == smooth_core::config::GpuShows::Memory { "888.8 GB" } else { "100%" }, 13.0, 600, c.text);
+            if st.cfg.bar.gpu_shows == smooth_core::config::GpuShows::Load {
+                f.gap(8.0);
+                f.add(52.0, |ui, r| {
+                    let Some(card) = st.gpu.chosen() else { return };
+                    let values = st.gpu_past.of(card.id.raw());
+                    if let Some(load) = card.load.filter(|_| values.len() >= 2) {
+                        let history: Vec<_> = values.iter().skip(values.len().saturating_sub(30)).copied().collect();
+                        ui.p.chart(rect(r.x, 11.0, r.w, r.h - 22.0), &history, 1.6, load_color(&c, load), true);
+                    }
+                });
+            }
         }
         Island::Disk => {
             let d = st.stats.disks.first().cloned().unwrap_or_default();

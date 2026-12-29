@@ -982,6 +982,13 @@ impl App {
             Act::TraySplit(id) => self.set(|c| c.bar.split_tray_group(id)),
             Act::TrayRemove(id) => self.set(|c| c.bar.remove_tray_group(id)),
 
+            Act::GpuTaskManager => {
+                if self.st.cfg.bar.order.contains(&smooth_core::config::Island::Gpu) && self.panel() == Some(&What::Widget(smooth_core::config::Island::Gpu)) {
+                    self.expect();
+                    self.close(false);
+                    util::thread("Task Manager", || { smooth_platform::system_tools::open(smooth_platform::system_tools::Tool::Tasks); });
+                }
+            }
             Act::SystemTool(tool)=>{
                 self.expect();self.close(false);
                 util::thread("system tool",move||{smooth_platform::system_tools::open(tool);});

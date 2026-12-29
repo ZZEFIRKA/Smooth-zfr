@@ -6,6 +6,8 @@ pub mod agents;
 pub mod apps;
 pub mod audio;
 pub mod clipboard;
+mod counters;
+pub mod gpu;
 pub mod elevated_input;
 pub mod files;
 pub mod image;

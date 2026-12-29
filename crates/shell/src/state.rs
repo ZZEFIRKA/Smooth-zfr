@@ -379,6 +379,7 @@ impl std::fmt::Debug for SoundEdit {
 pub enum Act {
     ShowDesktop,
     SystemTool(os::system_tools::Tool),
+    GpuTaskManager,
     Discord(crate::discord::Voice,bool),
     SwitchLayout,
     None,
@@ -921,6 +922,8 @@ pub struct State {
     pub in_use: os::privacy::InUse,
 
     pub stats: os::stats::Stats,
+    pub gpu: os::gpu::Reading,
+    pub gpu_past: smooth_core::gpu::Past,
     pub cpu: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
@@ -1009,6 +1012,15 @@ fn cached_native_start(bar: &smooth_core::config::Bar) -> Option<smooth_core::pi
 }
 
 impl State {
+    pub fn gpu_top_reset(&mut self, full: bool) {
+        if full {
+            self.gpu = Default::default();
+            self.gpu_past = Default::default();
+        } else {
+            self.gpu.top.clear();
+        }
+    }
+
     pub(crate) fn retire_battery_edits(&mut self){
         self.battery_edit_generation=self.battery_edit_generation.saturating_add(1);
     }
@@ -1117,6 +1129,8 @@ impl State {
             plans: vec![],
             in_use: Default::default(),
             stats: Default::default(),
+            gpu: Default::default(),
+            gpu_past: Default::default(),
             cpu: Default::default(),
             traffic: Default::default(),
             top: vec![],
