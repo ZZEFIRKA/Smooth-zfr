@@ -718,6 +718,11 @@ fn page_rows(l: &mut List, p: Page) {
             l.section(tr("Motion"));
             l.pick(tr("Panel animation"), "", picks!(cfg.look.style, look.style; tr("Springy") => MotionStyle::Springy, tr("Calm") => MotionStyle::Calm, tr("Off") => MotionStyle::Instant));
             l.pick(tr("Speed"), "", picks!(cfg.look.speed, look.speed; tr("Relaxed") => MotionSpeed::Relaxed, tr("Normal") => MotionSpeed::Normal, tr("Snappy") => MotionSpeed::Snappy));
+            l.toggle(tr("Pause music visualization in battery saver"),tr("Playback and controls stay unchanged"),
+                cfg.general.pause_wave_on_saver,|c|c.general.pause_wave_on_saver^=true);
+            if st.pause_wave_for_saver(){
+                l.note(tr("Windows battery saver: decorative waveform paused"));
+            }
 
             l.toggle(tr("Colour from the album cover"), "", cfg.look.album_colour, |c| c.look.album_colour ^= true);
             if !st.look.animations {
@@ -757,6 +762,11 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Slim bar"), tr("Keep app icons at full size"), cfg.look.compact, |c| c.look.compact ^= true);
             l.section(tr("Apps"));
             l.toggle(tr("All apps in Start"), tr("Show the full list below pins"), cfg.bar.all_apps, |c| c.bar.all_apps ^= true);
+            let hidden=crate::views::start::hidden_management(l.ui.st);
+            if !hidden.is_empty(){
+                l.section(tr("Hidden in All apps"));
+                for (name,edit) in hidden{l.button(&name,tr("Still searchable; pins and the taskbar are unchanged"),tr("Show in All apps"),Act::StartListVisibility(edit));}
+            }
             l.toggle(tr("Start folders"), tr("Group pinned apps by dragging"), cfg.bar.folders_enabled, |c| c.bar.folders_enabled ^= true);
             l.slider(tr("App icon size"), "", SettingSlider::IconSize);
             l.pick(tr("Marks under open apps"),tr("Window attention stays visible"),picks!(cfg.bar.app_marks,bar.app_marks;
@@ -844,6 +854,7 @@ fn page_rows(l: &mut List, p: Page) {
             }
             l.pick(tr("Metric display"),tr("CPU, memory, disks and network only"),
                 picks!(cfg.bar.meters, bar.meters; tr("Full")=>Meters::Full,tr("Compact")=>Meters::Compact,tr("Number only")=>Meters::Number));
+            l.pick(tr("Network speeds"),"",picks!(cfg.bar.bits, bar.bits; tr("Bytes per second")=>false,tr("Bits per second (SI)")=>true));
             l.section(tr("Apps"));
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
             l.section(tr("Background app panels"));
@@ -927,6 +938,10 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Show recent files"), "", cfg.search.recent, |c| c.search.recent ^= true);
             l.toggle(tr("Start folder shortcuts"), tr("Documents, Downloads and Pictures beside the power buttons"),
                 cfg.search.start_folder_links, |c| c.search.start_folder_links ^= true);
+            l.pick(tr("Size of Start"),"",
+                picks!(cfg.search.start_size,search.start_size;tr("Small")=>StartSize::Small,tr("Normal")=>StartSize::Normal,tr("Large")=>StartSize::Large));
+            l.pick(tr("Where Start opens"),tr("Uses the original layout if the display cannot fit it"),
+                picks!(cfg.search.start_at,search.start_at;tr("Original position")=>StartAt::Legacy,tr("At the pill")=>StartAt::Pill,tr("In the middle")=>StartAt::Middle,tr("At its button")=>StartAt::Button));
             let expanded = st.settings_choice == Some(SettingsChoice::Integrations);
             l.button(tr("Search shortcuts"), tr("Open a service only when you choose its result"),
                 if expanded { tr("Hide") } else { tr("Choose") }, Act::SettingsChoice(SettingsChoice::Integrations));
@@ -1248,6 +1263,7 @@ fn page_rows(l: &mut List, p: Page) {
                             l.button(&label, tr("Smooth will restart and back up your settings. New options may be unavailable."), tr("Confirm rollback"), Act::ConfirmRollback(*ticket));
                             if cfg.bar.locked{l.note(tr("The earlier version does not support the layout lock."));}
                             if cfg.search.start_folder_links{l.note(tr("The earlier version does not show the Start folder shortcuts."));}
+                            if !cfg.search.start_size.is_default()||!cfg.search.start_at.is_default(){l.note(tr("The earlier version uses the original Start size and position."));}
                             if !cfg.general.quick_tile_order.is_default(){l.note(tr("The earlier version uses the original Quick tile order."));}
                             l.button(title, "", tr("Cancel"), Act::CancelRollback(*ticket));
                         }
@@ -2564,6 +2580,8 @@ mod tests {
                     ("second click", Some("Minimize on second click")),
                     ("all apps in start", Some("All apps in Start")),
                     ("show recent files", Some("Show recent files")),
+                    ("size of start", Some("Size of Start")),
+                    ("where start opens", Some("Where Start opens")),
                     ("lock bar layout", Some("Lock bar layout")),
                     ("qzxy_no_result_774", None),
                 ] {

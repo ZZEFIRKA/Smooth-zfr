@@ -653,6 +653,31 @@ impl Overlay {
         // What floats: at most one popover, one sheet, one menu, one tooltip.
         let floating = |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| grown.is_none() && in_the_middle(&p.what) == sheet);
         let apps = places.iter().find(|i| i.0 == Island::Apps && st.cfg.bar.magnify).map(|i| i.1);
+        // Unlike the historical p.from, this is the current rendered anchor
+        // on this exact monitor; hidden profiles/buttons/absent widgets may
+        // not supply a guessed Start origin. No lookup is needed by default.
+        use smooth_core::{config::StartAt,start_geometry::DockSide};
+        let start_side=if bottom{DockSide::Bottom}else{DockSide::Top};
+        let (start_anchor,start_band)=if panel.as_ref().is_some_and(|p|p.what==What::Start)&&!st.cfg.search.start_at.is_default(){
+            let visible=self.bar.iter().filter(|(i,s)|s.what==What::Island(*i)&&self.side.shows(*i)&&st.bar_shows(self.m.id,*i));
+            // A live alert/expanded resting pill can be deeper than the old
+            // reservation. The optional pane must clear the actual islands.
+            let band=visible.clone().try_fold(layout::strip(st),|d,(_,s)|{
+                let r=s.rect;
+                if ![r.x,r.y,r.w,r.h].into_iter().all(f32::is_finite)||r.w<=0.0||r.h<=0.0{return None;}
+                Some(d.max(if bottom{self.ctx.h-r.y}else{r.bottom()}))
+            }).unwrap_or(0.0);
+            let anchor=match st.cfg.search.start_at {
+                StartAt::Pill=>visible.clone().find(|(i,_)|*i==Island::Pill).map(|(_,s)|s.rect),
+                StartAt::Button if !st.hide_start(self.m.id)=>visible.clone().find(|(i,_)|*i==Island::Apps).and_then(|(_,s)|{
+                    let mut buttons=s.page.out.spots.iter().filter(|spot|matches!(&spot.act,Act::Toggle(What::Start)));
+                    let button=buttons.next()?;
+                    buttons.next().is_none().then_some(button.r.offset(s.rect.x,s.rect.y))
+                }),
+                _=>None,
+            };
+            (anchor,band)
+        }else{(None,0.0)};
         let rect_of = |p: &Panel| {
             let near_bar = panel_owner(&p.what).is_some_and(|i|
                 st.cfg.bar.floating_panels || !places.iter().any(|(k,_)|*k==i));
@@ -667,7 +692,7 @@ impl Overlay {
                 What::Settings(_) => layout::settings(cx.ctx, s, st.settings_at),
                 w if in_the_middle(w) => layout::middle(cx.ctx, s),
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
-                What::Start => layout::start(st, cx.ctx, s),
+                What::Start => layout::start_at(st, cx.ctx, s, start_side, start_band, start_anchor),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
                 _ if near_bar => layout::popover(st, cx.ctx, p.from, s),

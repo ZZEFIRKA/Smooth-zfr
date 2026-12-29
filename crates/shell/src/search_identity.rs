@@ -8,7 +8,7 @@ enum ActionKey {
     Project(String, crate::projects::Target),
     Profile(String), Launch(String), Admin(String), Url(String), Copy(String), Reveal(String),
     Timer(i64), Stopwatch, Focus, ColorPicker, Open(What), Session(Session), Window(isize),
-    Pin(String), Unpin(String), StartPin(String, bool), Uninstall(String),
+    Pin(String), Unpin(String), StartPin(String, bool), StartListVisibility(smooth_core::start_visibility::Edit), Uninstall(String),
     NameFolder(String, bool), MoveTo(String, Option<String>), Noop, CancelMenu, Unsupported,
 }
 impl ActionKey {
@@ -31,6 +31,7 @@ impl ActionKey {
             Act::Pin(v) => Self::Pin(v.clone()),
             Act::Unpin(v) => Self::Unpin(v.clone()),
             Act::StartPin(v, on) => Self::StartPin(v.clone(), *on),
+            Act::StartListVisibility(edit)=>Self::StartListVisibility(edit.clone()),
             Act::Uninstall(v) => Self::Uninstall(v.clone()),
             Act::NameFolder(v, rename) => Self::NameFolder(v.clone(), *rename),
             Act::MoveTo(v, folder) => Self::MoveTo(v.clone(), folder.clone()),
@@ -569,6 +570,7 @@ enum Activation {
     Discord(crate::discord::Voice,bool),
     SystemTool(smooth_platform::system_tools::Tool),
     StartFolder(smooth_platform::apps::StartFolder),
+    StartListVisibility(smooth_core::start_visibility::Edit),
     MetricTaskManager(smooth_core::config::Island),
     Calendar(smooth_core::calendar_sync::CalendarTarget),
     CalendarEventLink(smooth_core::calendar_links::Target),
@@ -614,6 +616,8 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::Taskbar(command)))
     } else if let Act::SystemTool(tool)=act {
         Some(ActivationKey(Activation::SystemTool(*tool)))
+    } else if let Act::StartListVisibility(edit)=act {
+        Some(ActivationKey(Activation::StartListVisibility(edit.clone())))
     } else if let Act::OpenStartFolder(folder)=act {
         Some(ActivationKey(Activation::StartFolder(*folder)))
     } else if let Act::MetricTaskManager(i)=act {

@@ -296,6 +296,9 @@ impl App {
                 return;
             }
         }
+        if let Act::StartListVisibility(edit)=&a{
+            if at.slot==Slot::Menu&&!matches!(menu,Some((What::Menu(Menu::StartApp(id)),monitor)) if id==edit.target().id()&&monitor==at.monitor){return;}
+        }
         // Closing a search-origin menu must not lose its exact target guard
         // before dispatch or before entering its uninstall confirmation.
         let inherited = if at.slot == Slot::Menu {
@@ -439,6 +442,16 @@ impl App {
                     c.bar.folders.remove(&name);
                 });
                 self.persist_pin_settings();self.show_folder(None);
+            }
+            Act::StartListVisibility(edit)=>{
+                let front=self.front().is_some_and(|(n,slot)|slot==at.slot&&self.screens[n].m.id==at.monitor);
+                let allowed=self.shown.panel.as_ref().is_some_and(|p|p.monitor==at.monitor&&
+                    (p.what==What::Start&&(at.slot==Slot::Menu||front)||
+                        !edit.hides()&&front&&at.slot==Slot::Sheet&&matches!(p.what,What::Settings(_))));
+                if !allowed||!self.local_anchor_inputs_current(){return;}
+                let Some(next)=crate::views::start::apply_visibility_edit(&self.st,&edit)else{return;};
+                self.set(|c|c.search.start_hidden_apps=next);
+                self.dirty|=topic::VIEW|topic::SEARCH;
             }
             Act::StartPin(id, on) => {
                 if on && unresolved_window(&id) { return; }

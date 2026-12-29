@@ -56,10 +56,22 @@ pub(super) fn endpoint_matches(owner:u64,before:u64,after:u64,expected:&str,obse
 fn sample(v: f32) -> f32 { if v.is_finite() { v.clamp(-1.0,1.0) } else { 0.0 } }
 /// A float frame is normalized before accumulation; no NaN, infinity, or
 /// runaway values enter the ring or FFT. Never mix fewer/more channels.
+/// Upstream #1044: an eight-channel endpoint may carry music on only two
+/// channels. Silent channels do not dilute the visualizer. Keep the mono
+/// denominator at one and at least two for every multichannel frame, so
+/// one-sided stereo does not suddenly become twice as loud at a zero crossing.
 pub(super) fn frame_mean(values: impl Iterator<Item=f32>, channels: usize) -> f32 {
-    let mut total=0.0; let mut count=0;
-    for value in values { if count == channels { return 0.0; } total+=sample(value); count+=1; }
-    if count != channels || channels == 0 { 0.0 } else { sample(total / channels as f32) }
+    if !(1..=32).contains(&channels) { return 0.0; }
+    let mut total=0.0; let mut count=0; let mut sounding=0;
+    for value in values {
+        if count == channels { return 0.0; }
+        let value=sample(value);
+        total+=value;
+        sounding+=usize::from(value!=0.0);
+        count+=1;
+    }
+    if count != channels { 0.0 }
+    else { sample(total / sounding.max(channels.min(2)) as f32) }
 }
 
 pub(super) struct Ring { samples: [f32; N], at: usize }
@@ -170,6 +182,51 @@ mod tests {
         assert!(r.spectrum(48000).iter().all(|v|v.is_finite()&&*v>=SILENCE&&*v<=24.0));
         r.clear();
         assert_eq!(r.spectrum(48000),[SILENCE;BANDS]);
+    }
+    #[test]
+    fn silent_surround_channels_do_not_attenuate_stereo_visuals() {
+        // Upstream #1044 regression: both values used to differ by 4x.
+        let stereo=frame_mean([0.5,0.3].into_iter(),2);
+        let surround=frame_mean([0.5,0.0,0.3,0.0,0.0,0.0,-0.0,0.0].into_iter(),8);
+        assert_eq!(stereo,0.4);
+        assert_eq!(surround,stereo);
+        assert_eq!(frame_mean([0.5,0.0].into_iter(),2),0.25);
+        assert_eq!(frame_mean([0.5,0.0,0.0,0.0,0.0,0.0,0.0,0.0].into_iter(),8),0.25);
+        assert_eq!(frame_mean([0.4].into_iter(),1),0.4);
+        assert_eq!(frame_mean([0.0;8].into_iter(),8),0.0);
+        assert!((frame_mean([0.4;8].into_iter(),8)-0.4).abs()<1e-6);
+        assert!((frame_mean([0.5,-0.25,0.75,0.0,0.0,0.0,0.0,0.0].into_iter(),8)-1.0/3.0).abs()<1e-6);
+        assert_eq!(frame_mean([1.0;32].into_iter(),32),1.0);
+    }
+    #[test]
+    fn normalize_before_counting_and_require_one_exact_valid_frame() {
+        assert_eq!(frame_mean([f32::NAN,f32::INFINITY,f32::NEG_INFINITY,-0.0].into_iter(),4),0.0);
+        assert_eq!(frame_mean([f32::NAN,0.5,0.0,0.3,0.0,f32::INFINITY,0.0,-0.0].into_iter(),8),0.4);
+        assert_eq!(frame_mean([f32::MAX,-f32::MAX,0.0,0.0].into_iter(),4),0.0);
+        assert_eq!(frame_mean([f32::MAX,f32::MAX,0.0,0.0].into_iter(),4),1.0);
+        assert_eq!(frame_mean([-f32::MAX].into_iter(),1),-1.0);
+        assert_eq!(frame_mean(std::iter::empty(),0),0.0);
+        assert_eq!(frame_mean([1.0;33].into_iter(),33),0.0);
+        assert_eq!(frame_mean([0.4;7].into_iter(),8),0.0);
+        assert_eq!(frame_mean([0.4;9].into_iter(),8),0.0);
+        // A center-channel zero and genuine phase cancellation are not an
+        // excuse to change the normalized signed mean into rectified audio.
+        assert_eq!(frame_mean([0.5,-0.5,0.0,0.0,0.0,0.0,0.0,0.0].into_iter(),8),0.0);
+    }
+    #[test]
+    fn identical_stereo_and_surround_content_yield_identical_wave_levels() {
+        let mut stereo=Ring::default(); let mut surround=Ring::default();
+        for n in 0..N {
+            let phase=std::f32::consts::TAU*250.0*n as f32/48000.0;
+            let (left,right)=(phase.sin()*0.5,phase.sin()*0.3);
+            stereo.push(frame_mean([left,right].into_iter(),2));
+            surround.push(frame_mean([left,right,0.0,0.0,0.0,0.0,0.0,0.0].into_iter(),8));
+        }
+        let (st,sw)=(stereo.spectrum(48000),surround.spectrum(48000));
+        assert_eq!(st,sw);
+        assert_eq!((0..BANDS).max_by(|x,y|st[*x].total_cmp(&st[*y])),Some(1));
+        let mut ds=Dance::default(); let mut dw=Dance::default();
+        for _ in 0..90 {assert_eq!(ds.step(st),dw.step(sw));}
     }
     #[test]
     fn tones_light_their_own_band() {

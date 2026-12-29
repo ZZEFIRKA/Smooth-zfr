@@ -11,6 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 #[path="keys_custom.rs"] mod custom;
 pub use custom::{CustomEvent,configure_custom};
 #[path="keys_lock_hint.rs"] mod lock_hint;
+#[path="keys_volume.rs"] mod volume_pair;
 pub use lock_hint::{Event as LockHintEvent,Kind as LockKind};
 use smooth_core::custom_shortcuts::{Capture as CustomCapture,Decision as CustomDecision,Sample as CustomSample};
 
@@ -156,6 +157,10 @@ struct Machine {
     // denied) zero from GetAsyncKeyState. Only physical events update them.
     physical_alt: [bool;3],
     physical_shift: [bool;3],
+    // Volume-only positive physical Ctrl observations: a denied/late
+    // async sample cannot authorize taking a modified media-key press.
+    volume_ctrl: [bool;3],
+    volume_press: [volume_pair::Press;3],
     /// Latest newly observed Shift side awaiting asynchronous acknowledgement.
     /// Used only while Alt was proven and its async sample is readable.
     shift_pending_at: Option<u32>,
@@ -183,11 +188,17 @@ fn alt_side(v:VIRTUAL_KEY)->Option<usize> {
 fn shift_side(v:VIRTUAL_KEY)->Option<usize> {
     match v { VK_LSHIFT=>Some(0),VK_RSHIFT=>Some(1),VK_SHIFT=>Some(2),_=>None }
 }
+fn ctrl_side(v:VIRTUAL_KEY)->Option<usize>{
+    match v{VK_LCONTROL=>Some(0),VK_RCONTROL=>Some(1),VK_CONTROL=>Some(2),_=>None}
+}
+fn volume_key(v:VIRTUAL_KEY)->Option<(usize,Key)>{
+    match v{VK_VOLUME_UP=>Some((0,Key::VolumeUp)),VK_VOLUME_DOWN=>Some((1,Key::VolumeDown)),VK_VOLUME_MUTE=>Some((2,Key::Mute)),_=>None}
+}
 
 impl Default for Machine {
     fn default() -> Self {
         Self { win: false, sampled_win:false, win_by_hand: false, win_async: false, win_at: 0,
-            win_armed: false, win_modified: false, used: false, kept: false, alt: false, shift: false, ctrl: false, physical_alt:[false;3], physical_shift:[false;3],
+            win_armed: false, win_modified: false, used: false, kept: false, alt: false, shift: false, ctrl: false, physical_alt:[false;3], physical_shift:[false;3], volume_ctrl:[false;3], volume_press:[Default::default();3],
             shift_pending_at:None, physical_alt_context:false, alt_route:AltRoute::Idle, alt_kept: false, down: [false; 256], eaten: [false; 256], discrete: [false; 256], native_discrete:[false;256],
             native_discrete_seen:[false;256], discrete_at:[0;256],custom:CustomCapture::default() }
     }
@@ -283,6 +294,7 @@ impl Machine {
     /// retire its capture. Keep the existing injected Win replay path.
     fn ignore_injected_alt_context(&self,vk:u16,injected:bool)->bool {
         injected && self.physical_alt_owned() && !matches!(VIRTUAL_KEY(vk),VK_LWIN|VK_RWIN)
+            && volume_key(VIRTUAL_KEY(vk)).is_none() // pair any earlier media-key down; never fire while Alt owns context
     }
     /// Physical non-Alt records have actual Alt context even when async
     /// state is denied (UIPI). The second flag reports a fresh physical Alt
@@ -404,6 +416,20 @@ impl Machine {
                 self.physical_shift[side]=down;
                 if !self.physical_shift.iter().any(|&v|v){self.shift_pending_at=None;}
             }
+            if let Some(side)=ctrl_side(VIRTUAL_KEY(vk)){self.volume_ctrl[side]=down;}
+        }
+        // Unlike mutable shortcut policy, each physical/synthetic media
+        // press owns its own native or Smooth route until matching up.
+        if let Some((i,key))=volume_key(VIRTUAL_KEY(vk)){
+            let plain=!self.win&&!self.sampled_win&&!self.alt&&!self.shift&&!self.ctrl
+                &&!self.physical_alt_owned()&&!self.physical_shift.iter().any(|&v|v)
+                &&!self.volume_ctrl.iter().any(|&v|v);
+            if down&&self.win{self.used=true;} // a native Win+media chord is not bare Win
+            return match self.volume_press[i].event(down,injected,on.volume&&plain,key!=Key::Mute){
+                volume_pair::Decision::Pass=>Verdict::default(),
+                volume_pair::Decision::Keep=>Verdict{swallow:true,..Default::default()},
+                volume_pair::Decision::Fire=>Verdict{swallow:true,mask:false,key:Some(key)},
+            };
         }
         let is_win = matches!(VIRTUAL_KEY(vk), VK_LWIN | VK_RWIN);
         if is_win && injected && self.win_by_hand {
@@ -556,17 +582,6 @@ impl Machine {
                 return out;
             }
             _ => {}
-        }
-        if on.volume && !self.win {
-            let k = match v {
-                VK_VOLUME_UP => Some(Key::VolumeUp),
-                VK_VOLUME_DOWN => Some(Key::VolumeDown),
-                VK_VOLUME_MUTE => Some(Key::Mute),
-                _ => None,
-            };
-            if let Some(k) = k {
-                return Verdict { swallow: true, mask: false, key: (down && !(was && k == Key::Mute)).then_some(k) };
-            }
         }
         if v==VK_TAB {
             let captured_press=was && self.eaten[vk as usize & 255];
@@ -984,6 +999,11 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     if down && !injected && matches!(v,VK_N|VK_V|VK_G|VK_X|VK_ESCAPE) {
                         m.reconcile_discrete_target(v.0,k.time,held(v));
                     }
+                    if down {
+                        if let Some((i,_))=volume_key(v){
+                            if held(v){m.volume_press[i].observe_native_down(injected);}
+                        }
+                    }
                     if down && !injected && !privileged && v==VK_ESCAPE && on.win&&!on.win_alone
                         && m.ctrl&&!m.win&&!l_win&&!r_win&&!m.alt&&!m.shift&&!m.down[v.0 as usize]
                         && !m.native_discrete[v.0 as usize] && !m.discrete[v.0 as usize]
@@ -1245,6 +1265,45 @@ mod tests {
     const LWIN: u16 = VK_LWIN.0;
     const ALT: u16 = VK_LMENU.0;
     const TAB: u16 = VK_TAB.0;
+
+    #[test]
+    fn modified_media_keys_are_native_and_pair_across_policy_or_modifier_changes(){
+        let off=On{volume:false,..ALL};
+        for (vk,key) in [(VK_VOLUME_UP.0,Key::VolumeUp),(VK_VOLUME_DOWN.0,Key::VolumeDown),(VK_VOLUME_MUTE.0,Key::Mute)]{
+            for modifier in [VK_LCONTROL,VK_RCONTROL,VK_CONTROL,VK_LSHIFT,VK_RSHIFT,VK_SHIFT,VK_LMENU,VK_RMENU,VK_MENU,VK_LWIN,VK_RWIN]{
+                let mut m=Machine::default();
+                m.step(modifier.0,true,&ALL);
+                assert_eq!(m.step(vk,true,&ALL),Verdict::default(),"{modifier:?}");
+                assert_eq!(m.step(modifier.0,false,&ALL).key,None);
+                assert_eq!(m.step(vk,true,&ALL),Verdict::default());
+                assert_eq!(m.step(vk,false,&ALL),Verdict::default());
+                assert_eq!(m.step(vk,true,&ALL).key,Some(key));
+                m.step(modifier.0,true,&ALL);
+                assert_eq!(m.step(vk,true,&ALL),Verdict{swallow:true,..Default::default()});
+                assert_eq!(m.step(vk,false,&off),Verdict{swallow:true,..Default::default()});
+                m.step(modifier.0,false,&ALL);
+            }
+        }
+    }
+    #[test]
+    fn media_keys_use_positive_modifier_samples_and_dont_steal_existing_native_down(){
+        let vk=VK_VOLUME_UP.0;
+        for context in [Held{win:true,..no_modifiers()},Held{alt:true,..no_modifiers()},Held{shift:true,..no_modifiers()},Held{ctrl:true,..no_modifiers()}]{
+            let mut m=Machine::default();m.agree(vk,context);
+            assert_eq!(m.step(vk,true,&ALL),Verdict::default());
+            m.agree(vk,no_modifiers());assert_eq!(m.step(vk,false,&ALL),Verdict::default());
+        }
+        let mut m=Machine::default();m.volume_press[0].observe_native_down(false);
+        assert_eq!(m.step(vk,true,&ALL),Verdict::default());assert_eq!(m.step(vk,false,&ALL),Verdict::default());
+        assert_eq!(m.step(vk,true,&ALL).key,Some(Key::VolumeUp));
+        assert_eq!(m.step_at(vk,false,&ALL,0,true),Verdict::default());
+        assert!(m.step(vk,false,&ALL).swallow);
+        // A positive physical Ctrl press followed by an unacknowledged/denied async sample is still not plain.
+        m.step(VK_LCONTROL.0,true,&ALL);m.agree(vk,no_modifiers());
+        assert_eq!(m.step(vk,true,&ALL),Verdict::default());assert_eq!(m.step(vk,false,&ALL),Verdict::default());
+        m.step(VK_LCONTROL.0,false,&ALL);
+        assert_eq!(m.step(vk,true,&ALL).key,Some(Key::VolumeUp));
+    }
 
     #[test]
     fn system_tools_policy_revokes_old_capture_without_refreshing_equal_settings(){

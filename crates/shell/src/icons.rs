@@ -3,6 +3,10 @@ use smooth_platform::image::Pixels;
 use smooth_platform::{apps, image};
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
+#[path="icon_choice.rs"]
+mod choice;
+pub(crate) use choice::{app_icon_with_choice,chosen_local_key};
+
 /// Pixels of an app icon; depends on how fine the screens are.
 pub static SIZE: AtomicI32 = AtomicI32::new(64);
 

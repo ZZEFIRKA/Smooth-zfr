@@ -150,6 +150,9 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 v.push(None);
                 v.extend(gone.into_iter().map(|(glyph, label, act)| bad(glyph, label, act)));
             }
+            if let Some((glyph,label,act))=search::start_visibility_action(st,id){
+                v.push(None);v.push(i(glyph,label,act));
+            }
             v
         }
         Menu::Uninstall(id) => {

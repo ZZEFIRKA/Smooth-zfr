@@ -95,4 +95,21 @@ mod tests {
         let generation = feed.transition(true).unwrap();
         assert_eq!(feed.sample(generation, true, [f32::NAN, f32::INFINITY, -1., 2., 0.5]), Some([0., 0., 0., 1., 0.5]));
     }
+    #[test]
+    fn exact_saver_pause_retires_decorative_generation_and_requires_new_visible_feed(){
+        use smooth_core::saver_decoration::{observed,pause_wave};
+        let wanted=|visible,flag|visible&&!pause_wave(true,observed(flag));
+        let mut feed=LevelFeed::default();
+        let first=feed.transition(wanted(true,Some(0))).unwrap();
+        assert_eq!(feed.sample(first,true,LOUD),Some(LOUD));
+        assert!(feed.transition(wanted(true,Some(1))).is_some());
+        assert!(feed.deadline().is_none());
+        assert_eq!(feed.sample(first,wanted(true,Some(1)),LOUD),None);
+        // Unknown saver resumes the old policy, but not a hidden surface.
+        assert!(!wanted(false,None));assert!(feed.transition(wanted(false,None)).is_none());
+        let next=feed.transition(wanted(true,None)).unwrap();
+        assert_ne!(first,next);assert!(feed.sample(first,true,LOUD).is_none());
+        assert_eq!(feed.sample(next,true,LOUD),Some(LOUD));
+    }
+
 }

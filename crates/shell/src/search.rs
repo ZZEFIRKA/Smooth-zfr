@@ -38,17 +38,24 @@ fn hit(title: &str, sub: &str, icon: IconRef, kind: &'static str, act: Act, scor
     Hit { title: title.into(), sub: sub.into(), icon, act, identity, kind, more: vec![], score }
 }
 
-fn app_hit(st:&State,app:&smooth_platform::apps::App,score:i32)->Hit {
+fn app_hit(app:&smooth_platform::apps::App,score:i32)->Hit {
     let id=&app.id;
-    let key=st.cfg.bar.icons.get(id).unwrap_or(id).clone();
-    let mut h = hit(&app.name,"",IconRef::App(key),if id.starts_with("steam:"){tr("Game")}else{tr("App")},Act::Launch(id.clone()),score);
+    let mut h = hit(&app.name,"",IconRef::AppWithChoice(id.clone()),if id.starts_with("steam:"){tr("Game")}else{tr("App")},Act::Launch(id.clone()),score);
     h.identity = Some(crate::search_identity::Target::app(app));
     h
 }
 
 /// Generate only the selected result's actions. They always reflect current pins.
 pub fn actions(st:&State,h:&Hit)->Vec<(char,&'static str,Act)> {
-    if let Act::Launch(id)=&h.act { with_app(st,id).concat() } else { h.more.clone() }
+    if let Act::Launch(id)=&h.act {
+        let mut actions=with_app(st,id).concat();actions.extend(start_visibility_action(st,id));actions
+    } else { h.more.clone() }
+}
+/// Keep all existing card/menu commands in their original order; append the
+/// new reversible visual-only choice rather than pushing legacy actions out.
+pub(crate) fn start_visibility_action(st:&State,id:&str)->Option<(char,&'static str,Act)>{
+    let edit=crate::views::start::visibility_edit(st,id)?;
+    Some((if edit.hides(){g::HIDE}else{g::APPS},if edit.hides(){tr("Hide from All apps")}else{tr("Show in All apps")},Act::StartListVisibility(edit)))
 }
 /// Where the program of an app is.
 pub fn place(st: &State, id: &str) -> Option<(char, &'static str, Act)> {
@@ -117,6 +124,7 @@ pub fn with_app(st: &State, id: &str) -> [Vec<(char, &'static str, Act)>; 3] {
     v.push(start_pin_action(st, id));
     v.push(bar_pin_action(st, id));
     v.extend(bar_keep_action(st, id));
+
     let gone = match if st.known_browser_profile(id) { &Remove::No } else { st.app(id).map_or(&Remove::No, |a| &a.remove) } {
         Remove::No => vec![],
         // Steam asks by itself, and the list of Windows has a button of its own.
@@ -222,7 +230,7 @@ fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) ->
         return apps
             .into_iter()
             .map(|(a, _, score, _)| {
-                let mut h = app_hit(st, a, score);
+                let mut h = app_hit(a, score);
                 h.sub = match st.rank {
                     Rank::Newest if a.installed_at > 0 => smooth_core::date::Date::of(a.installed_at).key(),
                     Rank::Frequent => match st.opens.get(&a.id).copied().unwrap_or(0) {
@@ -263,7 +271,7 @@ fn results_with_decimal(st: &State, query: &str, decimal: calc::DecimalStyle) ->
     for (a, score) in app_scores(st, q) {
         // Something already open or pinned is more likely to be meant.
         let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
-        v.push(app_hit(st, a, score + known));
+        v.push(app_hit(a, score + known));
     }
     if st.timer.is_none() && [tr("Stopwatch"), "Stopwatch"].iter().any(|label| q.to_lowercase() == label.to_lowercase()) {
         v.push(hit(tr("Stopwatch"), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Stopwatch, 950));
@@ -436,6 +444,14 @@ mod tests {
         let difference = results(&st, "today - 2027-01-01");
         assert!(matches!(&difference[0].act, Act::Copy(s) if s == "8"));
         assert!(!results(&st, "2027-01-01").iter().any(|h| matches!(h.act, Act::Copy(_))));
+    }
+    #[test]
+    fn custom_aware_app_search_result_keeps_original_launcher_not_a_picture_path(){
+        let mut st=state();let app=smooth_platform::apps::App{id:"fixture.app".into(),name:"Fixture".into(),..Default::default()};
+        st.cfg.bar.icons.insert(app.id.clone(),r"C:\Pictures\missing.png".into());
+        let hit=app_hit(&app,10);assert_eq!(hit.icon,IconRef::AppWithChoice(app.id.clone()));assert!(matches!(hit.act,Act::Launch(id) if id==app.id));
+        st.cfg.bar.icons.insert(app.id.clone(),r"C:\Pictures\replacement.ico".into());
+        assert_eq!(app_hit(&app,10).icon,IconRef::AppWithChoice(app.id.clone()));
     }
     #[test]
     fn added_start_spellings_only_find_existing_catalogue_apps() {

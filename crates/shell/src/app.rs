@@ -938,7 +938,9 @@ impl App {
         // removed; the rest of the clipboard history is preserved.
         let migrate_codes = st.stash.discard_codes() && !run.trial && !run.hands_off;
         let migrate_codes = migrate_codes && store::save(&file("stash.json"), &st.stash).is_err();
-        st.battery = power::battery();
+        let power_sample=power::power_sample();
+        st.battery=power_sample.battery;
+        st.power_saver=power_sample.saver;
         let claude_access=jobs::ClaudeAccess::new((st.cfg.ai.claude||st.cfg.ai.claude_desktop)&&!run.hands_off);
         let codex_access=jobs::ClaudeAccess::new(st.cfg.ai.codex&&!run.hands_off);
         st.claude_ready = st.cfg.ai.claude && !run.hands_off && crate::install::claude_ready();
@@ -1611,7 +1613,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.cancel(Tick::Pill);
             self.at(Tick::Pill, t);
         }
-        let dance = self.visible && !self.game && playing && !self.motion.reduced && self.screens.iter().any(|s| s.has_wave(&self.st));
+        let dance = self.visible && !self.game && playing && !self.motion.reduced
+            && !self.st.pause_wave_for_saver()
+            && (!self.st.cfg.general.pause_wave_on_saver||composed)
+            && self.screens.iter().any(|s| s.has_wave(&self.st));
         if let Some(generation) = self.level_feed.transition(dance) {
             self.cancel(Tick::WaveIdle);
             let idle = [0.0; audio::BANDS];
@@ -2991,7 +2996,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Msg::Track(_)=>unreachable!("media messages handled before shared state dispatch"),
             Msg::Levels(generation, captured, v) => {
-                let wanted = self.visible && !self.game && !self.motion.reduced
+                let wanted = self.visible && !self.game && !self.motion.reduced && !st.pause_wave_for_saver()
                     && st.track.as_ref().is_some_and(|t| t.playing) && self.screens.iter().any(|s|s.has_wave(st));
                 if let Some(v) = self.level_feed.sample_at(generation, wanted, captured, Instant::now(), v) {
                     st.levels = v;
@@ -3270,9 +3275,16 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if st.icons.borrow().len() > 500 {
                     // Keep in-flight entries and the currently displayed results.
                     // Dropping the whole cache during an icon burst causes a reload loop.
-                    let visible:std::collections::HashSet<_>=st.results.iter().filter_map(|h|match &h.icon{
-                        IconRef::File(id)|IconRef::App(id)=>Some(id.as_str()),_=>None
+                    let mut visible:std::collections::HashSet<_>=st.results.iter().filter_map(|h|match &h.icon{
+                        IconRef::File(id)|IconRef::App(id)|IconRef::AppWithChoice(id)=>Some(id.as_str()),_=>None
                     }).take(320).chain(st.tasks.iter().map(|t|t.id.as_str())).collect();
+                    // The explicit chosen-image key is still in use too.
+                    // Keep the same bounded visible cache policy, without
+                    // requesting any extra image or retaining a previous choice.
+                    for id in st.results.iter().filter_map(|h|match &h.icon{IconRef::AppWithChoice(id)=>Some(id.as_str()),_=>None}).take(320)
+                        .chain(st.tasks.iter().map(|t|t.id.as_str())){
+                        if let Some(path)=st.cfg.bar.icons.get(id).filter(|p|crate::icons::chosen_local_key(p)){visible.insert(path.as_str());}
+                    }
                     st.icons.borrow_mut().retain(|k,v|k.starts_with("tray:") || visible.contains(k.as_str()) || v.is_none());
                 }
                 st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
@@ -4599,11 +4611,36 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     fn power(&mut self) {
-        let b = power::battery();
-        if b != self.st.battery {
-            self.st.battery = b;
-            self.dirty |= topic::POWER;
+        let was=self.st.pause_wave_for_saver();
+        // Exactly the previous power read at the existing startup/clock/
+        // Power event cadence, including desktops with no public battery.
+        let sample=power::power_sample();
+        if sample.battery!=self.st.battery{
+            self.st.battery=sample.battery;
+            self.dirty|=topic::POWER;
         }
+        self.st.power_saver=sample.saver;
+        self.saver_wave_changed(was);
+    }
+    /// Revoke only the decorative level-feed generation. Do not change
+    /// media sessions, actual sound/volume, playback, timers, notifications,
+    /// glass, transition timing or other provider demand. On resume the
+    /// existing composed-visible-wave check remains the sole start authority.
+    fn saver_wave_changed(&mut self,was:bool){
+        let now=self.st.pause_wave_for_saver();
+        if was==now{return;}
+        if now{
+            self.cancel(Tick::WaveIdle);
+            let stopped=self.level_feed.transition(false).is_some();
+            if stopped{audio::stop_listening();}
+            let idle=[0.0;audio::BANDS];
+            if stopped||self.st.levels!=idle{
+                self.st.levels=idle;
+                for screen in &self.screens{screen.levels(&idle,Duration::ZERO);}
+            }
+        }
+        self.dirty|=topic::PILL;
+        if matches!(self.panel(),Some(What::Settings(_))){self.dirty|=topic::VIEW;}
     }
     /// Give the time since the last look to the app that was in front, unless nobody was there.
     fn screen_time(&mut self) {
@@ -6391,8 +6428,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// Change the settings and do whatever follows from the change.
     pub fn set(&mut self, f: impl FnOnce(&mut Config)) {
         let was = self.st.cfg.clone();
+        let saver_was=self.st.pause_wave_for_saver();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        self.saver_wave_changed(saver_was);
         if was.home.timer!=self.st.cfg.home.timer||was.home.timer_presets!=self.st.cfg.home.timer_presets{
             self.st.retire_timer_actions();
             if self.shown.menu.as_ref().is_some_and(|p|matches!(p.what,What::Menu(Menu::TimerPresets(_)))){self.close_menu();}

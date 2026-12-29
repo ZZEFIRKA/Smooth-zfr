@@ -115,8 +115,11 @@ fn detail(st: &State, i: Island) -> String {
             DiskShows::Free => format!("{}: {} {}", d.letter, bytes(d.free), tr("free")),
             DiskShows::Activity => format!("{}: {}", d.letter, disk_activity(d.busy)),
         }),
-        Island::Network => if let (Some(down),Some(up))=(s.down,s.up) {
-            format!("{} {}, {} {}",tr("Download"),speed(down),tr("Upload"),speed(up))
+        Island::Network if st.cfg.bar.bits=>CompactReading::Rates{
+            down:s.down,up:s.up,bits:true,
+        }.detail(),
+        Island::Network => if let (Some(down),Some(up))=(network_speed(false,s.down),network_speed(false,s.up)) {
+            format!("{} {}, {} {}",tr("Download"),down,tr("Upload"),up)
         }else{tr("Awaiting refresh").into()},
         Island::Ai if alternate_ai(&st.cfg.ai) => alternate_ai_detail(st),
         Island::Ai => {
@@ -340,6 +343,21 @@ pub fn limit(ai: &Ai, used: f32) -> String {
 pub fn speed(v: f64) -> String {
     tr("{}/s").replace("{}", &bytes(v as u64))
 }
+/// An already observed network rate. Keep the existing default byte
+/// formatter verbatim for valid samples; only the selected SI text changes.
+pub(super) fn network_speed(bits:bool,value:Option<f64>)->Option<String>{
+    if bits{
+        let r=smooth_core::network_rate::bits(value,smooth_core::i18n::decimal_comma())?;
+        Some(format!("{} {}",r.number,tr(r.unit.key())))
+    }else{
+        meter::observed_rate(value).map(speed)
+    }
+}
+fn network_reserve(bits:bool)->String{
+    if bits{network_speed(true,Some(11_100_000.0)).unwrap_or_default()}
+    else{speed(88.8*1024.0*1024.0)}
+}
+
 
 fn gauge(f: &mut Flow, v: f32, glyph: char) {
     let c = f.c;
@@ -353,14 +371,14 @@ fn gauge(f: &mut Flow, v: f32, glyph: char) {
 /// measuring nor painting this readout can poll a provider or enable a bar.
 enum CompactReading{
     Gauge{glyph:char,load:Option<f32>,value:String,reserve:String,detail:String},
-    Rates{down:Option<f64>,up:Option<f64>},
+    Rates{down:Option<f64>,up:Option<f64>,bits:bool},
 }
 impl CompactReading{
     fn detail(&self)->String{
         match self{
             Self::Gauge{detail,..}=>detail.clone(),
-            Self::Rates{down,up}=>{
-                let text=|v:Option<f64>|v.map(speed).unwrap_or_else(||tr("Awaiting refresh").into());
+            Self::Rates{down,up,bits}=>{
+                let text=|v:Option<f64>|network_speed(*bits,v).unwrap_or_else(||tr("Awaiting refresh").into());
                 format!("{} {}, {} {}",tr("Download"),text(*down),tr("Upload"),text(*up))
             }
         }
@@ -400,7 +418,7 @@ fn compact_reading(st:&State,i:Island)->Option<CompactReading>{
                 }
             }
         }
-        Island::Network=>CompactReading::Rates{down:meter::observed_rate(s.down),up:meter::observed_rate(s.up)},
+        Island::Network=>CompactReading::Rates{down:meter::observed_rate(s.down),up:meter::observed_rate(s.up),bits:st.cfg.bar.bits},
         _=>return None,
     })
 }
@@ -425,13 +443,13 @@ fn compact_metric_island(f:&mut Flow,mode:Meters,reading:CompactReading){
             };
             f.sized(&value,&reserve,13.0,600,col);
         }
-        CompactReading::Rates{down,up}=>{
+        CompactReading::Rates{down,up,bits}=>{
             // There is no measured link-capacity denominator. Never invent
             // a network ring: retain both actual directions in two short rows
             // for either compact presentation.
-            let line=|v:Option<f64>|v.map(speed).unwrap_or_else(||"—".into());
+            let line=|v:Option<f64>|network_speed(bits,v).unwrap_or_else(||"—".into());
             let lines=[("↑",line(up),up.is_some()),("↓",line(down),down.is_some())];
-            let reserve=speed(88.8*1024.0*1024.0);
+            let reserve=network_reserve(bits);
             let width=lines.iter().map(|(_,text,_)|f.sh.measure(text,11.5,400,None).0)
                 .fold(f.sh.measure(&reserve,11.5,400,None).0,f32::max).ceil()+1.0;
             f.add(13.0+width,|ui,r|{
@@ -583,10 +601,12 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             }
         }
         Island::Network => {
+            let bits=st.cfg.bar.bits;
+            let reserve=network_reserve(bits);
             for (glyph, v) in [('↓', st.stats.down), ('↑', st.stats.up)] {
                 f.text(&glyph.to_string(), 13.0, 600, c.accent);
                 f.gap(4.0);
-                f.sized(&v.map(speed).unwrap_or_else(||"—".into()), &speed(88.8 * 1024.0 * 1024.0), 12.5, 400, c.text);
+                f.sized(&network_speed(bits,v).unwrap_or_else(||"—".into()),&reserve,12.5,400,c.text);
                 f.gap(if glyph == '↓' { 8.0 } else { 0.0 });
             }
         }
@@ -1049,8 +1069,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             if !st.cfg.bar.native_taskbar_pins && !unresolved_window(&t.id) { s.drag = Some(t.id.clone()); }
             s.pic = Some(t.id.clone());
             let icon = rect(r.cx() - size / 2.0, r.cy() - size / 2.0 - 1.0, size, size);
-            let key = st.cfg.bar.icons.get(&t.id).unwrap_or(&t.id);
-            let draw = match ui.st.icon(key) {
+            let draw = match ui.st.app_icon(&t.id) {
                 Some(b) => Drawn::Icon(b, 1.0),
                 None => Drawn::Letter(name),
             };
@@ -1268,8 +1287,15 @@ fn pill(f: &mut Flow, st: &State) {
                 if let Some(a)=artist_rect{ui.text(artist,a,11.5,400,c.dim);}
             });
             f.gap(14.0);
-            f.add(26.0,|ui,r|if native.is_some(){ui.out.wave=Some((r.center(26.0,20.0),music_color(st)));}
-                else{ui.p.icon(if connect.is_some_and(|d|d.playing){g::PLAY}else{g::PAUSE},r,14.0,c.dim);});
+            f.add(26.0,|ui,r|if native.is_some()&&!st.pause_wave_for_saver(){
+                ui.out.wave=Some((r.center(26.0,20.0),music_color(st)));
+            }else{
+                // Same reserved media-pillar slot and click surface. In
+                // saver mode native playback only loses its live decorative
+                // waveform, not its title, cover, progress or control.
+                let playing=native.map(|t|t.playing).unwrap_or_else(||connect.is_some_and(|d|d.playing));
+                ui.p.icon(if playing{g::PLAY}else{g::PAUSE},r,14.0,c.dim);
+            });
             f.gap(16.0);
         }
         Pill::Timer => {
@@ -1595,6 +1621,97 @@ mod tests {
     }
 
     #[test]
+    fn network_unit_text_is_consistent_localized_and_keeps_unknown_separate(){
+        use smooth_core::config::Lang;
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);
+            let observed=11_100_000.0;
+            assert_eq!(network_speed(false,Some(observed)),Some(speed(observed)));
+            let fraction=if smooth_core::i18n::decimal_comma(){"88,8"}else{"88.8"};
+            let expected=format!("{fraction} {}",tr("Mbit/s"));
+            assert_eq!(network_speed(true,Some(observed)),Some(expected.clone()));
+            assert_eq!(tr("Mbit/s"),if lang==Lang::Ru{"Мбит/с"}else{"Mbit/s"});
+            assert_eq!(network_speed(true,Some(0.0)),Some(format!("0 {}",tr("bit/s"))));
+            for bits in [false,true]{
+                assert!(network_speed(bits,None).is_none());
+                assert!(network_speed(bits,Some(f64::NAN)).is_none());
+                assert!(network_speed(bits,Some(-1.0)).is_none());
+            }
+            let mut st=meters_fixture();let original=st.cfg.clone();
+            st.stats.down=Some(observed);st.stats.up=None;st.cfg.bar.bits=true;
+            let words=detail(&st,Island::Network);
+            assert!(words.contains(&expected)&&words.contains(tr("Awaiting refresh")));
+            assert_eq!(compact_reading(&st,Island::Network).unwrap().detail(),words);
+            assert_eq!(st.cfg.bar.order,original.bar.order);
+            assert_eq!(st.cfg.bar.displays,original.bar.displays);
+        }
+    }
+
+    #[test]
+    #[ignore="Windows native offscreen network unit forms and settings geometry"]
+    fn network_bit_unit_labels_cover_full_short_and_panel_then_restore_legacy()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::network_bit_unit_labels_cover_full_short_and_panel_then_restore_legacy")){return Ok(());}
+        use smooth_core::config::Lang;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);gfx.shared.set_locale(smooth_core::i18n::tag());
+            let mut st=meters_fixture();st.stats.down=Some(1_400_000.0);st.stats.up=Some(92_000.0);
+            st.traffic.extend([(500_000.0,12_000.0),(900_000.0,40_000.0),(1_400_000.0,92_000.0)]);
+            let original=st.cfg.clone();
+            for scale in [1.0_f32,1.5,2.0]{
+                let ctx=Ctx{apps:0,monitor:1,w:860.,h:740.};
+                let bar=|st:&State|->windows::core::Result<_>{
+                    let (w,h)=size(st,&gfx.shared,ctx,Island::Network);
+                    let pixels=gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                        let mut ui=Ui::new(p,st,ctx);draw(&mut ui,Island::Network);
+                        let spot=ui.out.spots.iter().find(|s|matches!(s.act,Act::Toggle(What::Widget(Island::Network)))).unwrap();
+                        let down=network_speed(st.cfg.bar.bits,st.stats.down).unwrap();
+                        let up=network_speed(st.cfg.bar.bits,st.stats.up).unwrap();
+                        assert!(spot.detail.contains(&down)&&spot.detail.contains(&up));
+                        assert!(matches!(spot.alt,Act::Open(What::Menu(Menu::Bar))));
+                    })?;
+                    Ok((w,h,pixels))
+                };
+                for mode in Meters::ALL{
+                    st.cfg.bar.meters=*mode;
+                    st.cfg.bar.bits=false;let previous=bar(&st)?;
+                    st.cfg.bar.bits=true;let bit=bar(&st)?;
+                    assert_eq!(bit.1,previous.1);
+                    st.cfg.bar.bits=false;let restored=bar(&st)?;
+                    assert_eq!((restored.0,restored.1),(previous.0,previous.1));
+                    assert!(restored.2==previous.2);
+                    assert_eq!(st.cfg.bar.order,original.bar.order);
+                }
+                st.cfg.bar.meters=original.bar.meters;
+                let panel=|st:&State|->windows::core::Result<_>{
+                    let what=What::Widget(Island::Network);
+                    let (w,h)=crate::views::widgets::size(st,ctx,&what);
+                    gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                        let mut ui=Ui::new(p,st,ctx);crate::views::widgets::draw(&mut ui,&what);
+                    })
+                };
+                st.cfg.bar.bits=false;let previous=panel(&st)?;
+                st.cfg.bar.bits=true;let bit=panel(&st)?;
+                assert!(bit!=previous,"network panel labels use the selected unit");
+                st.cfg.bar.bits=false;assert!(panel(&st)?==previous);
+                assert_eq!(st.cfg,original);
+            }
+            st.drafts.insert(Field::SettingsSearch,smooth_core::edit::TextBox::new(tr("Network speeds")));
+            gfx.offscreen(440,1800,1.0,|p|{
+                let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:860.,h:740.});
+                crate::views::settings::body(&mut ui,Page::Bar);
+                let choices:Vec<_>=ui.out.spots.iter().filter(|s|matches!(s.role,Role::Radio(_))&&s.detail==tr("Network speeds")).collect();
+                assert_eq!(choices.len(),2);
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn compact_metric_renderer_never_calls_an_unmeasured_value_zero(){
         let mut st=meters_fixture();
         let sample=|st:&State,i|match compact_reading(st,i).unwrap(){
@@ -1619,7 +1736,7 @@ mod tests {
         assert_eq!(sample(&st,Island::Disk).0,Some(0.0));
         st.stats.down=Some(1234.0);st.stats.up=Some(f64::NAN);
         let rates=compact_reading(&st,Island::Network).unwrap();
-        assert!(matches!(&rates,CompactReading::Rates{down:Some(v),up:None} if *v==1234.0));
+        assert!(matches!(&rates,CompactReading::Rates{down:Some(v),up:None,..} if *v==1234.0));
         assert!(rates.detail().contains(&speed(1234.0))&&rates.detail().contains(tr("Awaiting refresh")));
         assert!(compact_reading(&st,Island::Ai).is_none());
     }
@@ -2296,6 +2413,93 @@ mod tests {
                 assert_eq!(size(&st, &sh, ctx, Island::Pill), player);
             }
         }
+    }
+
+    fn saver_wave_fixture()->State{
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:true,h24:true,language:smooth_core::config::Lang::En});
+        st.cfg.bar.player_width=224;st.media_source=1;
+        let now=Instant::now();
+        st.track=Some(Track{app:"Synthetic".into(),title:"Synthetic track".into(),artist:"Artist".into(),cover:None,
+            playing:false,position:30.,duration:100.,at:now,can_next:true,can_prev:true,can_toggle:true,can_seek:true,sources:1,
+            pill_progress:smooth_platform::media::ProgressObservation::native(30.,100.,0.,false,None,now,now)});
+        st
+    }
+
+    #[test]
+    fn saver_wave_policy_does_not_change_pill_priority_controls_or_progress(){
+        let mut st=saver_wave_fixture();let now=Instant::now();
+        st.cfg.bar.song_progress=true;st.power_saver=Some(true);
+        assert!(!st.pause_wave_for_saver());
+        let before=st.pill_progress(now).unwrap().fraction(now);
+        assert!(before.is_some());
+        st.cfg.general.pause_wave_on_saver=true;
+        assert!(st.pause_wave_for_saver());assert_eq!(st.pill(),Pill::Media);
+        assert_eq!(st.pill_progress(now).unwrap().fraction(now),before);
+        let t=st.track.as_ref().unwrap();
+        assert!(t.can_next&&t.can_prev&&t.can_toggle&&t.can_seek);
+        st.timer=Some(Timer::stopwatch(now));assert_eq!(st.pill(),Pill::Timer);
+        st.toast=Some(Toast{note:smooth_platform::notify::Note{link:None,id:0,app:"Smooth".into(),aumid:String::new(),
+            title:"Synthetic notification".into(),body:String::new(),at:1,arrival_ticks:0,face:None},
+            native_lease:None,until:now+Duration::from_secs(60),to:To::Sender});
+        assert_eq!(st.pill(),Pill::Toast);
+        st.volume_until=Some(now+Duration::from_secs(60));assert_eq!(st.pill(),Pill::Volume);
+        for saver in [None,Some(false)]{
+            st.power_saver=saver;assert!(!st.pause_wave_for_saver());assert_eq!(st.pill(),Pill::Volume);
+        }
+    }
+
+    #[test]
+    #[ignore="Windows native offscreen saver visualization and settings; run alone"]
+    fn saver_pauses_only_media_wave_and_restores_existing_pill_pixels()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::saver_pauses_only_media_wave_and_restores_existing_pill_pixels")){return Ok(());}
+        use smooth_core::config::Lang;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        for lang in [Lang::En,Lang::Ru,Lang::Pl]{
+            smooth_core::i18n::set_language(lang);gfx.shared.set_locale(smooth_core::i18n::tag());
+            let mut st=saver_wave_fixture();st.power_saver=Some(true);
+            let original=st.cfg.clone();
+            for scale in [1.0_f32,1.5,2.0]{
+                let ctx=Ctx{apps:0,monitor:1,w:860.,h:740.};
+                let render=|st:&State|->windows::core::Result<_>{
+                    let (w,h)=size(st,&gfx.shared,ctx,Island::Pill);
+                    let mut click=None;
+                    let image=gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                        let mut ui=Ui::new(p,st,ctx);draw(&mut ui,Island::Pill);
+                        assert_eq!(ui.out.wave.is_some(),!st.pause_wave_for_saver());
+                        assert_eq!(ui.out.spots.len(),1);
+                        let spot=&ui.out.spots[0];
+                        let pane=if st.cfg.bar.classic_home{What::Home}else{What::Music};
+                        assert!(matches!(&spot.act,Act::Toggle(current) if current==&pane));
+                        assert!(matches!(&spot.alt,Act::Open(What::Menu(Menu::Bar))));
+                        click=Some((spot.r,spot.role,spot.label.clone()));
+                    })?;
+                    Ok((w,h,click,image))
+                };
+                st.cfg.general.pause_wave_on_saver=false;let default=render(&st)?;
+                st.cfg.general.pause_wave_on_saver=true;let paused=render(&st)?;
+                assert_eq!((paused.0,paused.1,&paused.2),(default.0,default.1,&default.2));
+                assert!(paused.3!=default.3,"static indicator replaces only the optional wave");
+                st.power_saver=None;let restored=render(&st)?;
+                assert_eq!((restored.0,restored.1,&restored.2),(default.0,default.1,&default.2));
+                assert!(restored.3==default.3);
+                st.power_saver=Some(false);assert!(render(&st)?.3==default.3);
+                st.power_saver=Some(true);st.cfg.general.pause_wave_on_saver=false;
+                assert_eq!(st.cfg,original);
+            }
+            st.cfg.general.pause_wave_on_saver=true;
+            st.drafts.insert(Field::SettingsSearch,smooth_core::edit::TextBox::new(tr("Pause music visualization in battery saver")));
+            gfx.offscreen(440,1600,1.0,|p|{
+                let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:1,w:860.,h:740.});
+                crate::views::settings::body(&mut ui,Page::Look);
+                let toggle=ui.out.spots.iter().find(|s|s.label==tr("Pause music visualization in battery saver")).unwrap();
+                assert_eq!(toggle.role,Role::Toggle(true));
+            })?;
+        }
+        Ok(())
     }
 
     #[test]

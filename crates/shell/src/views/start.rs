@@ -4,18 +4,7 @@ use crate::ui::*;
 use smooth_core::i18n::tr;
 use smooth_core::{rect, Rect};
 
-const PAD: f32 = 18.0;
-const COLS: usize = 8;
-const CELL: f32 = 76.0;
-
-fn pin_columns(inner_width: f32) -> usize {
-    ((inner_width / CELL).floor() as usize).clamp(1, COLS)
-}
-
-fn recent_columns(inner_width: f32) -> usize {
-    if inner_width < 400.0 { 1 } else { 2 }
-}
-const TILE: f32 = 84.0;
+use smooth_core::start_geometry::{self,PAD,TILE,pin_columns,recent_columns};
 pub const ROWS: usize = 7;
 const ROW: f32 = 50.0;
 /// The card next to the results: its picture, names and button, and a line for everything else that can be done.
@@ -68,6 +57,40 @@ fn avatar_key(st: &State) -> Option<&str> {
 pub fn pinned(st: &State) -> Vec<String> {
     st.start_layout().pins
 }
+/// Exact currently observed launcher only. Never copy raw arguments into
+/// the profile. A new launcher reusing an ID does not inherit the hide.
+fn visibility_target(app:&smooth_platform::apps::App)->Option<smooth_core::start_visibility::Target>{
+    let fields=app.catalog_identity();let fields=fields.each_ref().map(String::as_str);
+    let bytes=smooth_core::start_visibility::identity_bytes(&fields)?;
+    smooth_core::start_visibility::Target::new(app.id.clone(),smooth_platform::util::sha256(&bytes))
+}
+fn current_visibility_target(st:&State,id:&str)->Option<smooth_core::start_visibility::Target>{
+    if st.catalog_partial||st.catalog_native_partial||unresolved_window(id)||st.known_browser_profile(id){return None;}
+    visibility_target(st.app_action(id)?)
+}
+pub(crate) fn visibility_edit(st:&State,id:&str)->Option<smooth_core::start_visibility::Edit>{
+    let target=current_visibility_target(st,id)?;
+    smooth_core::start_visibility::Edit::offered(&st.cfg.search.start_hidden_apps,target,st.cfg.bar.all_apps)
+}
+pub(crate) fn visibility_edit_current(st:&State,edit:&smooth_core::start_visibility::Edit)->bool{
+    visibility_edit(st,edit.target().id()).as_ref()==Some(edit)
+}
+pub(crate) fn apply_visibility_edit(st:&State,edit:&smooth_core::start_visibility::Edit)->Option<smooth_core::start_visibility::Hidden>{
+    let current=current_visibility_target(st,edit.target().id())?;let mut list=st.cfg.search.start_hidden_apps.clone();
+    edit.apply(&mut list,Some(&current),st.cfg.bar.all_apps).then_some(list)
+}
+/// Partial catalog refreshes keep the same exact retained launcher hidden,
+/// but no preference can suppress a changed or unproved launcher identity.
+fn listed(st:&State)->impl Iterator<Item=&smooth_platform::apps::App>{
+    st.apps.iter().filter(|app|!st.cfg.search.start_hidden_apps.contains_key(&app.id)||
+        !visibility_target(app).is_some_and(|t|t.hidden(&st.cfg.search.start_hidden_apps)))
+}
+pub(crate) fn hidden_management(st:&State)->Vec<(String,smooth_core::start_visibility::Edit)>{
+    if st.cfg.search.start_hidden_apps.is_empty(){return vec![];}
+    st.apps.iter().filter(|app|st.cfg.search.start_hidden_apps.contains_key(&app.id)).filter_map(|app|{
+        let edit=visibility_edit(st,&app.id)?;(!edit.hides()).then(||(app.name.clone(),edit))
+    }).collect()
+}
 // A folder occupies the slot of its first pinned member.
 fn tiles(st: &State) -> Vec<(String, bool)> {
     if !st.cfg.bar.folders_enabled {
@@ -102,12 +125,7 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         let list = if compact_search(ctx) { ROWS as f32 * ROW } else { CARD + 6.0 * LINE };
         return (800.0f32.min(ctx.w - 24.0), (PAD + 48.0 + 12.0 + 46.0 + list + 12.0 + 20.0 + PAD + pending).min(ctx.h - 24.0));
     }
-    let width = 692.0_f32.min(ctx.w - 24.0);
-    let inner = (width - 2.0 * PAD).max(1.0);
-    let pins = tiles(st).len().div_ceil(pin_columns(inner)).clamp(1, 5) as f32;
-    let recent_rows = recent(st).div_ceil(recent_columns(inner)) as f32;
-    let list = 30.0 + pins * TILE + if recent_rows > 0.0 { 34.0 + recent_rows * 48.0 } else { 0.0 };
-    (width, (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD + pending).min(ctx.h - 24.0))
+    start_geometry::rest_size(st.cfg.search.start_size,(ctx.w,ctx.h),tiles(st).len(),recent(st),st.config_save_pending)
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -137,8 +155,10 @@ pub fn draw(ui: &mut Ui) {
     }
     let mut foot = a.cut_bottom(40.0);
     a.cut_bottom(10.0);
-    let columns = pin_columns(a.w);
-    let extra = if st.cfg.bar.all_apps && st.folder.is_none() { 34.0 + st.apps.len().div_ceil(columns) as f32 * TILE } else { 0.0 };
+    let columns = pin_columns(st.cfg.search.start_size,a.w);
+    let extra = if st.cfg.bar.all_apps && st.folder.is_none() {
+        let n=if st.cfg.search.start_hidden_apps.is_empty(){st.apps.len()}else{listed(st).count()};34.0+n.div_ceil(columns) as f32*TILE
+    } else { 0.0 };
     let list = extra + 30.0 + tiles(st).len().div_ceil(columns).max(1) as f32 * TILE + if recent(st) > 0 { 34.0 + recent(st).div_ceil(recent_columns(a.w)) as f32 * 48.0 } else { 0.0 };
     ui.out.body = Some((a, list));
 
@@ -198,8 +218,7 @@ fn tile(ui: &mut Ui, r: Rect, id: &str, draggable: bool) {
     }
     spot.tip = Some(name.clone());
     spot.alt = Act::Open(What::Menu(Menu::StartApp(id.into())));
-    let key = ui.st.cfg.bar.icons.get(id).map_or(id, |s| s.as_str());
-    ui.picture(&IconRef::App(key.into()), rect(q.cx() - 16.0, q.y + 8.0, 32.0, 32.0));
+    ui.picture(&IconRef::AppWithChoice(id.into()), rect(q.cx() - 16.0, q.y + 8.0, 32.0, 32.0));
     let mut style = Ui::style(11.7, 400, ui.c.text, smooth_compose::Align::Center);
     style.wrap = true;
     ui.p.text(&name, rect(q.x + 1.0, q.y + 44.0, q.w - 2.0, 32.0), style);
@@ -222,7 +241,7 @@ pub fn body(ui: &mut Ui) {
         ui.text(tr("Pinned"), header.inset(6.0, 0.0), 13.0, 600, c.dim);
     }
     let layout = st.start_layout();
-    let columns = pin_columns(a.w);
+    let columns = pin_columns(st.cfg.search.start_size,a.w);
     let pins = tiles(st);
     if pins.is_empty() {
         let note = if st.cfg.bar.native_start_pins { tr("Pin in Windows or right-click an app to pin it here") } else { tr("Right-click an app to pin it here") };
@@ -254,7 +273,7 @@ pub fn body(ui: &mut Ui) {
             ui.p.fill(face, 11.0, c.accent.alpha(0.19));
             ui.p.stroke(face, 11.0, 1.0, c.line);
             for (i, key) in apps.iter().take(4).enumerate() {
-                ui.picture(&IconRef::App(st.cfg.bar.icons.get(key).unwrap_or(key).clone()), rect(face.x + 5.0 + (i % 2) as f32 * 16.0, face.y + 5.0 + (i / 2) as f32 * 16.0, 14.0, 14.0));
+                ui.picture(&IconRef::AppWithChoice(key.clone()), rect(face.x + 5.0 + (i % 2) as f32 * 16.0, face.y + 5.0 + (i / 2) as f32 * 16.0, 14.0, 14.0));
             }
             ui.center(id, rect(q.x, q.y + 43.0, q.w, 20.0), 11.7, 600, c.text);
         }
@@ -275,9 +294,15 @@ pub fn body(ui: &mut Ui) {
     }
     if st.cfg.bar.all_apps && st.folder.is_none() {
         ui.text(tr("All apps"), a.cut_top(34.), 13., 600, c.dim);
-        for row in st.apps.chunks(columns) {
-            for (app, r) in row.iter().zip(a.cut_top(TILE).columns(columns, 0.)) {
-                tile(ui, r, &app.id, false);
+        if st.cfg.search.start_hidden_apps.is_empty(){
+            // Exact original path and order for all existing profiles.
+            for row in st.apps.chunks(columns) {
+                for (app,r) in row.iter().zip(a.cut_top(TILE).columns(columns,0.)){tile(ui,r,&app.id,false);}
+            }
+        }else{
+            let apps:Vec<_>=listed(st).collect();
+            for row in apps.chunks(columns){
+                for (app,r) in row.iter().zip(a.cut_top(TILE).columns(columns,0.)){tile(ui,r,&app.id,false);}
             }
         }
     }
@@ -285,7 +310,7 @@ pub fn body(ui: &mut Ui) {
         let q = rect(x - 22.0, y - 22.0, 44.0, 44.0);
         ui.p.fill(q, 12.0, c.raised);
         ui.p.stroke(q, 12.0, 1.0, c.line);
-        ui.picture(&IconRef::App(st.cfg.bar.icons.get(id).unwrap_or(id).clone()), q.center(32.0, 32.0));
+        ui.picture(&IconRef::AppWithChoice(id.clone()), q.center(32.0, 32.0));
     }
 }
 
@@ -602,10 +627,42 @@ fn ui_polish_search_compact_keeps_launch_preview_and_complete_context_actions() 
 }
 
 #[test]
+fn exact_all_apps_filter_never_changes_pins_folders_search_or_running_projection(){
+    use smooth_core::{config::{Config,Lang},pins::{NativePin,StartLayout},tasks::Task};
+    use smooth_platform::util::SystemLook;
+    let mut cfg=Config::default();cfg.bar.all_apps=true;cfg.bar.folders_enabled=true;
+    cfg.bar.start_pins=Some(vec!["a".into(),"b".into()]);cfg.bar.pins=Some(vec!["a".into()]);
+    cfg.bar.start_local_hidden=vec!["explicit-native-unpin".into()];cfg.bar.dock_unpinned=vec!["explicit-dock-unpin".into()];
+    cfg.bar.folders.insert("Keep folder".into(),vec!["a".into(),"b".into()]);cfg.bar.native_start_pins=true;
+    let mut st=State::new(cfg,SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+    let fixture=|id:&str|smooth_platform::apps::App{id:id.into(),name:"Fixture duplicate name".into(),
+        native:NativePin{id:id.into(),model:format!("fixture-model-{id}"),target:"fixture.exe".into(),arguments:id.into(),..Default::default()},..Default::default()};
+    st.apps=vec![fixture("a"),fixture("b"),fixture("c")];
+    st.native_start_view=Some(StartLayout{pins:vec!["a".into(),"b".into()],folders:st.cfg.bar.folders.clone()});
+    st.tasks=vec![Task{id:"a".into(),windows:vec![923],pinned:true}];
+    let bar=st.cfg.bar.clone();let pins=pinned(&st);let tiles_before=tiles(&st);let layout=st.start_layout();let effective=st.effective_pins();let tasks=st.tasks.clone();
+    let listed_ids=|st:&State|listed(st).map(|app|app.id.clone()).collect::<Vec<_>>();
+    assert_eq!(listed_ids(&st),["a","b","c"]);
+    let hide=visibility_edit(&st,"a").unwrap();assert!(hide.hides());
+    st.cfg.search.start_hidden_apps=apply_visibility_edit(&st,&hide).unwrap();
+    assert_eq!(listed_ids(&st),["b","c"]);assert_eq!(pinned(&st),pins);assert_eq!(tiles(&st),tiles_before);
+    assert_eq!(st.start_layout(),layout);assert_eq!(st.effective_pins(),effective);assert_eq!(st.tasks,tasks);assert_eq!(st.cfg.bar,bar);
+    let hits=crate::search::results(&st,"Fixture duplicate name");assert!(hits.iter().any(|h|matches!(&h.act,Act::Launch(id) if id=="a")));
+    assert!(apply_visibility_edit(&st,&hide).is_none());
+    let show=visibility_edit(&st,"a").unwrap();assert!(!show.hides());assert_eq!(hidden_management(&st).len(),1);
+    assert_ne!(crate::search_identity::activation_key(&Act::StartListVisibility(hide.clone()),None),crate::search_identity::activation_key(&Act::StartListVisibility(show.clone()),None));
+    st.catalog_native_partial=true;assert_eq!(listed_ids(&st),["b","c"]);assert!(visibility_edit(&st,"a").is_none());assert!(hidden_management(&st).is_empty());
+    st.catalog_native_partial=false;st.apps[0].native.arguments="replacement".into();assert_eq!(listed_ids(&st),["a","b","c"]);assert!(apply_visibility_edit(&st,&show).is_none());
+    st.apps[0]=fixture("a");st.cfg.bar.all_apps=false;let (_,show)=hidden_management(&st).pop().unwrap();
+    st.cfg.search.start_hidden_apps=apply_visibility_edit(&st,&show).unwrap();assert!(st.cfg.search.start_hidden_apps.is_empty());
+    assert_eq!(st.start_layout(),layout);assert_eq!(st.effective_pins(),effective);assert_eq!(st.tasks,tasks);
+}
+
+#[test]
 fn narrow_start_adapts_tile_and_recent_columns() {
-    assert_eq!(pin_columns(692.0 - 2.0 * PAD), 8);
-    assert_eq!(pin_columns(440.0 - 24.0 - 2.0 * PAD), 5);
-    assert_eq!(pin_columns(320.0 - 24.0 - 2.0 * PAD), 3);
+    assert_eq!(pin_columns(smooth_core::config::StartSize::Normal,692.0 - 2.0 * PAD), 8);
+    assert_eq!(pin_columns(smooth_core::config::StartSize::Normal,440.0 - 24.0 - 2.0 * PAD), 5);
+    assert_eq!(pin_columns(smooth_core::config::StartSize::Normal,320.0 - 24.0 - 2.0 * PAD), 3);
     assert_eq!(recent_columns(380.0), 1);
     assert_eq!(recent_columns(656.0), 2);
 }
@@ -645,7 +702,7 @@ fn ui_polish_start_responsive_tiles_and_footer_stay_reachable() -> windows::core
                     assert!(footer.iter().take(i).all(|b| b.right() <= r.x || b.x >= r.right() || b.bottom() <= r.y || b.y >= r.bottom()));
                 }
                 let (area, total) = ui.out.body.expect("Start scroll body");
-                let cols = pin_columns(area.w);
+                let cols = pin_columns(st.cfg.search.start_size,area.w);
                 let want = 30.0 + 30usize.div_ceil(cols) as f32 * TILE + 34.0 + 3usize.div_ceil(recent_columns(area.w)) as f32 * 48.0;
                 assert_eq!(total, want);
                 p.inner(rect(0.0, 0.0, area.w, total), |p| {
@@ -1417,5 +1474,90 @@ fn start_folder_shortcuts_are_explicit_and_keep_pin_geometry_and_power_controls(
     assert_eq!(pinned(&st),pins);
     st.browsing=true;assert!(!folder_links_visible(&st));st.browsing=false;
     st.folder=Some("Fixture folder".into());assert!(!folder_links_visible(&st));
+    Ok(())
+}
+
+#[test]
+#[ignore = "Windows native offscreen rendering; run alone"]
+fn optional_start_geometry_keeps_every_old_action_and_safe_local_fallback()->windows::core::Result<()> {
+    if crate::isolated_graphics_test(concat!(module_path!(), "::optional_start_geometry_keeps_every_old_action_and_safe_local_fallback")){return Ok(());}
+    use smooth_core::config::{Config,Edge,Lang,StartAt,StartSize};
+    use smooth_platform::util::SystemLook;
+    use windows::Win32::System::WinRT::*;
+    unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+    let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+        threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+    let gfx=smooth_compose::Gfx::new()?;
+    let ids:Vec<_>=(0..60).map(|i|format!("fixture-{i}")).collect();
+    let mut cfg=Config::default();cfg.bar.native_start_pins=false;cfg.bar.native_taskbar_pins=false;
+    cfg.bar.start_pins=Some(ids.clone());cfg.bar.start_local_hidden=vec!["fixture-removed".into()];
+    cfg.bar.folders_enabled=true;cfg.bar.folders.insert("Tools".into(),ids[..4].to_vec());
+    cfg.search.recent=true;cfg.bar.all_apps=true;cfg.search.start_folder_links=true;
+    let mut st=State::new(cfg,SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+    st.apps=ids.iter().cloned().chain(["catalog-only".into()]).map(|id|smooth_platform::apps::App{id:id.clone(),name:id,..Default::default()}).collect();
+    st.recent=(0..6).map(|i|(format!("Document {i}"),format!("fixture-file-{i}"))).collect();
+    st.config_save_pending=true; // includes the existing warning in every measured shape
+    let old_bar=st.cfg.bar.clone();let old_tiles=tiles(&st);
+    let mut original_actions:Option<Vec<String>>=None;
+    for (language,view,scale) in [(Lang::En,(1600.,1200.),1.25),(Lang::Ru,(440.,460.),2.0)] {
+        smooth_core::i18n::set_language(language);
+        let ctx=Ctx{apps:1,monitor:9,w:view.0,h:view.1};
+        let mut available=ctx;available.h-=crate::layout::strip(&st);
+        st.cfg.search.start_size=StartSize::Normal;let original=size(&st,available);
+        st.browsing=true;let search_size=size(&st,available);st.browsing=false;
+        for mode in [StartSize::Normal,StartSize::Small,StartSize::Large] {
+            st.cfg.search.start_size=mode;
+            let shape=size(&st,available);
+            if view.0<600.{assert_eq!(shape,original);}
+            else {assert_eq!(shape.0,match mode{StartSize::Small=>420.,StartSize::Large=>800.,StartSize::Normal=>692.});}
+            st.browsing=true;assert_eq!(size(&st,available),search_size);st.browsing=false;
+            gfx.offscreen((shape.0*scale).round() as u32,(shape.1*scale).round() as u32,scale,|p|{
+                let mut ui=Ui::new(p,&st,ctx);draw(&mut ui);
+                let foot:Vec<_>=ui.out.spots.iter().filter(|s|matches!(&s.act,Act::Open(What::Menu(Menu::Power))|Act::Session(Session::Lock)|Act::Url(_)|Act::OpenStartFolder(_))).map(|s|s.r).collect();
+                assert_eq!(foot.len(),7);
+                for (i,r) in foot.iter().enumerate(){
+                    assert!(r.w>0.0&&r.h>0.0&&r.x>=0.0&&r.y>=0.0&&r.right()<=shape.0+1.0&&r.bottom()<=shape.1+1.0);
+                    assert!(foot.iter().take(i).all(|b|b.right()<=r.x||b.x>=r.right()||b.bottom()<=r.y||b.y>=r.bottom()));
+                }
+                let (area,total)=ui.out.body.expect("scrollable Start body");
+                assert!(area.h>0.0&&total>area.h);
+                p.inner(rect(0.,0.,area.w,total),|p|{
+                    let mut ui=Ui::new(p,&st,ctx);body(&mut ui);
+                    let mut exact=Vec::new();
+                    for s in &ui.out.spots{
+                        let key=match &s.act{Act::Launch(id)=>format!("app:{id}"),Act::Folder(Some(id))=>format!("folder:{id}"),Act::Url(path)=>format!("recent:{path}"),_=>continue};
+                        assert!(s.r.w>0.0&&s.r.h>0.0&&s.r.x>=0.0&&s.r.y>=0.0&&s.r.right()<=area.w+0.1&&s.r.bottom()<=total+0.1);
+                        exact.push(key);
+                    }
+                    assert_eq!(exact.len(),old_tiles.len()+st.recent.len()+st.apps.len());
+                    assert!(exact.contains(&"folder:Tools".into()));assert!(exact.contains(&"app:catalog-only".into()));
+                    if let Some(old)=&original_actions{assert_eq!(&exact,old);}else{original_actions=Some(exact);}
+                });
+            })?;
+            // Placement is independent from size; verify actual current top
+            // and bottom strip, absence of anchor and old default fallback.
+            for edge in [Edge::Top,Edge::Bottom]{
+                st.cfg.bar.edge=edge;
+                let band=crate::layout::strip(&st);
+                use smooth_core::start_geometry::DockSide;
+                let side=if edge==Edge::Top{DockSide::Top}else{DockSide::Bottom};
+                let anchor=rect(50.,if edge==Edge::Top{4.0}else{ctx.h-band+4.0},36.,32.);
+                let old=crate::layout::start(&st,ctx,shape);
+                for at in [StartAt::Legacy,StartAt::Pill,StartAt::Button,StartAt::Middle]{
+                    st.cfg.search.start_at=at;
+                    let placed=crate::layout::start_at(&st,ctx,shape,side,band,Some(anchor));
+                    if at==StartAt::Legacy{assert_eq!(placed,old);}
+                    else {assert!(placed.x>=8.0&&placed.right()<=ctx.w-8.0+0.1);
+                        if edge==Edge::Top{assert!(placed.y>=band+10.0);}else{assert!(placed.bottom()<=ctx.h-band-10.0+0.1);}}
+                }
+                st.cfg.search.start_at=StartAt::Button;
+                assert_eq!(crate::layout::start_at(&st,ctx,shape,side,band,None),old);
+            }
+        }
+        st.cfg.bar.edge=old_bar.edge;
+    }
+    smooth_core::i18n::set_language(Lang::En);
+    assert_eq!(st.cfg.bar,old_bar);assert_eq!(tiles(&st),old_tiles);assert_eq!(pinned(&st),ids);
+    assert!(st.cfg.search.recent&&st.cfg.search.start_folder_links&&st.cfg.bar.all_apps);
     Ok(())
 }

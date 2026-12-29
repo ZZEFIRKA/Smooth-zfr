@@ -188,13 +188,14 @@ pub fn draw(ui: &mut Ui, w: &What) {
                     let h:Vec<f32>=st.traffic.iter().map(|t|if k==0{t.0}else{t.1}/peak).collect();
                     ui.p.chart(r.inset(12.0,16.0),&h,2.0,col,k==0);
                 }
-                ui.right(&speed(peak as f64),rect(r.x,r.y+5.0,r.w-10.0,14.0),10.5,400,c.faint);
+                let scale_label=network_speed(st.cfg.bar.bits,Some(peak as f64)).unwrap_or_else(||tr("Awaiting refresh").into());
+                ui.right(&scale_label,rect(r.x,r.y+5.0,r.w-10.0,14.0),10.5,400,c.faint);
             }else{ui.center(tr("Awaiting refresh"),r,12.0,400,c.dim);}
             for (r, (l, v, col)) in a.columns(2, 10.0).into_iter().zip([(tr("Download"), st.stats.down, c.accent), (tr("Upload"), st.stats.up, c.good)]) {
                 ui.card(r);
                 ui.p.circle(r.x + 17.0, r.y + 21.0, 4.0, col);
                 ui.text(l, rect(r.x + 28.0, r.y + 11.0, r.w - 34.0, 18.0), 12.0, 400, c.dim);
-                let (value,size)=v.map(|v|(speed(v),15.0)).unwrap_or_else(||(tr("Awaiting refresh").into(),12.0));
+                let (value,size)=network_speed(st.cfg.bar.bits,v).map(|v|(v,15.0)).unwrap_or_else(||(tr("Awaiting refresh").into(),12.0));
                 ui.text(&value,rect(r.x+14.0,r.y+31.0,r.w-20.0,22.0),size,600,c.text);
             }
         }

@@ -8,6 +8,8 @@ use std::path::Path;
 /// The established profile file; preview sidecars are not an upgrade source.
 pub const PROFILE_FILE: &str = "config.toml";
 
+pub use crate::start_geometry::{StartAt,StartSize};
+
 macro_rules! choice {
     ($(#[$m:meta])* $n:ident { $($v:ident),+ }) => {
         $(#[$m])*
@@ -323,6 +325,10 @@ pub struct General {
     /// Optional text in the existing Quick Main sliders, never mixer layout.
     #[serde(skip_serializing_if="quick_slider_percent_off")]
     pub quick_slider_percent: bool,
+    /// Opt-in pause of the decorative media waveform when Windows reports
+    /// saver active. Global preference, not part of themes/workspaces.
+    #[serde(skip_serializing_if="pause_wave_on_saver_off")]
+    pub pause_wave_on_saver:bool,
     /// Explicit order of the existing Quick tiles, omitted at the stock order.
     #[serde(skip_serializing_if="crate::quick_tile_order::Order::is_default")]
     pub quick_tile_order: crate::quick_tile_order::Order,
@@ -426,6 +432,10 @@ pub struct Bar {
     pub disk: DiskShows,
     #[serde(skip_serializing_if="meters_full")]
     pub meters:Meters,
+    /// Network throughput labels in decimal SI bits/second. No change to
+    /// the measured interface, rate calculation, or polling policy.
+    #[serde(skip_serializing_if="network_bits_off")]
+    pub bits:bool,
     /// Explicit custom dock app IDs. Native Windows taskbar following is opt-in.
     pub pins: Option<Vec<String>>,
     /// Local unpins of imported dock pins. These do not hide running windows.
@@ -558,6 +568,13 @@ pub struct SearchCfg {
     pub recent: bool,
     #[serde(skip_serializing_if="start_folder_links_off")]
     pub start_folder_links: bool,
+    /// User-selected exact launcher digests, only for the All apps list.
+    #[serde(skip_serializing_if="BTreeMap::is_empty")]
+    pub start_hidden_apps:crate::start_visibility::Hidden,
+    #[serde(skip_serializing_if="StartSize::is_default")]
+    pub start_size: StartSize,
+    #[serde(skip_serializing_if="StartAt::is_default")]
+    pub start_at: StartAt,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -623,8 +640,10 @@ pub struct Ai {
 
 fn switch_screen_off(value:&bool)->bool{!*value}
 fn quick_slider_percent_off(value:&bool)->bool{!*value}
+fn pause_wave_on_saver_off(value:&bool)->bool{!*value}
 fn bar_lock_off(value:&bool)->bool{!*value}
 fn meters_full(value:&Meters)->bool{*value==Meters::Full}
+fn network_bits_off(value:&bool)->bool{!*value}
 fn edge_glow_on(value:&bool)->bool{*value}
 fn ai_both_off(value:&bool)->bool{!*value}
 fn ai_grouped_off(value:&bool)->bool{!*value}
@@ -659,6 +678,7 @@ impl Default for General {
             regional_clock_digits: false,
             show_app_audio_routing: false,
             quick_slider_percent: false,
+            pause_wave_on_saver:false,
             quick_tile_order: Default::default(),
             week_starts_monday: true,
             welcomed: false,
@@ -845,6 +865,7 @@ impl Default for Bar {
             labels: true,
             disk: DiskShows::Free,
             meters:Meters::Full,
+            bits:false,
             pins: None,
             dock_unpinned: vec![],
             icons: BTreeMap::new(),
@@ -1075,7 +1096,8 @@ impl Default for WeatherCfg {
 fn start_folder_links_off(value: &bool) -> bool { !*value }
 impl Default for SearchCfg {
     fn default() -> Self {
-        Self { project_folders: vec![], disabled_shortcuts: vec![], engine: Engine::Google, files: true, recent: false, start_folder_links: false }
+        Self { project_folders: vec![], disabled_shortcuts: vec![], engine: Engine::Google, files: true, recent: false, start_folder_links: false, start_hidden_apps:BTreeMap::new(),
+            start_size:StartSize::Normal,start_at:StartAt::Legacy }
     }
 }
 impl Default for Alerts {
@@ -1229,6 +1251,7 @@ impl Config {
         self.workspace_suggestions.repair();
         self.alerts.calendar_reminders.repair();
         self.general.shortcuts.repair();
+        crate::start_visibility::repair(&mut self.search.start_hidden_apps);
         self.bar.repair_battery_pins();
         let mut seen_folders = std::collections::HashSet::new();
         self.search.project_folders.retain(|p| !p.is_empty() && seen_folders.insert(p.to_lowercase()));
@@ -1362,7 +1385,7 @@ impl Config {
             if let Some(status_date) = general.remove("status_date") {
                 if !matches!(status_date.as_str(), Some("day" | "windows" | "full" | "off")) { return false; }
             }
-            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key", "lock_key_hint", "regional_clock_digits", "layout_language_hint"] {
+            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key", "lock_key_hint", "regional_clock_digits", "layout_language_hint", "pause_wave_on_saver"] {
                 if let Some(extra) = general.remove(reviewed) {
                     if extra.as_bool().is_none() { return false; }
                 }
@@ -1372,7 +1395,7 @@ impl Config {
         // Accept only their exact known booleans; never extend the frozen old shape or
         // drop an unknown nested layout field. The raw backup keeps the key.
         if let Some(Table(bar))=original.get_mut("bar"){
-            for reviewed in ["locked","song_progress"]{
+            for reviewed in ["locked","song_progress","bits"]{
                 if let Some(extra)=bar.remove(reviewed){if extra.as_bool().is_none(){return false;}}
             }
             // Idle appearance is strictly global and additive. Preserve the
@@ -1424,6 +1447,18 @@ impl Config {
         if let Some(Table(search))=original.get_mut("search"){
             if let Some(places)=search.remove("start_folder_links"){
                 if places.as_bool().is_none(){return false;}
+            }
+            if let Some(hidden)=search.remove("start_hidden_apps"){
+                let Ok(list)=hidden.try_into::<crate::start_visibility::Hidden>()else{return false;};
+                if !crate::start_visibility::valid(&list){return false;}
+            }
+            // Only these exact visual choices have no meaning in 1.8.3;
+            // retain the raw profile backup and all old pins/folders/flags.
+            if let Some(size)=search.remove("start_size"){
+                if !matches!(size.as_str(),Some("normal"|"small"|"large")){return false;}
+            }
+            if let Some(at)=search.remove("start_at"){
+                if !matches!(at.as_str(),Some("legacy"|"pill"|"middle"|"button")){return false;}
             }
         }
         // This is the actual disk encoder; Value::try_from promotes f32
@@ -1699,6 +1734,16 @@ mod tests {
         assert_eq!(invalid.general.shortcuts.text(Action::Tray),"");
         assert_eq!(invalid.general.shortcuts.text(Action::Sound),"Ctrl+Shift+F5");
         assert!(!invalid.general.win_key);
+    }
+    #[test]
+    fn all_apps_visibility_omits_default_and_preserves_every_other_setting(){
+        let old=Config::parse("[bar]\nstart_pins=['pinned']\npins=['dock']\nstart_local_hidden=['user-unpin']\n[bar.folders]\nGroup=['pinned']\n");
+        assert!(old.search.start_hidden_apps.is_empty());assert!(!toml::to_string_pretty(&old).unwrap().contains("start_hidden_apps"));
+        let mut next=old.clone();next.search.start_hidden_apps.insert("app".into(),"a".repeat(64));
+        let text=toml::to_string_pretty(&next).unwrap();assert_eq!(Config::parse(&text),next);assert!(Config::downgrade_profile(text.as_bytes().to_vec()));
+        assert!(!Config::downgrade_profile(text.replace(&"a".repeat(64),"not-a-digest").into_bytes()));
+        assert!(!Config::downgrade_profile(b"[bar]\nstart_hidden_apps={app='not-a-digest'}\n".to_vec()));
+        next.search.start_hidden_apps.clear();assert_eq!(next,old);
     }
     #[test]
     fn start_folder_links_are_opt_in_and_keep_the_existing_start_layout() {
@@ -2340,5 +2385,22 @@ mod tests {
         let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
         assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn start_new_geometry_is_omitted_by_default_and_rolls_back_only_reviewed_choices(){
+    let old=Config::parse("[search]\nrecent=false\n[bar]\nall_apps=false\nstart_local_hidden=[\"fixture\"]\n");
+    assert_eq!(old.search.start_size,StartSize::Normal);assert_eq!(old.search.start_at,StartAt::Legacy);
+    let raw=toml::to_string(&old).unwrap();assert!(!raw.contains("start_size"));assert!(!raw.contains("start_at"));
+    for size in [StartSize::Normal,StartSize::Small,StartSize::Large] {for at in [StartAt::Legacy,StartAt::Pill,StartAt::Middle,StartAt::Button] {
+        let mut next=old.clone();next.search.start_size=size;next.search.start_at=at;
+        let encoded=toml::to_string(&next).unwrap();assert_eq!(Config::parse(&encoded),next);
+        assert!(Config::downgrade_profile(encoded.into_bytes()));
+        next.search.start_size=StartSize::Normal;next.search.start_at=StartAt::Legacy;assert_eq!(next,old);
+    }}
+    for invalid in ["[search]\nstart_size=5\n","[search]\nstart_at=\"unknown\"\n","[search]\nstart_at=true\n","[bar.displays.fixture]\nstart_size=\"large\"\n"]{
+        assert!(!Config::downgrade_profile(invalid.as_bytes().to_vec()));
     }
 }

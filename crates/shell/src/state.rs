@@ -414,6 +414,7 @@ pub enum Act {
     SpotifyVolume(crate::spotify_volume::Source, u8),
     BatteryPin(crate::views::device_battery::Edit),
     StartPin(String, bool),
+    StartListVisibility(smooth_core::start_visibility::Edit),
     Folder(Option<String>),
     NameFolder(String, bool),
     MoveTo(String, Option<String>),
@@ -572,6 +573,9 @@ pub enum Act {
 pub enum IconRef {
     Glyph(char),
     App(String),
+    /// A surface that already honored explicitly selected custom app icons.
+    /// Carry the original ID, not its resolved picture path.
+    AppWithChoice(String),
     File(String),
 }
 
@@ -953,6 +957,9 @@ pub struct State {
     pub(crate) battery_edit_generation:u64,
     pub headsetcontrol_status: crate::headsetcontrol::Status,
     pub battery: Option<os::power::Battery>,
+    /// Saver observation from the existing system power read, not a battery
+    /// percentage or a guessed power-plan/AC state.
+    pub power_saver:Option<bool>,
     pub screens: Vec<os::power::Screen>,
     pub brightness_epoch: u64,
     pub mode: Option<os::power::Mode>,
@@ -1055,6 +1062,9 @@ fn cached_native_start(bar: &smooth_core::config::Bar) -> Option<smooth_core::pi
 }
 
 impl State {
+    pub fn pause_wave_for_saver(&self)->bool{
+        smooth_core::saver_decoration::pause_wave(self.cfg.general.pause_wave_on_saver,self.power_saver)
+    }
     pub fn retire_timer_actions(&mut self){self.timer_revision=self.timer_revision.wrapping_add(1);}
     pub fn timer_preset(&self,minutes:u16,menu:bool)->Option<smooth_core::timer_presets::Start>{
         smooth_core::timer_presets::Start::bind(&self.cfg.home.timer_presets,self.cfg.home.timer,self.timer.is_some(),self.timer_revision,minutes,menu)
@@ -1174,6 +1184,7 @@ impl State {
             battery_edit_generation:1,
             headsetcontrol_status: Default::default(),
             battery: None,
+            power_saver:None,
             screens: vec![],
             brightness_epoch: 0,
             mode: None,
@@ -1395,6 +1406,13 @@ impl State {
                 None
             }
         }
+    }
+    /// The existing custom-aware bar/Start/search paths keep the selected
+    /// setting, but show the same exact app's own icon while it is missing.
+    pub(crate) fn app_icon(&self,id:&str)->Option<Rc<Bitmap>>{
+        let chosen=self.cfg.bar.icons.get(id).map(String::as_str);
+        if chosen.is_some()&&(unresolved_window(id)||!self.catalog_id_unambiguous(id)){return None;}
+        crate::icons::app_icon_with_choice(id,chosen,|key|self.icon(key))
     }
     /// The app behind a notification. Some programs send theirs under a name of their own.
     /// Keep the original Windows identity for permission checks and dismissal.
@@ -2247,6 +2265,33 @@ mod tests {
         st.cfg.bar.pins = Some(vec![id.into(), "other".into()]);
         assert_eq!(st.effective_pins(), vec!["other"]);
         assert!(st.icon(id).is_none() && !st.wanted.borrow().contains(id));
+    }
+    #[test]
+    fn selected_app_icon_falls_back_to_exact_original_without_old_pixels_or_repeat_loads(){
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let id="fixture.app";let other="other.app";let old=r"C:\Pictures\old.png";let next=r"C:\Pictures\new.ico";
+        st.apps=vec![os::apps::App{id:id.into(),name:"Same name".into(),..Default::default()},os::apps::App{id:other.into(),name:"Same name".into(),..Default::default()}];
+        let native=Bitmap::new(1,1,vec![1,2,3,255]);let custom=Bitmap::new(1,1,vec![4,5,6,255]);let wrong=Bitmap::new(1,1,vec![7,8,9,255]);
+        st.icons.borrow_mut().extend([(id.into(),Some(native.clone())),(old.into(),Some(custom.clone())),(other.into(),Some(wrong.clone()))]);
+        st.cfg.bar.icons.insert(id.into(),old.into());
+        assert!(Rc::ptr_eq(&st.app_icon(id).unwrap(),&custom));assert!(st.wanted.borrow().is_empty());
+        let chosen=st.cfg.bar.icons.clone();st.icons.borrow_mut().remove(old);
+        assert!(Rc::ptr_eq(&st.app_icon(id).unwrap(),&native));assert!(st.wanted.borrow().contains(old));assert_eq!(st.cfg.bar.icons,chosen);
+        // Negative/inflight cache entries use the old loader policy. They do
+        // not start a new poll or continue to show an earlier chosen bitmap.
+        st.wanted.borrow_mut().clear();st.icons.borrow_mut().insert(old.into(),None);
+        assert!(Rc::ptr_eq(&st.app_icon(id).unwrap(),&native));assert!(st.wanted.borrow().is_empty());
+        st.icons.borrow_mut().insert(old.into(),Some(custom.clone()));st.cfg.bar.icons.insert(id.into(),next.into());
+        assert!(Rc::ptr_eq(&st.app_icon(id).unwrap(),&native));assert!(st.wanted.borrow().contains(next));assert!(!st.wanted.borrow().contains(old));
+        st.wanted.borrow_mut().clear();st.icons.borrow_mut().insert(next.into(),None);st.icons.borrow_mut().remove(id);
+        assert!(st.app_icon(id).is_none());assert!(st.wanted.borrow().contains(id));assert!(!st.wanted.borrow().contains(other));
+        assert_eq!(st.cfg.bar.icons[id],next);assert_eq!(st.app_name(id),"Same name");
+        // An ambiguous raw catalogue ID grants neither selected nor own
+        // fallback artwork for another launcher sharing that ID.
+        st.wanted.borrow_mut().clear();st.apps.push(os::apps::App{id:id.into(),name:"Another launcher".into(),..Default::default()});
+        assert!(st.app_icon(id).is_none());assert!(st.wanted.borrow().is_empty());assert_eq!(st.cfg.bar.icons[id],next);
+        st.apps.pop();st.cfg.bar.icons.remove(id);st.icons.borrow_mut().insert(id.into(),Some(native.clone()));
+        assert!(Rc::ptr_eq(&st.app_icon(id).unwrap(),&native));
     }
     #[test]
     fn unresolved_saved_pin_does_not_fall_back_to_generic_app_launch() {

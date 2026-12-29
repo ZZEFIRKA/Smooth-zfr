@@ -121,6 +121,7 @@ pub fn action_available(st: &State, act: &Act) -> bool {
             st.stash.fresh(*id,std::time::Instant::now()).is_some_and(|i|matches!(&i.kind, smooth_core::stash::StashKind::Code{code,from} if code==&c.digits && from==&c.from))),
         Act::StashClearSnapshot(ids)=>crate::views::clips::clear_snapshot(st,std::time::Instant::now()).as_ref()==Some(ids),
         Act::OpenStartFolder(_) => crate::views::start::folder_links_visible(st),
+        Act::StartListVisibility(edit)=>crate::views::start::visibility_edit_current(st,edit),
         Act::TimerExtend(target)=>st.timer_extension(std::time::Instant::now())==Some(*target),
         Act::OpenTimerPresets(revision)=>st.timer_preset_menu_current(*revision),
         Act::TimerPreset(target)=>st.timer_preset_current(*target),
@@ -465,6 +466,10 @@ impl<'a, 'p> Ui<'a, 'p> {
         }
         match i {
             IconRef::Glyph(gl) => self.p.icon(*gl, r, r.h * 0.56, self.c.text),
+            IconRef::AppWithChoice(id)=>match self.st.app_icon(id){
+                Some(b)=>self.p.image_fit(&b,r,1.0),
+                None=>letter(self.p,&self.c,&self.st.app_name(id),r),
+            },
             IconRef::App(k) | IconRef::File(k) => match self.st.icon(k) {
                 Some(b) => self.p.image_fit(&b, r, 1.0),
                 None => letter(self.p, &self.c, &self.st.app_name(k), r),

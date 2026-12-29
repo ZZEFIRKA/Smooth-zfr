@@ -12,17 +12,48 @@ pub struct Battery {
     pub saver: bool,
     pub minutes: Option<u32>,
 }
-pub fn battery() -> Option<Battery> {
-    let mut s = SYSTEM_POWER_STATUS::default();
-    unsafe { GetSystemPowerStatus(&mut s).ok()? };
-    // 128: no battery; 255: unknown.
-    (s.BatteryFlag & 128 == 0 && s.BatteryFlag != 255 && s.BatteryLifePercent <= 100).then_some(Battery {
-        percent: s.BatteryLifePercent,
-        charging: s.BatteryFlag & 8 != 0,
-        plugged: s.ACLineStatus == 1,
-        saver: s.SystemStatusFlag == 1,
-        minutes: (s.BatteryLifeTime != u32::MAX).then_some(s.BatteryLifeTime / 60),
-    })
+/// Reuse the same system power read even on a desktop or when the battery
+/// percentage is unknown. The saver bit has its own exact validity.
+#[derive(Clone,Copy,Debug,Default,PartialEq)]
+pub struct PowerSample{
+    pub battery:Option<Battery>,
+    pub saver:Option<bool>,
+}
+fn decode_power_status(s:SYSTEM_POWER_STATUS)->PowerSample{
+    // 128: no battery; 255: unknown. Keep the existing battery semantics.
+    let battery=(s.BatteryFlag & 128 == 0 && s.BatteryFlag != 255 && s.BatteryLifePercent <= 100).then_some(Battery {
+        percent:s.BatteryLifePercent,
+        charging:s.BatteryFlag & 8 != 0,
+        plugged:s.ACLineStatus==1,
+        saver:s.SystemStatusFlag==1,
+        minutes:(s.BatteryLifeTime!=u32::MAX).then_some(s.BatteryLifeTime/60),
+    });
+    let saver=smooth_core::saver_decoration::observed(Some(s.SystemStatusFlag));
+    PowerSample{battery,saver}
+}
+pub fn power_sample()->PowerSample{
+    let mut s=SYSTEM_POWER_STATUS::default();
+    if unsafe{GetSystemPowerStatus(&mut s)}.is_err(){return PowerSample::default();}
+    decode_power_status(s)
+}
+pub fn battery()->Option<Battery>{power_sample().battery}
+
+#[cfg(test)]
+mod saver_tests{
+    use super::*;
+    #[test]
+    fn saver_flag_is_independent_of_missing_battery_and_unknown_status(){
+        let desktop=SYSTEM_POWER_STATUS{BatteryFlag:128,BatteryLifePercent:255,SystemStatusFlag:1,..Default::default()};
+        let sample=decode_power_status(desktop);
+        assert!(sample.battery.is_none());assert_eq!(sample.saver,Some(true));
+        let unknown=SYSTEM_POWER_STATUS{BatteryFlag:255,BatteryLifePercent:255,SystemStatusFlag:255,..Default::default()};
+        assert_eq!(decode_power_status(unknown),PowerSample::default());
+        let present=SYSTEM_POWER_STATUS{BatteryFlag:8,BatteryLifePercent:70,ACLineStatus:1,SystemStatusFlag:0,
+            BatteryLifeTime:300,..Default::default()};
+        let sample=decode_power_status(present);
+        assert_eq!(sample.saver,Some(false));
+        assert_eq!(sample.battery,Some(Battery{percent:70,charging:true,plugged:true,saver:false,minutes:Some(5)}));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -147,6 +147,31 @@ const WINDOW_DRAG: f32 = 14.0;
 /// How far one notch of the wheel scrolls.
 const NOTCH: f32 = 92.0;
 
+/// The original resting Pill/Status wheel controls master volume. A native
+/// tray cell drawn there is not a master-volume control (upstream 6b59086b).
+/// This is only an ignore route, never an authorization for a tray callback.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum MasterWheel{Other,Adjust,IgnoreTray}
+fn resting_master_route(what:Option<&What>,slot:Slot,spot:Option<&crate::ui::Spot>)->MasterWheel{
+    if !matches!(what,Some(What::Island(Island::Pill|Island::Status))){return MasterWheel::Other;}
+    if matches!(slot,Slot::Bar(_))&&spot.is_some_and(|s|matches!(s.act,Act::Tray(_))){
+        // Even a still-painted cell with missing/retired native registration
+        // must not reinterpret a user's tray-wheel as global master audio.
+        MasterWheel::IgnoreTray
+    }else{MasterWheel::Adjust}
+}
+impl MasterWheel{
+    /// None preserves ordinary list/app/calendar routing. Some(0) consumes a
+    /// tray wheel without touching the old master-wheel fractional receipt.
+    fn steps(self,turned:&mut i32,delta:i32)->Option<i32>{
+        match self{
+            Self::Other=>None,
+            Self::IgnoreTray=>Some(0),
+            Self::Adjust=>{*turned+=delta;let steps=*turned/60;if steps!=0{*turned-=steps*60;}Some(steps)},
+        }
+    }
+}
+
 // These are the existing layout gesture thresholds, not a blanket mouse
 // disable. In particular a file/clipboard drag, Start pin, actual window
 // preview, slider, text edit or context click remains untouched.
@@ -1717,15 +1742,13 @@ impl App {
             self.dirty |= topic::MEDIA;
             return;
         }
-        let bar = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill | Island::Status)));
-        if bar {
-            // Fine wheels send many small steps.
-            self.turned += delta;
-            let steps = self.turned / 60;
-            if steps != 0 {
-                self.turned -= steps * 60;
-                self.volume(steps);
-            }
+        // Use the *same currently hit* spot/slot above, not cached hover,
+        // another monitor's tray row, or an arbitrary native index. No new
+        // native read/dispatch is needed to ignore a tray-owned wheel.
+        let what=self.screens[n].surface(slot).map(|s|&s.what);
+        let spot=place.and_then(|p|self.screens[n].spot(slot,p)).map(|(s,_)|s);
+        if let Some(steps)=resting_master_route(what,slot,spot).steps(&mut self.turned,delta){
+            if steps!=0{self.volume(steps);}
             return;
         }
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
@@ -2927,6 +2950,34 @@ impl App {
 fn local_headset_right(slot:Slot,spot:&crate::ui::Spot,button:Button)->bool {
     button==Button::Right&&matches!(slot,Slot::Bar(Island::Status|Island::TrayGroup(_)))&&
         matches!(spot.act,Act::Tray(_))&&spot.drag.as_deref()==Some("control:headset")&&matches!(spot.alt,Act::Open(What::Menu(Menu::Bar)))
+}
+
+#[test]
+fn tray_wheel_ignores_only_current_resting_master_slot_and_preserves_delta_receipt(){
+    let status=What::Island(Island::Status);let pill=What::Island(Island::Pill);
+    let bar=Slot::Bar(Island::Status);let mut turned=30;
+    let mut spot=crate::ui::Spot{native_tray:Some(crate::app::tray_popup::RenderedTray::fixture(8)),r:Rect::default(),act:Act::Tray(1),alt:Act::Open(What::Menu(Menu::Bar)),
+        label:"fixture headset".into(),detail:String::new(),role:Role::Button,glow:None,value:0.,tip:None,
+        drag:Some("control:headset".into()),status:Some(StatusItem::HeadsetFallback),take:None,pic:None};
+    assert_eq!(resting_master_route(Some(&status),bar,Some(&spot)),MasterWheel::IgnoreTray);
+    assert_eq!(resting_master_route(Some(&status),bar,Some(&spot)).steps(&mut turned,120),Some(0));assert_eq!(turned,30);
+    // A now-inert painted native tray cell is never a master-volume fallback.
+    spot.native_tray=None;spot.act=Act::Tray(usize::MAX);
+    assert_eq!(resting_master_route(Some(&status),bar,Some(&spot)).steps(&mut turned,-240),Some(0));assert_eq!(turned,30);
+    // A normal local Bluetooth/sound control, even with a context action,
+    // is not the native tray primary action. Old master fraction survives.
+    spot.act=Act::Toggle(What::Quick(Quick::Bluetooth));spot.alt=Act::TrayMenu(1);
+    assert_eq!(resting_master_route(Some(&status),bar,Some(&spot)).steps(&mut turned,30),Some(1));assert_eq!(turned,0);
+    assert_eq!(resting_master_route(Some(&pill),Slot::Bar(Island::Pill),None).steps(&mut turned,-45),Some(0));assert_eq!(turned,-45);
+    assert_eq!(resting_master_route(Some(&status),bar,None).steps(&mut turned,-15),Some(-1));assert_eq!(turned,0);
+    spot.act=Act::Tray(1);
+    // An inline Quick tray is a scrollable panel, not the resting Status.
+    for what in [What::Quick(Quick::Tray),What::Home,What::Calendar,What::Music,What::Notebook,What::AppVolume("fixture".into(),"fixture.exe".into())]{
+        assert_eq!(resting_master_route(Some(&what),bar,Some(&spot)).steps(&mut turned,120),None);assert_eq!(turned,0);
+    }
+    let detached=What::Island(Island::TrayGroup(3));
+    assert_eq!(resting_master_route(Some(&detached),Slot::Bar(Island::TrayGroup(3)),Some(&spot)),MasterWheel::Other);
+    assert_eq!(resting_master_route(None,bar,None),MasterWheel::Other);
 }
 
 #[cfg(test)]

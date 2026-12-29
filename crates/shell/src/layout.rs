@@ -144,6 +144,16 @@ pub fn start(st: &State, ctx: Ctx, s: (f32, f32)) -> Rect {
     rect(x, y, s.0, s.1)
 }
 
+/// Opt-in Start placement; preserve the exact old geometry if the current
+/// composed same-monitor origin or whole viewport cannot admit it.
+/// When combining the separate side-dock preview, pass its admitted axis
+/// and depth here rather than the requested edge/preference.
+pub fn start_at(st:&State,ctx:Ctx,s:(f32,f32),side:smooth_core::start_geometry::DockSide,band:f32,anchor:Option<Rect>)->Rect{
+    if st.cfg.search.start_at.is_default(){return start(st,ctx,s);}
+    smooth_core::start_geometry::placement(st.cfg.search.start_at,(ctx.w,ctx.h),s,side,band,anchor)
+        .unwrap_or_else(||start(st,ctx,s))
+}
+
 /// A panel of size `s` that floats next to `from`, away from the edge.
 pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect {
     let x = (from.cx() - s.0 / 2.0).clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN));
