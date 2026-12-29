@@ -451,10 +451,14 @@ struct CatalogFocus {
     listed_pid: u32,
     raw_pid: u32,
     monitor: Option<isize>,
+    // Only an exact rendered preview offers this optional stronger proof.
+    // Legacy task/search/AltTab focus paths retain their existing contract.
+    birth:Option<wins::WindowBirth>,
+    preview_process_births:Option<(u64,u64)>,
 }
 impl CatalogFocus {
     fn new(listed_pid: u32, raw_pid: u32, monitor: Option<isize>) -> Option<Self> {
-        (listed_pid != 0 && raw_pid != 0 && monitor != Some(0)).then_some(Self { listed_pid, raw_pid, monitor })
+        (listed_pid != 0 && raw_pid != 0 && monitor != Some(0)).then_some(Self { listed_pid, raw_pid, monitor, birth:None,preview_process_births:None })
     }
     fn accepts(self, listed_matches: bool, raw_pid: u32, monitor_matches: bool) -> bool {
         listed_matches && raw_pid == self.raw_pid && (self.monitor.is_none() || monitor_matches)
@@ -463,6 +467,9 @@ impl CatalogFocus {
         let listed_matches = wins::matches_listed_pid(handle, self.listed_pid);
         let monitor_matches = self.monitor.is_some_and(|monitor| wins::on_monitor(handle, monitor));
         self.accepts(listed_matches, wins::pid(util::hwnd(handle)), monitor_matches)
+            &&self.birth.is_none_or(|birth|wins::WindowBirth::capture(handle)==Some(birth))
+            &&self.preview_process_births.is_none_or(|(raw,listed)|self.birth.is_some()&&!win::preview_invalidation_pending(0,0,handle)&&wins::preview_process_birth(self.raw_pid)==Some(raw)
+                &&(self.raw_pid==self.listed_pid&&raw==listed||wins::preview_process_birth(self.listed_pid)==Some(listed)))
     }
 }
 
@@ -550,6 +557,7 @@ pub struct App {
     config_save_blocked: bool,
     config_retry: smooth_core::config_persistence::Retry,
     lister: wins::Lister,
+    preview_rebind:smooth_core::window_preview::RebindBarrier,
     walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
     used_up: HashMap<(String, String, i64), usage::Observation>,
@@ -638,7 +646,7 @@ pub struct App {
     /// The last version of a screenshot that is being drawn on.
     pub sketch: Option<u64>,
     /// What is being dragged into another program.
-    pub taking: Option<crate::clips::Taking>,pub(crate) drag_hover:crate::drop_policy::HoverGesture,pub settings_y:Option<f32>,
+    pub taking: Option<crate::clips::Taking>,pub(crate) drag_hover:crate::drop_policy::HoverGesture<crate::input::HoverTarget>,pub settings_y:Option<f32>,
     settings_resume: Option<SettingsResume>,
     settings_restore_field: Option<Field>,
     settings_restoring: bool,
@@ -978,6 +986,7 @@ impl App {
             unsaved: Unsaved { config: migrate_dock && !run.trial && !run.hands_off, stash: migrate_codes, ..Default::default() },
             config_first_write:first_write,config_save_blocked:false,config_retry:Default::default(),
             lister: wins::Lister::default(),
+            preview_rebind:Default::default(),
             walls: HashMap::new(),
             used_up: HashMap::new(),
             claude_access,
@@ -1208,7 +1217,45 @@ impl App {
         self.timers.iter().map(|t| t.1).chain(next).min()
     }
 
-    fn refresh(&mut self, dirty: u32) {
+    /// Reconcile the one logically open app preview before composing its
+    /// action map. No extra polling: native raw/birth receipts are minted only
+    /// for a new view or a changed actual member/scope observation.
+    fn reconcile_window_preview(&mut self)->bool{
+        use smooth_core::window_preview::{Scope,View,Native};
+        let desired=self.shown.panel.as_ref().and_then(|p|match &p.what{What::Windows(id)=>Some((id.clone(),p.monitor)),_=>None});
+        let Some((group,monitor))=desired.filter(|(_,m)|self.preview_inputs_current()&&self.screen(*m).is_some_and(|s|
+            s.side!=Side::Gone&&!win::preview_invalidation_pending(s.input,s.show,0)))else{
+            if self.st.window_preview_view.is_some(){self.st.retire_window_preview();return true;}
+            return false;
+        };
+        let rows=self.st.window_preview_rows(&group,monitor);let epoch=win::display_epoch();let own=self.st.own_only(monitor);
+        let Some(screen)=self.screen(monitor)else{return false;};let owner=(screen.input,screen.show);
+        if rows.iter().any(|w|self.preview_rebind.blocked(w.hwnd)||win::preview_invalidation_pending(owner.0,owner.1,w.hwnd)){
+            if self.st.window_preview_view.is_some(){self.st.retire_window_preview();return true;}
+            return false;
+        }
+        if self.st.window_preview_view.as_ref().is_some_and(|v|v.matches_observation(&group,monitor,own,epoch,rows.clone())){return false;}
+        self.st.retire_window_preview();
+        let scope=Scope{group,monitor,own_only:own,generation:self.st.window_preview_generation,display_epoch:epoch};
+        self.st.window_preview_view=View::new(scope,rows,|w|{
+            let live=||wins::matches_listed_pid(w.hwnd,w.listed_pid)&&(!own||wins::on_monitor(w.hwnd,monitor));
+            if !live(){return None;}
+            let raw_pid=wins::pid(util::hwnd(w.hwnd));if raw_pid==0{return None;}
+            let raw_birth=wins::preview_process_birth(raw_pid)?;
+            let listed_birth=if raw_pid==w.listed_pid{raw_birth}else{wins::preview_process_birth(w.listed_pid)?};
+            let birth=wins::WindowBirth::capture(w.hwnd)?;
+            if birth.pid()!=raw_pid||!birth.live()
+                ||!wins::preview_owner_matches(w.hwnd,w.listed_pid,&w.aumid,&w.exe)
+                ||!birth.live()||!live()||wins::pid(util::hwnd(w.hwnd))!=raw_pid
+                ||wins::preview_process_birth(raw_pid)!=Some(raw_birth)
+                ||raw_pid!=w.listed_pid&&wins::preview_process_birth(w.listed_pid)!=Some(listed_birth)
+                ||win::preview_invalidation_pending(owner.0,owner.1,w.hwnd){return None;}
+            Some(Native{raw_pid,raw_birth,listed_birth,birth:Some(birth)})
+        });
+        true
+    }
+    fn refresh(&mut self, mut dirty: u32) {
+        if self.reconcile_window_preview(){dirty|=topic::APPS;}
         let mut failed = false;
         let target=self.settings_restoring.then(||self.shown.panel.as_ref()
             .filter(|p|matches!(p.what,What::Settings(_))).map(|p|p.monitor)).flatten();
@@ -2043,6 +2090,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Ev::Shell(code, h) => self.shell(code, h),
             Ev::OverlayVisibility(h) => {
+                if self.st.cfg.bar.several==smooth_core::config::Several::Show
+                    &&self.screens.iter().any(|s|s.input==h||s.show==h){
+                    self.st.retire_group_click();self.dirty|=topic::APPS;
+                }
+                if self.shown.panel.as_ref().filter(|p|matches!(&p.what,What::Windows(_)))
+                    .and_then(|p|self.screen(p.monitor)).is_some_and(|s|s.input==h||s.show==h){
+                    self.st.retire_window_preview();self.dirty|=topic::APPS;
+                }
+                if self.shown.cargo.as_ref().is_some_and(|c|c.origin.0==h||c.origin.1==h){self.cancel_preview_cargo();}
                 self.status_overlay_lost(h);
                 // The native event retires its exact view even if the
                 // same physical HWND has already been shown again.
@@ -2113,7 +2169,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
             Ev::Visible(on) => {
-                if !on {self.st.disk_choice.retire();}
+                if !on {
+                    self.st.disk_choice.retire();
+                    if self.st.window_preview_view.is_some(){self.st.retire_window_preview();self.dirty|=topic::APPS;}
+                    if self.st.cfg.bar.several==smooth_core::config::Several::Show{self.st.retire_group_click();self.dirty|=topic::APPS;}
+                    self.cancel_preview_cargo();
+                }
                 if !on&&self.st.cfg.general.hibernate_menu{self.retire_hibernate_offers();}
                 if !on {self.retire_brightness_group_view();}
                 if !on { self.clear_layout_hint(); self.reset_weather_detail(); self.st.retire_timer_actions(); self.local_calendar_refresh.invalidate(); self.retire_clip_ocr(); }
@@ -2178,6 +2239,23 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     fn shell(&mut self, code: u32, h: isize) {
+        if win::preview_shell_boundary(code){
+            let known=self.st.wins.iter().any(|w|w.hwnd==h);
+            // Do not allow this event to retire and immediately remint from
+            // the old accepted group during the +40ms enumeration delay.
+            self.lister.retire_owner(h);self.preview_rebind.retire(h,known);
+            if self.st.cfg.bar.several==smooth_core::config::Several::Show&&known{
+                self.st.retire_group_click();self.dirty|=topic::APPS;
+            }
+            if self.st.window_preview_view.as_ref().is_some_and(|v|v.references(h)){
+                self.st.retire_window_preview();self.dirty|=topic::APPS;
+            }
+            if self.shown.cargo.as_ref().is_some_and(|c|c.win==h){self.cancel_preview_cargo();}
+            if self.focus_request.as_ref().is_some_and(|r|matches!(&r.target,FocusTarget::Window{handle,catalog:Some(c),..}
+                if *handle==h&&c.preview_process_births.is_some())){
+                self.focus_request=None;self.cancel(Tick::FocusRequest);
+            }
+        }
         const ACTIVATED: [u32; 2] = [4, 0x8004];
         const FLASH: u32 = 0x8006;
         if code == FLASH {
@@ -2239,6 +2317,17 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     pub(crate) fn display_focus_current(&self)->bool {
         win::display_inputs_current()&&!self.st.display_profiles.pending()
+    }
+    pub(crate) fn preview_inputs_current(&self)->bool{
+        self.visible&&!self.run.hands_off&&!self.run.trial&&!self.quit&&self.display_focus_current()
+    }
+    /// Real own input/show windows, not merely a formerly composed popover.
+    pub(crate) fn preview_overlay_current(&self,monitor:isize,target:isize)->bool{
+        self.preview_inputs_current()&&self.screen(monitor).is_some_and(|s|{
+            s.side!=Side::Gone&&s.profile_inputs_ready()&&s.input!=s.show
+                &&win::own_overlay_visible(s.input)&&win::own_overlay_visible(s.show)
+                &&!self.preview_rebind.blocked(target)&&!win::preview_invalidation_pending(s.input,s.show,target)
+        })
     }
     pub(crate) fn local_anchor_inputs_current(&self)->bool {
         self.visible&&!self.run.hands_off&&!self.run.trial&&!self.quit&&self.display_focus_current()
@@ -2383,6 +2472,19 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         } else {
             self.select_window_inner(handle, monitor, Some(raw), true, None, Some(catalog), None);
         }
+    }
+    /// Do not recapture a new raw PID after choosing the old preview. Carry
+    /// the rendered frame identity (and birth when available) into every
+    /// existing bounded focus retry.
+    pub(crate) fn select_preview_window(&mut self,command:&smooth_core::window_preview::Command<wins::WindowBirth>){
+        let t=&command.target;let Some(native)=t.native.as_ref()else{return;};
+        let Some(mut catalog)=CatalogFocus::new(t.member.listed_pid,native.raw_pid,t.scope.own_only.then_some(t.scope.monitor))else{return;};
+        catalog.birth=native.birth;catalog.preview_process_births=Some((native.raw_birth,native.listed_birth));
+        let handle=t.member.hwnd;let monitor=t.scope.monitor;
+        if !catalog.live(handle){return;}
+        if self.st.known_browser_profile(&t.scope.group){
+            self.select_profile_window_scoped(&t.scope.group,handle,monitor,t.member.listed_pid,Some(catalog));
+        }else{self.select_window_inner(handle,monitor,Some(native.raw_pid),true,None,Some(catalog),None);}
     }
     /// Search captured both identities at result binding time. Preserve
     /// that existing exact proof across asynchronous restore attempts too;
@@ -3744,6 +3846,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // Recreated input HWNDs cannot inherit an old Settings action even
         // when the complete display observation is unchanged.
         self.st.retire_workspace_suggestion_edits();
+        if self.st.cfg.bar.several==smooth_core::config::Several::Show{self.st.retire_group_click();}
+        if self.st.window_preview_view.is_some(){self.st.retire_window_preview();}
         self.st.display_profiles.invalidate();
         let epoch=win::display_epoch();
         self.screens.clear();
@@ -3804,6 +3908,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.st.retire_sound_controls();
         self.clear_media_refresh();self.revoke_spotify_demand();self.reset_spotify_control();
         self.clear_power_scope();
+        if self.st.cfg.bar.several==smooth_core::config::Several::Show{self.st.retire_group_click();}
+        if self.st.window_preview_view.is_some(){self.st.retire_window_preview();}
         self.st.display_profiles.invalidate();
         self.cancel_focus_for_new_switch();self.click_activation=None;self.cancel_tray_loan();
         self.st.invalidate_tray_access();self.clear_tray_menu();
@@ -4056,6 +4162,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.active = false;
         self.soft = false;
         self.cancel(Tick::Outside);
+        if matches!(self.panel(),Some(What::Windows(_)))||self.st.window_preview_view.is_some(){self.st.retire_window_preview();}
         (self.shown, self.hover, self.pointer, self.focus) = (Shown::default(), None, None, None);
         self.clear_stats_scope();
         self.grab = crate::input::Grab::None;
@@ -4459,6 +4566,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         if tasks != st.tasks || list != st.wins {
             self.dirty |= topic::APPS;
+            if st.cfg.bar.several==smooth_core::config::Several::Show &&
+                (st.owner!=owner||!same_group_click_roster(&st.tasks,&st.wins,&tasks,&list)){st.retire_group_click();}
         }
         st.attention.retain(|h| owner.contains_key(h));
         let mut counted = false;
@@ -4472,6 +4581,22 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
         }
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        // Even a byte-identical fresh list following a native lifetime
+        // boundary needs a new actionable frame; the old owner cache was
+        // explicitly forgotten. Actual receipt creation re-reads identity.
+        if self.preview_rebind.accepted_scan(){self.dirty|=topic::APPS;}
+        // Retire on each accepted observation, not just the final paint:
+        // disappearance/reappearance within one event drain is a boundary.
+        if st.window_preview_view.as_ref().is_some_and(|v|{
+            let p=v.scope();
+            !v.matches_observation(&p.group,p.monitor,st.own_only(p.monitor),win::display_epoch(),st.window_preview_rows(&p.group,p.monitor))
+        }){
+            st.retire_window_preview();self.dirty|=topic::APPS;
+        }
+        let carry_lost=self.shown.cargo.as_ref().is_some_and(|c|{
+            let p=&c.proof.target;
+            !st.windows_on(&p.scope.group,p.scope.monitor).iter().any(|w|State::preview_member(w)==p.member)
+        });
         if self.switch_session.active() {
             let local=self.switch_session.restricted_monitor();
             let live = st.wins.iter().filter(|w|local.is_none_or(|m|w.monitor==m&&wins::on_monitor(w.hwnd,m))).filter_map(|w| {
@@ -4486,6 +4611,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.unsaved.opens = true;
             self.after(Tick::Save, 1500);
         }
+        if carry_lost{self.cancel_preview_cargo();}
         self.activated();
         self.reconcile_hover_previews(false);
         if let Some(p) = &self.passing {
@@ -4626,6 +4752,14 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 news: shot || pill_here && (pointed || self.news(full)),
             });
             if s.side != side {
+                if side==Side::Gone{
+                    if self.shown.panel.as_ref().is_some_and(|p|p.monitor==id&&matches!(&p.what,What::Windows(_))){
+                        self.st.retire_window_preview();self.dirty|=topic::APPS;
+                    }
+                    if self.st.cfg.bar.several==smooth_core::config::Several::Show{
+                        self.st.retire_group_click();self.dirty|=topic::APPS;
+                    }
+                }
                 if self.battery_edit_panel()&&self.shown.panel.as_ref().is_some_and(|p|p.monitor==id){self.retire_battery_edits();}
                 let from = self.along(&self.screens[n]);
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
@@ -5023,6 +5157,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if matches!(what,What::Home|What::Music) || matches!(self.panel(),Some(What::Home|What::Music)){
             self.clear_media_refresh();
         }
+        if matches!(what,What::Windows(_))||matches!(self.panel(),Some(What::Windows(_))){self.st.retire_window_preview();}
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
         self.sync_power_scope(false);
         self.sync_stats_scope(false);
@@ -5085,6 +5220,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if volume || matches!(self.panel(),Some(What::AppVolume(..))){
             let _=self.to.audio.send(audio::Cmd::Watch(volume));
         }
+        if matches!(what,What::Windows(_))||matches!(self.panel(),Some(What::Windows(_))){self.st.retire_window_preview();}
         self.shown.panel = Some(Panel { what, monitor, from });
         self.sync_power_scope(false);
         self.sync_stats_scope(false);
@@ -5389,6 +5525,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.watch_outside();
             return;
         };
+        if matches!(p.what,What::Windows(_)){self.st.retire_window_preview();}
         if p.what == What::Settings(Page::About) { self.retire_rollback_preview(); }
         if matches!(p.what,What::Settings(_)){self.st.disk_choice.retire();self.st.display_profiles.retire_edits();self.st.retire_panel_merge();self.st.retire_workspace_suggestion_edits();}
         if p.what==What::Quick(Quick::Sound){self.st.retire_sound_controls();}
@@ -6571,6 +6708,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if was.bar.hover_previews!=self.st.cfg.bar.hover_previews{self.reconcile_hover_previews(true);}
         if was.general.layout_language_hint!=self.st.cfg.general.layout_language_hint{self.clear_layout_hint();}
         if was.bar.shift_click_new_window!=self.st.cfg.bar.shift_click_new_window{self.retire_shift_click();}
+        // A changed opt-in or layout/scope must never give an old painted
+        // grouped click authority, even after an off/on change back to Show.
+        if was.bar!=self.st.cfg.bar&&(was.bar.several==smooth_core::config::Several::Show||self.st.cfg.bar.several==smooth_core::config::Several::Show){
+            self.st.retire_group_click();
+        }
+        if was.bar.several!=self.st.cfg.bar.several{
+            for screen in &mut self.screens{screen.invalidate_profile_inputs();}
+            if self.focus.is_some_and(|(_,s,_)|s==Slot::Bar(Island::Apps)){self.show_focus(None);}
+        }
         if !was.bar.locked&&self.st.cfg.bar.locked{self.cancel_locked_layout_drag();}
         if was.general.switch_this_screen!=self.st.cfg.general.switch_this_screen{
             self.cancel_switch_for_action();

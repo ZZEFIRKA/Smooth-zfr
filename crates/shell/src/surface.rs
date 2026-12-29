@@ -1282,6 +1282,7 @@ mod hover_tests {
     fn clipboard_selection_only_changes_row_metadata_and_ring() {
         let row = |id, y| Spot {
             native_tray: None,
+            group_click: None,
             r: rect(2.0, y, 100.0, 50.0), act: Act::Paste(id), alt: Act::None, label: id.to_string(),
             detail: String::new(), role: Role::Radio(false), glow: Some(14.0), value: 0.0,
             tip: None, drag: None, status: None, take: Some(id), pic: None,

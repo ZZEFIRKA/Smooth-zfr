@@ -12,6 +12,13 @@ pub(super) struct Owner {
     pub pid: u32,
 }
 
+impl Owner{
+    /// Fresh noncached metadata must prove the whole accepted identity;
+    /// missing metadata must not borrow a previous AUMID or executable.
+    pub fn matches_preview(&self,pid:u32,aumid:&str,exe:&str)->bool{
+        pid!=0&&self.pid==pid&&(!aumid.is_empty()||!exe.is_empty())&&self.aumid==aumid&&self.exe==exe
+    }
+}
 pub(super) struct Entry {
     pub owner: Owner,
     pub extent: Option<(i32, i32)>,
@@ -51,6 +58,7 @@ impl WindowCache {
         self.entries.get_mut(&h)
     }
 
+    pub fn forget(&mut self,h:isize){self.entries.remove(&h);}
     pub fn retain(&mut self, mut is_live: impl FnMut(isize) -> bool) {
         self.entries.retain(|&h, _| is_live(h));
     }
@@ -133,6 +141,22 @@ mod tests {
         assert_eq!(full.owner.exe, r"C:\Program Files\App.exe");
     }
 
+    #[test]
+    fn native_lifecycle_forgets_same_numeric_pid_and_handle_before_next_scan(){
+        let mut cache=WindowCache::default();let t=Instant::now();
+        cache.observe(42,100,t,||Some(owner(100,"Old"))).unwrap().extent=Some((640,480));
+        cache.observe(43,100,t,||Some(owner(100,"Stable"))).unwrap().extent=Some((800,600));
+        cache.forget(42);
+        let fresh=cache.observe(42,100,t,||Some(owner(100,"New"))).unwrap();
+        assert_eq!(fresh.owner,owner(100,"New"));assert_eq!(fresh.extent,None);
+        assert!(!fresh.owner.matches_preview(100,"Old",&owner(100,"Old").exe));
+        assert!(fresh.owner.matches_preview(100,"New",&owner(100,"New").exe));
+        assert!(!fresh.owner.matches_preview(100,"",&owner(100,"New").exe));
+        assert!(!fresh.owner.matches_preview(100,"New",""));
+        assert!(!(Owner{pid:100,aumid:String::new(),exe:String::new()}).matches_preview(100,"",""));
+        let stable=cache.observe(43,100,t,||panic!("unrelated owner must remain cached")).unwrap();
+        assert_eq!(stable.extent,Some((800,600)));
+    }
     #[test]
     fn disappeared_window_is_forgotten_even_if_same_process_reuses_handle() {
         let mut cache = WindowCache::default();

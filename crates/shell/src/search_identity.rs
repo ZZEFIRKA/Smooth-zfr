@@ -575,6 +575,8 @@ enum Activation {
     MediaTrack(u64, smooth_platform::media::TransportAction),
     MediaSeek(u64),
     Taskbar(TaskbarCommand),
+    GroupClick(crate::group_click::Receipt),
+    WindowPreview(smooth_core::window_preview::Command<smooth_platform::wins::WindowBirth>),
     Discord(crate::discord::Voice,bool),
     SystemTool(smooth_platform::system_tools::Tool),
     StartFolder(smooth_platform::apps::StartFolder),
@@ -623,6 +625,8 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::Search(invocation.clone())))
     } else if let Some(guard) = guard {
         Some(ActivationKey(Activation::Menu(guard.clone(), ActionKey::of(act).unwrap_or(ActionKey::Unsupported))))
+    } else if let Act::PreviewWindow(command)=act {
+        Some(ActivationKey(Activation::WindowPreview(command.clone())))
     } else if let Some(command)=TaskbarCommand::of(act) {
         Some(ActivationKey(Activation::Taskbar(command)))
     } else if let Act::SystemTool(tool)=act {
@@ -699,8 +703,24 @@ pub(crate) fn raw_tray_access(st:&State,monitor:isize,slot:crate::overlay::Slot,
     if !spot.native_tray_snapshot_current(st) || menu && !matches!(spot.alt,Act::TrayMenu(i) if i==n){return None;}
     Some(ActivationKey(Activation::RawTray {monitor,slot,proof:spot.native_tray?,menu}))
 }
+/// Opt-in grouped clicks retain the immutable *rendered* proof in all
+/// three activation paths. Authorization is re-proved in the action handler;
+/// never replace the old rendered receipt with a newly computed group here.
+pub(crate) fn group_click_access(monitor:isize,slot:crate::overlay::Slot,spot:&crate::ui::Spot)->Option<ActivationKey>{
+    let receipt=spot.group_click.as_ref()?;
+    if slot!=crate::overlay::Slot::Bar(smooth_core::config::Island::Apps)||monitor!=receipt.monitor()
+        ||!matches!(&spot.act,Act::App(id) if id==receipt.id()){return None;}
+    Some(ActivationKey(Activation::GroupClick(receipt.clone())))
+}
+pub(crate) fn window_preview_access(monitor:isize,slot:crate::overlay::Slot,spot:&crate::ui::Spot)->Option<ActivationKey>{
+    let Act::PreviewWindow(command)=&spot.act else{return None;};
+    if slot!=crate::overlay::Slot::Pop||monitor!=command.target.scope.monitor||command.kind==smooth_core::window_preview::Kind::MiddleClose{return None;}
+    Some(ActivationKey(Activation::WindowPreview(command.clone())))
+}
 pub fn keyboard_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crate::ui::Spot,guard:Option<&MenuGuard>)->Option<PressKey>{
     if !spot.native_tray_snapshot_current(st){return None;}
+    if matches!(spot.act,Act::PreviewWindow(_)){return Some(PressKey{primary:Some(window_preview_access(monitor,slot,spot)?),alternate:activation_key(&spot.alt,guard)});}
+    if spot.group_click.is_some(){return Some(PressKey{primary:Some(group_click_access(monitor,slot,spot)?),alternate:activation_key(&spot.alt,guard)});}
     if let crate::overlay::Slot::Bar(smooth_core::config::Island::TrayGroup(id))=slot{
         let primary=tray_access(st,monitor,id,Some(&spot.act),spot.drag.as_deref());
         let alternate=tray_access(st,monitor,id,Some(&spot.alt),spot.drag.as_deref());
@@ -717,7 +737,7 @@ pub fn keyboard_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crat
 /// A native tray icon needs its exact render epoch and registration
 /// for pointer release too. Keep other controls' existing drag/click policy.
 pub fn pointer_key(st:&State,monitor:isize,slot:crate::overlay::Slot,spot:&crate::ui::Spot,guard:Option<&MenuGuard>)->Option<PressKey>{
-    if matches!(spot.act,Act::Tray(_)) || spot.status.is_some() {
+    if matches!(spot.act,Act::Tray(_)|Act::PreviewWindow(_)) || spot.status.is_some() || spot.group_click.is_some() {
         keyboard_key(st,monitor,slot,spot,guard)
     } else { press_key(&spot.act,&spot.alt,guard) }
 }

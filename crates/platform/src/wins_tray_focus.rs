@@ -18,6 +18,10 @@ fn process_birth(pid:u32)->Option<u64> {
         let birth=filetime(c);(birth!=0).then_some(birth)
     }
 }
+/// Read-only process lifetime stamp for a rendered preview's listed
+/// content PID and actual owning frame. Refuse an unreadable process;
+/// a newer process can reuse the same numeric PID.
+pub fn preview_process_birth(pid:u32)->Option<u64>{(pid!=0).then(||process_birth(pid)).flatten()}
 fn thread_birth(tid:u32)->Option<u64> {
     unsafe {
         let t=OpenThread(THREAD_QUERY_LIMITED_INFORMATION,false,tid).ok()?;

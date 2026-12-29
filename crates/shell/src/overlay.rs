@@ -57,9 +57,11 @@ pub struct Panel {
 }
 
 /// A window taken from the bar by its picture, on its way to another place.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Cargo {
     pub win: isize,
+    pub proof:smooth_core::window_preview::Command<wins::WindowBirth>,
+    pub origin:(isize,isize), // exact capturing input and visible show HWND
     /// The pointer, on the desktop, and where on the picture it holds it, in units of the interface.
     pub at: (i32, i32),
     pub grip: (f32, f32),
@@ -96,6 +98,7 @@ fn explicit_click_policy(act: &Act) -> win::ClickPolicy {
     use win::ClickPolicy::*;
     match act {
         Act::App(_) => App,
+        Act::PreviewWindow(command) if command.activates()=>Left,
         Act::FocusApp(_) | Act::Window(_) | Act::Launch(_) | Act::Admin(_) | Act::NewWindow(_)
         | Act::Open(What::Start) | Act::Toggle(What::Start) => Left,
         _ => Passive,
@@ -112,6 +115,9 @@ fn click_policy(st: &State, what:&What, slot:Slot, spot:&crate::ui::Spot) -> win
         return Passive;
     }
     let act=&spot.act;
+    if let Act::PreviewWindow(command)=act {
+        return if command.activates()&&st.preview_command_current(command){win::ClickPolicy::Left}else{win::ClickPolicy::Passive};
+    }
     if let Act::Result(invocation) = act {
         // Only the immutable intended action is classified here. Its actual
         // authorization is checked at activation, not by a stale index.
@@ -872,7 +878,17 @@ impl Overlay {
                 };
                 if !eligible { continue; }
                 let Some(w) = st.wins.iter().find(|w| w.hwnd == *h) else { continue; };
-                let lease = ThumbSource { layer, hwnd: *h, listed: w.pid, raw: wins::pid(smooth_platform::util::hwnd(*h)),
+                let raw=if let What::Windows(id)=&s.what{
+                    // The native picture must depict the very same frame as
+                    // the rendered action, never a newer raw PID substituted
+                    // at this compositor update. Still use the old cheap
+                    // pixel-time ThumbSource live check on every animation.
+                    let Some(native)=s.page.out.spots.iter().find_map(|spot|match &spot.act{
+                        Act::PreviewWindow(c) if c.activates()&&c.target.member.hwnd==*h&&c.target.scope.group==*id
+                            &&st.preview_command_current(c)=>c.target.native.as_ref(),_=>None,
+                    })else{continue;};native.raw_pid
+                }else{wins::pid(smooth_platform::util::hwnd(*h))};
+                let lease = ThumbSource { layer, hwnd: *h, listed: w.pid, raw,
                     monitor: local.then_some(self.m.id) };
                 if lease.live() { sources.push(lease); }
             }
@@ -988,6 +1004,7 @@ impl Overlay {
         if self.kept_off || st.cfg.bar.drag_delay==0 {return Policy::Reject;}
         let exists=match act {
             Act::App(id) => !st.windows_on(id, self.m.id).is_empty(),
+            Act::PreviewWindow(command)=>command.activates()&&command.target.scope.monitor==self.m.id&&st.preview_command_current(command),
             Act::Window(h) => st.wins.iter().any(|w| w.hwnd == *h && (!st.own_only(self.m.id) || w.monitor == self.m.id)),
             _=>false,
         };

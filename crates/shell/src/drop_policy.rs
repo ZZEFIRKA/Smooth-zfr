@@ -73,16 +73,18 @@ pub(crate) enum Change {
     Same,
     Changed,
 }
-#[derive(Default)]
-pub(crate) struct HoverGesture {
+pub(crate) struct HoverGesture<T=Target> {
     active: Option<Origin>,
-    target: Option<Target>,
+    target: Option<T>,
     fired: bool,
     latest: u64,
 }
-impl HoverGesture {
+impl<T> Default for HoverGesture<T>{
+    fn default()->Self{Self{active:None,target:None,fired:false,latest:0}}
+}
+impl<T:Clone+PartialEq> HoverGesture<T> {
     pub fn is_active(&self)->bool{self.active.is_some()}
-    pub fn observe(&mut self, origin: Origin, target: Option<Target>) -> Change {
+    pub fn observe(&mut self, origin: Origin, target: Option<T>) -> Change {
         if origin.serial == 0 || origin.serial < self.latest || (origin.serial == self.latest && self.active != Some(origin)) {
             return Change::Ignored;
         }
@@ -104,11 +106,11 @@ impl HoverGesture {
         self.fired = false;
         true
     }
-    pub fn fire(&mut self) -> Option<(Origin, Target)> {
+    pub fn fire(&mut self) -> Option<(Origin, T)> {
         if self.fired {
             return None;
         }
-        let next = self.active.zip(self.target)?;
+        let next = self.active.zip(self.target.clone())?;
         self.fired = true;
         Some(next)
     }
@@ -200,6 +202,21 @@ mod tests {
         assert_eq!(g.observe(c, Some(x)), Change::Ignored);
         assert_eq!(g.observe(b, Some(x)), Change::Ignored, "late DragOver cannot revive cancelled gesture");
         assert_eq!(g.fire(), None);
+    }
+    #[test]
+    fn exact_noncopy_preview_receipt_survives_the_delay_without_rebinding(){
+        #[derive(Clone,Debug,PartialEq,Eq)]
+        struct Proof{hwnd:isize,pid:u32,generation:u64,group:String}
+        let origin=Origin{win:1,serial:1};
+        let old=Proof{hwnd:10,pid:4,generation:1,group:"app".into()};
+        let replacement=Proof{generation:2,..old.clone()};
+        let mut g=HoverGesture::default();
+        assert_eq!(g.observe(origin,Some(old.clone())),Change::Changed);
+        let fired=g.fire().unwrap().1;
+        assert_eq!(fired,old);assert_ne!(fired,replacement);
+        assert!(g.fire().is_none());
+        assert_eq!(g.observe(origin,Some(replacement.clone())),Change::Changed);
+        assert_eq!(g.fire(),Some((origin,replacement)));
     }
     #[test]
     fn accepted_drop_has_one_live_origin_and_cancels_pending_hover() {

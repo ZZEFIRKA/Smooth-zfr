@@ -19,6 +19,7 @@ fn isolated_graphics_test(key: &str) -> bool {
 }
 
 mod app;
+mod group_click;
 mod battery_history;
 mod calendar_alerts;
 mod calendar_file;

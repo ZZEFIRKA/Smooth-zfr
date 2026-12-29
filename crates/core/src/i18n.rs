@@ -384,6 +384,9 @@ macro_rules! supplemental_texts {
 }
 
 supplemental_texts! {
+    "Several windows of an app" => ("Несколько окон приложения", "Kilka okien jednej aplikacji"),
+    "Next one" => ("Следующее", "Następne"),
+    "Show all" => ("Показать все", "Pokaż wszystkie"),
     "Hibernate" => ("Гибернация", "Hibernacja"),
     "Show Hibernate" => ("Показывать гибернацию", "Pokaż hibernację"),
     "Only when available in Windows power options" => ("Только если доступна в параметрах питания Windows", "Tylko gdy dostępna w opcjach zasilania Windows"),

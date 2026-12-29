@@ -280,7 +280,7 @@ fn resume_yes_no_receipts_bind_pointer_keyboard_and_uia_to_the_original_offer(){
     let mut st=State::new(cfg,SystemLook{dark:true,transparency:false,animations:false,h24:true,language:Lang::En});
     let receipt=|id|Receipt{volume:1,id:[id;16],raw:vec![]};
     st.resume=Session{checked:true,retry:false,revision:7,receipt:Some(receipt(1)),ids:vec!["App.Identity".into()]};
-    let spot=|yes,revision|Spot{native_tray:None,r:rect(0.,0.,50.,30.),act:Act::RestoreApps(yes,revision),alt:Act::None,
+    let spot=|yes,revision|Spot{native_tray:None,group_click:None,r:rect(0.,0.,50.,30.),act:Act::RestoreApps(yes,revision),alt:Act::None,
         label:(if yes{"Yes"}else{"No"}).into(),detail:String::new(),role:Role::Button,glow:None,value:0.,tip:None,drag:None,status:None,take:None,pic:None};
     let slot=Slot::Bar(Island::Pill);let old=spot(true,7);let no=spot(false,7);
     assert!(available(&st,7)&&crate::ui::action_available(&st,&old.act));

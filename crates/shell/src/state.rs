@@ -13,6 +13,7 @@ use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
 use smooth_core::tasks::Task;
 use smooth_core::usage::Plan;
+use smooth_core::window_preview as preview;
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
 use std::cell::RefCell;
@@ -20,6 +21,30 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Only target/group identity matters for the optional chooser. Native Z
+/// order, title, thumbnail size and minimize changes must not retire an
+/// otherwise exact unchanged group. Construct maps only when opted in and
+/// the existing window refresh already found changed rows.
+pub(crate) fn same_group_click_roster(old_tasks:&[Task],old_wins:&[os::wins::Win],new_tasks:&[Task],new_wins:&[os::wins::Win])->bool{
+    fn tasks(rows:&[Task])->BTreeMap<&str,(bool,Vec<isize>)>{rows.iter().map(|t|{let mut handles=t.windows.clone();handles.sort_unstable();(t.id.as_str(),(t.pinned,handles))}).collect()}
+    fn windows(rows:&[os::wins::Win])->BTreeMap<isize,(u32,isize,&str,&str)>{rows.iter().map(|w|(w.hwnd,(w.pid,w.monitor,w.aumid.as_str(),w.exe.as_str()))).collect()}
+    old_tasks.len()==new_tasks.len()&&old_wins.len()==new_wins.len()&&tasks(old_tasks)==tasks(new_tasks)&&windows(old_wins)==windows(new_wins)
+}
+
+#[test]
+fn grouped_click_identity_roster_ignores_titles_z_order_but_not_target_or_pin_changes(){
+    let win=|h,p,m|os::wins::Win{hwnd:h,title:"Fixture".into(),aumid:"Fixture.App".into(),exe:r"C:\Fixture\App.exe".into(),pid:p,minimized:false,extent:(1280,720),monitor:m};
+    let old=[win(11,3,1),win(22,4,2)];let tasks=[Task{id:"app".into(),windows:vec![11,22],pinned:false}];
+    let mut reordered=[old[1].clone(),old[0].clone()];reordered[0].title="Changed title".into();reordered[0].minimized=true;reordered[0].extent=(1920,1080);
+    let mut groups=tasks.clone();groups[0].windows.reverse();
+    assert!(same_group_click_roster(&tasks,&old,&groups,&reordered));
+    let mut replaced=reordered.clone();replaced[0].pid=10;assert!(!same_group_click_roster(&tasks,&old,&groups,&replaced));
+    replaced=reordered.clone();replaced[0].monitor=1;assert!(!same_group_click_roster(&tasks,&old,&groups,&replaced));
+    replaced=reordered.clone();replaced[0].aumid="Another.App".into();assert!(!same_group_click_roster(&tasks,&old,&groups,&replaced));
+    groups[0].pinned=true;assert!(!same_group_click_roster(&tasks,&old,&groups,&reordered));
+    groups[0].pinned=false;groups[0].windows.remove(0);assert!(!same_group_click_roster(&tasks,&old,&groups,&reordered));
+}
 
 /// Something that can be shown in a piece of glass.
 #[derive(Clone, Debug, PartialEq)]
@@ -436,6 +461,9 @@ pub enum Act {
     EndProcess(u32),
     Window(isize),
     CloseWindow(isize),
+    /// A preview tile/close button carries the exact rendered view and
+    /// window identity. Never translate this back to a raw HWND action.
+    PreviewWindow(preview::Command<os::wins::WindowBirth>),
     Media(os::media::Cmd),
     Timer(i64),
     OpenTimerPresets(u64),
@@ -925,6 +953,11 @@ pub struct State {
     pub active: isize,
     pub attention: HashSet<isize>,
     pub tasks: Vec<Task>,
+    // Only the opted-in grouped primary action uses this observation epoch.
+    // Never wrap a stale receipt back into authority.
+    group_click_revision:u64,
+    pub(crate) window_preview_generation:u64,
+    pub(crate) window_preview_view:Option<preview::View<os::wins::WindowBirth>>,
     pub recent_label_view:smooth_core::recent_labels::Session,
     pub hibernate_offers:smooth_core::hibernate::Offers,
     pub order: Vec<String>,
@@ -1199,6 +1232,9 @@ impl State {
             attention: Default::default(),
             agents: None,
             tasks: vec![],
+            group_click_revision:1,
+            window_preview_generation:1,
+            window_preview_view:None,
             recent_label_view:Default::default(),
             hibernate_offers:Default::default(),
             order: vec![],
@@ -2021,6 +2057,44 @@ impl State {
         let p=&app.native;
         if app.browser_profile_hint()||!smooth_core::shift_click::ordinary_launcher(id,&p.id,&p.model,&p.target,&p.arguments){return None;}
         Some(app.catalog_identity())
+    }
+    pub(crate) fn retire_window_preview(&mut self){
+        self.window_preview_generation=self.window_preview_generation.saturating_add(1);
+        self.window_preview_view=None;
+    }
+    pub(crate) fn preview_member(w:&os::wins::Win)->preview::Member{
+        preview::Member{hwnd:w.hwnd,listed_pid:w.pid,window_monitor:w.monitor,aumid:w.aumid.clone(),exe:w.exe.clone()}
+    }
+    pub(crate) fn window_preview_rows(&self,id:&str,monitor:isize)->Vec<preview::Member>{
+        self.windows_on(id,monitor).into_iter().map(Self::preview_member).collect()
+    }
+    pub(crate) fn preview_window_command(&self,id:&str,monitor:isize,w:&os::wins::Win,kind:preview::Kind)->Act{
+        let member=Self::preview_member(w);let epoch=crate::win::display_epoch();
+        let target=self.window_preview_view.as_ref().and_then(|view|view.target(id,monitor,epoch,&member))
+            .unwrap_or_else(||preview::Target::unbound(id.into(),monitor,self.own_only(monitor),epoch,member));
+        Act::PreviewWindow(preview::Command{target,kind})
+    }
+    pub(crate) fn preview_command_current(&self,command:&preview::Command<os::wins::WindowBirth>)->bool {
+        let target=&command.target;let scope=&target.scope;
+        !self.display_profiles.pending()&&scope.generation==self.window_preview_generation&&scope.display_epoch==crate::win::display_epoch()
+            &&scope.own_only==self.own_only(scope.monitor)&&self.catalog_id_unambiguous(&scope.group)
+            &&self.window_preview_view.as_ref().is_some_and(|v|v.contains(target))
+            &&self.windows_on(&scope.group,scope.monitor).iter().any(|w|Self::preview_member(w)==target.member)
+    }
+    pub(crate) fn retire_group_click(&mut self){self.group_click_revision=self.group_click_revision.saturating_add(1);}
+    /// Called only for a real composed Apps island row. Keep existing Act::App
+    /// for drag, hover, right/middle/shift click and all other callers.
+    pub(crate) fn group_click_for_task(&self,task:&Task,monitor:isize)->Option<crate::group_click::Receipt>{
+        use smooth_core::config::Several;
+        if self.cfg.bar.several!=Several::Show||self.display_profiles.pending()||!self.bar_shows(monitor,Island::Apps)
+            ||!self.catalog_id_unambiguous(&task.id){return None;}
+        let observed=self.windows_on(&task.id,monitor).into_iter().map(|w|crate::group_click::Window{hwnd:w.hwnd,pid:w.pid,monitor:w.monitor});
+        crate::group_click::Receipt::new(&task.id,monitor,self.group_click_revision,crate::win::display_epoch(),
+            self.own_only(monitor),task.pinned,&task.windows,observed)
+    }
+    pub(crate) fn group_click_receipt(&self,id:&str,monitor:isize)->Option<crate::group_click::Receipt>{
+        let task=self.tasks_on(monitor).into_iter().find(|t|t.id==id)?;
+        self.group_click_for_task(&task,monitor)
     }
     /// Only automatic hover eligibility. Explicit chooser/Window/drag and
     /// Alt+Tab actions must continue to use the unchanged task membership.

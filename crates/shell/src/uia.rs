@@ -120,6 +120,8 @@ pub fn decode(id:usize)->Option<(Slot,Place)>{
 pub fn spot_key(st:&State,monitor:isize,slot:Slot,spot:&Spot,guard:Option<&crate::search_identity::MenuGuard>)
     ->Option<crate::search_identity::ActivationKey>{
     if !spot.native_tray_snapshot_current(st){return None;}
+    if spot.group_click.is_some(){return crate::search_identity::group_click_access(monitor,slot,spot);}
+    if matches!(spot.act,crate::state::Act::PreviewWindow(_)){return crate::search_identity::window_preview_access(monitor,slot,spot);}
     match slot{
         Slot::Bar(Island::TrayGroup(id))=>crate::search_identity::tray_access(st,monitor,id,Some(&spot.act),spot.drag.as_deref()),
         _ if crate::search_identity::status_headset_spot(slot,spot)=>crate::search_identity::status_tray_access(st,monitor,spot),
@@ -658,7 +660,7 @@ mod tests {
     }
 
     fn mock_spot(act:Act,alt:Act,control:Option<&str>)->Spot{
-        Spot{native_tray:None,r:Rect::default(),act,alt,label:"Synthetic".into(),detail:String::new(),role:Role::Button,
+        Spot{native_tray:None,group_click:None,r:Rect::default(),act,alt,label:"Synthetic".into(),detail:String::new(),role:Role::Button,
             glow:None,value:0.,tip:None,drag:control.map(str::to_owned),status:None,take:None,pic:None}
     }
     #[test]

@@ -117,6 +117,12 @@ impl HoverPreviews {
     fn is_default(&self)->bool{*self==Self::Always}
     pub fn allows(self,count:usize)->bool{match self{Self::Always=>count>0,Self::Several=>count>1,Self::Never=>false}}
 }
+choice!(
+    /// Keep a grouped icon: cycle through existing windows (legacy), or
+    /// explicitly open the existing chooser when there are several.
+    Several { Next, Show }
+);
+impl Several {fn is_default(&self)->bool{*self==Self::Next}}
 choice!(Units { Celsius, Fahrenheit });
 // Existing enum order and disk codes are frozen. Additional reviewed LTR
 // languages are appended so no previous preference or numeric index moves.
@@ -437,6 +443,8 @@ pub struct Bar {
 
     pub magnify: bool,
     pub middle_click_closes: bool,
+    #[serde(skip_serializing_if="Several::is_default")]
+    pub several:Several,
     /// Existing exact launch route, optional Shift+physical mouse click only.
     #[serde(skip_serializing_if="switch_screen_off")]
     pub shift_click_new_window:bool,
@@ -877,6 +885,7 @@ impl Default for Bar {
 
             magnify: true,
             middle_click_closes: false,
+            several:Several::Next,
             shift_click_new_window:false,
             labels: true,
             disk: DiskShows::Free,
@@ -1444,6 +1453,9 @@ impl Config {
                 if !matches!(previews.as_str(),Some("always"|"several"|"never")){return false;}
             }
             if let Some(shift)=bar.remove("shift_click_new_window"){if shift.as_bool().is_none(){return false;}}
+            if let Some(mode)=bar.remove("several"){
+                if !matches!(mode.as_str(),Some("next"|"show")){return false;}
+            }
             if let Some(meters)=bar.remove("meters"){
                 if !matches!(meters.as_str(),Some("full"|"compact"|"number")){return false;}
             }
@@ -2476,4 +2488,20 @@ fn secondary_calendar_is_omitted_and_never_changes_existing_gregorian_settings()
         next.general.secondary_calendar=SecondaryCalendar::Off;assert_eq!(next,old);
     }
     for raw in ["[general]\nsecondary_calendar=5\n","[general]\nsecondary_calendar=\"chinese\"\n","[home]\nsecondary_calendar=\"persian\"\n"]{assert!(!Config::downgrade_profile(raw.as_bytes().to_vec()));}
+}
+
+#[cfg(test)]
+#[test]
+fn grouped_app_click_mode_is_strict_opt_in_and_does_not_change_pins_or_profiles(){
+    let raw="[bar]\npins=[\"a\",\"b\"]\ndock_unpinned=[\"running\"]\nmiddle_click_closes=true\n[bar.displays.secondary]\nlocal_apps=true\nhide_start=true\n";
+    let old=Config::parse(raw);assert_eq!(old.bar.several,Several::Next);assert!(!toml::to_string(&old).unwrap().contains("several ="));
+    let mut next=old.clone();next.bar.several=Several::Show;
+    let encoded=toml::to_string_pretty(&next).unwrap();assert_eq!(Config::parse(&encoded),next);
+    assert!(Config::downgrade_profile(encoded.into_bytes()));
+    next.bar.several=Several::Next;assert_eq!(next,old);
+    for value in ["\"apart\"","\"mystery\"","5","true"]{
+        let unsupported=raw.replace("[bar]",&format!("[bar]\nseveral={value}"));
+        assert_eq!(Config::parse(&unsupported),old);assert!(!Config::downgrade_profile(unsupported.into_bytes()));
+    }
+    assert!(!Config::downgrade_profile(b"[bar.displays.secondary]\nseveral=\"show\"\n".to_vec()));
 }

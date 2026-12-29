@@ -20,6 +20,27 @@ use smooth_platform::{audio, clipboard, keys, util, wins};
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
+/// The actual delayed hover retains a preview receipt, not just its HWND/PID.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) enum HoverTarget{
+    Ordinary(crate::drop_policy::Target),
+    Preview(smooth_core::window_preview::Command<wins::WindowBirth>),
+}
+/// The immutable carry can commit only a real left release from its original
+/// capturing input, not a queued Lost, right mouse-up or another monitor.
+fn preview_carry_release(origin:isize,input:isize,button:Button,capture:isize)->bool{
+    origin!=0&&origin==input&&button==Button::Left&&capture==origin
+}
+#[test]
+fn preview_carry_commit_requires_the_original_native_left_capture(){
+    assert!(preview_carry_release(11,11,Button::Left,11));
+    for (input,button,capture) in [(12,Button::Left,11),(11,Button::Right,11),
+        (11,Button::Middle,11),(11,Button::Left,12),(11,Button::Left,0)]{
+        assert!(!preview_carry_release(11,input,button,capture));
+    }
+    assert!(!preview_carry_release(0,0,Button::Left,0));
+}
+
 /// What the held mouse button is doing. Screens are given by their input window.
 pub enum Grab {
     BookGrip(u8,f32,f32,[f32;4]),
@@ -364,7 +385,7 @@ impl App {
                 let (key,place,down)=(key.clone(),*place,(*px,*py));
                 self.start_status_drag(n,h,key,place,down);
             }
-            Grab::Press { win,slot, place, x: px, y: py, drag, button,status, .. } => {
+            Grab::Press { win,slot, place, x: px, y: py, drag, button,status,search, .. } => {
                 let far = (x - px).hypot(y - py);
                 if *button != Button::Left {
                     return;
@@ -414,7 +435,14 @@ impl App {
                     }
                     (Slot::Pop, None) if far > WINDOW_DRAG && matches!(self.panel(), Some(What::Windows(_))) => {
                         let (place, px, py) = (*place, *px, *py);
-                        let Some((Act::Window(win), r)) = self.screens[n].spot(Slot::Pop, place).map(|(s, r)| (s.act.clone(), r)) else { return };
+                        let Some((spot,r))=self.screens[n].spot(Slot::Pop,place).map(|(s,r)|(s.clone(),r))else{return;};
+                        let Act::PreviewWindow(command)=&spot.act else{return;};
+                        let monitor=self.screens[n].m.id;
+                        if !command.activates()||util::id(unsafe{GetCapture()})!=h
+                            ||crate::search_identity::pointer_key(&self.st,monitor,Slot::Pop,&spot,self.search_menu_for(Slot::Pop))!=*search
+                            ||!self.preview_command_live(command,monitor){return;}
+                        let win=command.target.member.hwnd;
+                        let proof=command.clone();let origin=(self.screens[n].input,self.screens[n].show);
                         let home = self.screens[n].nest(&self.st).unwrap_or_default();
                         self.feel(n, Slot::Pop, place, None);
                         self.close(false);
@@ -422,7 +450,7 @@ impl App {
                         // An earlier press does not count.
                         util::pressed(VK_ESCAPE);
                         self.grab = Grab::Window;
-                        self.shown.cargo = Some(Cargo { win, at: self.last, grip: ((px - r.x) / r.w, (py - r.y) / r.h), home, to: None });
+                        self.shown.cargo = Some(Cargo { win,proof,origin, at: self.last, grip: ((px - r.x) / r.w, (py - r.y) / r.h), home, to: None });
                         self.haul();
                     }
                     _ => {}
@@ -503,13 +531,27 @@ impl App {
     }
 
     /// The window on the pointer follows it, and where it would go is marked.
+    pub(crate) fn cancel_preview_cargo(&mut self){
+        if let Some(c)=self.shown.cargo.take(){
+            self.cancel(Tick::Haul);
+            if matches!(self.grab,Grab::Window){self.grab=Grab::None;}
+            if util::id(unsafe{GetCapture()})==c.origin.0{win::capture(None);}
+            self.dirty|=topic::VIEW;
+        }
+    }
+    fn preview_cargo_current(&self,c:&Cargo)->bool{
+        c.proof.activates()&&c.win==c.proof.target.member.hwnd
+            &&self.shown.panel.is_none()&&self.shown.menu.is_none()
+            &&self.screen(c.proof.target.scope.monitor).is_some_and(|s|s.input==c.origin.0&&s.show==c.origin.1)
+            &&self.preview_overlay_current(c.proof.target.scope.monitor,c.win)
+            &&self.preview_target_live(&c.proof)
+    }
     pub fn haul(&mut self) {
-        let Some(mut c) = self.shown.cargo else { return };
+        let Some(mut c) = self.shown.cargo.clone() else { return };
         // The keyboard belongs to another program, so nobody tells us about its keys.
         self.later(Tick::Haul, 60);
-        if util::pressed(VK_ESCAPE) || !wins::exists(c.win) {
-            win::capture(None);
-            return self.let_go();
+        if util::pressed(VK_ESCAPE)||util::id(unsafe{GetCapture()})!=c.origin.0||!self.preview_cargo_current(&c){
+            return self.cancel_preview_cargo();
         }
         c.at = self.last;
         let (x, y) = c.at;
@@ -519,7 +561,7 @@ impl App {
         };
         let back = c.home.contains(x as f32, y as f32) || self.screens.iter().any(glass);
         c.to = if back { None } else { wins::landing(c.win, x, y) };
-        self.shown.cargo = Some(c);
+        self.shown.cargo = Some(c.clone());
         if self.dirty == 0 {
             // Nothing else has changed, so there is no need to look at everything.
             self.aside();
@@ -532,13 +574,21 @@ impl App {
     }
     fn drop_window(&mut self) {
         self.dirty |= topic::VIEW;
-        let Some((win, to)) = self.shown.cargo.take().and_then(|c| Some((c.win, c.to?))) else { return };
-        if wins::move_to(win, &to) {
-            if !self.run.hands_off {
-                wins::front(win);
+        let Some(c)=self.shown.cargo.take()else{return;};self.cancel(Tick::Haul);
+        if !self.preview_cargo_current(&c){return;}
+        let Some(to)=c.to else{return;};let win=c.win;
+        // The first step may legitimately move the window off its original
+        // monitor. Subsequent native writes still require the same lifetime,
+        // source overlay, and display epoch, never the post-move catalog PID.
+        let current=||self.preview_overlay_current(c.proof.target.scope.monitor,win)
+            &&c.proof.target.scope.display_epoch==win::display_epoch()&&Self::preview_identity_live(&c.proof);
+        let result=wins::move_to_guarded(win,&to,&current);
+        if result==Some(true){
+            if let Some(native)=c.proof.target.native.as_ref(){
+                wins::preview_front(win,native.raw_pid,&current);
             }
-            self.after(Tick::Windows, 200);
-        } else {
+            self.after(Tick::Windows,200);
+        }else if result==Some(false){
             self.say(tr("This window stays where it is"), tr("It runs as administrator, so Windows does not let others move it."));
         }
     }
@@ -944,6 +994,8 @@ impl App {
         let status_captured=matches!(&self.grab,Grab::Status(drag) if drag.win==h&&self.status_drag_current(drag));
         let local_captured=matches!(&self.grab,Grab::LocalIsland(drag) if drag.frame.input==h&&self.local_anchor_drag_current(drag));
         let shift_captured=matches!(&self.grab,Grab::Press{win,shift_click,..} if *win==h&&shift_click.armed())&&util::id(unsafe{GetCapture()})==h;
+        let window_captured=matches!(self.grab,Grab::Window)&&self.shown.cargo.as_ref()
+            .is_some_and(|c|preview_carry_release(c.origin.0,h,button,util::id(unsafe{GetCapture()})));
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
@@ -997,6 +1049,7 @@ impl App {
                     Button::Middle => match spot.act {
                         Act::App(id) if slot == Slot::Bar(Island::Apps) && self.st.cfg.bar.middle_click_closes => self.act(Act::CloseApp(id), at),
                         Act::App(id) => self.act(Act::NewWindow(id), at),
+                        Act::PreviewWindow(command)=>{if let Some(close)=command.middle_close(){self.act(Act::PreviewWindow(close),at);}},
                         Act::Window(w) => self.act(Act::CloseWindow(w), at),
                         _ => {}
                     },
@@ -1071,7 +1124,8 @@ impl App {
                 smooth_platform::shell_trace::note("desktop.corner", [monitor as i64, h as i64, 0, 0, 0]);
                 self.show_desktop(foreground);
             }
-            Grab::Window => self.drop_window(),
+            Grab::Window if window_captured=>self.drop_window(),
+            Grab::Window=>self.cancel_preview_cargo(),
             _ => {}
         }
         // What was pressed may have taken the bar off this screen.
@@ -1104,10 +1158,7 @@ impl App {
                 self.shown.held = None;
                 self.dirty |= topic::VIEW;
             }
-            Grab::Window => {
-                self.shown.cargo = None;
-                self.dirty |= topic::VIEW;
-            }
+            Grab::Window => {self.cancel(Tick::Haul);self.shown.cargo=None;self.dirty|=topic::VIEW;}
             Grab::BookGrip(..)=>{self.book_save();}
             Grab::Text(..) | Grab::Settings(..) | Grab::DesktopPress { .. } | Grab::IslandPress { .. } => {}
             Grab::TrayIcon { .. } | Grab::Status(_) => self.end_tray_drag(),
@@ -2830,7 +2881,7 @@ impl App {
 
     // Dragging from other programs. A real OLE gesture may hover over a live
     // app without ever reading or consuming the dragged file/text.
-    fn drag_window(&self,n:usize,x:f32,y:f32)->Option<crate::drop_policy::Target> {
+    fn drag_window(&self,n:usize,x:f32,y:f32)->Option<HoverTarget> {
         let s=&self.screens[n];let (slot,place)=s.hit(&self.st,x,y)?;
         let hwnd=match &s.spot(slot,place?)?.0.act {
             Act::App(id) => {
@@ -2841,11 +2892,16 @@ impl App {
                 if self.st.known_browser_profile(id) || id.starts_with("smooth:unresolved-window:") { return None; }
                 self.st.windows_on(id, s.m.id).first()?.hwnd
             },
+            Act::PreviewWindow(command)=>{
+                let target=&command.target;let id=&target.scope.group;
+                if slot!=Slot::Pop||!command.activates()||self.st.known_browser_profile(id)||id.starts_with("smooth:unresolved-window:")
+                    ||!self.preview_command_live(command,s.m.id){return None;}
+                let listed=self.st.wins.iter().find(|w|State::preview_member(w)==target.member)?;
+                if self.st.browser_drag_blocked(listed){return None;}
+                return Some(HoverTarget::Preview(command.clone()));
+            },
             Act::Window(h) => {
-                if let Some(What::Windows(id)) = s.surface(slot).map(|p| &p.what) {
-                    if self.st.known_browser_profile(id) || id.starts_with("smooth:unresolved-window:") { return None; }
-                    if !self.st.windows_on(id, s.m.id).iter().any(|w| w.hwnd == *h) { return None; }
-                }
+                if s.surface(slot).is_some_and(|p|matches!(&p.what,What::Windows(_))){return None;}
                 *h
             },
             _=>return None,
@@ -2855,7 +2911,7 @@ impl App {
             || !wins::matches_listed_pid(hwnd, listed.pid)
             || (self.st.own_only(s.m.id) && !wins::on_monitor(hwnd, s.m.id)) { return None; }
         let pid=wins::pid(util::hwnd(hwnd));
-        (pid!=0).then_some(crate::drop_policy::Target{hwnd,pid})
+        (pid!=0).then_some(HoverTarget::Ordinary(crate::drop_policy::Target{hwnd,pid}))
     }
     pub fn restore_drag_target(&mut self) {
         use crate::drop_policy::Policy;
@@ -2866,7 +2922,16 @@ impl App {
         let s=&self.screens[n];
         if util::monitor_at(x,y)!=s.m.id || win::drop_at(origin.win,x-s.m.x,y-s.m.y)!=Policy::Hover{return;}
         let (x,y)=s.point(x-s.m.x,y-s.m.y);
-        if self.drag_window(n,x,y)==Some(target){let _=wins::drag_restore(target.hwnd,target.pid);}
+        if self.drag_window(n,x,y).as_ref()!=Some(&target){return;}
+        match target{
+            HoverTarget::Ordinary(t)=>{let _=wins::drag_restore(t.hwnd,t.pid);}
+            HoverTarget::Preview(command)=>if self.preview_command_live(&command,s.m.id){
+                let t=&command.target;
+                if let Some(native)=t.native.as_ref(){
+                    let _=wins::preview_drag_restore(t.member.hwnd,native.raw_pid,||self.preview_command_live(&command,s.m.id));
+                }
+            },
+        }
     }
     pub(crate) fn dragged(&mut self,origin:crate::drop_policy::Origin,at:Option<(i32,i32)>,policy:crate::drop_policy::Policy,intent:bool) {
         use crate::drop_policy::{Policy,Change};
@@ -2878,9 +2943,10 @@ impl App {
         let (x,y)=self.screens[n].point(px,py);
         let target=if policy==Policy::Hover && !self.run.hands_off && self.st.cfg.bar.drag_delay>0
             && win::drop_at(origin.win,px,py)==Policy::Hover {self.drag_window(n,x,y)} else {None};
+        let target_some=target.is_some();
         match self.drag_hover.observe(origin,target) {
             Change::Ignored=>return,
-            Change::Changed=>{self.cancel(Tick::DragRestore);if target.is_some(){self.after(Tick::DragRestore,self.st.cfg.bar.drag_delay);}},
+            Change::Changed=>{self.cancel(Tick::DragRestore);if target_some{self.after(Tick::DragRestore,self.st.cfg.bar.drag_delay);}},
             Change::Same=>{},
         }
         // Only the current genuine held OLE drag may reveal the passive edge;
@@ -2975,7 +3041,7 @@ fn local_headset_right(slot:Slot,spot:&crate::ui::Spot,button:Button)->bool {
 fn tray_wheel_ignores_only_current_resting_master_slot_and_preserves_delta_receipt(){
     let status=What::Island(Island::Status);let pill=What::Island(Island::Pill);
     let bar=Slot::Bar(Island::Status);let mut turned=30;
-    let mut spot=crate::ui::Spot{native_tray:Some(crate::app::tray_popup::RenderedTray::fixture(8)),r:Rect::default(),act:Act::Tray(1),alt:Act::Open(What::Menu(Menu::Bar)),
+    let mut spot=crate::ui::Spot{native_tray:Some(crate::app::tray_popup::RenderedTray::fixture(8)),group_click:None,r:Rect::default(),act:Act::Tray(1),alt:Act::Open(What::Menu(Menu::Bar)),
         label:"fixture headset".into(),detail:String::new(),role:Role::Button,glow:None,value:0.,tip:None,
         drag:Some("control:headset".into()),status:Some(StatusItem::HeadsetFallback),take:None,pic:None};
     assert_eq!(resting_master_route(Some(&status),bar,Some(&spot)),MasterWheel::IgnoreTray);
@@ -3002,7 +3068,7 @@ fn tray_wheel_ignores_only_current_resting_master_slot_and_preserves_delta_recei
 #[cfg(test)]
 #[test]
 fn legacy_headset_local_menu_does_not_require_a_native_callback(){
-    let spot=crate::ui::Spot{native_tray:None,r:Rect::default(),act:Act::Tray(1),alt:Act::Open(What::Menu(Menu::Bar)),
+    let spot=crate::ui::Spot{native_tray:None,group_click:None,r:Rect::default(),act:Act::Tray(1),alt:Act::Open(What::Menu(Menu::Bar)),
         label:"fixture".into(),detail:String::new(),role:Role::Button,glow:None,value:0.,tip:None,
         drag:Some("control:headset".into()),status:None,take:None,pic:None};
     assert!(local_headset_right(Slot::Bar(Island::Status),&spot,Button::Right));

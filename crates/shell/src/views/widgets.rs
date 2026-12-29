@@ -143,7 +143,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Windows(id) => return app_windows(ui, id),
         What::Carried(h) => {
             if let Some(w) = st.wins.iter().find(|w| w.hwnd == *h) {
-                preview(ui, w, ui.p.area(), false, None);
+                preview(ui, w, ui.p.area(), None, None);
             }
             return;
         }
@@ -771,16 +771,19 @@ fn app_windows(ui: &mut Ui, id: &str) {
         if on && list.len() > 1 {
             ui.p.fill(r, 15.0, c.accent.alpha(0.12));
         }
-        ui.spot(r, &w.title, 15.0, Act::Window(w.hwnd)).role = Role::Radio(on);
-        preview(ui, w, r, true, player);
+        let act=st.preview_window_command(id,ui.ctx.monitor,w,smooth_core::window_preview::Kind::Activate);
+        ui.spot(r, &w.title, 15.0, act).role = Role::Radio(on);
+        preview(ui, w, r, Some(id), player);
     }
 }
-/// The name of a window and what it looks like now. `closes`: with a button for that.
-fn preview(ui: &mut Ui, w: &Win, r: Rect, closes: bool, player: Option<&Player>) {
+/// The name of a window and what it looks like now. `group`: add the
+/// exact rendered close button only for a real app preview, not carried art.
+fn preview(ui: &mut Ui, w: &Win, r: Rect, group:Option<&str>, player: Option<&Player>) {
     let mut h = rect(r.x + 10.0, r.y + 4.0, r.w - 14.0, 28.0);
     let x = h.cut_right(26.0);
-    if closes {
-        ui.icon_button(x.center(24.0, 24.0), g::CLOSE, &format!("{} {}", tr("Close"), w.title), Act::CloseWindow(w.hwnd));
+    if let Some(id)=group {
+        let act=ui.st.preview_window_command(id,ui.ctx.monitor,w,smooth_core::window_preview::Kind::CloseButton);
+        ui.icon_button(x.center(24.0, 24.0), g::CLOSE, &format!("{} {}", tr("Close"), w.title), act);
     }
     if let Some(id) = ui.st.owner.get(&w.hwnd) {
         ui.picture(&IconRef::App(id.clone()), h.cut_left(25.0).center(17.0, 17.0));
@@ -1015,6 +1018,72 @@ mod tests {
         assert!(for_app(&st, "Player").is_none());
         st.players[0].can_next = true;
         assert!(for_app(&st, "Player").is_some());
+    }
+
+    #[test]
+    #[ignore="Windows synthetic offscreen exact preview PID/view/action receipts; no actual HWND operations"]
+    fn preview_tiles_close_buttons_and_middle_click_never_rebind_a_same_label_reused_hwnd()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::preview_tiles_close_buttons_and_middle_click_never_rebind_a_same_label_reused_hwnd")){return Ok(());}
+        use crate::{overlay::Slot,search_identity::{pointer_key,keyboard_key}};
+        use smooth_core::{config::{AppsOn,Lang},tasks::Task,window_preview::{Kind,Native,Scope,View}};
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        let mut cfg=smooth_core::config::Config::default();cfg.bar.native_taskbar_pins=false;cfg.bar.native_start_pins=false;
+        cfg.bar.all_screens=true;cfg.bar.apps_on=AppsOn::Own;cfg.home.media=false;
+        let mut st=State::new(cfg,smooth_platform::util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});st.main=1;
+        st.display_profiles.replace(vec![(1,"first".into()),(2,"second".into())]);
+        st.wins=[(11,3,1),(22,4,1),(33,5,2)].into_iter().map(|(h,p,m)|Win{hwnd:h,title:"Same window title".into(),aumid:"Fixture.App".into(),
+            exe:r"C:\Fixture\App.exe".into(),pid:p,minimized:false,extent:(1920,1080),monitor:m}).collect();
+        st.tasks=vec![Task{id:"fixture".into(),windows:vec![11,22,33],pinned:false}];
+        st.owner=st.wins.iter().map(|w|(w.hwnd,"fixture".into())).collect();
+        // Synthetic authoritative view; no WindowBirth capture or PID query.
+        let bind=|st:&mut State,raw_offset:u32|{
+            st.retire_window_preview();
+            let scope=Scope{group:"fixture".into(),monitor:1,own_only:true,generation:st.window_preview_generation,display_epoch:crate::win::display_epoch()};
+            st.window_preview_view=View::new(scope,st.window_preview_rows("fixture",1),|w|
+                Some(Native{raw_pid:w.listed_pid+raw_offset,raw_birth:1000+u64::from(raw_offset),listed_birth:2000+u64::from(w.listed_pid),birth:None}));
+        };
+        let ctx=Ctx{apps:1,monitor:1,w:940.,h:760.};let what=What::Windows("fixture".into());
+        let render=|st:&State|->windows::core::Result<Vec<Spot>>{
+            let(w,h)=size(st,ctx,&what);let mut spots=Vec::new();
+            gfx.offscreen((w*1.5).ceil()as u32,(h*1.5).ceil()as u32,1.5,|p|{
+                let mut ui=Ui::new(p,st,ctx);draw(&mut ui,&what);
+                assert_eq!(ui.out.thumbs.iter().map(|(h,_)|*h).collect::<Vec<_>>(),[11,22]);
+                spots=ui.out.spots;
+            })?;Ok(spots)
+        };
+        let slot=Slot::Pop;
+        bind(&mut st,100);let old=render(&st)?;assert_eq!(old.len(),4);
+        let find=|spots:&[Spot],hwnd,kind|spots.iter().position(|sp|matches!(&sp.act,Act::PreviewWindow(c) if c.target.member.hwnd==hwnd&&c.kind==kind)).unwrap();
+        let tile=old[find(&old,11,Kind::Activate)].clone();let close=old[find(&old,11,Kind::CloseButton)].clone();
+        let Act::PreviewWindow(open)=&tile.act else{unreachable!()};let Act::PreviewWindow(shut)=&close.act else{unreachable!()};
+        assert_eq!(open.target,shut.target);assert_ne!(open,shut);assert_eq!(open.target.member.listed_pid,3);assert_eq!(open.target.native.as_ref().unwrap().raw_pid,103);
+        assert_eq!(open.middle_close().unwrap().rendered(),*open);
+        let old_press=pointer_key(&st,1,slot,&tile,None);let old_focus=keyboard_key(&st,1,slot,&tile,None);let old_uia=crate::uia::spot_key(&st,1,slot,&tile,None);
+        let old_close=pointer_key(&st,1,slot,&close,None);
+        assert!(old_press.is_some()&&old_focus.is_some()&&old_uia.is_some()&&old_close.is_some());
+        assert!(st.preview_command_current(open)&&st.preview_command_current(shut));
+        assert!(pointer_key(&st,2,slot,&tile,None).is_none());assert!(crate::uia::spot_key(&st,1,Slot::Sheet,&tile,None).is_none());
+        // Reused HWND, same group, same title, different listed process.
+        // The retiring actual render cannot authorize the new occupant even
+        // before any refreshed view/row has been painted.
+        st.wins[0].pid=9;assert!(!st.preview_command_current(open)&&!st.preview_command_current(shut));
+        bind(&mut st,100);let next=render(&st)?;
+        let next_tile=&next[find(&next,11,Kind::Activate)];let next_close=&next[find(&next,11,Kind::CloseButton)];
+        assert_eq!((next_tile.r,next_tile.label.clone(),next_close.r,next_close.label.clone()),(tile.r,tile.label.clone(),close.r,close.label.clone()));
+        assert_ne!(pointer_key(&st,1,slot,next_tile,None),old_press);assert_ne!(keyboard_key(&st,1,slot,next_tile,None),old_focus);
+        assert_ne!(crate::uia::spot_key(&st,1,slot,next_tile,None),old_uia);assert_ne!(pointer_key(&st,1,slot,next_close,None),old_close);
+        let Act::PreviewWindow(current)=&next_tile.act else{unreachable!()};assert!(st.preview_command_current(current));
+        assert_eq!(current.target.member.listed_pid,9);assert_eq!(current.target.native.as_ref().unwrap().raw_pid,109);
+        // Reopened view or changed raw frame, even with same listed PID/title.
+        let prior=crate::uia::spot_key(&st,1,slot,next_tile,None);bind(&mut st,200);let reopened=render(&st)?;
+        assert_ne!(prior,crate::uia::spot_key(&st,1,slot,&reopened[find(&reopened,11,Kind::Activate)],None));
+        assert!(!st.preview_command_current(current));st.retire_window_preview();let unavailable=render(&st)?;
+        assert!(unavailable.iter().all(|sp|matches!(&sp.act,Act::PreviewWindow(c) if c.target.native.is_none()&&!st.preview_command_current(c))));
+        Ok(())
     }
 
     #[test]

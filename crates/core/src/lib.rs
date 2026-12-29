@@ -59,6 +59,7 @@ pub mod clock_digits;
 pub mod switch_capture;
 pub mod store;
 pub mod tasks;
+pub mod window_preview;
 pub mod timer_presets;
 pub mod toast;
 pub mod panel_merge;

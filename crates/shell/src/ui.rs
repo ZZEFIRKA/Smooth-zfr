@@ -147,6 +147,7 @@ pub fn action_available(st: &State, act: &Act) -> bool {
         Act::StatusSelect(..)|Act::StatusMove(..)=>crate::views::settings::status_order_action_current(st,act),
         Act::SoundControl(edit) => st.sound_control_current(edit),
         Act::DiskActivitySelect(edit)=>st.disk_activity_edit_current(*edit),
+        Act::PreviewWindow(command)=>st.preview_command_current(command),
         Act::Slide(Slide::BrightnessGroup(target))=>st.brightness_group.feedback()!=Some(crate::brightness_group::Feedback::Pending)
             &&st.group_brightness_target(target.monitor).as_ref()==Some(target),
         Act::ApplyBrightnessGroup(apply)=>st.group_brightness_apply_current(apply),
@@ -160,6 +161,9 @@ pub fn action_available(st: &State, act: &Act) -> bool {
 #[derive(Clone)]
 pub struct Spot {
     pub(crate) native_tray: Option<crate::app::tray_popup::RenderedTray>,
+    /// Optional exact primary-click receipt. The original Act::App still
+    /// owns hover, drag, context, middle/shift click and native hit policy.
+    pub(crate) group_click:Option<crate::group_click::Receipt>,
     pub r: Rect,
     pub act: Act,
     /// Right click.
@@ -323,6 +327,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         let native_tray=if let Act::Tray(n)=act {crate::app::tray_popup::RenderedTray::capture(self.st,n)}else{None};
         self.out.spots.push(Spot {
             native_tray,
+            group_click:None,
             r,
             act,
             alt: Act::None,

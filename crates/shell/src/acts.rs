@@ -425,6 +425,8 @@ impl App {
             }
             Act::Close => self.close(true),
 
+            Act::App(id) if at.slot==Slot::Bar(smooth_core::config::Island::Apps)
+                &&self.st.cfg.bar.several==smooth_core::config::Several::Show=>self.group_click(&id,at),
             Act::App(id) => self.app(&id, at.monitor),
             Act::FocusApp(id) => self.focus_app(id, at.monitor),
             Act::Windows(id) => self.open_with_keyboard(What::Windows(id), Some(at.monitor), Some(at.from), at.keyboard),
@@ -544,24 +546,20 @@ impl App {
                     self.say(tr("Windows did not allow it"), "");
                 }
             }
+            Act::PreviewWindow(command)=>self.preview_window_action(command,at),
             Act::Window(h) => {
                 if at.slot == Slot::Sheet && self.panel() == Some(&What::Switcher) {
                     if let Some(target) = self.live_switch_target(h) { self.select_window_for_pid(h, at.monitor, Some(target.pid)); }
-                } else if let Some(What::Windows(id)) = self.shown.panel.as_ref().filter(|p| p.monitor == at.monitor).map(|p| &p.what) {
-                    if let Some(pid) = self.live_preview_pid(id, h, at.monitor) {
-                        let id = id.clone();
-                        self.select_task_window(&id, h, at.monitor, pid);
-                    }
-                } else { self.select_window(h, at.monitor); }
+                } else if at.slot!=Slot::Pop { self.select_window(h, at.monitor); }
+                // The app preview is the only raw Window source formerly
+                // rendered in Pop. An old/unbound popup action must not fall
+                // through to a newly reused HWND when its view has closed.
+                // Search results still use their separate bound invocation.
             }
             Act::CloseWindow(h) => {
                 if at.slot == Slot::Sheet && self.panel() == Some(&What::Switcher) {
                     self.close_switch_window(h);
-                } else {
-                    if self.run.hands_off { return; }
-                    if let Some(What::Windows(id)) = self.shown.panel.as_ref().filter(|p| p.monitor == at.monitor).map(|p| &p.what) {
-                        if self.live_preview_pid(id, h, at.monitor).is_none() { return; }
-                    }
+                } else if at.slot!=Slot::Pop && !self.run.hands_off {
                     wins::close(h);
                     self.after(Tick::Windows, 200);
                 }
@@ -1308,6 +1306,116 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         (wins::matches_listed_pid(h, w.pid)
             && (!self.st.own_only(monitor) || wins::on_monitor(h, monitor))
             && (!self.st.known_browser_profile(id) || self.st.browser_window_live(id, w))).then_some(w.pid)
+    }
+    /// Window preview binding shared by the explicit chooser and legacy
+    /// hover. Check the original raw + listed PID, exact view/member/group,
+    /// profile/monitor scope, and captured process/thread lifetime when
+    /// queryable. No current-raw-PID replacement if the old HWND was reused.
+    pub(crate) fn preview_command_live(&self,command:&smooth_core::window_preview::Command<wins::WindowBirth>,monitor:isize)->bool{
+        let t=&command.target;
+        t.scope.monitor==monitor&&self.preview_overlay_current(monitor,t.member.hwnd)
+            &&self.shown.panel.as_ref().is_some_and(|p|p.monitor==monitor&&p.what==What::Windows(t.scope.group.clone()))
+            &&self.st.preview_command_current(command)&&self.preview_target_live(command)
+            &&self.st.preview_command_current(command)&&self.preview_overlay_current(monitor,t.member.hwnd)
+    }
+    /// Reprove the immutable target after an intentional transition from its
+    /// view into an actual captured window carry; do not mint a new receipt.
+    pub(crate) fn preview_target_live(&self,command:&smooth_core::window_preview::Command<wins::WindowBirth>)->bool{
+        let t=&command.target;let h=t.member.hwnd;let monitor=t.scope.monitor;
+        self.preview_inputs_current()&&t.scope.generation!=0&&t.scope.display_epoch==crate::win::display_epoch()
+            &&t.scope.own_only==self.st.own_only(monitor)&&self.screen(monitor).is_some()
+            &&self.st.catalog_id_unambiguous(&t.scope.group)
+            &&self.st.windows_on(&t.scope.group,monitor).iter().any(|w|State::preview_member(w)==t.member)
+            &&self.live_preview_pid(&t.scope.group,h,monitor)==Some(t.member.listed_pid)
+            &&Self::preview_identity_live(command)
+            &&self.live_preview_pid(&t.scope.group,h,monitor)==Some(t.member.listed_pid)
+            &&self.display_focus_current()
+    }
+    pub(crate) fn preview_identity_live(command:&smooth_core::window_preview::Command<wins::WindowBirth>)->bool{
+        let t=&command.target;let Some(native)=t.native.as_ref()else{return false;};let h=t.member.hwnd;
+        t.complete()&&!crate::win::preview_invalidation_pending(0,0,h)
+            &&wins::matches_listed_pid(h,t.member.listed_pid)&&wins::pid(util::hwnd(h))==native.raw_pid
+            &&wins::preview_process_birth(native.raw_pid)==Some(native.raw_birth)
+            &&(native.raw_pid==t.member.listed_pid&&native.raw_birth==native.listed_birth
+                 ||wins::preview_process_birth(t.member.listed_pid)==Some(native.listed_birth))
+            &&native.birth.is_some_and(|birth|wins::WindowBirth::capture(h)==Some(birth))
+            &&wins::matches_listed_pid(h,t.member.listed_pid)&&wins::pid(util::hwnd(h))==native.raw_pid
+            &&!crate::win::preview_invalidation_pending(0,0,h)
+    }
+    fn preview_window_action(&mut self,command:smooth_core::window_preview::Command<wins::WindowBirth>,at:At){
+        use smooth_core::window_preview::Kind;
+        if at.slot!=Slot::Pop||at.monitor!=command.target.scope.monitor||self.shown.menu.is_some()||command.kind==Kind::MiddleClose&&at.keyboard{return;}
+        let source=command.rendered();
+        let rendered=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()).and_then(|screen|{
+            let visible=|h|unsafe{use windows::Win32::UI::WindowsAndMessaging::{IsIconic,IsWindowVisible};IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
+            if !visible(screen.show)||!visible(screen.input){return None;}
+            let surface=screen.surface(Slot::Pop)?;
+            if surface.what!=What::Windows(command.target.scope.group.clone()){return None;}
+            let count=surface.page.order().into_iter().filter(|place|{
+                surface.page.spot(*place).is_some_and(|s|matches!(&s.act,Act::PreviewWindow(proof) if proof==&source))
+                    &&surface.page.whole_row_visible(*place,surface.rect)
+                    &&surface.page.place(*place).is_some_and(|r|r.offset(surface.rect.x,surface.rect.y)==at.from)
+            }).count();
+            Some(count==1)
+        }).unwrap_or(false);
+        if !rendered||!self.preview_command_live(&command,at.monitor){return;}
+        match command.kind{
+            Kind::Activate=>self.select_preview_window(&command),
+            Kind::CloseButton|Kind::MiddleClose=>{wins::close(command.target.member.hwnd);self.after(Tick::Windows,200);}
+        }
+    }
+    /// Optional Show all on a *real rendered primary app tile*, not a
+    /// keyboard shortcut, media launcher or overflow/widget app action.
+    /// A stale group never falls through to launching, cycling or minimizing.
+    fn group_click(&mut self,id:&str,at:At){
+        use crate::group_click::{Decision,Popup,list_popup};
+        use smooth_core::config::Island;
+        if !self.local_anchor_inputs_current()||!self.preview_overlay_current(at.monitor,0)
+            ||at.slot!=Slot::Bar(Island::Apps)||self.shown.menu.is_some(){return;}
+        let proof={
+            let visible=|h|unsafe{use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible,IsIconic};IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
+            let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&s.side.shows(Island::Apps)&&self.st.bar_shows(at.monitor,Island::Apps)
+                &&visible(s.show)&&visible(s.input))else{return;};
+            let Some(surface)=screen.surface(at.slot).filter(|s|s.what==What::Island(Island::Apps))else{return;};
+            let mut rows=surface.page.order().into_iter().filter_map(|place|{
+                let spot=surface.page.spot(place)?;
+                (matches!(&spot.act,Act::App(key) if key==id)&&surface.page.place(place)?.offset(surface.rect.x,surface.rect.y)==at.from).then_some(spot)
+            });
+            let Some(spot)=rows.next()else{return;};
+            if rows.next().is_some(){return;}
+            let Some(proof)=spot.group_click.clone()else{return;};
+            if self.st.group_click_receipt(id,at.monitor).as_ref()!=Some(&proof){return;}
+            proof
+        };
+        // Every scoped identity must still pass the same native PID, display
+        // and browser-profile checks used by existing thumbnail selection.
+        if proof.windows().iter().any(|w|!self.preview_overlay_current(at.monitor,w.hwnd)
+            ||self.live_preview_pid(id,w.hwnd,at.monitor)!=Some(w.pid)){return;}
+        // A slower native/profile identity read must not borrow a retiring
+        // display or an updated group even if the first check was exact.
+        if !self.local_anchor_inputs_current()||!self.preview_overlay_current(at.monitor,0)
+            ||proof.windows().iter().any(|w|!self.preview_overlay_current(at.monitor,w.hwnd))
+            ||self.st.group_click_receipt(id,at.monitor).as_ref()!=Some(&proof){return;}
+        match proof.decision(){
+            Decision::Legacy=>self.app(id,at.monitor),
+            Decision::List=>{
+                let what=What::Windows(id.to_owned());
+                // A passive hover preview becomes explicitly open on the
+                // first click; a second explicit click toggles it closed.
+                match list_popup(self.is_open(&what,at.monitor),self.soft){
+                    Popup::Close=>{self.cancel_switch_for_action();self.close(true);}
+                    Popup::Open=>{
+                        // Like an explicitly opened Start panel, this valid
+                        // chooser owns the borrowed fullscreen click. Keep
+                        // `before` for the regular panel focus/return path;
+                        // the generic mouse-up cleanup must not immediately
+                        // restore the captured game and hide our chooser.
+                        self.accept_click_activation();
+                        self.open_with_keyboard(what,Some(at.monitor),Some(at.from),at.keyboard);
+                    }
+                }
+            }
+        }
     }
     /// A click on an app: start it, bring it forward, put it away, or go to its next window.
     fn app(&mut self, id: &str, monitor: isize) {

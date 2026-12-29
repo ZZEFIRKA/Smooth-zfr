@@ -35,20 +35,7 @@ fn interactive_session()->Option<u32>{
         (receiving!=0&&size==size_of::<i32>()as u32&&wins::foreground()==front&&wins::pid(util::hwnd(front))==pid).then_some(own_session)
     }
 }
-/// Both native windows must be the current thread's real Smooth overlay,
-/// visible, not iconic or desktop-cloaked. A previous hitmap is not proof.
-fn native_visible(h:isize)->bool{
-    use windows::Win32::{Graphics::Dwm::{DwmGetWindowAttribute,DWMWA_CLOAKED},
-        System::Threading::{GetCurrentProcessId,GetCurrentThreadId},UI::WindowsAndMessaging::*};
-    unsafe{
-        let w=util::hwnd(h);let mut pid=0u32;
-        if h==0||!IsWindow(Some(w)).as_bool()||!IsWindowVisible(w).as_bool()||IsIconic(w).as_bool()
-            ||GetWindowThreadProcessId(w,Some(&mut pid))!=GetCurrentThreadId()||pid!=GetCurrentProcessId(){return false;}
-        let mut class=[0u16;32];let n=GetClassNameW(w,&mut class).max(0)as usize;
-        if !class[..n].iter().copied().eq("SmoothShell".encode_utf16()){return false;}
-        let mut cloaked=0u32;DwmGetWindowAttribute(w,DWMWA_CLOAKED,&mut cloaked as *mut _ as _,size_of::<u32>()as u32).is_ok()&&cloaked==0
-    }
-}
+fn native_visible(h:isize)->bool{crate::win::own_overlay_visible(h)}
 /// Keep the entire row inside the real page/monitor. Also check the
 /// interior corners and center, not just a hit on an occluded/slivered row.
 fn full_visible_row(app:&App,screen:&Overlay,surface:&Surface,slot:Slot,place:Place,r:Rect)->bool{

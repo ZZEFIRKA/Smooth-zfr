@@ -1074,6 +1074,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             let alert = st.alert(t);
             let open = if t.windows.is_empty() { String::new() } else { format!(", {}", plural(t.windows.len() as u64, "window", "windows", ["okno", "okna", "okien"], ["окно", "окна", "окон"])) };
             let s = ui.spot(r.center(38.0, 34.0), &format!("{name}{open}"), 11.0, Act::App(t.id.clone()));
+            s.group_click=st.group_click_for_task(t,ctx.monitor);
             s.alt = Act::Open(What::Menu(Menu::App(t.id.clone())));
             s.tip = Some(name.clone());
             if !st.cfg.bar.native_taskbar_pins && !unresolved_window(&t.id) { s.drag = Some(t.id.clone()); }
@@ -1655,7 +1656,7 @@ mod tests {
         // A rendered choice for D: must not retarget a replacement D: even
         // when the label stays the same and all old positions are reused.
         let reset=st.disk_activity_edit(11,Pick::First).unwrap();let rows=st.disk_activity_rows().collect::<Vec<_>>();st.disk_choice.apply(reset,rows.into_iter());
-        let old=st.disk_activity_edit(11,Pick::Volume(b)).unwrap();let fixture=|edit|Spot{native_tray:None,r:rect(0.,0.,40.,30.),act:Act::DiskActivitySelect(edit),alt:Act::None,
+        let old=st.disk_activity_edit(11,Pick::Volume(b)).unwrap();let fixture=|edit|Spot{native_tray:None,group_click:None,r:rect(0.,0.,40.,30.),act:Act::DiskActivitySelect(edit),alt:Act::None,
             label:"D: Same label".into(),detail:String::new(),role:Role::Toggle(false),glow:None,value:0.,tip:None,drag:None,status:None,take:None,pic:None};
         let lhs=fixture(old);let slot=Slot::Sheet;
         let pointer=pointer_key(&st,11,slot,&lhs,None).unwrap();let keyboard=keyboard_key(&st,11,slot,&lhs,None).unwrap();
@@ -2262,6 +2263,78 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    #[ignore="Windows synthetic offscreen grouped app click receipts; no real desktop handles or actions"]
+    fn grouped_click_is_opt_in_same_pixels_exact_app_groups_and_pointer_keyboard_uia_keys()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::grouped_click_is_opt_in_same_pixels_exact_app_groups_and_pointer_keyboard_uia_keys")){return Ok(());}
+        use crate::{group_click::Decision,overlay::Slot,search_identity::{pointer_key,keyboard_key}};
+        use smooth_core::{config::{AppsOn,DisplayPanels,Lang,Several},tasks};
+        use smooth_platform::wins::Win;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        let mut cfg=smooth_core::config::Config::default();cfg.bar.native_taskbar_pins=false;cfg.bar.native_start_pins=false;
+        cfg.bar.all_screens=true;cfg.bar.apps_on=AppsOn::Own;cfg.bar.pins=Some(vec!["fixture-idle".into(),"fixture-pinned".into()]);
+        cfg.bar.dock_unpinned=vec!["fixture-running".into(),"fixture-hidden-idle".into()];cfg.bar.middle_click_closes=true;cfg.bar.shift_click_new_window=true;
+        cfg.bar.displays.insert("secondary".into(),DisplayPanels{local_apps:true,hide_start:true,..Default::default()});
+        cfg.bar.displays.insert("hidden".into(),DisplayPanels{hidden:vec![Island::Apps],..Default::default()});
+        let mut st=State::new(cfg,SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});st.main=1;
+        st.display_profiles.replace(vec![(1,"first".into()),(2,"secondary".into()),(3,"hidden".into())]);
+        let rows=[(11,"fixture-running",1),(12,"fixture-running",1),(13,"fixture-running",2),(21,"fixture-pinned",2),(22,"fixture-pinned",2),(23,"fixture-pinned",3)];
+        st.wins=rows.iter().map(|(h,id,m)|Win{hwnd:*h,title:format!("Fixture {h}"),aumid:(*id).into(),exe:r"C:\Fixture\App.exe".into(),pid:*h as u32,minimized:false,extent:(1280,720),monitor:*m}).collect();
+        let pairs:Vec<_>=rows.iter().map(|(h,id,_)|(*h,(*id).to_owned())).collect();
+        st.owner=pairs.iter().cloned().collect();
+        let pins=st.cfg.bar.pins.clone().unwrap();let excluded=st.cfg.bar.dock_unpinned.clone();
+        st.order=vec!["fixture-idle".into(),"fixture-pinned".into(),"fixture-running".into(),"fixture-hidden-idle".into()];
+        st.tasks=tasks::arrange(&mut st.order,&pins,&pairs,&excluded);
+        assert!(st.tasks.iter().any(|t|t.id=="fixture-running"&&!t.pinned&&t.windows.len()==3));
+        assert!(!st.tasks.iter().any(|t|t.id=="fixture-hidden-idle"));
+        let original=st.cfg.clone();let order=st.order.clone();let all_tasks=st.tasks.clone();
+        let slot=Slot::Bar(Island::Apps);
+        let render=|st:&State,monitor,scale:f32|->windows::core::Result<_>{
+            let tasks=st.tasks_on(monitor);let ctx=Ctx{apps:tasks.len(),monitor,w:940.,h:740.};let(w,h)=size(st,&gfx.shared,ctx,Island::Apps);
+            let mut rows=Vec::new();let pixels=gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                let mut ui=Ui::new(p,st,ctx);draw(&mut ui,Island::Apps);
+                rows=ui.out.spots.into_iter().filter(|sp|matches!(sp.act,Act::App(_))).collect::<Vec<_>>();
+                assert_eq!(rows.len(),tasks.len());
+            })?;Ok((rows,pixels))
+        };
+        for (monitor,scale) in [(1,1.25),(2,2.)]{
+            st.cfg.bar.several=Several::Next;let(base,pixels)=render(&st,monitor,scale)?;
+            assert!(base.iter().all(|sp|sp.group_click.is_none()));
+            st.cfg.bar.several=Several::Show;st.retire_group_click();let(chosen,show_pixels)=render(&st,monitor,scale)?;
+            assert_eq!(pixels,show_pixels,"only the explicit primary click policy changes");
+            for (legacy,actual) in base.iter().zip(&chosen){
+                let Act::App(id)=&actual.act else{unreachable!()};
+                assert!(matches!(&legacy.act,Act::App(old) if old==id));
+                for alt in [&legacy.alt,&actual.alt]{assert!(matches!(alt,Act::Open(What::Menu(Menu::App(old))) if old==id));}
+                assert_eq!((legacy.r,legacy.drag.clone(),legacy.pic.clone(),legacy.role,legacy.label.clone()),
+                    (actual.r,actual.drag.clone(),actual.pic.clone(),actual.role,actual.label.clone()));
+                let proof=actual.group_click.as_ref().unwrap();
+                assert_eq!(st.group_click_receipt(id,monitor).as_ref(),Some(proof));
+                let expected:Vec<_>=st.windows_on(id,monitor).iter().map(|w|w.hwnd).collect();
+                assert_eq!(proof.windows().iter().map(|w|w.hwnd).collect::<Vec<_>>(),expected);
+                assert_eq!(proof.decision(),if expected.len()>1{Decision::List}else{Decision::Legacy});
+                assert_ne!(pointer_key(&st,monitor,slot,legacy,None),pointer_key(&st,monitor,slot,actual,None));
+                assert_ne!(keyboard_key(&st,monitor,slot,legacy,None),keyboard_key(&st,monitor,slot,actual,None));
+                assert_ne!(crate::uia::spot_key(&st,monitor,slot,legacy,None),crate::uia::spot_key(&st,monitor,slot,actual,None));
+                assert!(pointer_key(&st,3,slot,actual,None).is_none());assert!(crate::uia::spot_key(&st,monitor,Slot::Pop,actual,None).is_none());
+            }
+            let running=chosen.iter().find(|sp|matches!(&sp.act,Act::App(id) if id=="fixture-running")).unwrap();
+            assert_eq!(running.group_click.as_ref().unwrap().decision(),if monitor==1{Decision::List}else{Decision::Legacy});
+            let previous=keyboard_key(&st,monitor,slot,running,None);
+            st.retire_group_click();assert_ne!(st.group_click_receipt("fixture-running",monitor).as_ref(),running.group_click.as_ref());
+            let(new,_)=render(&st,monitor,scale)?;let new=new.iter().find(|sp|matches!(&sp.act,Act::App(id) if id=="fixture-running")).unwrap();
+            assert_eq!(keyboard_key(&st,monitor,slot,running,None),previous,"retain old rendered proof rather than substituting current target");
+            assert_ne!(keyboard_key(&st,monitor,slot,new,None),previous);
+        }
+        assert!(!st.bar_shows(3,Island::Apps));assert!(st.group_click_receipt("fixture-pinned",3).is_none());
+        st.cfg.bar.several=Several::Next;assert_eq!(st.cfg,original);assert_eq!(st.order,order);assert_eq!(st.tasks,all_tasks);
+        Ok(())
+    }
+
     #[test]
     #[ignore="Windows synthetic offscreen layout-lock preservation; no live shell or devices"]
     fn locked_bar_keeps_status_dock_and_detached_hit_maps_unchanged()->windows::core::Result<()>{

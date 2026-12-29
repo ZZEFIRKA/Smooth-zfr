@@ -785,6 +785,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.toggle(tr("Close buttons in Alt+Tab"), "", cfg.bar.switch_close, |c| c.bar.switch_close ^= true);
             l.slider(tr("Window previews"), tr("Follows the window aspect ratio"), SettingSlider::PreviewSize);
             l.pick(tr("Hover previews"),tr("Only when pointing at apps"),picks!(cfg.bar.hover_previews,bar.hover_previews;tr("Always")=>HoverPreviews::Always,tr("Several windows")=>HoverPreviews::Several,tr("Off")=>HoverPreviews::Never));
+            l.pick(tr("Several windows of an app"),"",picks!(cfg.bar.several,bar.several;tr("Next one")=>Several::Next,tr("Show all")=>Several::Show));
             l.pick(tr("Drag to restore"),tr("Hold a file over an app icon"),picks!(cfg.bar.drag_delay,bar.drag_delay;tr("Off")=>0,tr("250 ms")=>250,tr("450 ms")=>450,tr("800 ms")=>800));
             l.slider(tr("Hover delay"), tr("Time before a preview appears"), SettingSlider::PreviewDelay);
             l.toggle(tr("Shift + click opens new window"),tr("Only ordinary known taskbar apps"),cfg.bar.shift_click_new_window,|c|c.bar.shift_click_new_window^=true);

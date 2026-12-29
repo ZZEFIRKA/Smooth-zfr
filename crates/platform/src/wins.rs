@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[path="wins_tray_focus.rs"]
 mod tray_focus;
-pub use tray_focus::{TrayWindow,TrayReturn,WindowBirth,sole_tray_window,messenger_attention};
+pub use tray_focus::{TrayWindow,TrayReturn,WindowBirth,sole_tray_window,messenger_attention,preview_process_birth};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Win {
@@ -149,7 +149,20 @@ pub fn exact_window_identity(h: isize, expected_pid: u32) -> Option<(String, Str
     matches_listed_pid(h, expected_pid).then_some(identity)
 }
 
+/// Only a freshly observed noncached current owner can mint a preview
+/// receipt. The caller also proves unchanged process/thread lifetimes both
+/// before and after this slower read; a title or a cached owner is not proof.
+pub fn preview_owner_matches(h:isize,expected:u32,aumid:&str,exe:&str)->bool{
+    let w=hwnd(h);
+    matches_listed_pid(h,expected)&&on_taskbar(w)
+        &&owner_of(w,expected).is_some_and(|o|o.matches_preview(expected,aumid,exe))
+        &&matches_listed_pid(h,expected)&&on_taskbar(w)
+}
+
 impl Lister {
+    /// Shell create/destroy/replace is a real lifetime boundary even when
+    /// the next enumeration happens to reuse the same numeric listed PID.
+    pub fn retire_owner(&self,h:isize){self.cache.borrow_mut().forget(h);}
     /// Front to back.
     pub fn list(&self) -> Vec<Win> {
         unsafe extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
@@ -387,6 +400,35 @@ pub fn drag_restore(h:isize,owner:u32)->bool {
         GetForegroundWindow()==target || SetForegroundWindow(target).as_bool()
     }
 }
+/// Preview-origin OLE restores reprove the immutable caller receipt before
+/// each native mutation, not just before resolving the current raw HWND.
+pub fn preview_drag_restore(h:isize,owner:u32,mut current:impl FnMut()->bool)->bool{
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState,VK_LBUTTON};
+    let w=hwnd(h);
+    let held=||unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)}<0;
+    if owner==0||!held()||!current()||pid(w)!=owner{return false;}
+    let Some(target)=activation_target(w).filter(|t|pid(*t)==owner)else{return false;};
+    let Some(birth)=WindowBirth::capture(id(target)).filter(|b|b.pid()==owner)else{return false;};
+    unsafe{
+        if IsIconic(w).as_bool(){
+            if !held()||!current()||!birth.live()||activation_target(w)!=Some(target){return false;}
+            let _=ShowWindowAsync(w,SW_RESTORE);
+        }
+        if !held()||!current()||!birth.live()||activation_target(w)!=Some(target){return false;}
+        GetForegroundWindow()==target||SetForegroundWindow(target).as_bool()
+    }
+}
+/// After a preview move, only the same proved window and its exact current
+/// visible modal may be focused. Never re-resolve another HWND to gain focus.
+pub fn preview_front(h:isize,owner:u32,mut current:impl FnMut()->bool){
+    let w=hwnd(h);
+    if owner==0||!current()||pid(w)!=owner{return;}
+    let Some(target)=activation_target(w).filter(|t|pid(*t)==owner)else{return;};
+    let Some(birth)=WindowBirth::capture(id(target)).filter(|b|b.pid()==owner)else{return;};
+    unsafe{if current()&&birth.live()&&activation_target(w)==Some(target)&&GetForegroundWindow()!=target{
+        let _=SetForegroundWindow(target);
+    }}
+}
 /// Give it the keyboard without restoring a minimized window just to return from a popup.
 pub fn front(h: isize) {
     let w = hwnd(h);
@@ -500,6 +542,13 @@ pub fn landing(h: isize, x: i32, y: i32) -> Option<Landing> {
 /// Move it there. `false` when Windows does not allow it, because the program
 /// runs as administrator. A program that hangs moves when it is back.
 pub fn move_to(h: isize, l: &Landing) -> bool {
+    move_to_guarded(h,l,||true).unwrap_or(false)
+}
+/// None means the original receipt was revoked; Some(false) is a native
+/// denial. Windows offers no atomic HWND-lifetime mutation; recheck every
+/// actual native write, and never retry with an independently acquired HWND.
+pub fn move_to_guarded(h:isize,l:&Landing,mut current:impl FnMut()->bool)->Option<bool>{
+    if !current(){return None;}
     unsafe {
         let (w, r) = (hwnd(h), l.place);
         if IsIconic(w).as_bool() || IsZoomed(w).as_bool() {
@@ -510,20 +559,23 @@ pub fn move_to(h: isize, l: &Landing) -> bool {
                 rcNormalPosition: RECT { left: r.x as i32, top: r.y as i32, right: r.right() as i32, bottom: r.bottom() as i32 },
                 ..Default::default()
             };
+            if !current(){return None;}
             if SetWindowPlacement(w, &p).is_err() {
-                return false;
+                return Some(false);
             }
         }
         // On a screen with another scale it changes its size by itself, so it is told twice.
         for _ in 0..2 {
+            if !current(){return None;}
             if SetWindowPos(w, None, r.x as i32, r.y as i32, r.w as i32, r.h as i32, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS).is_err() {
-                return false;
+                return Some(false);
             }
         }
         if l.maximized {
+            if !current(){return None;}
             let _ = ShowWindowAsync(w, SW_MAXIMIZE);
         }
-        true
+        Some(true)
     }
 }
 fn id_of(m: HMONITOR) -> isize {

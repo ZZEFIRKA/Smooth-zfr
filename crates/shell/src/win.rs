@@ -580,6 +580,45 @@ pub fn next() -> Option<Ev> {
     }
     e
 }
+/// Both native windows must be the current thread's real Smooth overlay,
+/// visible, not iconic or desktop-cloaked. A previous hitmap is not proof.
+pub(crate) fn own_overlay_visible(h:isize)->bool{
+    use windows::Win32::{Graphics::Dwm::{DwmGetWindowAttribute,DWMWA_CLOAKED},
+        System::Threading::{GetCurrentProcessId,GetCurrentThreadId},UI::WindowsAndMessaging::*};
+    unsafe{
+        let w=hwnd(h);let mut pid=0u32;
+        if h==0||!IsWindow(Some(w)).as_bool()||!IsWindowVisible(w).as_bool()||IsIconic(w).as_bool()
+            ||GetWindowThreadProcessId(w,Some(&mut pid))!=GetCurrentThreadId()||pid!=GetCurrentProcessId(){return false;}
+        let mut class=[0u16;32];let n=GetClassNameW(w,&mut class).max(0)as usize;
+        if !class[..n].iter().copied().eq("SmoothShell".encode_utf16()){return false;}
+        let mut cloaked=0u32;DwmGetWindowAttribute(w,DWMWA_CLOAKED,&mut cloaked as *mut _ as _,size_of::<u32>()as u32).is_ok()&&cloaked==0
+    }
+}
+/// Existing shell-hook lifecycle notifications are boundaries even if a
+/// replacement has the same numeric HWND/PID/label in a later enumeration.
+pub(crate) fn preview_shell_boundary(code:u32)->bool{matches!(code,1|2|13|14)}
+fn preview_revocation_waiting(q:&VecDeque<Ev>,input:isize,show:isize,target:isize)->bool{
+    q.iter().any(|e|match e{
+        Ev::OverlayVisibility(h)=>*h!=0&&(*h==input||*h==show),
+        Ev::Visible(false)|Ev::Display|Ev::Resumed|Ev::Ending=>true,
+        Ev::Shell(code,h)=>target!=0&&*h==target&&preview_shell_boundary(*code),
+        _=>false,
+    })
+}
+pub(crate) fn preview_invalidation_pending(input:isize,show:isize,target:isize)->bool{
+    QUEUE.with_borrow(|q|preview_revocation_waiting(q,input,show,target))
+}
+#[test]
+fn preview_receipts_cannot_cross_queued_native_hide_or_target_replacement(){
+    let key=Ev::Key(13);
+    for e in [Ev::OverlayVisibility(4),Ev::OverlayVisibility(8),Ev::Visible(false),Ev::Display,Ev::Resumed,Ev::Ending,
+              Ev::Shell(1,11),Ev::Shell(2,11),Ev::Shell(13,11),Ev::Shell(14,11)]{
+        assert!(preview_revocation_waiting(&VecDeque::from([key.clone(),e]),4,8,11));
+    }
+    for e in [Ev::OverlayVisibility(7),Ev::Visible(true),Ev::Shell(4,11),Ev::Shell(2,12)]{
+        assert!(!preview_revocation_waiting(&VecDeque::from([key.clone(),e]),4,8,11));
+    }
+}
 /// A game can hide the hardware cursor even while Smooth receives mouse moves.
 /// Never change another input queue's show count, capture or clipping rectangle.
 pub fn hidden_pointer() -> Option<POINT> {
@@ -723,6 +762,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                         push(Ev::Char(c));
                     }
                 }
+            }
+            // SetWindowPos(SWP_HIDEWINDOW) does not necessarily send
+            // WM_SHOWWINDOW. Keep that real native hide boundary as well.
+            WM_WINDOWPOSCHANGED if l.0!=0&&(*(l.0 as *const WINDOWPOS)).flags.0&SWP_HIDEWINDOW.0!=0=>{
+                push(Ev::OverlayVisibility(me));
+                return DefWindowProcW(h,m,w,l);
             }
             WM_SHOWWINDOW if w.0 == 0 => {
                 push(Ev::OverlayVisibility(me));
