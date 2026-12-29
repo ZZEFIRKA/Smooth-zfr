@@ -352,6 +352,8 @@ macro_rules! supplemental_texts {
 supplemental_texts! {
         "Last known value" => ("Последнее значение", "Ostatni odczyt"),
         "Spotify denied volume (HTTP 403)" => ("Spotify отклонил изменение громкости (HTTP 403)", "Spotify odmówił zmiany głośności (HTTP 403)"),
+        "Spotify Connect refused volume changes (HTTP 403)." => ("Spotify Connect отклонил изменение громкости (HTTP 403).", "Spotify Connect odmówił zmiany głośności (HTTP 403)."),
+        "Spotify accepted the volume request but readback was rate limited." => ("Spotify принял команду, но временно ограничил чтение громкости.", "Spotify przyjął zmianę głośności, ale tymczasowo ograniczył odczyt."),
         "Sending to Spotify…" => ("Отправка команды Spotify…", "Wysyłanie polecenia Spotify…"),
         "Spotify command expired. Try again." => ("Команда Spotify устарела. Повторите попытку.", "Polecenie Spotify wygasło. Spróbuj ponownie."),
         "Playback changed. Try again." => ("Воспроизведение изменилось. Повторите попытку.", "Odtwarzanie się zmieniło. Spróbuj ponownie."),
