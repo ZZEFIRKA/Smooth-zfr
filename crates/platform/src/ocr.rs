@@ -130,15 +130,54 @@ mod tests{
     fn exact_png_snapshot_on_local_disk_only() {
         use windows::Win32::System::Com::{CoInitializeEx,COINIT_MULTITHREADED};
         unsafe{let _=CoInitializeEx(None,COINIT_MULTITHREADED);}
-        let root=std::env::temp_dir().join(format!("smooth-ocr-fixture-{}",std::process::id()));
-        std::fs::create_dir(&root).unwrap();
+        // A Windows runner may give TEMP as a DOS short-name alias (e.g.
+        // RUNNER~1). Production deliberately refuses aliases. The controlled
+        // fixture must first choose the exact canonical fixed-volume path;
+        // never relax read_owned's path proof just to make this fixture pass.
+        let temp=std::fs::canonicalize(std::env::temp_dir()).expect("canonical synthetic local temp");
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root=temp.join(format!("smooth-ocr-fixture-{}-{nonce}",std::process::id()));
+        std::fs::create_dir(&root).expect("new synthetic OCR directory");
+        assert_eq!(local_name(&root),local_name(&std::fs::canonicalize(&root).unwrap()),"synthetic canonical root spelling");
         let pixels=crate::image::Pixels{w:2,h:2,bgra:vec![0,20,255,255,255,20,0,255,80,40,120,255,70,80,10,255]};
         let hash=smooth_core::stash::picture_hash(2,2,&pixels.bgra).unwrap();
         let data=crate::image::png_bytes(&pixels,4096).unwrap();
         let p=smooth_core::stash::store_prepared_picture(&root,hash,"synthetic.png",&data).unwrap();
         let item=StashItem{id:1,at:1,pinned:false,kind:StashKind::Image(p.to_string_lossy().into()),picture:Some(Picture{w:2,h:2,bytes:data.len() as u64,shot:true})};
-        let t=Target::from_item(&root,&item).unwrap();
-        assert_eq!(read_owned(&root,&t,&||true),Some(pixels));
+        let t=Target::from_item(&root,&item).expect("synthetic owned target");
+        // Each separate stage uses only synthetic bytes and path identities;
+        // assertion messages never report a real profile, file name or text.
+        assert_eq!(image_ocr::owned_hash(&root,t.path()),Some(hash),"synthetic content-addressed path");
+        let canonical=local_name(&root).expect("synthetic DOS disk path");
+        let drive=[canonical.as_bytes()[0] as u16,b':' as u16,b'\\' as u16,0];
+        assert_eq!(unsafe{fs::GetDriveTypeW(PCWSTR(drive.as_ptr()))},3,"synthetic fixed drive");
+        assert!(image_ocr::matching_png(&t,&data),"synthetic bounded PNG envelope");
+        let decoded=crate::image::decode_bounded(&data,image_ocr::MAX_PIXELS).expect("synthetic WIC decode");
+        assert_eq!((decoded.w,decoded.h),(2,2),"synthetic WIC dimensions");
+        assert_eq!(smooth_core::stash::picture_hash(decoded.w,decoded.h,&decoded.bgra),Some(hash),"synthetic opaque pixel hash");
+        assert_eq!(decoded,pixels,"synthetic WIC lossless round trip");
+        {
+            // Mirror the production open flags, ordering and delete-denying
+            // holds for diagnostics; the full untouched production function
+            // is still exercised below, including its revocation checks.
+            let parents:Vec<_>=t.path().parent().unwrap().ancestors().collect();
+            let mut held=Vec::new();
+            for (index,parent) in parents.into_iter().rev().filter(|p|p.is_absolute()).enumerate(){
+                let dir=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0|FILE_SHARE_WRITE.0)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0|FILE_FLAG_OPEN_REPARSE_POINT.0).open(parent)
+                    .unwrap_or_else(|e|panic!("synthetic ancestor open index {index}, error kind {:?}",e.kind()));
+                assert!(exact_local_file(&dir,parent,true).is_some(),"synthetic ancestor identity index {index}");
+                held.push(dir);
+            }
+            let mut f=OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(t.path()).expect("synthetic regular picture handle");
+            assert!(exact_local_file(&f,t.path(),false).is_some(),"synthetic final canonical single-link identity");
+            assert_eq!(f.metadata().unwrap().len(),t.bytes,"synthetic expected byte length");
+            let mut held_bytes=Vec::new();f.read_to_end(&mut held_bytes).expect("synthetic bounded held bytes");
+            assert_eq!(held_bytes,data,"synthetic held bytes equal exact prepared PNG");
+            drop(f);drop(held);
+        }
+        assert_eq!(read_owned(&root,&t,&||true),Some(pixels),"complete exact production read of synthetic image");
         assert!(read_owned(&root,&t,&||false).is_none());
         let mut other=data;other[23]^=1;std::fs::write(&p,other).unwrap();
         assert!(read_owned(&root,&t,&||true).is_none());
