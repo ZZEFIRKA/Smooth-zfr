@@ -1,51 +1,54 @@
-name: Windows native review gate
-
-# One isolated review-branch creation; no PR, schedule, dispatch, or main trigger.
+name: Experimental GPU synthetic gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9.0-astra-gpu-experimental
     paths:
       - .github/workflows/windows-native-review.yml
 
 permissions:
   contents: read
 
-concurrency:
-  group: windows-native-review
-  cancel-in-progress: true
-
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9.0-astra-gpu-experimental' && github.event.created }}
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
     steps:
-      - name: Checkout exact review commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Checkout only the exact reviewed source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          ref: f18c53b292f1121638b57176d2872aac5d921f00
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Install pinned Rust MSVC toolchain
-        shell: pwsh
+      - name: Verify source and tree
         run: |
-          rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          rustc +1.90.0-x86_64-pc-windows-msvc --version
-
-      - name: Check all Windows-native targets
-        shell: pwsh
-        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --jobs 2
-
-      # Default tests only. The opt-in native desktop, account, hardware and
-      # live Spotify probes stay ignored. Fixtures use memory, loopback HTTP,
-      # uniquely named private kernel objects, and disposable child/files.
-      - name: Run default Windows-native tests
-        shell: pwsh
+          test "$(git rev-parse HEAD)" = "f18c53b292f1121638b57176d2872aac5d921f00"
+          test "$(git rev-parse 'HEAD^{tree}')" = "89ecd682ea1648fcaec6f446b846745e56218d95"
+      - name: Pinned Windows MSVC
+        run: rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
+      - name: Check Windows-native targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --no-default-features --jobs 2
+      - name: Synthetic GPU lease and profile regressions only
         run: |
-          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
-          cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-synthetic-gpu"
+          check() {
+            local expected="$1"
+            shift
+            cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features --jobs 2 "$@" | tee "$RUNNER_TEMP/exact-gpu-result.log"
+            grep -Fq "test result: ok. $expected passed; 0 failed" "$RUNNER_TEMP/exact-gpu-result.log"
+          }
+          check 1 -p smooth-platform --lib disabled_or_revoked_lease_never_initializes_native_gpu_queries -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth gpu_lease_needs_the_current_visible_surface -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth gpu_lease_never_wraps_into_disabled_zero -- --test-threads=1
+          check 1 -p smooth-core --lib gpu_defaults_preserve_the_old_profile -- --test-threads=1
+          check 1 -p smooth-core --lib incomplete_pid_observation_cannot_be_a_baseline_after_denied_pid_disappears -- --test-threads=1
+          check 1 -p smooth-shell --bin smooth everything_has_a_translation -- --test-threads=1
+          check 2 -p smooth-core --test profile_1_8_3 -- --test-threads=1
