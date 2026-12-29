@@ -15,6 +15,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[path = "pointer_touch.rs"]
+mod pointer_touch;
+pub use pointer_touch::{keyboard, wheel_lines, Touch};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Left,
@@ -41,7 +45,9 @@ pub enum Ev {
     Release(isize, Button, i32, i32, Option<NativeTrayUp>),
     /// The mouse was taken away in the middle of a drag.
     Lost,
-    Wheel(isize, i32, i32, i32),
+    Wheel(isize, i32, i32, i32, bool),
+    Touch(isize, Touch, i32, i32),
+    Keyboard(isize, Option<(i32, i32, i32, i32)>),
     Key(u16),
     Char(char),
     Ime(isize,Ime),
@@ -523,10 +529,11 @@ pub fn push(e: Ev) {
         if let Ev::Strip(h) = &e {
             if q.iter().any(|pending| matches!(pending,Ev::Strip(old) if old==h)) { return; }
         }
-        if let (Ev::Move(a, ..), Some(Ev::Move(b, ..))) = (&e, q.back()) {
-            if a == b {
-                q.pop_back();
-            }
+        if matches!((&e, q.back()),
+            (Ev::Move(a, ..), Some(Ev::Move(b, ..))) |
+            (Ev::Touch(a, Touch::Move, ..), Some(Ev::Touch(b, Touch::Move, ..))) if a == b
+        ) {
+            q.pop_back();
         }
         q.push_back(e);
     });
@@ -575,6 +582,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         let me = id(h);
         let (x, y) = ((l.0 & 0xffff) as i16 as i32, (l.0 >> 16 & 0xffff) as i16 as i32);
         let [shell, explorer, call] = IDS.get();
+        if let Some(result) = pointer_touch::dispatch(h, m, w, POINT { x, y }) {
+            return result;
+        }
         match m {
             WM_MOUSEMOVE => {
                 if WATCHED.replace(me) != me {
@@ -610,7 +620,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_MOUSEWHEEL => {
                 let mut p = POINT { x, y };
                 let _ = ScreenToClient(h, &mut p);
-                push(Ev::Wheel(me, (w.0 >> 16) as i16 as i32, p.x, p.y));
+                let delta = (w.0 >> 16) as i16 as i32;
+                push(Ev::Wheel(me, delta, p.x, p.y, delta % 120 != 0 || pointer_touch::touchpad()));
             }
             WM_SETCURSOR => {
                 if let Ok(c) = LoadCursorW(None, if TEXT_CURSOR.get() { IDC_IBEAM } else { IDC_ARROW }) {
@@ -696,7 +707,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 return DefWindowProcW(h, m, w, l);
             }
             WM_CLIPBOARDUPDATE => push(Ev::Clipboard),
-            WM_SETTINGCHANGE => push(Ev::Settings(w.0 as u32)),
+            WM_SETTINGCHANGE => {
+                pointer_touch::reload_wheel_lines();
+                push(Ev::Settings(w.0 as u32));
+            }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {retire_display_maps();push(Ev::Display);},
             WM_POWERBROADCAST => match w.0 as u32 {
                 PBT_APMRESUMEAUTOMATIC => {retire_display_maps();push(Ev::Resumed);},

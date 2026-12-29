@@ -19,6 +19,7 @@ pub mod display_profiles;
 pub mod config_persistence;
 pub mod date;
 pub mod edit;
+pub mod finger;
 pub mod feeds;
 pub mod guard_policy;
 pub mod i18n;

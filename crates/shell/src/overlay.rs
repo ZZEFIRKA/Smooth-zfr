@@ -208,6 +208,7 @@ pub struct Overlay {
     pub m: Monitor,
     pub scale: f32,
     pub ctx: Ctx,
+    touch_height: Option<f32>,
     pub show: isize,
     pub input: isize,
     pointer: SpriteVisual,
@@ -360,6 +361,7 @@ impl Overlay {
             pop: None,
             sheet: None,
             retry_settings_sheet:false,
+            touch_height: None,
             menu: None,
             click_menu_open: false,
             profile_inputs_ready:false,
@@ -545,6 +547,15 @@ impl Overlay {
 
     pub(crate) fn retry_settings_sheet(&mut self){self.retry_settings_sheet=true;}
 
+    /// Only floating panels and menus avoid a docked touch keyboard.
+    pub fn touch_keyboard(&mut self, bounds: Option<(i32, i32, i32, i32)>) {
+        let m = &self.m;
+        self.touch_height = bounds
+            .map(|r| smooth_core::layout::above_keyboard((m.x, m.y, m.x + m.w, m.y + m.h), r))
+            .filter(|&h| h < m.h)
+            .map(|h| h as f32 / self.scale);
+    }
+
     /// Bring everything on this screen in line with the state.
     pub fn refresh(&mut self, st: &State, motion: Motion, shown: &Shown, dirty: u32) -> Result<()> {
         if self.retry_settings_sheet{
@@ -562,7 +573,7 @@ impl Overlay {
         let mine = |p: &Option<Panel>| p.clone().filter(|p| p.monitor == self.m.id);
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
         let grown = panel.as_ref().and_then(|p| Some((grows_from(st, &p.what)?, views::size(st, &sh, self.ctx, &p.what))))
-            .filter(|(i,_)|st.bar_shows(self.m.id,*i));
+            .filter(|(i,_)|self.touch_height.is_none() && st.bar_shows(self.m.id,*i));
         let mut places = layout::islands(st, &sh, &mut self.ctx, grown);
         // A keyboard shortcut still opens its explicit panel when its owner
         // is not in this display's bar. Use the existing floating geometry.
@@ -646,10 +657,11 @@ impl Overlay {
         // What floats: at most one popover, one sheet, one menu, one tooltip.
         let floating = |p: &Option<Panel>, sheet: bool| p.clone().filter(|p| grown.is_none() && in_the_middle(&p.what) == sheet);
         let apps = places.iter().find(|i| i.0 == Island::Apps && st.cfg.bar.magnify).map(|i| i.1);
+        let panel_ctx = Ctx { h: self.touch_height.unwrap_or(cx.ctx.h), ..cx.ctx };
         let rect_of = |p: &Panel| {
             let near_bar = panel_owner(&p.what).is_some_and(|i|
                 st.cfg.bar.floating_panels || !places.iter().any(|(k,_)|*k==i));
-            let mut available = if near_bar { layout::popover_room(st, cx.ctx) } else { cx.ctx };
+            let mut available = if near_bar { layout::popover_room(st, panel_ctx) } else { panel_ctx };
             if !near_bar && !in_the_middle(&p.what) {
                 available.h -= layout::strip(st);
             }
@@ -657,14 +669,14 @@ impl Overlay {
             s.0 = s.0.min(available.w - 16.0);
             s.1 = s.1.min(available.h - 16.0);
             match &p.what {
-                What::Settings(_) => layout::settings(cx.ctx, s, st.settings_at),
-                w if in_the_middle(w) => layout::middle(cx.ctx, s),
-                What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
-                What::Start => layout::start(st, cx.ctx, s),
+                What::Settings(_) => layout::settings(panel_ctx, s, st.settings_at),
+                w if in_the_middle(w) => layout::middle(panel_ctx, s),
+                What::Menu(_) => layout::at(st, panel_ctx, p.from.x, p.from.y, s),
+                What::Start => layout::start(st, panel_ctx, s),
                 // Magnified apps reach above the bar.
-                What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
-                _ if near_bar => layout::popover(st, cx.ctx, p.from, s),
-                _ => layout::above(st, cx.ctx, p.from, s, 10.0),
+                What::Tip(_) => layout::above(st, panel_ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
+                _ if near_bar => layout::popover(st, panel_ctx, p.from, s),
+                _ => layout::above(st, panel_ctx, p.from, s, 10.0),
             }
         };
         let old_preview = self.pop.as_ref().filter(|s| matches!(s.what, What::Windows(_))).map(|s| (s.what.clone(), s.glass.target().rect.cx()));

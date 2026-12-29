@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Things that happen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tick {BookSave, DragRestore,
+pub enum Tick {BookSave, DragRestore, TouchHold, TouchFling,
     Outside,
     Minute,
     /// Live wall-clock seconds, separate from timer/music and minute workers.
@@ -567,6 +567,7 @@ pub struct App {
     pub last: (i32, i32),
     /// Parts of a wheel step not used yet.
     pub turned: i32,
+    pub(crate) touch: crate::input::TouchState,
     pub grab: crate::input::Grab,
     pub focus_tray: bool,
     pub(crate) status_focus_next: Option<crate::input::StatusFocus>,
@@ -609,7 +610,7 @@ pub struct App {
     move_size_probes:u8,
     pub game: bool,
     bubble:(isize,smooth_core::bubble::Bubble),
-    visible: bool,
+    pub(crate) visible: bool,
     stats_scope: crate::stats_scope::Visibility,
     power_scope: crate::power_scope::Visibility,
     level_feed: crate::level_feed::LevelFeed,
@@ -977,6 +978,7 @@ impl App {
             pointer: None,
             last: (0, 0),
             turned: 0,
+            touch: Default::default(),
             grab: crate::input::Grab::None,
             focus_tray: false,
             status_focus_next: None,
@@ -1603,6 +1605,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 }
                 self.after(Tick::Discord,if self.st.discord.is_some(){1400}else{3200});
             }
+            Tick::TouchHold => self.touch_hold(),
+            Tick::TouchFling => self.touch_fling(),
             Tick::GamePointer => self.update_game_pointer(),
             Tick::KeyboardLayout => {
                 if self.keyboard_layout_visible() {
@@ -1929,6 +1933,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.active = front_is_ours;
                 if self.tray_menu.is_some(){self.tray_foreground(false);return;}
                 if lost {
+                    self.reset_touch();
                     if !self.soft && transient_panel(self.panel()) && !matches!(self.panel(), Some(What::Music | What::Quick(Quick::Tray))) {
                         self.close(false);
                     } else {
@@ -1988,7 +1993,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
             Ev::Visible(on) => {
-                if !on { self.reset_weather_detail(); }
+                if !on { self.reset_touch(); self.reset_weather_detail(); }
                 if !on && self.st.clip_qr.take().is_some() { self.dirty |= topic::CLIP_SELECTION; }
                 if !on {self.cancel_status_drag();self.retire_rollback_preview();}
                 if self.visible!=on{self.retire_battery_edits();}
@@ -3528,6 +3533,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
+        self.reset_touch();
         self.reset_weather_detail();
         keys::configure_system_tools(false,&[]);
         if self.switch_session.current().and_then(|id|self.switch_session.monitor(id)).is_some(){
@@ -4381,6 +4387,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn pointer(&self) -> (i32, i32) {
         if self.run.hands_off {
             self.last
+        } else if let Some((point, _)) = self.touch.recent.filter(|(_, when)| when.elapsed() < crate::input::TOUCH_REST) {
+            point
         } else {
             util::cursor()
         }
@@ -5033,6 +5041,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn close(&mut self, back: bool) { self.close_inner(back, true); }
     pub(crate) fn close_after_switch(&mut self) { self.close_inner(false, false); }
     fn close_inner(&mut self, back: bool, cancel_switch: bool) {
+        self.reset_touch();
         self.reset_weather_detail();
         self.st.clip_qr = None;
         self.status_focus_next=None;

@@ -8,6 +8,10 @@ use crate::ui::Role;
 use crate::uia::Ask;
 use crate::views::topic;
 use crate::win::{self, Button, Ev};
+
+#[path = "touch_input.rs"]
+mod touch_input;
+pub(crate) use touch_input::{TouchState, TOUCH_REST};
 use smooth_core::config::{Island, IslandAnchor};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
@@ -139,7 +143,6 @@ const TAKE_DRAG: f32 = 6.0;
 /// A click on a preview may be a hurried one.
 const WINDOW_DRAG: f32 = 14.0;
 /// How far one notch of the wheel scrolls.
-const NOTCH: f32 = 92.0;
 
 impl App {
     fn index(&self, win: isize) -> Option<usize> {
@@ -153,7 +156,7 @@ impl App {
         // Ignore an old destroyed HWND/capture's queued events. Real new
         // input must win over a delayed Settings viewport restoration.
         let fresh_input=match &e {
-            Ev::Press(h,..)|Ev::Wheel(h,..)=>self.index(*h).is_some(),
+            Ev::Press(h,..)|Ev::Wheel(h,..)|Ev::Touch(h,win::Touch::Down,..)=>self.index(*h).is_some(),
             Ev::Key(_)|Ev::Char(_)|Ev::Ime(..)=>self.index(wins::foreground()).is_some(),
             _=>false,
         };
@@ -166,7 +169,11 @@ impl App {
             if !matches!(&e,Ev::Press(..)){self.cancel_tray_loan();self.cancel_spotify_volume_drag();}
         }
         match e {
-            Ev::Move(h, x, y) => self.moved(h, x, y),
+            Ev::Move(..) | Ev::Leave(_) if self.touch.contact_active() => {}
+            Ev::Move(h, x, y) => {
+                self.touch.recent = None;
+                self.moved(h, x, y);
+            }
             Ev::Leave(h) => {
                 if self.waiting(Tick::GamePointer){self.update_game_pointer();}
                 // Automatic checks only pretend to have a pointer, so Windows says it is not here.
@@ -176,12 +183,25 @@ impl App {
                     }
                 }
             }
-            Ev::Press(h,b,x,y,native)=>self.press(h,b,x,y,native),
+            Ev::Press(h,b,x,y,native)=>{
+                self.end_touch();
+                self.touch.recent = None;
+                self.press(h,b,x,y,native);
+            },
             Ev::Release(h,b,x,y,native)=>self.release(h,b,x,y,native),
             // Letting go ourselves also reports this, perhaps after the next press.
             Ev::Lost if !win::captured() => self.let_go(),
-            Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
-            Ev::Key(k) => self.key_down(k),
+            Ev::Wheel(h, d, x, y, fine) => {
+                self.end_touch();
+                self.touch.recent = None;
+                self.wheel(h, d, x, y, fine);
+            }
+            Ev::Touch(h, kind, x, y) => self.touch_input(h, kind, (x, y)),
+            Ev::Keyboard(h, bounds) if self.touch.keyboard == Some(h) => self.keyboard_bounds(h, bounds),
+            Ev::Key(k) => {
+                self.end_touch();
+                self.key_down(k);
+            }
             Ev::Char(c) => self.typed(c),
             Ev::Ime(h,ime) => {if wins::foreground()==h && self.index(h).is_some(){self.ime(ime);}},
             _ => {}
@@ -1420,7 +1440,7 @@ impl App {
         self.dirty |= topic::TRAY;
     }
 
-    fn wheel(&mut self, h: isize, delta: i32, x: i32, y: i32) {
+    fn wheel(&mut self, h: isize, delta: i32, x: i32, y: i32, fine: bool) {
         if matches!(self.grab,Grab::Scrollbar{..}) {return;}
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].point(x, y);
@@ -1507,7 +1527,7 @@ impl App {
         }
         let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
             let what = s.what.clone();
-            s.page.scroll(cx, &what, -delta as f32 / 120.0 * NOTCH)
+            s.page.wheel(cx, &what, delta, fine)
         });
         self.hover = None;
         self.point(n, Some((x, y)));
@@ -1609,6 +1629,9 @@ impl App {
         self.last_ime=None;
         let recording=matches!(self.st.field,Some(Field::CustomShortcut(_)))||matches!(f,Some(Field::CustomShortcut(_)));
         self.st.field = f;
+        if f.is_none() || recording {
+            self.close_touch_keyboard();
+        }
         if recording {keys::configure_custom(self.hook_policy().custom);self.sync_system_tools_key();}
         if let Some(f) = f {
             self.st.drafts.entry(f).or_default();

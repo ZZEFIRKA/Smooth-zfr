@@ -940,6 +940,28 @@ impl Page {
         Ok(choose(b,b.scroll).map_or(PageNavigation::ClearFocus,PageNavigation::Focus))
     }
 
+    /// Only the list under the contact scrolls. A button or another column
+    /// elsewhere in the popup cannot accidentally get the same gesture.
+    pub fn touch_list(&self, x: f32, y: f32) -> bool {
+        self.body.as_ref().is_some_and(|b| b.limit() > 0.0 && b.area.contains(x, y))
+    }
+
+    pub fn touch_scroll(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
+        let Some(body) = &mut self.body else { return Ok(false); };
+        let start = body.scroll;
+        body.go(cx, w, start + by, None)?;
+        Ok(body.scroll != start)
+    }
+
+    pub fn wheel(&mut self, cx: &Cx, w: &What, delta: i32, fine: bool) -> Result<bool> {
+        let Some(body) = &mut self.body else { return Ok(false); };
+        let lines = if fine { 3 } else { crate::win::wheel_lines() };
+        let notch = if lines == u32::MAX { body.area.h } else { 92.0 * lines as f32 / 3.0 };
+        let spring = cx.motion.follow().filter(|_| !fine).map(|s| Spring::new(s.omega, 1.0));
+        body.go(cx, w, body.scroll - delta as f32 / 120.0 * notch, spring)?;
+        Ok(body.limit() > 0.0)
+    }
+
     /// Returns whether there was anything to scroll. The pointer may be anywhere on the page.
     pub fn scroll(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
         let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
