@@ -196,6 +196,13 @@ fn code_key(n: u64) -> Option<keys::Key> {
     })
 }
 
+#[test]
+fn local_system_tools_key_has_no_elevated_wire_representation(){
+    let key=keys::Key::SystemTools(keys::SystemToolsEvent{hwnd:1,pid:2,at:3,monitor:4,revision:5});
+    assert!(key_code(key).is_none());
+    assert!(!Policy{win:true,..Policy::default()}.allows(key));
+}
+
 struct Handle(HANDLE);
 impl Handle {
     fn new(h: HANDLE) -> Option<Self> { (!h.is_invalid()).then_some(Self(h)) }

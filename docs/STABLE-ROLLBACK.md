@@ -39,7 +39,7 @@ do not launch a live updater or touch a user's installed profile.
 
 | Store | Check before offering, during approval, and after normal quit |
 | --- | --- |
-| `config.toml` | Typed TOML with no lost values. Reviewed additive status-date and same-screen switcher options remain in the raw backup and are unavailable in 1.8.3. |
+| `config.toml` | Typed TOML with no lost values. Reviewed additive date, same-screen switcher, slider-label and Win+X options remain in the raw backup and are unavailable in 1.8.3. |
 | To-dos, events, hidden events, clipboard, usage, screen time, timer | Exact 1.8.3 plain JSON types and value retention; no defaulting malformed or incompatible data. A sealed clipboard store from the rejected 1.9.0 is a blocker, not a request to decrypt or delete it. |
 | Calendar reminder ledger, note preferences, resume list | Bounded original JSON structures; no guessing or rewrite on failure. |
 | Note bodies, clipboard images, Spotify credentials and caches | Same readers and format in this compatible pair; no content scan, decryption, migration, or modification in the rollback flow. Check the Notes root is local and not a reparse point. |
@@ -67,3 +67,12 @@ formats and launch/recovery guarantees, then run cancellation, failed
 startup, incompatible profile, Dev/preview exclusion and successful reboot
 tests on a disposable installed Windows client. The UI offers the newest
 compatible reviewed target for the running version, not all GitHub tags.
+
+The frozen target-side encoded shape allowlist lives in
+`crates/core/src/rollback_schema_183.rs`, independent of the current config
+and JSON readers. It freezes nested keys, map boundaries and presentation
+enum values for the target. A key becoming typed in a later build must not
+make it pass automatically. Only the audited additive date, same-screen
+switcher, slider-label and Win+X settings can bypass that old shape check;
+their values still have to match the reviewed type and remain in the full
+raw config snapshot.

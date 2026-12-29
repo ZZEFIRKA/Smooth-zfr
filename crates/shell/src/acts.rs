@@ -140,6 +140,24 @@ impl App {
         self.expect();self.close(false);
         util::thread("event website",move||{util::open_calendar_https(&url);});
     }
+    fn weather_forecast_day(&mut self, day: smooth_core::feeds::ForecastDay, at: At) {
+        if self.run.hands_off || self.run.trial || !self.weather_detail_visible()
+            || self.shown.menu.is_some()
+            || !self.shown.panel.as_ref().is_some_and(|p| p.what == What::Weather && p.monitor == at.monitor)
+        { return; }
+        let Some(surface) = self.screen(at.monitor).filter(|s| s.profile_inputs_ready())
+            .and_then(|s| s.surface(at.slot)).filter(|surface| surface.what == What::Weather)
+        else { return; };
+        if !surface.page.order().into_iter().any(|place| {
+            let (Some(spot), Some(r)) = (surface.page.spot(place), surface.page.place(place)) else { return false; };
+            matches!(&spot.act, Act::ForecastDay(target) if *target == day)
+                && (!matches!(place, crate::surface::Place::Body(_)) || surface.page.in_view(r))
+                && r.offset(surface.rect.x, surface.rect.y) == at.from
+        }) { return; }
+        let Some(w) = &self.st.weather else { return; };
+        if self.st.weather_detail.toggle(w, day) { self.dirty |= topic::WEATHER; }
+    }
+
     pub fn act(&mut self, a: Act, at: At) {
         // A retiring island or the hidden Start control is not a target,
         // even before the next composition rebuilds pointer/UIA maps.
@@ -163,6 +181,21 @@ impl App {
         if let (Act::Discord(v,ears),Some((What::Menu(Menu::DiscordVoice(id,proof)),m)))=(&a,menu) {
             if at.slot==Slot::Menu && (m!=at.monitor || v.instance!=Some(*proof) || !current_voice(id,*proof)
                 || !(if *ears{self.st.cfg.bar.discord_ears}else{self.st.cfg.bar.discord_mic})) {self.close_menu();return;}
+        }
+        // This is a fixed, typed, explicit menu action, not a command or URL
+        // that any stale search/tray/config record can supply.
+        if matches!(&a,Act::Open(What::Menu(Menu::SystemTools))|Act::SystemTool(_)) {
+            if !self.st.cfg.general.system_tools_key||!self.local_anchor_inputs_current()
+                ||!smooth_platform::elevated_input::medium_process(){self.close_menu();return;}
+            if let Act::SystemTool(tool)=&a {
+                if at.slot!=Slot::Menu||!matches!(menu,Some((What::Menu(Menu::SystemTools),m)) if m==at.monitor)
+                    || !self.screen(at.monitor).is_some_and(|s|s.profile_inputs_ready()&&s.surface(Slot::Menu).is_some_and(|surface|
+                        surface.what==What::Menu(Menu::SystemTools)&&surface.page.order().into_iter().any(|place|
+                            surface.page.spot(place).is_some_and(|spot|matches!(spot.act,Act::SystemTool(t) if t==*tool))
+                            &&surface.page.place(place).is_some_and(|r|r.offset(surface.rect.x,surface.rect.y)==at.from)))){
+                    self.close_menu();return;
+                }
+            }
         }
         // Closing a search-origin menu must not lose its exact target guard
         // before dispatch or before entering its uninstall confirmation.
@@ -629,6 +662,7 @@ impl App {
                     self.set(|c|{c.alerts.calendar_reminders.set(minutes,on);});
                 }
             }
+            Act::ForecastDay(day) => self.weather_forecast_day(day, at),
             Act::Day(d) => {
                 self.st.center_page=0;
                 self.st.day = d;
@@ -936,6 +970,10 @@ impl App {
             Act::TraySplit(id) => self.set(|c| c.bar.split_tray_group(id)),
             Act::TrayRemove(id) => self.set(|c| c.bar.remove_tray_group(id)),
 
+            Act::SystemTool(tool)=>{
+                self.expect();self.close(false);
+                util::thread("system tool",move||{smooth_platform::system_tools::open(tool);});
+            }
             Act::Wallpaper(p) => util::thread("set wallpaper", move || {
                 wallpaper::set(&p);
             }),

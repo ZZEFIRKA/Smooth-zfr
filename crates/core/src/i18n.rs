@@ -350,6 +350,8 @@ macro_rules! supplemental_texts {
 }
 
 supplemental_texts! {
+        "Show slider percentages" => ("Проценты на ползунках", "Pokazuj procenty suwaków"),
+        "Brightness and volume in Quick settings" => ("Яркость и громкость в быстрых настройках", "Jasność i głośność w szybkich ustawieniach"),
         "Date format" => ("Формат даты", "Format daty"),
         "Only next to the bar clock" => ("Только рядом с часами на панели", "Tylko obok zegara na pasku"),
         "Weekday + day" => ("День недели и число", "Dzień tygodnia i numer"),
@@ -547,6 +549,9 @@ supplemental_texts! {
         "Show link as QR code"=>("Показать QR-код ссылки","Pokaż kod QR odnośnika"),
         "Hide QR code"=>("Скрыть QR-код","Ukryj kod QR"),
         "Not enough room for a readable QR code"=>("Мало места для читаемого QR-кода","Za mało miejsca na czytelny kod QR"),
+        "Up for {}"=>("В работе {}","Uruchomiony od {}"),
+        "Show upcoming hours"=>("Показать ближайшие часы","Pokaż najbliższe godziny"),
+        "Show hourly forecast"=>("Показать почасовой прогноз","Pokaż prognozę godzinową"),
         "Stopwatch"=>("Секундомер","Stoper"),
         "System palette"=>("Палитра системы","Barwy systemu"),
         "Ink and blue"=>("Ночной синий","Atrament i błękit"),
@@ -597,6 +602,10 @@ supplemental_texts! {
         "Confirm rollback"=>("Подтвердить откат","Potwierdź powrót"),
         "Check earlier version"=>("Проверить предыдущую версию","Sprawdź wcześniejszą wersję"),
         "A verified stable rollback is not available for this installation."=>("Проверенная стабильная версия для отката недоступна для этой установки.","Brak zweryfikowanej stabilnej wersji dla tej instalacji."),
+        "System tools"=>("Системные инструменты","Narzędzia systemowe"),
+        "System tools in ordinary windows"=>("Системные инструменты в обычных окнах","Narzędzia systemowe w zwykłych oknach"),
+        "File Explorer"=>("Проводник","Eksplorator plików"),
+        "Windows PowerShell"=>("Windows PowerShell","Windows PowerShell"),
         "Alt+Tab: only windows on this display"=>("Alt+Tab: только окна этого монитора","Alt+Tab: tylko okna na tym monitorze"),
         "Uses the switcher screen. If it is empty, show all windows."=>("Окна монитора переключателя. Если их нет, показываются все окна.","Okna monitora przełącznika. Jeśli ich nie ma, pokaż wszystkie okna."),
         "The earlier version cannot safely open: {}. No data was changed."=>("Предыдущая версия не может безопасно открыть: {}. Данные не изменены.","Starsza wersja nie może bezpiecznie otworzyć: {}. Dane nie zostały zmienione."),

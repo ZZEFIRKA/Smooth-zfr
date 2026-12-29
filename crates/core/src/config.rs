@@ -240,6 +240,9 @@ pub struct General {
     pub panel_keys: [u8;3],
     /// Local Ctrl+Esc replacement only; native Start remains the default.
     pub ctrl_esc_key: bool,
+    /// Optional local system-tools menu; old profiles keep native Win+X.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub system_tools_key: bool,
     /// Explicit local-only extra shortcuts; Windows defaults are separate.
     pub shortcuts:crate::custom_shortcuts::Bindings,
     pub clock: Clock,
@@ -250,6 +253,9 @@ pub struct General {
     pub status_date: DateShows,
     /// Simple mixer by default; only the per-app route controls are hidden.
     pub show_app_audio_routing: bool,
+    /// Optional text in the existing Quick Main sliders, never mixer layout.
+    #[serde(skip_serializing_if="quick_slider_percent_off")]
+    pub quick_slider_percent: bool,
     pub week_starts_monday: bool,
     pub welcomed: bool,
     /// Ask GitHub for new versions.
@@ -508,6 +514,7 @@ pub struct Ai {
 }
 
 fn switch_screen_off(value:&bool)->bool{!*value}
+fn quick_slider_percent_off(value:&bool)->bool{!*value}
 
 impl Default for General {
     fn default() -> Self {
@@ -528,11 +535,13 @@ impl Default for General {
             sound_win_g: false,
             panel_keys: [0,1,2],
             ctrl_esc_key: false,
+            system_tools_key: false,
             shortcuts:Default::default(),
             clock: Clock::Auto,
             clock_seconds: false,
             status_date: DateShows::Day,
             show_app_audio_routing: false,
+            quick_slider_percent: false,
             week_starts_monday: true,
             welcomed: false,
             resume_apps:true,
@@ -1178,12 +1187,19 @@ impl Config {
             if let Some(status_date) = general.remove("status_date") {
                 if !matches!(status_date.as_str(), Some("day" | "windows" | "full" | "off")) { return false; }
             }
-            if let Some(switch_this_screen) = general.remove("switch_this_screen") {
-                if switch_this_screen.as_bool().is_none() { return false; }
+            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key"] {
+                if let Some(extra) = general.remove(reviewed) {
+                    if extra.as_bool().is_none() { return false; }
+                }
             }
         }
-        let Ok(saved) = toml::Value::try_from(Self::parse(&read.text)) else { return false; };
-        preserved(&Table(original), &saved)
+        // This is the actual disk encoder; Value::try_from promotes f32
+        // to f64 and spuriously changes legacy values such as tint=0.62.
+        let Ok(saved) = toml::to_string(&Self::parse(&read.text)) else { return false; };
+        let Ok(saved) = saved.parse::<toml::Table>() else { return false; };
+        let saved = Table(saved);
+        let original = Table(original);
+        crate::rollback_schema_183::config(&original) && preserved(&original, &saved)
     }
 
     /// Read-only callers never rename or back up the actual profile. Existing
@@ -1391,6 +1407,29 @@ mod tests {
         }
         assert!(!Config::parse("[general]\nclock_seconds=false\n").general.clock_seconds);
         assert!(!Config::parse("[general]\nclock_seconds=\"invalid\"\n").general.clock_seconds);
+    }
+    #[test]
+    fn quick_slider_percent_is_opt_in_and_does_not_change_sound_or_panel_preferences() {
+        let mut original = Config::default();
+        original.bar.split_controls = false;
+        original.bar.hidden_controls.push("control:weather".into());
+        original.general.show_app_audio_routing = true;
+        let old_text = toml::to_string_pretty(&original).unwrap();
+        assert!(!old_text.contains("quick_slider_percent"));
+        let baseline = Config::parse(&old_text);
+        assert!(!baseline.general.quick_slider_percent);
+        let mut chosen = baseline.clone();
+        chosen.general.quick_slider_percent = true;
+        let text = toml::to_string_pretty(&chosen).unwrap();
+        assert!(text.contains("quick_slider_percent = true"));
+        assert_eq!(Config::parse(&text), chosen);
+        let mut invalid = old_text.parse::<toml::Table>().unwrap();
+        invalid.get_mut("general").unwrap().as_table_mut().unwrap().insert("quick_slider_percent".into(), toml::Value::String("invalid".into()));
+        assert_eq!(Config::parse(&toml::to_string_pretty(&invalid).unwrap()), baseline);
+        let mut returned = Config::parse(&text);
+        returned.general.quick_slider_percent = false;
+        assert_eq!(returned, baseline);
+        assert_eq!(toml::to_string_pretty(&returned).unwrap(), toml::to_string_pretty(&baseline).unwrap());
     }
     #[test]
     fn status_date_is_additive_and_only_an_explicit_choice_is_saved() {
@@ -1673,6 +1712,16 @@ mod tests {
         assert!(text.contains("switch_this_screen = true"));
         assert_eq!(Config::parse(&text),opted);
         assert_eq!(Config::parse(&text.replace("switch_this_screen = true","switch_this_screen = \"invalid\"")),c);
+    }
+    #[test]
+    fn system_tools_opt_in_never_rewrites_existing_win_bindings() {
+        let c=Config::parse("[general]\nwin_key=false\nsound_key=true\nsound_win_g=true\npanel_keys=[1,0,2]\n");
+        assert!(!c.general.system_tools_key&&!c.general.win_key&&c.general.sound_win_g);
+        assert!(!toml::to_string_pretty(&c).unwrap().contains("system_tools_key"));
+        let mut next=c.clone();next.general.system_tools_key=true;
+        let text=toml::to_string_pretty(&next).unwrap();
+        assert_eq!(Config::parse(&text),next);
+        assert_eq!(Config::parse(&text.replace("system_tools_key = true","system_tools_key = 3")),c);
     }
     #[test]
     fn one_bad_value_costs_one_value() {

@@ -642,6 +642,8 @@ fn page_rows(l: &mut List, p: Page) {
             l.section(tr("Sound"));
             l.switch(tr("Show per-app audio routing"),tr("Existing Windows output assignments are kept."),cfg.general.show_app_audio_routing,
                 Act::ShowAppAudioRouting(!cfg.general.show_app_audio_routing));
+            l.section(tr("Quick settings"));
+            l.toggle(tr("Show slider percentages"), tr("Brightness and volume in Quick settings"), cfg.general.quick_slider_percent, |c| c.general.quick_slider_percent ^= true);
             l.section(tr("Windows"));
             l.toggle(tr("Offer to reopen apps"),tr("Ask after signing in"),cfg.general.resume_apps,|c|c.general.resume_apps^=true);
             l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
@@ -981,6 +983,10 @@ fn page_rows(l: &mut List, p: Page) {
             l.button(tr("Panel shortcuts"),tr("Choosing an occupied key swaps both actions. Win+Q follows Win+S."),tr("Reset"),
                 Act::Set(Rc::new(|c|c.general.panel_keys=[0,1,2])));
             l.toggle("Win+N", tr("Notifications"), cfg.general.notifications_key, |c| c.general.notifications_key ^= true);
+            l.toggle("Win+X", tr("System tools in ordinary windows"), cfg.general.system_tools_key, |c| c.general.system_tools_key ^= true);
+            if cfg.general.system_tools_key {
+                l.button(tr("System tools"),"",tr("Open"),Act::Open(What::Menu(Menu::SystemTools)));
+            }
             l.pick(tr("Volume mixer"),tr("Win+G replaces Xbox Game Bar"),&[
                 (tr("Off"),!cfg.general.sound_key,Rc::new(|c|{c.general.sound_key=false;c.general.sound_win_g=false;})),
                 ("Win+Ctrl+V",cfg.general.sound_key&&!cfg.general.sound_win_g,Rc::new(|c|{c.general.sound_key=true;c.general.sound_win_g=false;})),

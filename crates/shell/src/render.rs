@@ -587,6 +587,48 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32, viewport: (f32, f
 }
 
 /// A made-up day, so that every view has something to show.
+#[test]
+#[ignore = "Windows native offscreen weather controls; run alone"]
+fn weather_detail_keeps_the_existing_pane_and_targets_the_selected_local_day() -> Result<()> {
+    if crate::isolated_graphics_test(concat!(module_path!(), "::weather_detail_keeps_the_existing_pane_and_targets_the_selected_local_day")) {
+        return Ok(());
+    }
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue = unsafe {
+        CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_STA,
+        })?
+    };
+    let gfx = Gfx::new()?;
+    let mut st = demo(true, None, None);
+    let ctx = Ctx { apps: 0, monitor: 0, w: 720.0, h: 600.0 };
+    let forecast = st.weather.as_ref().unwrap();
+    let tomorrow = forecast.today.add(1);
+    let next = st.weather_detail.target(forecast, tomorrow).unwrap();
+    let mut before = None;
+    for selected in [false, true] {
+        if selected {
+            assert!(st.weather_detail.toggle(st.weather.as_ref().unwrap(), next));
+        }
+        assert_eq!(views::size(&st, &gfx.shared, ctx, &What::Weather), (400.0, 376.0));
+        gfx.offscreen(400, 376, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            views::widgets::draw(&mut ui, &What::Weather);
+            let rows: Vec<_> = ui.out.spots.iter().filter(|s| matches!(&s.act, Act::ForecastDay(_))).collect();
+            assert_eq!(rows.len(), 4);
+            let r = rows[0].r;
+            let position = (r.x, r.y, r.w, r.h);
+            assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= 400.0 && r.bottom() <= 376.0);
+            assert_eq!(rows[0].role, Role::Radio(selected));
+            assert!(crate::search_identity::activation_key(&rows[0].act, None).is_some());
+            if let Some(old) = before { assert_eq!(position, old); } else { before = Some(position); }
+        })?;
+    }
+    Ok(())
+}
+
 fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
@@ -734,7 +776,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.plans = vec![os::power::Plan { id: 1, name: "Balanced".into(), active: true }, os::power::Plan { id: 2, name: "High performance".into(), active: false }];
     const GB: u64 = 1 << 30;
     let disk = |letter, label: &str, free, total| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB, busy: None };
-    st.stats = os::stats::Stats { cpu: 0.41, mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk('C', "", 296, 953), disk('D', "Games", 120, 1862)], down: Some(1.4e6), up: Some(9.2e4) };
+    st.stats = os::stats::Stats { cpu: 0.41, uptime: Some(26 * 3600), mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk('C', "", 296, 953), disk('D', "Games", 120, 1862)], down: Some(1.4e6), up: Some(9.2e4) };
     st.cpu = (0..60).map(|i| 0.25 + 0.2 * (i as f32 * 0.35).sin().abs() + if i % 13 == 0 { 0.25 } else { 0.0 }).collect();
     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
     st.top = [("explorer", 0.12, 900), ("notepad", 0.06, 420), ("regedit", 0.02, 300), ("write", 0.01, 210), ("hh", 0.01, 120), ("splwow64", 0.0, 80)]
@@ -765,6 +807,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.own = vec![OwnEvent::on_day("Call the bank".into(),day,Some(17*60+30))];
     st.weather = Some(Weather {
         today: day,
+        drilldown: (1..=6).flat_map(|d| (1..=7).map(move |h| (day.add(d), (h * 3, 12.0, Sky::Partly, 0.0)))).collect(),
         temp: 17.0,
         feels: 15.4,
         wind: 14.0,

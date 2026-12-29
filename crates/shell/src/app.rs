@@ -1996,6 +1996,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
             Ev::Visible(on) => {
+                if !on { self.reset_weather_detail(); }
                 if !on && self.st.clip_qr.take().is_some() { self.dirty |= topic::CLIP_SELECTION; }
                 if !on {self.cancel_status_drag();self.retire_rollback_preview();}
                 if self.visible!=on{self.retire_battery_edits();}
@@ -3316,6 +3317,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 smooth_core::calendar_sync::Finished::Accept if st.cfg.weather.town.is_some() => {
                     if let Some(w) = w {
                         st.diagnostics.weather = Some(Instant::now());
+                        st.weather_detail.refresh(Some(&w));
                         st.weather = Some(w);
                         self.dirty |= topic::WEATHER;
                     } else {
@@ -3501,6 +3503,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         Observation::new(epoch,all.iter().map(|m|(m.id,Display{name:m.name.clone(),primary:m.primary,x:m.x,y:m.y,w:m.w,h:m.h,scale_bits:m.scale.to_bits()})).collect())
     }
     fn build(&mut self) -> Result<()> {
+        keys::configure_system_tools(false,&[]);
         self.retire_battery_edits();
         // Recreated input HWNDs cannot inherit an old Settings action even
         // when the complete display observation is unchanged.
@@ -3532,9 +3535,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
         }
         self.restyle();
+        self.sync_system_tools_key();
         Ok(())
     }
     fn invalidate_display_topology(&mut self) {
+        self.reset_weather_detail();
+        keys::configure_system_tools(false,&[]);
         if self.switch_session.current().and_then(|id|self.switch_session.monitor(id)).is_some(){
             // The local switcher's monitor receipt was made before this
             // topology invalidation. Do not bind it to a later identical map.
@@ -3596,6 +3602,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 // Re-publish exact names and force a successful compose
                 // before creating any new input or visibility leases.
                 self.st.display_profiles.replace(now.iter().map(|m|(m.id,m.name.clone())).collect());
+                self.sync_system_tools_key();
                 self.update_drop_access();self.dirty|=topic::ALL;
                 self.after(Tick::RadioBattery,0);
             }
@@ -3903,8 +3910,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     pub(crate) fn hook_policy(&self) -> HookPolicy {
         let mut p=HookPolicy::current(&self.st.cfg, self.run.hook_keys_allowed() && self.failed < GIVE_BACK, self.game);
-        if !self.visible || self.quit { p.menu.notifications=false; p.menu.sound=false; p.ctrl_escape=false;p.custom=smooth_core::custom_shortcuts::Map::EMPTY; }
-        if matches!(self.st.field,Some(Field::CustomShortcut(_))){p.custom=smooth_core::custom_shortcuts::Map::EMPTY;}
+        if !self.visible || self.quit { p.menu.notifications=false; p.menu.sound=false; p.ctrl_escape=false;p.system_tools=false;p.custom=smooth_core::custom_shortcuts::Map::EMPTY; }
+        if matches!(self.st.field,Some(Field::CustomShortcut(_))){p.custom=smooth_core::custom_shortcuts::Map::EMPTY;p.system_tools=false;}
+        if p.system_tools && (self.native_editor.is_some()||!self.display_focus_current()){p.system_tools=false;}
         if p.ctrl_escape {
             static MEDIUM:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
             p.ctrl_escape=self.st.ctrl_esc_gate.permits(*MEDIUM.get_or_init(elevated_input::medium_process),self.native_editor.is_some());
@@ -3914,6 +3922,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     /// Additional opt-ins follow current ownership, visibility and game
     /// policy. The authenticated helper still owns its existing menu keys.
+    pub(crate) fn sync_system_tools_key(&self){
+        let on=self.hook_policy().system_tools&&!self.elevated_owns_win;
+        let monitors=if on {self.screens.iter().map(|s|s.m.id).collect()}else{Vec::new()};
+        keys::configure_system_tools(on,&monitors);
+    }
     fn sync_discrete_shortcuts(&self) {
         let policy=self.hook_policy();
         let local=policy.local_menu(self.elevated_owns_win);
@@ -3921,6 +3934,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         keys::SOUND_G.store(local.sound_g, std::sync::atomic::Ordering::SeqCst);
         keys::SOUND.store(local.sound, std::sync::atomic::Ordering::SeqCst);
         keys::CTRL_ESCAPE.store(policy.ctrl_escape&&!self.elevated_owns_win, std::sync::atomic::Ordering::SeqCst);
+        self.sync_system_tools_key();
         if self.elevated_owns_win {
             if let Some(broker)=&self.elevated_broker { broker.policy(policy.menu); }
         }
@@ -4605,6 +4619,13 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub(crate) fn clipboard_preview_visible(&self) -> bool {
         self.visible && self.panel() == Some(&What::Clips)
     }
+    fn reset_weather_detail(&mut self) {
+        if self.panel() == Some(&What::Weather) || self.st.weather_detail.selected().is_some() {
+            self.st.weather_detail.refresh(None);
+            self.dirty |= topic::WEATHER;
+        }
+    }
+    pub(crate) fn weather_detail_visible(&self) -> bool { self.visible && !self.quit }
     pub fn panel(&self) -> Option<&What> {
         self.shown.panel.as_ref().map(|p| &p.what)
     }
@@ -4644,6 +4665,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// keyboard later; this avoids wallpaper engines seeing our monitor-sized input HWND as
     /// a foreground fullscreen application just because a volume slider or a menu opened.
     pub fn open_with_keyboard(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>, keyboard: bool) {
+        self.reset_weather_detail();
         self.st.clip_qr = None;
         if self.panel()==Some(&What::Notebook){self.book_save();}
         self.retire_battery_edits();
@@ -4745,6 +4767,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        self.reset_weather_detail();
         self.st.clip_qr = None;
         self.retire_rollback_preview();
         self.retire_battery_edits();
@@ -5045,6 +5068,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     pub fn close(&mut self, back: bool) { self.close_inner(back, true); }
     pub(crate) fn close_after_switch(&mut self) { self.close_inner(false, false); }
     fn close_inner(&mut self, back: bool, cancel_switch: bool) {
+        self.reset_weather_detail();
         self.st.clip_qr = None;
         self.status_focus_next=None;
         self.panel_merge_focus_next=None;
@@ -6322,7 +6346,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let keys = |c: &Config| {
             let g = &c.general;
             (g.win_key, g.elevated_input, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard,
-                g.notifications_key && c.home.notifications, (g.sound_key,g.sound_win_g),g.ctrl_esc_key,
+                g.notifications_key && c.home.notifications, (g.sound_key,g.sound_win_g),(g.ctrl_esc_key,g.system_tools_key),
                 g.shortcuts.clone(),c.feeds.clipboard,c.home.notifications)
         };
         let strip = |c: &Config| (c.bar.edge_offset, c.look.compact, c.bar.reserve_space, c.bar.hide);
@@ -6350,6 +6374,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         }
         if was.weather.town != now.weather.town {
             self.weather_refresh.invalidate();
+            self.reset_weather_detail();
             self.st.diagnostics.weather = None;
             self.st.weather = None;
             self.st.towns.clear();

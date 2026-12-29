@@ -108,6 +108,8 @@ impl Role {
 pub fn action_available(st: &State, act: &Act) -> bool {
     match act {
         Act::None | Act::SettingsGrip => false,
+        Act::SystemTool(t)=>st.cfg.general.system_tools_key && smooth_platform::system_tools::available(*t),
+        Act::Open(What::Menu(Menu::SystemTools))=>st.cfg.general.system_tools_key,
         Act::Field(_) | Act::WifiPasswordField(_) => st.field_for_action(act).is_some(),
         Act::StashCopy(id)|Act::StashDelete(id)|Act::Open(What::Menu(Menu::Stash(id)))=>
             st.stash.fresh(*id,std::time::Instant::now()).is_some(),
@@ -116,6 +118,7 @@ pub fn action_available(st: &State, act: &Act) -> bool {
         Act::CopyCode(id)=>st.code.as_ref().is_some_and(|c|c.copyable(*id,std::time::Instant::now()) &&
             st.stash.fresh(*id,std::time::Instant::now()).is_some_and(|i|matches!(&i.kind, smooth_core::stash::StashKind::Code{code,from} if code==&c.digits && from==&c.from))),
         Act::StashClearSnapshot(ids)=>crate::views::clips::clear_snapshot(st,std::time::Instant::now()).as_ref()==Some(ids),
+        Act::ForecastDay(day) => st.weather.as_ref().is_some_and(|w| st.weather_detail.current(w, *day)),
         Act::StashQr(target, show) => target.available(st, *show),
         Act::DisplayProfile(edit) => st.display_profiles.valid(&st.cfg.bar,edit),
         Act::WorkspaceSuggestion(_)=>crate::views::settings::workspace_suggestion_action_current(st,act),

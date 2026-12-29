@@ -9,6 +9,7 @@ pub(crate) struct HookPolicy {
     pub alt_tab: bool,
     pub volume: bool,
     pub ctrl_escape: bool,
+    pub system_tools:bool,
     pub custom:smooth_core::custom_shortcuts::Map,
 }
 impl HookPolicy {
@@ -31,6 +32,7 @@ impl HookPolicy {
             alt_tab: on && g.alt_tab,
             volume: normal && g.media_keys,
             ctrl_escape: normal && g.win_key && g.ctrl_esc_key,
+            system_tools:normal&&g.win_key&&g.system_tools_key,
             // The mapping itself is a separate explicit opt-in; its
             // original Windows shortcut may be off. Feature consent remains.
             custom:g.shortcuts.effective(|a|normal&&match a{
@@ -53,6 +55,7 @@ impl HookPolicy {
             Switch(..) | SwitchDone(..) | SwitchKey(..) => self.alt_tab,
             WinBlocked(_) => local.win,
             CtrlEsc(..) => self.ctrl_escape && !elevated_owns,
+            SystemTools(_)=>self.system_tools&&!elevated_owns,
             _ => local.allows(key),
         }
     }
@@ -173,6 +176,20 @@ mod tests {
         assert!(!policy.allows_local(Key::WinBlocked(12), true));
         assert!(!policy.allows_elevated(Key::WinBlocked(12), true, true));
         assert!(!policy.allows_elevated(Key::App(9, false), true, true));
+    }
+    #[test]
+    fn win_x_never_extends_the_elevated_helper_or_native_games_policy(){
+        let mut c=enabled();
+        let key=Key::SystemTools(smooth_platform::keys::SystemToolsEvent{hwnd:1,pid:2,at:3,monitor:4,revision:3});
+        assert!(!HookPolicy::current(&c,true,false).allows_local(key,false));
+        c.general.system_tools_key=true;
+        assert!(HookPolicy::current(&c,true,false).allows_local(key,false));
+        assert!(!HookPolicy::current(&c,true,false).allows_local(key,true));
+        assert!(!HookPolicy::current(&c,true,false).allows_elevated(key,true,true));
+        assert!(!HookPolicy::current(&c,false,false).allows_local(key,false));
+        assert!(!HookPolicy::current(&c,true,true).allows_local(key,false));
+        c.general.win_key=false;
+        assert!(!HookPolicy::current(&c,true,false).allows_local(key,false));
     }
     #[test]
     fn new_shortcuts_require_current_opt_in_feature_and_owner() {

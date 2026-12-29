@@ -57,23 +57,24 @@ pub fn downgrade_store(kind: Kind, raw: Vec<u8>) -> io::Result<()> {
             _ => old == again,
         }
     }
-    fn checked<T: DeserializeOwned + Serialize>(raw: Vec<u8>) -> io::Result<()> {
+    fn checked<T: DeserializeOwned + Serialize>(kind: Kind, raw: Vec<u8>) -> io::Result<()> {
         let read = store::decode_text(raw);
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
         if read.bad_encoding { return Err(invalid()); }
         let original: serde_json::Value = serde_json::from_str(&read.text).map_err(|_| invalid())?;
+        if !crate::rollback_schema_183::owned(kind, &original) { return Err(invalid()); }
         let typed: T = serde_json::from_str(&read.text).map_err(|_| invalid())?;
         let again = serde_json::to_value(typed).map_err(|_| invalid())?;
         if preserved(&original, &again) { Ok(()) } else { Err(invalid()) }
     }
     match kind {
-        Kind::Todos => checked::<Vec<Todo>>(raw),
-        Kind::Events => checked::<Vec<OwnEvent>>(raw),
-        Kind::HiddenEvents => checked::<Vec<HiddenEvent>>(raw),
-        Kind::Stash => checked::<Stash>(raw),
-        Kind::Screen => checked::<ScreenTime>(raw),
-        Kind::Opens => checked::<HashMap<String, u64>>(raw),
-        Kind::Timer => checked::<store::KeptTimer>(raw),
+        Kind::Todos => checked::<Vec<Todo>>(kind, raw),
+        Kind::Events => checked::<Vec<OwnEvent>>(kind, raw),
+        Kind::HiddenEvents => checked::<Vec<HiddenEvent>>(kind, raw),
+        Kind::Stash => checked::<Stash>(kind, raw),
+        Kind::Screen => checked::<ScreenTime>(kind, raw),
+        Kind::Opens => checked::<HashMap<String, u64>>(kind, raw),
+        Kind::Timer => checked::<store::KeptTimer>(kind, raw),
     }
 }
 

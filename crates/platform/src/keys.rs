@@ -27,6 +27,8 @@ pub enum Key {
     /// Win+1…9, counted from 0; with Shift: a new window.
     App(usize, bool),
     Quick,
+    /// Physical local Win+X, exact captured foreground and monitor; never a helper frame.
+    SystemTools(SystemToolsEvent),
     /// Win+N: the enabled Notifications tab.
     Notifications,
     /// Win+Ctrl+V: the per-app volume mixer.
@@ -46,6 +48,9 @@ pub enum Key {
     Mute,
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct SystemToolsEvent {pub hwnd:isize,pub pid:u32,pub at:u32,pub monitor:isize,pub revision:u64}
+
 pub static WIN: AtomicBool = AtomicBool::new(false);
 /// Games keep Windows combinations; only bare Win opens Smooth Start there.
 pub static WIN_ALONE: AtomicBool = AtomicBool::new(false);
@@ -56,6 +61,38 @@ pub static NOTIFICATIONS: AtomicBool = AtomicBool::new(false);
 pub static SOUND_G: AtomicBool = AtomicBool::new(false);
 pub static SOUND: AtomicBool = AtomicBool::new(false);
 pub static CTRL_ESCAPE: AtomicBool = AtomicBool::new(false);
+// One atomic grants the local setting and its revision together. A delayed
+// physical event cannot inherit a disable/re-enable or helper handover.
+static SYSTEM_TOOLS_POLICY:AtomicU64=AtomicU64::new(0);
+fn next_system_tools_policy(old:u64,on:bool)->Option<u64>{
+    if old==u64::MAX||old&1==u64::from(on){return None;}
+    Some((old&!1).checked_add(2).map(|rev|rev|u64::from(on)).unwrap_or(u64::MAX))
+}
+static SYSTEM_TOOLS_MONITORS:std::sync::Mutex<Vec<isize>>=std::sync::Mutex::new(Vec::new());
+fn set_system_tools_policy(on:bool){
+    let _=SYSTEM_TOOLS_POLICY.fetch_update(SeqCst,SeqCst,|old|next_system_tools_policy(old,on));
+}
+/// A disabled bar monitor must keep native Win+X, not swallow a shortcut
+/// for a nonexistent Smooth input scene. Publish the exact live allowlist.
+pub fn configure_system_tools(on:bool,monitors:&[isize]){
+    let Ok(mut current)=SYSTEM_TOOLS_MONITORS.lock()else{set_system_tools_policy(false);return;};
+    let wanted=if on{monitors}else{&[]};
+    if current.as_slice()!=wanted {
+        set_system_tools_policy(false);
+        current.clear();current.extend_from_slice(wanted);
+    }
+    set_system_tools_policy(on&&!wanted.is_empty());
+}
+fn system_tools_monitor(e:SystemToolsEvent)->bool{
+    SYSTEM_TOOLS_MONITORS.try_lock().is_ok_and(|list|list.contains(&e.monitor))
+}
+fn system_tools_revision()->Option<u64>{
+    let policy=SYSTEM_TOOLS_POLICY.load(SeqCst);
+    (policy!=u64::MAX&&policy&1!=0).then_some(policy)
+}
+// Keep an already swallowed X until its physical release even if the last
+// local setting is revoked while it is held. No fresh capture during stop.
+static SYSTEM_TOOLS_HELD:AtomicBool=AtomicBool::new(false);
 /// Gesture capture belongs to the specific physical Alt+Tab sequence, not a
 /// mutable UI-visible boolean. Never let delayed UI completion clear a new one.
 static SWITCH_CAPTURE: smooth_core::switch_capture::SwitchCapture = smooth_core::switch_capture::SwitchCapture::new();
@@ -169,6 +206,7 @@ struct On {
     sound_g: bool,
     /// Read-only eligible foreground proof for this physical Esc-down.
     ctrl_escape: Option<(isize,u32)>,
+    system_tools:Option<SystemToolsEvent>,
     switching: u64,
 }
 
@@ -384,6 +422,9 @@ impl Machine {
             self.win_async = false;
             self.win_at = now;
         }
+        // An independent synthetic X is native input, not a physical release
+        // of a captured Win+X. It must not retire or inherit that capture.
+        if injected&&vk==VK_X.0&&self.discrete[VK_X.0 as usize]{return Verdict::default();}
         let i = vk as usize & 255;
         let was = std::mem::replace(&mut self.down[i], down);
         if self.native_discrete[i] {
@@ -397,7 +438,7 @@ impl Machine {
             return Verdict { swallow: true, ..Default::default() };
         }
         let mut out = self.decide(vk, down, was, on, injected);
-        if matches!(out.key, Some(Key::Notifications | Key::Sound | Key::CtrlEsc(..))) {
+        if matches!(out.key, Some(Key::Notifications | Key::Sound | Key::CtrlEsc(..) | Key::SystemTools(_))) {
             self.discrete[i] = true;
             self.discrete_at[i]=now;
         } else if down && !was && !out.swallow && self.discrete_chord(vk) {
@@ -421,7 +462,7 @@ impl Machine {
         out
     }
     fn discrete_chord(&self,vk:u16)->bool {
-        self.win && (vk==VK_N.0 || vk==VK_G.0 || vk==VK_V.0 && self.ctrl)
+        self.win && (vk==VK_N.0 || vk==VK_G.0 || vk==VK_X.0 || vk==VK_V.0 && self.ctrl)
             || vk==VK_ESCAPE.0 && self.ctrl && !self.win
     }
     /// A target kept from Windows has no reliable async-down evidence of
@@ -567,6 +608,7 @@ impl Machine {
             if down && !was && on.win && self.win_armed && !self.win_modified
                 && (!on.win_alone || on.sound_g && vk==VK_G.0) && !self.alt && !self.shift {
                 let key = match (vk, self.ctrl) {
+                    (0x58, false) if !injected&&self.win_by_hand => on.system_tools.map(Key::SystemTools),
                     (0x4e, false) if on.notifications => Some(Key::Notifications),
                     (0x47, false) if on.sound && on.sound_g => Some(Key::Sound),
                     (0x56, true) if on.sound && !on.sound_g => Some(Key::Sound),
@@ -691,6 +733,27 @@ pub fn custom_current(e:CustomEvent)->bool{
         &&(unsafe{GetTickCount64()}as u32).wrapping_sub(e.at)<=1200
         &&custom_origin()==Some((e.hwnd,e.pid))
         &&custom::current(e)
+}
+// Fail closed also for the root-owner process; a lower/equal integrity
+// observation alone is not consent to use the local feature in elevated UI.
+fn system_tools_origin()->Option<(isize,u32)>{
+    let (h,pid)=custom_origin()?;
+    let root=crate::wins::root_owner(h);
+    let root_pid=crate::wins::pid(crate::util::hwnd(root));
+    if crate::wins::confirmed_elevated(pid)!=Some(false)||
+        crate::wins::confirmed_elevated(root_pid)!=Some(false){return None;}
+    (unsafe{let f=GetForegroundWindow();crate::util::id(f)==h&&crate::wins::pid(f)==pid}
+        &&crate::wins::root_owner(h)==root&&crate::wins::pid(crate::util::hwnd(root))==root_pid).then_some((h,pid))
+}
+fn system_tools_hook_current(e:SystemToolsEvent)->bool{
+    !PHYSICAL_ONLY.load(SeqCst)&&WANTED.load(SeqCst)&&system_tools_revision()==Some(e.revision)
+        &&WIN.load(SeqCst)&&!WIN_ALONE.load(SeqCst)&&system_tools_monitor(e)
+        &&unsafe{let h=GetForegroundWindow();crate::util::id(h)==e.hwnd&&crate::wins::pid(h)==e.pid}
+        &&system_tools_revision()==Some(e.revision)
+}
+pub fn system_tools_current(e:SystemToolsEvent)->bool{
+    system_tools_hook_current(e)&&(unsafe{GetTickCount64()}as u32).wrapping_sub(e.at)<=1200
+        &&system_tools_origin()==Some((e.hwnd,e.pid))&&system_tools_hook_current(e)
 }
 fn custom_hook_current(e:CustomEvent)->bool{
     !PHYSICAL_ONLY.load(SeqCst)&&WANTED.load(SeqCst)&&custom::current(e)
@@ -817,6 +880,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                     sound_g: SOUND_G.load(SeqCst),
                     sound: WANTED.load(SeqCst) && SOUND.load(SeqCst),
                     ctrl_escape:None,
+                    system_tools:None,
                     switching: active_switch(),
                 };
                 let mut verdict = STATE.with_borrow_mut(|(m, post)| {
@@ -861,7 +925,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         // hook observed it; never take only its repeat.
                         m.alt_route=AltRoute::Native;
                     }
-                    if down && !injected && matches!(v,VK_N|VK_V|VK_G|VK_ESCAPE) {
+                    if down && !injected && matches!(v,VK_N|VK_V|VK_G|VK_X|VK_ESCAPE) {
                         m.reconcile_discrete_target(v.0,k.time,held(v));
                     }
                     if down && !injected && !privileged && v==VK_ESCAPE && on.win&&!on.win_alone
@@ -870,6 +934,19 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         && WANTED.load(SeqCst) && CTRL_ESCAPE.load(SeqCst) {
                         let origin=ctrl_escape_origin();
                         if WANTED.load(SeqCst)&&CTRL_ESCAPE.load(SeqCst){on.ctrl_escape=origin;}
+                    }
+                    if down&&!injected&&!privileged&&v==VK_X&&on.win&&!on.win_alone
+                        &&m.win&&m.win_by_hand&&m.win_armed&&!m.win_modified&&!m.shift&&!m.alt&&!m.ctrl
+                        &&!m.down[v.0 as usize]&&!m.native_discrete[v.0 as usize]&&!m.discrete[v.0 as usize]
+                        &&WANTED.load(SeqCst)&&post.is_some(){
+                        if let Some(revision)=system_tools_revision().filter(|_|WIN.load(SeqCst)) {
+                        if let Some((hwnd,pid))=system_tools_origin(){
+                            let mut point=POINT::default();
+                            if GetCursorPos(&mut point).is_ok(){
+                                let e=SystemToolsEvent{hwnd,pid,at:k.time,monitor:crate::util::monitor_at(point.x,point.y),revision};
+                                if e.monitor!=0&&system_tools_hook_current(e){on.system_tools=Some(e);}
+                            }
+                        }}
                     }
                     if !privileged{
                         let sample=CustomSample{ctrl:held(VK_CONTROL),shift:held(VK_SHIFT),
@@ -890,13 +967,21 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                             CustomDecision::Fire(event)=>return Verdict{swallow:true,mask:false,key:Some(Key::Custom(event))},
                         }
                     }
-                    m.step_at(v.0, down, &on, k.time, injected)
+                    let out=m.step_at(v.0, down, &on, k.time, injected);
+                    if !privileged&&v==VK_X{SYSTEM_TOOLS_HELD.store(m.discrete[VK_X.0 as usize],SeqCst);}
+                    out
                 });
                 if let Some(Key::Custom(event))=verdict.key{
                     if !custom_hook_current(event){
                         STATE.with_borrow_mut(|(m,_)|{
                             m.custom.refuse_initial(vk.0);custom::set_held(m.custom.has_capture());
                         });
+                        verdict=Verdict::default();
+                    }
+                }
+                if let Some(Key::SystemTools(e))=verdict.key {
+                    if !system_tools_hook_current(e){
+                        STATE.with_borrow_mut(|(m,_)|m.refuse_discrete(vk.0));
                         verdict=Verdict::default();
                     }
                 }
@@ -928,7 +1013,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                         }
                     } else {
                         let marked=mask_key();
-                        if !marked && matches!(verdict.key, Some(Key::Notifications | Key::Sound)) {
+                        if !marked && matches!(verdict.key, Some(Key::Notifications | Key::Sound | Key::SystemTools(_))) {
                             STATE.with_borrow_mut(|(m,_)|m.refuse_discrete(vk.0));
                             verdict=Verdict::default();
                         }
@@ -956,9 +1041,12 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if is_win && crate::shell_trace::enabled() {
                     crate::shell_trace::note("win.verdict", [verdict.swallow as i64, verdict.mask as i64, matches!(verdict.key, Some(Key::Win)) as i64, matches!(verdict.key, Some(Key::WinBlocked(_))) as i64, on.win as i64]);
                 }
+                if !privileged&&vk==VK_X {
+                    SYSTEM_TOOLS_HELD.store(STATE.with_borrow(|(m,_)|m.discrete[VK_X.0 as usize]),SeqCst);
+                }
                 // When the last configured local hook was disabled during a
                 // captured chord, let its actual release finish before unhooking.
-                if !privileged&&!WANTED.load(SeqCst)&&!custom::held(){PostQuitMessage(0);}
+                if !privileged&&!WANTED.load(SeqCst)&&!custom::held()&&!SYSTEM_TOOLS_HELD.load(SeqCst){PostQuitMessage(0);}
                 if verdict.swallow {
                     return LRESULT(1);
                 }
@@ -990,6 +1078,7 @@ pub fn start(post: Post<Key>) {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         STATE.set((Machine::default(), Some(post)));
         custom::set_held(false);
+        SYSTEM_TOOLS_HELD.store(false,SeqCst);
         let mut m = MSG::default();
         // PostThreadMessage(WM_QUIT) must work even if disable follows installation immediately.
         let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
@@ -1007,6 +1096,7 @@ pub fn start(post: Post<Key>) {
         }
         let _ = UnhookWindowsHookEx(h);
         custom::set_held(false);
+        SYSTEM_TOOLS_HELD.store(false,SeqCst);
         THREAD.store(0, SeqCst);
     });
     let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
@@ -1022,6 +1112,7 @@ pub fn start_elevated(post: Post<Key>) -> bool {
     SOUND_G.store(false, SeqCst);
     SOUND.store(false, SeqCst);
     CTRL_ESCAPE.store(false,SeqCst);
+    configure_system_tools(false,&[]);
     ALT_TAB.store(false, Relaxed);
     VOLUME.store(false, Relaxed);
     start(post);
@@ -1038,11 +1129,13 @@ pub fn needs_start() -> bool {
 pub fn stop_when_custom_idle(){
     WANTED.store(false,SeqCst);
     cancel_switching();
-    if !custom::held(){stop();}
+    if !custom::held()&&!SYSTEM_TOOLS_HELD.load(SeqCst){stop();}
 }
 /// Remove the hook entirely, for example during shutdown or handover.
 pub fn stop() {
     configure_custom(smooth_core::custom_shortcuts::Map::EMPTY);
+    configure_system_tools(false,&[]);
+    SYSTEM_TOOLS_HELD.store(false,SeqCst);
     WANTED.store(false, SeqCst);
     cancel_switching();
     let t = THREAD.load(SeqCst);
@@ -1062,7 +1155,7 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const ALL: On = On { win: true, win_alone: false, alt_tab: true, volume: true, clips: true, notifications: false, sound: false, sound_g:false, ctrl_escape:None, switching: 0 };
+    const ALL: On = On { win: true, win_alone: false, alt_tab: true, volume: true, clips: true, notifications: false, sound: false, sound_g:false, ctrl_escape:None, system_tools:None,switching: 0 };
     #[test]
     fn game_bar_replacement_is_exclusive_and_repeat_safe(){
         for alone in [false,true]{
@@ -1087,6 +1180,53 @@ mod tests {
     const ALT: u16 = VK_LMENU.0;
     const TAB: u16 = VK_TAB.0;
 
+    #[test]
+    fn system_tools_policy_revokes_old_capture_without_refreshing_equal_settings(){
+        let first=next_system_tools_policy(0,true).unwrap();
+        assert_eq!(first,3);
+        assert_eq!(next_system_tools_policy(first,true),None);
+        let off=next_system_tools_policy(first,false).unwrap();
+        let again=next_system_tools_policy(off,true).unwrap();
+        assert_ne!(again,first);assert_eq!(again&1,1);
+        assert_eq!(next_system_tools_policy(u64::MAX-1,true),Some(u64::MAX));
+        assert_eq!(next_system_tools_policy(u64::MAX,true),None);
+    }
+    #[test]
+    fn win_x_capture_is_one_shot_physical_and_native_when_ineligible(){
+        let event=SystemToolsEvent{hwnd:31,pid:27,at:1,monitor:2,revision:3};
+        let on=On{system_tools:Some(event),..ALL};
+        let x=VK_X.0;
+        let chord=[(LWIN,true),(x,true),(x,true),(x,false),(LWIN,false)];
+        for native in [ALL,On{win:false,..on},On{win_alone:true,..on}] {
+            assert!(run(&mut Machine::default(),&native,&chord).iter().all(|v|*v==Verdict::default()));
+        }
+        let actual=run(&mut Machine::default(),&on,&chord);
+        assert_eq!(actual[1],Verdict{swallow:true,mask:true,key:Some(Key::SystemTools(event))});
+        assert!(actual[2].swallow&&actual[3].swallow&&actual[2..].iter().all(|v|v.key.is_none()));
+        for modifier in [VK_LSHIFT.0,VK_LMENU.0,VK_LCONTROL.0,VK_RWIN.0]{
+            let a=run(&mut Machine::default(),&on,&[(LWIN,true),(modifier,true),(x,true),(x,false)]);
+            assert_eq!(a[2],Verdict::default());
+        }
+        let mut m=Machine::default();m.step(LWIN,true,&on);
+        assert_eq!(m.step_at(x,true,&on,1,true),Verdict::default());
+        let mut m=Machine::default();m.step_at(LWIN,true,&on,1,true);
+        assert_eq!(m.step(x,true,&on),Verdict::default());
+        let mut m=Machine::default();m.step(LWIN,true,&on);m.step(x,true,&on);
+        assert_eq!(m.step_at(x,false,&on,2,true),Verdict::default());
+        assert!(m.step(x,true,&on).swallow);
+        assert!(m.step(x,false,&on).swallow);
+        // A disabled, refused or native press cannot become Smooth on repeat.
+        for refused in [false,true] {
+            let mut m=Machine::default();m.step(LWIN,true,&on);
+            if refused {assert_eq!(m.step(x,true,&on).key,Some(Key::SystemTools(event)));m.refuse_discrete(x);}
+            else {assert_eq!(m.step(x,true,&ALL),Verdict::default());}
+            assert_eq!(m.step(x,true,&on),Verdict::default());
+            assert_eq!(m.step(x,false,&on),Verdict::default());
+        }
+        let mut m=Machine::default();m.step(LWIN,true,&on);m.step(x,true,&on);
+        assert!(m.step(x,true,&ALL).swallow);
+        assert!(m.step(x,false,&ALL).swallow);
+    }
     #[test]
     fn new_discrete_chords_are_opt_in_and_keep_native_modifier_variants() {
         let n=VK_N.0; let v=VK_V.0; let c=VK_LCONTROL.0;

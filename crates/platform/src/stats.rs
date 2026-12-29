@@ -27,6 +27,8 @@ pub struct Disk {
 pub struct Stats {
     /// 0–1.
     pub cpu: f32,
+    /// Seconds since Windows boot, sampled only with the existing statistics.
+    pub uptime: Option<i64>,
     pub mem_used: u64,
     pub mem_total: u64,
     pub disks: Vec<Disk>,
@@ -90,7 +92,8 @@ impl Sampler {
         let (mut disks, mounts) = if capacity { read_disks(activity) } else { (vec![], vec![]) };
         if activity { self.measure_disks(&mut disks, mounts); }
         else { self.clear_disk_activity(); }
-        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks, down, up }
+        let uptime = Some((unsafe { GetTickCount64() } / 1000) as i64);
+        Stats { uptime, cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks, down, up }
     }
 
     /// Close PDH and drop every baseline when activity is no longer demanded,

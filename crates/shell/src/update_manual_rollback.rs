@@ -157,13 +157,15 @@ fn compatible_183(root: &Path) -> Result<(), String> {
     }
     if let Some(raw) = optional_data(&root.join("calendar-reminders.json"), 192 * 1024)
         .map_err(|_| rejected_store("Calendar notifications"))? {
+        let value: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| rejected_store("Calendar notifications"))?;
+        if !smooth_core::rollback_schema_183::reminder_ledger(&value) { return Err(rejected_store("Calendar notifications")); }
         let ledger: smooth_core::calendar_reminders::Ledger =
-            serde_json::from_slice(&raw).map_err(|_| rejected_store("Calendar notifications"))?;
+            serde_json::from_value(value).map_err(|_| rejected_store("Calendar notifications"))?;
         if !ledger.valid() { return Err(rejected_store("Calendar notifications")); }
     }
     if let Some(raw) = optional_data(&root.join("notes-settings.json"), 1024 * 1024)
         .map_err(|_| rejected_store("Notes"))? {
-        if !serde_json::from_slice::<serde_json::Value>(&raw).is_ok_and(|v| v.is_object()) {
+        if !serde_json::from_slice::<serde_json::Value>(&raw).is_ok_and(|v| smooth_core::rollback_schema_183::note_preferences(&v)) {
             return Err(rejected_store("Notes"));
         }
     }
@@ -174,7 +176,8 @@ fn compatible_183(root: &Path) -> Result<(), String> {
     }
     if let Some(raw) = optional_data(&root.join("previous-session.json"), 128 * 1024)
         .map_err(|_| rejected_store("Restore apps"))? {
-        if smooth_core::owned_data::parse_snapshot::<Vec<String>>(raw).is_err() {
+        if !smooth_core::owned_data::parse_snapshot::<serde_json::Value>(raw)
+            .is_ok_and(|v| smooth_core::rollback_schema_183::resume_list(&v)) {
             return Err(rejected_store("Restore apps"));
         }
     }

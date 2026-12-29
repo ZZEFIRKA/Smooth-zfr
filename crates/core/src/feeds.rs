@@ -62,6 +62,62 @@ pub struct Weather {
     pub hours: Vec<(u8, f32, Sky, f32)>,
     /// Date, low, high, sky.
     pub days: Vec<(Date, f32, f32, Sky)>,
+    /// Already-fetched provider-local future hours, sampled at 03:00–21:00.
+    pub drilldown: Vec<(Date, HourReading)>,
+}
+
+pub type HourReading = (u8, f32, Sky, f32);
+pub const WEATHER_SHOWN_DAYS: usize = 5;
+
+impl Weather {
+    pub fn detail_hours(&self, date: Date) -> impl Iterator<Item = &HourReading> {
+        self.drilldown.iter().filter(move |(d, _)| *d == date).map(|(_, reading)| reading)
+    }
+
+    fn detail_available(&self, date: Date) -> bool {
+        self.days.iter().take(WEATHER_SHOWN_DAYS).any(|d| d.0 == date)
+            && self.detail_hours(date).next().is_some()
+    }
+}
+
+/// A detail action addresses a date and exact rendered forecast/panel, never a row index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForecastDay {
+    date: Date,
+    epoch: u64,
+    selected: bool,
+}
+
+#[derive(Default)]
+pub struct ForecastDetail {
+    epoch: u64,
+    selected: Option<Date>,
+}
+
+impl ForecastDetail {
+    pub fn selected(&self) -> Option<Date> { self.selected }
+
+    pub fn target(&self, forecast: &Weather, date: Date) -> Option<ForecastDay> {
+        forecast.detail_available(date).then_some(ForecastDay {
+            date, epoch: self.epoch, selected: self.selected == Some(date),
+        })
+    }
+
+    pub fn current(&self, forecast: &Weather, target: ForecastDay) -> bool {
+        self.target(forecast, target.date) == Some(target)
+    }
+
+    pub fn toggle(&mut self, forecast: &Weather, target: ForecastDay) -> bool {
+        if !self.current(forecast, target) { return false; }
+        self.selected = (!target.selected).then_some(target.date);
+        self.epoch = self.epoch.wrapping_add(1);
+        true
+    }
+
+    pub fn refresh(&mut self, forecast: Option<&Weather>) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.selected = self.selected.filter(|d| forecast.is_some_and(|w| w.detail_available(*d)));
+    }
 }
 
 // Only the provider's plain local ISO fields, not another date/time or a
@@ -109,17 +165,30 @@ pub fn weather(json: &str) -> Option<Weather> {
     let current_sky = sky(c["weather_code"].as_i64()?);
     let day = match c["is_day"].as_i64()? { 0 => false, 1 => true, _ => return None };
     let h = &v["hourly"];
-    let hours = h["time"]
-        .as_array()?
-        .iter()
-        .enumerate()
-        .filter_map(|(i, t)| {
-            let at = forecast_hour(t)?;
-            if at < now { return None; }
-            Some((at.1, temperature(&h["temperature_2m"][i])?, sky(h["weather_code"][i].as_i64()?), percent(&h["precipitation_probability"][i])?))
-        })
-        .take(24)
-        .collect();
+    let rows = |i: usize, t: &Value| {
+        let at = forecast_hour(t)?;
+        let reading = (at.1, temperature(&h["temperature_2m"][i])?,
+            sky(h["weather_code"][i].as_i64()?), percent(&h["precipitation_probability"][i])?);
+        Some((at, reading))
+    };
+    let times = h["time"].as_array()?;
+    // Keep the old 24-reading default exactly, including its provider-local midnight boundary.
+    let hours = times.iter().enumerate().filter_map(|(i, t)| {
+        let (at, reading) = rows(i, t)?;
+        (at >= now).then_some(reading)
+    }).take(24).collect();
+    // Existing 7-day payload, no new query, capped at six future dates × seven slots.
+    let mut drilldown = std::collections::BTreeMap::new();
+    let last = now.0.add(6);
+    for (i, t) in times.iter().enumerate() {
+        let Some(((d, hour), reading)) = rows(i, t) else { continue; };
+        if d > now.0 && d <= last && hour > 0 && hour % 3 == 0
+            && t.as_str().is_some_and(|s| s.ends_with(":00"))
+        {
+            drilldown.entry((d, hour)).or_insert(reading);
+        }
+    }
+    let drilldown = drilldown.into_iter().map(|((date, _), reading)| (date, reading)).collect();
     let d = &v["daily"];
     let days = d["time"]
         .as_array()?
@@ -140,6 +209,7 @@ pub fn weather(json: &str) -> Option<Weather> {
         day,
         hours,
         days,
+        drilldown,
     })
 }
 
@@ -257,6 +327,45 @@ mod tests {
         assert_eq!(w.hours.len(), 24);
         assert_eq!(w.hours[0], (7, 31.0, Sky::Clear, 0.0));
         assert_eq!(w.hours[23], (6, 54.0, Sky::Clear, 0.0));
+    }
+
+    #[test]
+    fn drilldown_requires_exact_provider_dates_and_real_sampled_readings() {
+        let mut j = freezing_forecast();
+        let today = Date::new(2026, 12, 24);
+        let tomorrow = today.add(1);
+        j["hourly"] = serde_json::json!({
+            "time": ["2026-12-24T11:00", "2026-12-25T06:00", "2026-12-25T03:00", "2026-12-25T03:00",
+                "2026-12-25T09:15", "2026-12-25T12:00", "2026-12-26T06:00", "2026-12-31T03:00"],
+            "temperature_2m": [30, 7, 0, 100, 91, null, 2, 1],
+            "weather_code": vec![0; 8], "precipitation_probability": vec![0; 8]
+        });
+        let w = weather(&j.to_string()).unwrap();
+        assert_eq!(w.hours.len(), 7); // The old first-24 ordering and duplicate handling are untouched.
+        assert_eq!(w.detail_hours(tomorrow).copied().collect::<Vec<_>>(), [
+            (3, 0.0, Sky::Clear, 0.0), (6, 7.0, Sky::Clear, 0.0)
+        ]);
+        assert_eq!(w.detail_hours(today).count(), 0);
+        assert_eq!(w.detail_hours(today.add(2)).count(), 1);
+        assert_eq!(w.detail_hours(today.add(7)).count(), 0);
+
+        let mut detail = ForecastDetail::default();
+        assert!(detail.target(&w, today.add(2)).is_none()); // No valid visible daily row.
+        let open = detail.target(&w, tomorrow).unwrap();
+        assert!(detail.toggle(&w, open));
+        assert_eq!(detail.selected(), Some(tomorrow));
+        assert!(!detail.toggle(&w, open));
+        let rendered = detail.target(&w, tomorrow).unwrap();
+        detail.refresh(Some(&w));
+        assert_eq!(detail.selected(), Some(tomorrow));
+        assert!(!detail.toggle(&w, rendered));
+        let close = detail.target(&w, tomorrow).unwrap();
+        assert!(detail.toggle(&w, close));
+        assert_eq!(detail.selected(), None);
+        let previous_place = detail.target(&w, tomorrow).unwrap();
+        detail.refresh(None);
+        assert!(!detail.toggle(&w, previous_place));
+        assert_eq!(detail.selected(), None);
     }
 
     #[test]

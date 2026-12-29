@@ -1609,7 +1609,7 @@ impl App {
         self.last_ime=None;
         let recording=matches!(self.st.field,Some(Field::CustomShortcut(_)))||matches!(f,Some(Field::CustomShortcut(_)));
         self.st.field = f;
-        if recording {keys::configure_custom(self.hook_policy().custom);}
+        if recording {keys::configure_custom(self.hook_policy().custom);self.sync_system_tools_key();}
         if let Some(f) = f {
             self.st.drafts.entry(f).or_default();
         }
@@ -2241,6 +2241,19 @@ impl App {
             Key::Search => toggle(self, What::Start, false),
             Key::Clips => toggle(self, What::Clips, false),
             Key::Quick => toggle(self, What::Quick(Quick::Main), false),
+            Key::SystemTools(event)=>{
+                if !keys::system_tools_current(event)||!self.local_anchor_inputs_current(){return;}
+                let m=event.monitor;
+                let Some(screen)=self.screen(m).filter(|s|s.profile_inputs_ready())else{return;};
+                // Use the captured monitor and its actual bar position, not a
+                // newer cursor sample. Never modify its configured layout.
+                let (x,y)=screen.island(Island::Apps).map(|r|(r.x+8.0,r.cy()))
+                    .unwrap_or((8.0,if self.st.cfg.bar.edge==smooth_core::config::Edge::Bottom{screen.ctx.h-1.0}else{1.0}));
+                let target=What::Menu(Menu::SystemTools);
+                if self.shown.menu.as_ref().is_some_and(|p|p.what==target&&p.monitor==m){self.close_menu();return;}
+                self.cancel_switch_for_action();
+                self.open_menu_with_keyboard(target,m,x,y,true);
+            }
             Key::Sound => toggle(self, What::Quick(Quick::Sound), false),
             Key::Notifications => {
                 if !self.st.cfg.home.notifications { return; }

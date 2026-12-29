@@ -7,18 +7,18 @@ ports, not an upstream merge or claims of full 0.7.1 parity. Read the upstream
 changelog alongside this ledger; the separate, off-repository impact graph is
 an aid for finding sources/tests, not proof of activation or coverage.
 
-| Area | Disposition in the cumulative second review |
+| Area | Disposition in the cumulative third review |
 | --- | --- |
 | Persistent profile, disabled widgets, pins/hidden apps, shortcuts, themes, per-display settings and detached panels | Keep the exact 1.8.3 model and `config.toml` path. New options are opt-in and omitted when inactive. Ignore but do not modify `config-zfr.toml`. No first-run import, layout reset or hidden-widget revival. Test the real loader with a synthetic existing profile. |
 | Sound mixer/advanced routing, Spotify/Discord controls, current media, calendar notification center/reminders, tray, remote-device battery | Fork owns these features. Do not copy upstream variants over them. Native device/account tests remain separate; no new permissions. |
 | Settings | Port existing search field into the wide-screen sidebar and add section/localized-English matching; preserve categories, controls and compact fallback. No upstream import/export, wholesale reset, reorganized Settings, or general profile watcher. |
 | Start, calculator, dates and timers | Port app-only search fallback, safer numeric parsing, explicit ISO date arithmetic and supported timer forms; preserve default sorting and existing Start geometry/start pins. Stopwatch is explicit, never replaces an active timer. Do not claim all upstream date locales, Start sizes/anchors, Windows tools or Everything search. |
 | Alt+Tab, taskbar, multiple displays | Reconcile existing Explorer ownership, bound early readiness/retry, and prevent covering with a stale work epoch. Respect existing Smooth Alt+Tab in fullscreen; fix Shift and cancellation focus. Port explicit same-display filtering, off by default. Existing switcher hover already does not select. More modes, flashing attention, work-area/reservation and wallpaper improvements need separate review. No new elevated helper commands, no UAC bypass; protected system contexts cannot be promised. |
-| Clock, Weather | Port optional date formats leaving Day and seconds unchanged; preserve true zero, reject missing readings, and ignore forecasts from a former selected city. Keep current provider and units. Full seven-day interactive detail/conditions plus opt-in air quality need separate adoption; no new Windows location access. |
+| Clock, Weather | Port optional date formats leaving Day and seconds unchanged; preserve true zero, reject missing readings, and ignore forecasts from a former selected city. Keep current provider and units. Choose an existing forecast day to see its already-fetched sampled hours in the same pane. Full seven-day interactive detail, additional conditions and opt-in air quality need separate adoption; no new Windows location access. |
 | Vault, Clipboard | Port explicit, local QR preview for a selected ordinary HTTPS link. No automatic clipboard export, network scanning or auto-open. Keep old history and ownership. OCR, color transformations, retention controls, and an encryption migration are separate (do not switch stores in a point update). |
-| Notification latency and Electron links, the upstream 0.7.1 point fixes | 1.8.3 already uses bounded 1.5 s polling (not the upstream 0.7.0 folder-watcher regression). Handle-based WAL stamp reading merits a measured test; exact Electron activation still needs click/source/lifetime proof. Do not add a generic Electron callback or overwrite the fork's delivery/permission paths. |
+| Notification latency and Electron links, the upstream 0.7.1 point fixes | 1.8.3 already uses bounded 1.5 s polling (not the upstream 0.7.0 folder-watcher regression). Read DB/WAL attributes from shared handles after the same OS grant, with bounded polling if the stamp is unavailable. Physical WPN timing and exact Electron activation still need independent validation. Do not add a generic Electron callback or overwrite the fork's delivery/permission paths. |
 | Vertical/ends/continuous bar, islands and Windows-like layout | Not ported; requires adaptation to typed per-display anchors and user-owned groups. No default override, folder loss or forced new islands. Existing status reordering stays. |
-| Additional Quick settings, touch, virtual desktops, GPU/stats and Win+X | Not in this checkpoint. Prefer safe local opt-ins (percent labels, GPU, etc.) and keep native fallback/right-click power. Distinct actions, accessibility and idle gating require tests. |
+| Quick settings, stats, Win+X, touch, virtual desktops and GPU | Port off-by-default Quick slider percentages without resizing/replacing the mixer; display Windows uptime only in existing CPU details. Opt-in Win+X offers fixed local Windows tools in ordinary contexts, keeps native elevated/fullscreen fallback and Start right-click power. Other Quick tiles, touch, GPU and desktop islands remain separate. |
 | Appearance, localization, calendar sources and AI changes | Existing styling, independent translation catalogs (including RU/PL), reminders and consent boundaries stay. RTL and alternate calendars, clipboard/OCR, stronger data integrations and broader upstream locales require targeted work rather than file replacement. |
 | Packaging, ARM64/Windows 10 and File Explorer | No version, main, tag, release, installer or production workflow change. Win10 capabilities and ARM64 packaging do not establish support without independent builds and disposable native runtime/upgrade tests. Private Files remains separate. |
 
@@ -28,7 +28,7 @@ See [STABLE-ROLLBACK](STABLE-ROLLBACK.md) for the audited compatibility pair,
 profile preflight, safe failure modes and required Windows acceptance.
 
 Required gates: locked portable tests and MSVC/GNU all-targets; independent
-offscreen Settings, Start and clock tests; on a real physical two-display
+offscreen Settings, Start, clock, QR, Quick and Weather tests; on a real physical two-display
 Windows machine separately check actual Arknights/elevated-window repeated
 Alt+Tab, Escape, taskbar/Explorer restart and registration, retained profiles
 including disabled items, and native OS recovery. Do not consider a compile or

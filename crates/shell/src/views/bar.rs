@@ -1413,7 +1413,7 @@ mod tests {
             threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
         let gfx=smooth_compose::Gfx::new()?;
         let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
-        st.weather=Some(Weather{today:smooth_core::date::Date::new(2026,12,24),temp:1.,feels:1.,wind:0.,humidity:0.,sky:Sky::Clear,day:true,hours:vec![],days:vec![]});
+        st.weather=Some(Weather{today:smooth_core::date::Date::new(2026,12,24),temp:1.,feels:1.,wind:0.,humidity:0.,sky:Sky::Clear,day:true,hours:vec![],days:vec![],drilldown:vec![]});
         st.radio_devices=Some(vec![("receiver:a",Kind::Mouse),("receiver:b",Kind::Headset)].into_iter().map(|(id,kind)|Device{
             id:id.into(),name:"Same name".into(),kind,battery:Some(75),charging:Some(true),source:Source::Hidpp,container:None,estimated:false,
         }).collect());

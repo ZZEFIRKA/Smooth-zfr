@@ -469,6 +469,7 @@ enum TypedControl {
     StatusMove(smooth_core::display_profiles::StatusTarget,smooth_core::status_order::Step),
     CalendarReminderEnabled(bool),
     CalendarReminderLead(u16,bool),
+    ForecastDay(smooth_core::feeds::ForecastDay),
 }
 impl TypedControl{
     fn of(act:&Act)->Option<Self>{
@@ -501,6 +502,7 @@ impl TypedControl{
             Act::StatusMove(target,step)=>Self::StatusMove(target.clone(),step.clone()),
             Act::CalendarReminderEnabled(on)=>Self::CalendarReminderEnabled(*on),
             Act::CalendarReminderLead(minutes,on)=>Self::CalendarReminderLead(*minutes,*on),
+            Act::ForecastDay(day)=>Self::ForecastDay(*day),
             _=>return None,
         })
     }
@@ -521,6 +523,7 @@ enum Activation {
     MediaSeek(u64),
     Taskbar(TaskbarCommand),
     Discord(crate::discord::Voice,bool),
+    SystemTool(smooth_platform::system_tools::Tool),
     Calendar(smooth_core::calendar_sync::CalendarTarget),
     CalendarEventLink(smooth_core::calendar_links::Target),
     CalendarNotice(smooth_core::calendar_reminders::NoticeKey,bool),
@@ -563,6 +566,8 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::Menu(guard.clone(), ActionKey::of(act).unwrap_or(ActionKey::Unsupported))))
     } else if let Some(command)=TaskbarCommand::of(act) {
         Some(ActivationKey(Activation::Taskbar(command)))
+    } else if let Act::SystemTool(tool)=act {
+        Some(ActivationKey(Activation::SystemTool(*tool)))
     } else if let Act::Discord(voice,ears)=act {
         Some(ActivationKey(Activation::Discord(*voice,*ears)))
     } else if let Some(command)=NoteCommand::of(act) {

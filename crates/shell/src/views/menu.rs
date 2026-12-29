@@ -177,6 +177,18 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             ]);
             v
         }
+        Menu::SystemTools => {
+            use smooth_platform::system_tools::{self,Tool};
+            if !st.cfg.general.system_tools_key {return vec![];}
+            Tool::ALL.into_iter().filter(|t|system_tools::available(*t)).map(|t|{
+                let icon=match t {
+                    Tool::Apps=>g::APPS,Tool::Power=>g::POWER,Tool::About=>g::INFO,Tool::Network=>g::NETWORK,
+                    Tool::Devices=>g::SETTINGS,Tool::Disks=>g::DISK,Tool::Events=>g::CLOCK,
+                    Tool::Tasks=>g::SPEED,Tool::Explorer=>g::FOLDER,Tool::PowerShell=>g::WINDOW,
+                };
+                i(icon,tr(t.label()),Act::SystemTool(t))
+            }).collect()
+        },
         Menu::Power => vec![
             i(g::LOCK, tr("Lock"), Act::Session(Session::Lock)),
             i(g::MOON, tr("Sleep"), Act::Session(Session::Sleep)),

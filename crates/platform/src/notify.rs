@@ -194,6 +194,66 @@ fn refresh(l: &UserNotificationListener, access: &mut Access, cache: &mut Cache,
     if !live.load(Ordering::SeqCst) { return false; }
     observe(access, cache, post, allowed(l.GetAccessStatus()))
 }
+type FileStamp = (u64, std::time::SystemTime);
+fn file_stamp(path: &Path) -> std::io::Result<FileStamp> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Path/directory metadata can lag while WPN keeps the WAL open. The
+    // handle asks only for attributes, shares every mode and reads no bytes.
+    let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)?;
+    let m = f.metadata()?;
+    if !m.is_file() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok((m.len(), m.modified()?))
+}
+fn notification_stamp(db: &Path) -> Option<(FileStamp, Option<FileStamp>)> {
+    let main = file_stamp(db).ok()?;
+    let wal = match file_stamp(&db.with_extension("db-wal")) {
+        Ok(mark) => Some(mark),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // A missing WAL is ordinary; an unobservable existing WAL is not
+        // proof of inactivity. Fall back to the existing permitted poll.
+        Err(_) => return None,
+    };
+    Some((main, wal))
+}
+
+#[test]
+fn notification_stamp_observes_wal_changes_without_claiming_an_unreadable_mark() {
+    use std::{io::Write, time::SystemTime};
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("smooth-notify-stamp-{}-{now}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let db = dir.join("synthetic.db");
+    let wal = db.with_extension("db-wal");
+    assert!(notification_stamp(&db).is_none());
+    std::fs::write(&db, b"synthetic").unwrap();
+    assert_eq!(notification_stamp(&db).unwrap().1, None);
+    let mut writer = std::fs::OpenOptions::new().write(true).create_new(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .open(&wal).unwrap();
+    writer.write_all(b"first").unwrap();
+    let first = notification_stamp(&db).unwrap();
+    assert_eq!(first.1.unwrap().0, 5);
+    writer.write_all(b" more").unwrap();
+    assert_eq!(notification_stamp(&db).unwrap().1.unwrap().0, 10);
+    drop(writer);
+    std::fs::remove_file(&wal).unwrap();
+    std::fs::create_dir(&wal).unwrap();
+    assert!(notification_stamp(&db).is_none(), "non-files must not be trusted as an absent WAL");
+    std::fs::remove_dir(&wal).unwrap();
+    std::fs::remove_file(&db).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+}
+
 /// Hands-off diagnostics never construct the listener or read private OS data.
 pub fn start(post: Post<Event>) -> Worker { start_with_prompt(post, true, Arc::default()) }
 pub fn start_with_prompt(post: Post<Event>, may_prompt: bool, dismissed: Dismissals) -> Worker {
@@ -224,8 +284,7 @@ pub fn start_with_prompt(post: Post<Event>, may_prompt: bool, dismissed: Dismiss
         let mut looks=smooth_core::looks::Looks::default();
         let stamp=||{
             let path=std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Microsoft\Windows\Notifications\wpndatabase.db");
-            let info=|p:&Path|{let m=p.metadata().ok()?;Some((m.len(),m.modified().ok()?))};
-            Some((info(&path)?,info(&path.with_extension("db-wal"))))
+            notification_stamp(&path)
         };
         while live.load(Ordering::SeqCst) {
             // Every turn checks permission, including after a dropped command.

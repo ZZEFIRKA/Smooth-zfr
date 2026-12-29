@@ -74,6 +74,7 @@ pub enum Menu {
     File(String),
     Bar,
     Power,
+    SystemTools,
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(u32),
@@ -377,6 +378,7 @@ impl std::fmt::Debug for SoundEdit {
 #[derive(Clone)]
 pub enum Act {
     ShowDesktop,
+    SystemTool(os::system_tools::Tool),
     Discord(crate::discord::Voice,bool),
     SwitchLayout,
     None,
@@ -421,6 +423,7 @@ pub enum Act {
     Media(os::media::Cmd),
     Timer(i64),
     Stopwatch,
+    ForecastDay(smooth_core::feeds::ForecastDay),
     Focus,
     TimerPause,
     TimerStop,
@@ -938,6 +941,7 @@ pub struct State {
     pub tray_access_generation: u64,
 
     pub weather: Option<Weather>,
+    pub weather_detail: smooth_core::feeds::ForecastDetail,
     pub towns: Vec<Town>,
     pub calendar_busy:bool,
     pub cleared_calendar:Vec<smooth_core::calendar_reminders::NoticeKey>,
@@ -1129,6 +1133,7 @@ impl State {
             tray_keys: Default::default(),
             tray_access_generation: 1,
             weather: None,
+            weather_detail: Default::default(),
             towns: vec![],
             events: vec![],
             calendar_busy:false,calendar_sources:vec![],cleared_calendar:vec![],calendar_notices:vec![],

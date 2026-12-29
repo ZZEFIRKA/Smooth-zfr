@@ -217,6 +217,123 @@ fn compact_mixer_height_depends_on_expanded_options_not_installed_devices(){
     assert_eq!(st.sound.sessions[0].output.as_deref(),Some("out-two"));
 }
 #[test]
+#[ignore = "requires isolated Windows offscreen rendering; synthetic device readings only"]
+fn quick_slider_values_are_visual_only_and_preserve_every_native_target() -> windows::core::Result<()> {
+    if crate::isolated_graphics_test(concat!(module_path!(), "::quick_slider_values_are_visual_only_and_preserve_every_native_target")) { return Ok(()); }
+    use smooth_core::config::Lang;
+    use smooth_platform::power::{Screen, Target};
+    use windows::Win32::System::WinRT::*;
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions {
+        dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT,
+        apartmentType: DQTAT_COM_STA
+    })? };
+    let gfx = smooth_compose::Gfx::new()?;
+    for language in [Lang::En, Lang::Ru, Lang::Pl] {
+        smooth_core::i18n::set_language(language);
+        let mut st = synthetic_mixer();
+        let ctx = Ctx { apps: 0, monitor: 1, w: 940.0, h: 620.0 };
+        // Prove the disabled text helper changes no pixel of the old slider.
+        assert!(!st.cfg.general.quick_slider_percent);
+        let old = gfx.offscreen(256, 64, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            ui.slider(rect(4.0, 4.0, 248.0, 38.0), 0.6, Some(g::SUN), tr("Brightness"), Slide::Brightness(Target { monitor: 1, ticket: 100 }));
+        })?;
+        let still_old = gfx.offscreen(256, 64, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            let line = rect(4.0, 4.0, 248.0, 38.0);
+            ui.slider(line, 0.6, Some(g::SUN), tr("Brightness"), Slide::Brightness(Target { monitor: 1, ticket: 100 }));
+            slider_value(&mut ui, line, 0.6, false);
+        })?;
+        assert_eq!(old, still_old);
+        // Both existing rows, a muted row, and a screen with no brightness
+        // target or combined volume. No synthetic source is sent to Windows.
+        for (split, monitor, muted, bright, volume) in [
+            (false, 1, false, 0.25, 0.65),
+            (false, 2, true, 1.0, 0.9),
+            (true, 1, false, 0.0, 0.5),
+            (true, 3, false, 0.33, 0.2),
+        ] {
+            st.cfg.bar.split_controls = split;
+            st.sound.muted = muted;
+            st.sound.volume = volume;
+            st.screens = vec![Screen { monitor: 1, ticket: 100, level: bright }, Screen { monitor: 2, ticket: 200, level: bright }];
+            let ctx = Ctx { monitor, ..ctx };
+            let mut before = Vec::new();
+            let mut after = Vec::new();
+            let snapshot = |ui: &Ui| ui.out.spots.iter().map(|s| (s.r, s.label.clone(), s.role, s.value,
+                match &s.act { Act::Slide(slide) => Some(slide.clone()), _ => None })).collect::<Vec<_>>();
+            st.cfg.general.quick_slider_percent = false;
+            let (w, h) = size(&st, ctx, Quick::Main);
+            let scale = 1.5;
+            let (px, py) = ((w * scale).ceil() as u32, (h * scale).ceil() as u32);
+            let old = gfx.offscreen(px, py, scale, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui, Quick::Main);
+                before = snapshot(&ui);
+            })?;
+            st.cfg.general.quick_slider_percent = true;
+            assert_eq!(size(&st, ctx, Quick::Main), (w, h));
+            let new = gfx.offscreen(px, py, scale, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                draw(&mut ui, Quick::Main);
+                after = snapshot(&ui);
+            })?;
+            assert_eq!(before, after, "values must not add or move hit targets");
+            let slides: Vec<_> = after.iter().filter_map(|(r, _, role, value, slide)| slide.as_ref().map(|s| (r, role, value, s))).collect();
+            assert_eq!(slides.len(), usize::from(monitor != 3) + usize::from(!split));
+            for (_, role, value, slide) in &slides {
+                assert_eq!(**role, Role::Slider);
+                match slide {
+                    Slide::Brightness(target) => {
+                        assert_eq!(*target, Target { monitor, ticket: monitor as u64 * 100 });
+                        assert_eq!(**value, bright);
+                    }
+                    Slide::Volume => assert_eq!(**value, if muted { 0.0 } else { volume }),
+                    _ => panic!("a new kind of slider was introduced"),
+                }
+            }
+            if slides.is_empty() {
+                assert_eq!(old, new);
+            } else {
+                assert_ne!(old, new, "a visible label was expected");
+                for (i, (a, b)) in old.chunks_exact(4).zip(new.chunks_exact(4)).enumerate().filter(|(_, (a, b))| a != b) {
+                    let _ = (a, b);
+                    let x = (i % px as usize) as f32 / scale;
+                    let y = (i / px as usize) as f32 / scale;
+                    assert!(slides.iter().any(|(r, _, _, _)| x >= r.x - 1.0 && x <= r.right() + 1.0
+                        && y >= r.y - 1.0 && y <= r.bottom() + 1.0), "pixel changed outside the existing sliders");
+                }
+            }
+        }
+        // Separate Sound panel always had numeric controls; this option is
+        // not an instruction to redraw or replace that mixer.
+        st.cfg.general.quick_slider_percent = false;
+        let (w, h) = size(&st, ctx, Quick::Sound);
+        let sound_before = gfx.offscreen(w as u32, h as u32, 1.0, |p| draw(&mut Ui::new(p, &st, ctx), Quick::Sound))?;
+        st.cfg.general.quick_slider_percent = true;
+        let sound_after = gfx.offscreen(w as u32, h as u32, 1.0, |p| draw(&mut Ui::new(p, &st, ctx), Quick::Sound))?;
+        assert_eq!(sound_before, sound_after);
+        st.cfg.general.quick_slider_percent = false;
+        gfx.offscreen(308, 1480, 1.0, |p| {
+            let mut ui = Ui::new(p, &st, ctx);
+            crate::views::settings::body(&mut ui, Page::General);
+            let s = ui.out.spots.iter().find(|s| s.label == tr("Show slider percentages")).expect("localized option");
+            assert_eq!(s.role, Role::Toggle(false));
+            assert!(s.r.x >= 0.0 && s.r.right() <= 308.0);
+            let Act::Set(set) = &s.act else { panic!("no setting action") };
+            let mut cfg = st.cfg.clone();
+            set(&mut cfg);
+            let mut expected = st.cfg.clone();
+            expected.general.quick_slider_percent = true;
+            assert_eq!(cfg, expected);
+        })?;
+    }
+    smooth_core::i18n::set_language(Lang::En);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires isolated Windows offscreen rendering; synthetic audio state only"]
 fn compact_mixer_actual_spots_show_only_current_requested_dropdown()->windows::core::Result<()>{
     use windows::Win32::System::WinRT::*;
@@ -299,6 +416,28 @@ pub fn mode_name(m: Mode) -> &'static str {
     }
 }
 
+/// Draw the optional text inside the original slider without changing its
+/// range, hit target or layout. Match the accent/track split of Ui::slider.
+fn slider_value(ui: &mut Ui, r: Rect, value: f32, muted: bool) {
+    if !ui.st.cfg.general.quick_slider_percent || !value.is_finite()
+        || !(0.0..=1.0).contains(&value) || r.w <= r.h + 14.0 || r.h <= 0.0 {
+        return;
+    }
+    let text = if muted { tr("Muted").into() } else { percent(value) };
+    // A very small panel must keep the original glyph unobstructed. The
+    // slider's accessibility value remains available regardless of display.
+    if ui.p.measure(&text, 12.5, 600) > r.w - r.h - 14.0 { return; }
+    let mut rest = r;
+    let full = rest.cut_left(r.h + (r.w - r.h) * value);
+    let c = ui.c;
+    for (part, ink) in [(full, c.on_accent), (rest, c.text)] {
+        if part.w <= 0.0 { continue; }
+        ui.p.clip(part);
+        ui.right(&text, r.inset(14.0, 0.0), 12.5, 600, ink);
+        ui.p.unclip();
+    }
+}
+
 fn main(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let n = &st.net;
@@ -322,14 +461,18 @@ fn main(ui: &mut Ui, mut a: Rect) {
 wide(ui,row[1],if st.sound.devices.iter().any(|d|d.id==st.sound.device && d.headphones){g::HEADPHONES}else{g::SPEAKER},tr("Sound"),tr("Mixer & wireless devices"),false,Act::Open(What::Quick(Quick::Sound)),None);
     a.cut_top(12.0);
     if let Some(s) = brightness(st, ui.ctx) {
-        ui.slider(a.cut_top(38.0), s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.target()));
+        let line = a.cut_top(38.0);
+        ui.slider(line, s.level, Some(g::SUN), tr("Brightness"), Slide::Brightness(s.target()));
+        slider_value(ui, line, s.level, false);
         a.cut_top(10.0);
     }
     if !st.cfg.bar.split_controls {
         let mut line = a.cut_top(38.0);
         let next = line.cut_right(36.0).center(32.0, 32.0);
         line.cut_right(5.0);
-        ui.slider(line, if st.sound.muted { 0.0 } else { st.sound.volume }, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
+        let value = if st.sound.muted { 0.0 } else { st.sound.volume };
+        ui.slider(line, value, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
+        slider_value(ui, line, value, st.sound.muted);
         ui.icon_button(next, g::RIGHT, tr("Volume mixer"), Act::Open(What::Quick(Quick::Sound)));
         a.cut_top(10.0);
     }

@@ -19,6 +19,7 @@ pub mod privacy;
 pub mod sqlite;
 pub mod shell_trace;
 pub mod stats;
+pub mod system_tools;
 pub mod taskbar;
 pub mod tray;
 pub mod util;

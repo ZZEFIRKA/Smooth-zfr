@@ -105,7 +105,12 @@ pub fn draw(ui: &mut Ui, w: &What) {
             top(ui, a, true);
         }
         Island::Cpu => {
-            title(ui, &mut a, tr("Processor"), "");
+            let running = st.stats.uptime.filter(|s| *s > 0).map(|s| {
+                tr("Up for {}").replace("{}", &span(s))
+            }).unwrap_or_default();
+            let space = ui.p.measure(tr("Processor"), 15.0, 600) + ui.p.measure(&running, 12.5, 400) + 10.0;
+            let label = if space <= a.w { &running } else { "" };
+            title(ui, &mut a, tr("Processor"), label);
             let mut r = a.cut_top(80.0);
             a.cut_top(12.0);
             ui.card(r);
@@ -253,17 +258,37 @@ fn weather(ui: &mut Ui, mut a: Rect) {
     a.cut_top(10.0);
     let hours = a.cut_top(92.0);
     ui.card(hours);
-    for (r, (h, t, s, rain)) in hours.inset(8.0, 8.0).columns(7, 0.0).into_iter().zip(w.hours.iter().step_by(2)) {
-        ui.center(&st.clock(*h as i64 * 60), rect(r.x, r.y, r.w, 16.0), 10.8, 400, c.faint);
+    let selected = st.weather_detail.selected();
+    let mut detail = w.detail_hours(selected.unwrap_or(w.today));
+    let readings = (0..7).map_while(|i| {
+        if selected.is_some() { detail.next() } else { w.hours.get(i * 2) }
+    });
+    for (r, (h, t, s, rain)) in hours.inset(8.0, 8.0).columns(7, 0.0).into_iter().zip(readings) {
+        let clock = st.clock(*h as i64 * 60);
+        let size = if selected.is_some() {
+            10.8 * (r.w / (ui.p.measure(&clock, 10.8, 400) + 2.0)).min(1.0)
+        } else { 10.8 };
+        ui.center(&clock, rect(r.x, r.y, r.w, 16.0), size, 400, c.faint);
         ui.p.text(sky_glyph(*s, (6..21).contains(h)), rect(r.x, r.y + 18.0, r.w, 24.0), Ui::style(17.0, 400, c.text, smooth_compose::Align::Center));
         ui.center(&degrees(st, *t), rect(r.x, r.y + 43.0, r.w, 18.0), 13.0, 600, c.text);
         ui.center(&if *rain >= 10.0 { format!("{rain:.0}%") } else { String::new() }, rect(r.x, r.y + 61.0, r.w, 14.0), 10.5, 400, c.accent);
     }
     a.cut_top(10.0);
-    let (lo, hi) = w.days.iter().take(5).fold((f32::MAX, f32::MIN), |m, d| (m.0.min(d.1), m.1.max(d.2)));
-    for (d, l, h, s) in w.days.iter().take(5) {
+    let shown = &w.days[..w.days.len().min(smooth_core::feeds::WEATHER_SHOWN_DAYS)];
+    let (lo, hi) = shown.iter().fold((f32::MAX, f32::MIN), |m, d| (m.0.min(d.1), m.1.max(d.2)));
+    for (index, (d, l, h, s)) in shown.iter().enumerate() {
         let mut r = a.cut_top(27.0);
         let name = if *d == w.today { tr("Today").to_string() } else { capital(weekday(d.weekday())) };
+        if !shown[..index].iter().any(|row| row.0 == *d) {
+            if let Some(target) = st.weather_detail.target(w, *d) {
+                let active = selected == Some(*d);
+                let row = rect(r.x - 6.0, r.y + 1.0, r.w + 12.0, r.h - 2.0);
+                if active { ui.p.fill(row, 9.0, c.card); }
+                let spot = ui.spot(row, &name, 9.0, Act::ForecastDay(target));
+                spot.role = Role::Radio(active);
+                spot.tip = Some(tr(if active { "Show upcoming hours" } else { "Show hourly forecast" }).into());
+            }
+        }
         ui.text(&name, r.cut_left(108.0), 13.0, 400, c.text);
         ui.p.text(sky_glyph(*s, true), r.cut_left(34.0), Ui::style(15.0, 400, c.text, smooth_compose::Align::Center));
         ui.right(&degrees(st, *l), r.cut_left(38.0), 12.5, 400, c.dim);
