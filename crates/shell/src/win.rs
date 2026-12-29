@@ -16,6 +16,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[path = "pointer_touch.rs"]
+mod pointer_touch;
+pub use pointer_touch::{keyboard,request_touch_keyboard_hide,Touch,configure_touch,retire_touch,touch_enabled,touch_live,touch_completed};
+pub use smooth_core::touch_route::Ticket as TouchTicket;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
     Left,
@@ -42,13 +47,18 @@ pub enum Ev {
     Release(isize, Button, i32, i32, Option<NativeTrayUp>, MouseChord),
     /// The mouse was taken away in the middle of a drag.
     Lost,
-    Wheel(isize, i32, i32, i32),
+    Wheel(isize, i32, i32, i32, bool),
+    Touch(isize, Touch, TouchTicket, i32, i32),
+    Keyboard(isize,u64,Option<(i32, i32, i32, i32)>),
     Key(u16),
     Char(char),
     Ime(isize,Ime),
     Active(isize, bool),
     /// The system hid or minimized one of our overlay windows.
     OverlayVisibility(isize),
+    /// An actual SetWindowPos hide/destruction can omit WM_SHOWWINDOW.
+    /// Retire optional exact view receipts without normal reveal housekeeping.
+    OverlayRetired(isize),
     /// A real click intended to open an app temporarily requested foreground activation.
     /// Preserve the actual external foreground before Windows changes it.
     ClickActivation(isize, isize, ClickIntent, Option<crate::app::tray_popup::TrayBorrow>),
@@ -159,17 +169,16 @@ impl ClickPage {
 pub(crate) struct ClickLayer {
     pub rect: Rect,
     /// The same extra edge hit strip as Overlay::hit for a resting island.
-    pub edge: Option<Rect>,
+    pub edge: Option<(Rect,bool)>,
     pub page: ClickPage,
 }
 impl ClickLayer {
     fn point(&self, x: f32, y: f32) -> Option<(f32, f32)> {
         if self.rect.contains(x, y) {
             Some((x - self.rect.x, y - self.rect.y))
-        } else if self.edge.is_some_and(|r| r.contains(x, y)) {
-            Some((x - self.rect.x, self.rect.h / 2.0))
         } else {
-            None
+            let (edge,vertical)=self.edge?;
+            edge.contains(x,y).then(||smooth_core::vertical_geometry::edge_local(self.rect,x,y,vertical))
         }
     }
 }
@@ -424,7 +433,7 @@ mod click_activation_tests {
         let mut lower=page(vec![ClickSpot{native_tray:None,rect:rect(0.,0.,100.,100.),policy:ClickPolicy::App,drop:Policy::Hover}]);
         lower.stash=Some((rect(0.,0.,20.,20.),Policy::Pill));
         let upper=ClickPage{chrome:vec![],body:Some(ClickBody{area:rect(5.,5.,30.,30.),scroll:40.,spots:vec![ClickSpot{native_tray:None,rect:rect(0.,40.,10.,30.),policy:ClickPolicy::App,drop:Policy::Hover}]}),stash:None};
-        let map=ClickMap{scale:2.,layers:vec![ClickLayer{rect:rect(10.,10.,40.,40.),edge:None,page:upper},ClickLayer{rect:rect(0.,0.,100.,100.),edge:Some(rect(0.,100.,100.,10.)),page:lower}],desktop:Some(rect(500.,500.,12.,20.))};
+        let map=ClickMap{scale:2.,layers:vec![ClickLayer{rect:rect(10.,10.,40.,40.),edge:None,page:upper},ClickLayer{rect:rect(0.,0.,100.,100.),edge:Some((rect(0.,100.,100.,10.),false)),page:lower}],desktop:Some(rect(500.,500.,12.,20.))};
         assert_eq!(map.drop_at(10,10),Policy::Pill);
         assert_eq!(map.drop_at(30,30),Policy::Hover,"scrolled actual app spot");
         assert_eq!(map.drop_at(60,30),Policy::Reject,"top empty body masks underlying app");
@@ -504,9 +513,31 @@ mod click_activation_tests {
     }
 
     #[test]
+    fn native_vertical_edge_keeps_the_exact_upright_app_tray_and_blank_rows(){
+        let native=crate::app::tray_popup::RenderedTray::fixture(8);
+        for (x,edge_x,left) in [(50.,0.,true),(850.,874.,false)]{
+            let r=rect(x,120.,48.,140.);
+            let edge=rect(edge_x,120.,if left{74.}else{90.},140.);
+            for scale in [1.,1.25,1.5,2.]{
+                let map=ClickMap {scale,layers:vec![ClickLayer {rect:r,edge:Some((edge,true)),page:page(vec![
+                    spot(rect(18.,0.,16.,32.),ClickPolicy::App),
+                    ClickSpot {native_tray:Some(native),rect:rect(18.,56.,16.,32.),policy:ClickPolicy::NativeTray,
+                        drop:crate::drop_policy::Policy::Reject},
+                ])}],desktop:None};
+                let px=|v:f32|(v*scale).round()as i32;
+                let screen_edge=if left{5.}else{960.};
+                assert_eq!(map.intent(px(screen_edge),px(132.),Button::Left),Some(ClickIntent::App));
+                assert_eq!(map.native_tray(px(screen_edge),px(194.),Button::Right),Some(native));
+                assert_eq!(map.intent(px(screen_edge),px(230.),Button::Left),None);
+                assert_eq!(map.intent(px(screen_edge),px(263.),Button::Left),None);
+            }
+        }
+    }
+
+    #[test]
     fn island_edge_hits_only_its_real_horizontal_action() {
         let map = ClickMap { scale: 1.5, layers: vec![ClickLayer {
-            rect: rect(20., 60., 50., 20.), edge: Some(rect(20., 70., 50., 30.)),
+            rect: rect(20., 60., 50., 20.), edge: Some((rect(20., 70., 50., 30.),false)),
             page: page(vec![spot(rect(0., 0., 20., 20.), ClickPolicy::App)])
         }], desktop: None };
         assert!(map.allows(40, 140, Button::Left));
@@ -523,7 +554,7 @@ pub fn push(e: Ev) {
     // UI events can be consumed after a slow brightness worker's next
     // member SET. Retire only the exact affected batch before enqueueing.
     match &e{
-        Ev::OverlayVisibility(window)=>smooth_platform::power::GroupView::retire_window(*window),
+        Ev::OverlayVisibility(window)|Ev::OverlayRetired(window)=>smooth_platform::power::GroupView::retire_window(*window),
         Ev::Visible(..)|Ev::Display|Ev::Resumed|Ev::Ending=>smooth_platform::power::GroupView::retire_all(),
         _=>{},
     }
@@ -533,13 +564,20 @@ pub fn push(e: Ev) {
         smooth_platform::audio::configure_volume_feedback(false);
     }
     QUEUE.with_borrow_mut(|q| {
+        if let Ev::OverlayRetired(h)=&e {
+            if q.iter().any(|old|matches!(old,Ev::OverlayRetired(other)|Ev::OverlayVisibility(other) if other==h)){return;}
+        }
+        if let Ev::OverlayVisibility(h)=&e {
+            if let Some(old)=q.iter_mut().find(|old|matches!(old,Ev::OverlayRetired(other) if other==h)){
+                *old=Ev::OverlayVisibility(*h);return;
+            }
+        }
         if let Ev::Strip(h) = &e {
             if q.iter().any(|pending| matches!(pending,Ev::Strip(old) if old==h)) { return; }
         }
-        if let (Ev::Move(a, ..), Some(Ev::Move(b, ..))) = (&e, q.back()) {
-            if a == b {
-                q.pop_back();
-            }
+        if matches!((&e,q.back()),(Ev::Move(a,..),Some(Ev::Move(b,..))) if a==b)
+            ||matches!((&e,q.back()),(Ev::Touch(a,Touch::Move,t,..),Some(Ev::Touch(b,Touch::Move,u,..))) if a==b&&t==u) {
+            q.pop_back();
         }
         q.push_back(e);
     });
@@ -551,27 +589,47 @@ pub fn push(e: Ev) {
         }
     }
 }
-fn hibernate_revocation_waiting(q:&VecDeque<Ev>,input:isize,show:isize)->bool{
+fn hibernate_revocation_waiting(q:&VecDeque<Ev>,input:isize,show:isize,
+    geometry:impl Fn(u64,Option<(i32,i32,i32,i32)>)->bool)->bool{
     q.iter().any(|e|match e{
-        Ev::OverlayVisibility(h)=>*h==input||*h==show,
+        Ev::OverlayVisibility(h)|Ev::OverlayRetired(h)=>*h==input||*h==show,
+        Ev::Keyboard(h,token,bounds)=>*h==input&&geometry(*token,*bounds),
         Ev::Visible(false)|Ev::Display|Ev::Resumed|Ev::Ending=>true,
         _=>false,
     })
 }
-/// WndProc can observe a hide after queuing a shortcut, but before App
-/// drains either event. A re-shown owner cannot inherit the prior offer.
-pub(crate) fn hibernate_invalidation_pending(input:isize,show:isize)->bool{
-    QUEUE.with_borrow(|q|hibernate_revocation_waiting(q,input,show))
+/// WndProc can observe a hide or keyboard geometry change after queuing a
+/// shortcut. The actual owner receipt must not be used before its retirement.
+pub(crate) fn hibernate_invalidation_pending(input:isize,show:isize,
+    geometry:impl Fn(u64,Option<(i32,i32,i32,i32)>)->bool)->bool{
+    QUEUE.with_borrow(|q|hibernate_revocation_waiting(q,input,show,geometry))
 }
 #[test]
 fn queued_hide_cannot_rearm_an_old_hibernate_action_on_reshow(){
     let queued=VecDeque::from([Ev::Key(13),Ev::OverlayVisibility(4)]);
     assert!(matches!(queued.front(),Some(Ev::Key(13))));
-    assert!(hibernate_revocation_waiting(&queued,4,8));
-    assert!(hibernate_revocation_waiting(&queued,7,4));
-    assert!(!hibernate_revocation_waiting(&queued,7,8));
-    assert!(hibernate_revocation_waiting(&VecDeque::from([Ev::Display]),7,8));
-    assert!(!hibernate_revocation_waiting(&VecDeque::from([Ev::Visible(true)]),7,8));
+    let no_key=|_,_|false;
+    assert!(hibernate_revocation_waiting(&queued,4,8,no_key));
+    assert!(hibernate_revocation_waiting(&queued,7,4,no_key));
+    assert!(!hibernate_revocation_waiting(&queued,7,8,no_key));
+    let alternate=VecDeque::from([Ev::Key(13),Ev::OverlayRetired(4)]);
+    assert!(hibernate_revocation_waiting(&alternate,7,4,no_key));
+    assert!(!hibernate_revocation_waiting(&alternate,7,8,no_key));
+    assert!(hibernate_revocation_waiting(&VecDeque::from([Ev::Display]),7,8,no_key));
+    assert!(!hibernate_revocation_waiting(&VecDeque::from([Ev::Visible(true)]),7,8,no_key));
+}
+#[test]
+fn only_changed_geometry_of_accepted_owner_keyboard_retires_queued_hibernate(){
+    let geometry=|token,bounds|token==27&&bounds!=Some((0,300,800,600));
+    let changed=VecDeque::from([Ev::Key(13),Ev::Keyboard(7,27,Some((0,260,800,600)))]);
+    assert!(hibernate_revocation_waiting(&changed,7,8,geometry));
+    assert!(!hibernate_revocation_waiting(&changed,9,10,geometry));
+    let duplicate=VecDeque::from([Ev::Key(13),Ev::Keyboard(7,27,Some((0,300,800,600)))]);
+    assert!(!hibernate_revocation_waiting(&duplicate,7,8,geometry));
+    let stale=VecDeque::from([Ev::Key(13),Ev::Keyboard(7,26,None)]);
+    assert!(!hibernate_revocation_waiting(&stale,7,8,geometry));
+    let hiding=VecDeque::from([Ev::Key(13),Ev::Keyboard(7,27,None)]);
+    assert!(hibernate_revocation_waiting(&hiding,7,8,geometry));
 }
 pub fn next() -> Option<Ev> {
     let e = QUEUE.with_borrow_mut(|q| q.pop_front());
@@ -610,12 +668,18 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         let me = id(h);
         // Some SetWindowPos hides do not produce WM_SHOWWINDOW. Destruction
         // must also retire the exact HWND before reuse on this UI thread.
-        if matches!(m,WM_DESTROY|WM_NCDESTROY)||matches!(m,WM_WINDOWPOSCHANGING|WM_WINDOWPOSCHANGED)
-            &&(l.0 as *const WINDOWPOS).as_ref().is_some_and(|position|position.flags.contains(SWP_HIDEWINDOW)){
+        let hiding=matches!(m,WM_WINDOWPOSCHANGING|WM_WINDOWPOSCHANGED)
+            &&(l.0 as *const WINDOWPOS).as_ref().is_some_and(|position|position.flags.contains(SWP_HIDEWINDOW));
+        if matches!(m,WM_DESTROY|WM_NCDESTROY)||m==WM_WINDOWPOSCHANGED&&hiding{
+            push(Ev::OverlayRetired(me));
+        }else if hiding{
             smooth_platform::power::GroupView::retire_window(me);
         }
         let (x, y) = ((l.0 & 0xffff) as i16 as i32, (l.0 >> 16 & 0xffff) as i16 as i32);
         let [shell, explorer, call] = IDS.get();
+        if let Some(result) = pointer_touch::dispatch(h, m, w, POINT { x, y }) {return result;}
+        if pointer_touch::promoted_touch(h,m){return LRESULT(0);}
+        if m==WM_NCDESTROY{pointer_touch::forget_window(h);}
         match m {
             WM_MOUSEMOVE => {
                 if WATCHED.replace(me) != me {
@@ -652,7 +716,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_MOUSEWHEEL => {
                 let mut p = POINT { x, y };
                 let _ = ScreenToClient(h, &mut p);
-                push(Ev::Wheel(me, (w.0 >> 16) as i16 as i32, p.x, p.y));
+                let delta = (w.0 >> 16) as i16 as i32;
+                push(Ev::Wheel(me,delta,p.x,p.y,touch_enabled()&&pointer_touch::touchpad()));
             }
             WM_SETCURSOR => {
                 if let Ok(c) = LoadCursorW(None, if TEXT_CURSOR.get() { IDC_IBEAM } else { IDC_ARROW }) {
@@ -906,6 +971,12 @@ pub fn nudge(h: isize) {
 /// Does one of our windows hold the mouse?
 pub fn captured() -> bool {
     unsafe { !GetCapture().is_invalid() }
+}
+pub fn capture_owner()->isize{unsafe{id(GetCapture())}}
+/// The caller began a synchronous touch tap with no capture. Only that
+/// exact input may release its temporary native mouse capture.
+pub fn release_touch_capture(origin:isize){
+    if smooth_core::touch_route::owns_tap_capture(origin,capture_owner()){capture(None);}
 }
 pub fn capture(h: Option<isize>) {
     unsafe {

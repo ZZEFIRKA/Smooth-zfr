@@ -296,6 +296,37 @@ fn draw_timer_presets(ui:&mut Ui,revision:u64){
     }
 }
 
+/// The minimum grid step is deliberate, but on a restricted actual glass
+/// it may not fit every validated preset. Switch to a scrolled body, not a
+/// grid whose final targets are below the menu mask.
+pub(crate) fn timer_grid_fits(st:&State,ctx:Ctx,revision:u64,glass:smooth_core::Rect)->bool{
+    if !st.timer_preset_menu_current(revision){return true;}
+    let(_,_,cols,step)=timer_grid(st,ctx,revision);
+    let rows=st.cfg.home.timer_presets.len().max(1).div_ceil(cols);
+    let area=glass.inset(7.,7.);
+    area.w>=cols as f32*42.&&area.h>=24.+rows as f32*step-0.1
+}
+const COMPACT_TIMER_STEP:f32=34.;
+fn compact_timer_columns(w:f32,n:usize)->usize{(((w-8.)/60.).floor().max(1.)as usize).min(4).min(n.max(1))}
+pub(crate) fn draw_compact_timer(ui:&mut Ui,revision:u64){
+    if !ui.st.timer_preset_menu_current(revision){return;}
+    let mut area=ui.p.area().inset(7.,7.);
+    if area.w<68.||area.h<COMPACT_TIMER_STEP{return;}
+    if area.h>=24.+COMPACT_TIMER_STEP{ui.center(tr("Minutes"),area.cut_top(24.),12.5,500,ui.c.dim);}
+    let n=ui.st.cfg.home.timer_presets.len();let cols=compact_timer_columns(area.w,n);
+    ui.out.body=Some((area,n.max(1).div_ceil(cols)as f32*COMPACT_TIMER_STEP));
+}
+pub(crate) fn compact_timer_body(ui:&mut Ui,revision:u64){
+    let st=ui.st;if !st.timer_preset_menu_current(revision){return;}
+    let mut area=ui.p.area();let n=st.cfg.home.timer_presets.len();let cols=compact_timer_columns(area.w,n);
+    area.cut_right(8.);let width=area.w/cols as f32;
+    for(i,&m)in st.cfg.home.timer_presets.iter().enumerate(){
+        let Some(target)=st.timer_preset(m,true)else{return;};
+        let r=rect(area.x+(i%cols)as f32*width,area.y+(i/cols)as f32*COMPACT_TIMER_STEP,width,COMPACT_TIMER_STEP).inset(2.,2.);
+        ui.button(r,None,&m.to_string(),Kind::Normal,Act::TimerPreset(target)).label=format!("{} {m} {}",tr("Timer"),tr("min"));
+    }
+}
+
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, m: &Menu) -> (f32, f32) {
     if let Menu::TimerPresets(revision)=m{let(w,h,_,_)=timer_grid(st,ctx,*revision);return(w,h);}
     let v = items(st, ctx.monitor, m);

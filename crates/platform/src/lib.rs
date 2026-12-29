@@ -7,6 +7,8 @@ pub mod apps;
 pub mod audio;
 pub mod clipboard;
 pub mod desktop_index;
+mod counters;
+pub mod gpu;
 pub mod elevated_input;
 pub mod files;
 pub mod image;

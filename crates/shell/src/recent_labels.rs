@@ -34,7 +34,7 @@ fn recent_delivery(same_serial:bool,visible:bool,result:Read)->Option<Read>{
     same_serial.then_some(if visible{result}else{Read::Unavailable})
 }
 fn recent_screen_current(s:&Overlay)->bool{
-    s.profile_inputs_ready()&&s.side!=Side::Gone&&recent_visible_pair(s.input,s.show,recent_native_window)
+    s.profile_inputs_ready()&&s.side!=Side::Gone&&!s.touch_workspace_blocked()&&recent_visible_pair(s.input,s.show,recent_native_window)
 }
 fn start_worker(link:&Link,request:Request,show:isize){
     if BUSY.swap(true,SeqCst){link.send(Msg::AppRecent(request,Read::Unavailable));return;}

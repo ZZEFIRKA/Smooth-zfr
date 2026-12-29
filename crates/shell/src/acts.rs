@@ -75,7 +75,7 @@ impl App {
         if self.run.hands_off||self.run.trial||!self.group_brightness_visible()||self.shown.menu.is_some()||!crate::win::display_inputs_current()
             ||at.monitor!=apply.target.monitor||!self.st.group_brightness_apply_current(&apply)
             ||!self.shown.panel.as_ref().is_some_and(|p|p.what==What::Quick(Quick::Main)&&p.monitor==at.monitor){return;}
-        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone)else{return;};
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone&&!s.touch_workspace_blocked())else{return;};
         let visible=|h|unsafe{use windows::Win32::UI::WindowsAndMessaging::{IsIconic,IsWindowVisible};
             IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
         if !visible(screen.show)||!visible(screen.input)||!self.front().is_some_and(|(n,slot)|slot==at.slot&&self.screens[n].m.id==at.monitor){return;}
@@ -98,6 +98,26 @@ impl App {
             self.st.brightness_group.failed_send(&request);
         }
         self.dirty|=topic::SOUND;
+    }
+    fn select_gpu(&mut self,edit:smooth_core::gpu::Select,at:At){
+        if self.run.hands_off||self.run.trial||!self.visible||!crate::win::display_inputs_current()||self.shown.menu.is_some()
+            ||at.slot!=Slot::Sheet||at.monitor!=edit.monitor||!self.gpu_select_scope_current(edit){return;}
+        let Some(panel)=self.shown.panel.as_ref().filter(|p|matches!(p.what,What::Settings(_))&&p.monitor==at.monitor)else{return;};
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone&&!s.touch_workspace_blocked())else{return;};
+        let visible=|h|unsafe{use windows::Win32::UI::WindowsAndMessaging::{IsIconic,IsWindowVisible};IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
+        if !visible(screen.show)||!visible(screen.input)||!self.front().is_some_and(|(n,slot)|slot==at.slot&&self.screens[n].m.id==at.monitor){return;}
+        let Some(surface)=screen.surface(at.slot).filter(|s|s.what==panel.what)else{return;};
+        let rendered=surface.page.order().into_iter().any(|place|{
+            let Some(spot)=surface.page.spot(place)else{return false;};let Some(r)=surface.page.place(place)else{return false;};
+            matches!(&spot.act,Act::GpuSelect(current) if *current==edit)
+                &&(!matches!(place,crate::surface::Place::Body(_))||surface.page.in_view(r))
+                &&r.offset(surface.rect.x,surface.rect.y)==at.from
+        });
+        if !rendered||!self.st.gpu_select_current(edit){return;}
+        // Retain the exact selected LUID only in this process. A replacement
+        // of the same model before the next sample cannot take its place.
+        self.st.gpu_explicit=edit.pick.explicit();
+        self.set(|cfg|cfg.bar.gpu=edit.pick.selection());
     }
     fn sound_control(&mut self, edit: SoundEdit, at: At) {
         if self.run.hands_off || self.run.trial || self.shown.menu.is_some()
@@ -975,6 +995,7 @@ impl App {
             Act::SoundControl(edit) => self.sound_control(edit,at),
             Act::DiskActivitySelect(edit)=>self.edit_disk_activity(edit,at),
             Act::ApplyBrightnessGroup(apply)=>self.apply_brightness_group(apply,at),
+            Act::GpuSelect(edit)=>self.select_gpu(edit,at),
             Act::ShowAppAudioRouting(on) => {
                 if self.st.cfg.general.show_app_audio_routing != on {
                     self.set(|c|c.general.show_app_audio_routing=on);
@@ -1155,6 +1176,7 @@ impl App {
             act @ (Act::PanelMergeSelect(_)|Act::PanelMergeBack(_)|Act::PanelMerge(_)|Act::PanelMergeUndo(_))=>self.edit_panel_merge(act,at),
             Act::TraySplit(id) => self.set(|c| c.bar.split_tray_group(id)),
             Act::TrayRemove(id) => self.set(|c| c.bar.remove_tray_group(id)),
+
 
             Act::SystemTool(tool)=>{
                 self.expect();self.close(false);

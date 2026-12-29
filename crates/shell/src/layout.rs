@@ -12,6 +12,90 @@ use std::cmp::Ordering;
 mod popover_geometry;
 
 pub const MARGIN: f32 = 8.0;
+use smooth_core::vertical_geometry::{Frame,Side,BandPlan,Measured,admit_band};
+#[derive(Clone,Debug,PartialEq)]
+pub(crate) struct SideLayout{
+    wanted:Side,revision:u64,w:f32,h:f32,
+    plan:Option<BandPlan>,apps:usize,
+}
+impl SideLayout{
+    pub(crate) fn surface_key(&self)->Option<(Side,u32)>{self.plan.as_ref().map(|p|(self.wanted,p.depth.to_bits()))}
+}
+pub(crate) fn wanted_side(st:&State,monitor:isize)->Side {
+    use smooth_core::config::Mount;
+    match st.panels(monitor).map(|p|p.mount).filter(|m|*m!=Mount::Shared).unwrap_or(st.cfg.bar.mount){
+        Mount::Left=>Side::Left,Mount::Right=>Side::Right,
+        _ if st.cfg.bar.edge==Edge::Top=>Side::Top,_=>Side::Bottom
+    }
+}
+fn horizontal(st:&State)->Side{if st.cfg.bar.edge==Edge::Top{Side::Top}else{Side::Bottom}}
+pub fn side(st:&State,monitor:isize)->Side {
+    let wanted=wanted_side(st,monitor);
+    if wanted.vertical(){st.side_layouts.get(&monitor).filter(|p|p.wanted==wanted&&p.plan.is_some()).map_or(horizontal(st),|p|p.wanted)}else{wanted}
+}
+pub(crate) fn side_fallback(st:&State,monitor:isize)->bool{
+    let wanted=wanted_side(st,monitor);
+    wanted.vertical()&&st.side_layouts.get(&monitor).is_some_and(|p|p.wanted==wanted&&p.plan.is_none())
+}
+pub fn vertical(st:&State,ctx:Ctx)->bool {side(st,ctx.monitor).vertical()}
+pub fn depth(st:&State,ctx:Ctx)->f32{
+    if vertical(st,ctx){st.side_layouts.get(&ctx.monitor).and_then(|p|p.plan.as_ref()).map_or_else(||strip(st),|p|p.depth)}else{strip(st)}
+}
+fn frame(st:&State,ctx:Ctx)->Option<Frame>{Frame::new(side(st,ctx.monitor),ctx.w,ctx.h)}
+/// Reuse one admitted, all-or-none upright layout as the source for painting,
+/// reveal and physical reservation. No side layout is inferred from a failed
+/// placement. Fallback is sticky until a deliberate settings/topology edit
+/// so an oversized transient notification cannot flip the bar back and forth.
+pub(crate) fn next_side_layout(st:&State,sh:&Shared,mut ctx:Ctx)->Option<SideLayout>{
+    let wanted=wanted_side(st,ctx.monitor);if !wanted.vertical(){return None;}
+    let same=st.side_layouts.get(&ctx.monitor).filter(|p|p.wanted==wanted&&p.revision==st.side_layout_revision&&p.w==ctx.w&&p.h==ctx.h);
+    if let Some(old)=same.filter(|p|p.plan.is_none()){return Some(old.clone());}
+    let old_depth=same.and_then(|p|p.plan.as_ref()).map_or(0.,|p|p.depth);
+    let mut result=SideLayout{wanted,revision:st.side_layout_revision,w:ctx.w,h:ctx.h,plan:None,apps:0};
+    let Some(frame)=Frame::new(wanted,ctx.w,ctx.h)else{return Some(result);};
+    if st.display_profiles.pending(){return None;}
+    let profile=st.panels(ctx.monitor);
+    let mut measured=Vec::new();let mut app_index=None;
+    for &i in st.cfg.bar.order.iter().filter(|i|profile.is_none_or(|p|p.shows(**i))){
+        if i==Island::Apps{app_index=Some(measured.len());continue;}
+        let (w,h)=bar::size_for(st,sh,ctx,i,true);
+        if (w==0.||h==0.)&&matches!(i,Island::TrayGroup(_)|Island::Status){continue;}
+        if ![w,h].into_iter().all(|v|v.is_finite()&&v>0.){return Some(result);}
+        measured.push(Measured{id:i,len:h,depth:w,resting_depth:w});
+    }
+    let spacing=f32::from(st.cfg.bar.panel_gap);let edge_offset=f32::from(st.cfg.bar.edge_offset);
+    if let Some(at)=app_index{
+        let count=st.tasks_on(ctx.monitor).len();
+        if count>0||!st.hide_start(ctx.monitor){
+            let other: f32=measured.iter().map(|p|p.len+spacing).sum();
+            let room=ctx.h-2.*MARGIN-other;
+            if !room.is_finite()||room<=0.{return Some(result);}
+            // Bound the loop by actual monitor slots, then measure the real
+            // strip (Start + explicit native overflow + Discord extras).
+            let limit=count.min((room/bar::SLOT).floor().max(0.) as usize);
+            let mut found=None;
+            for shown in (0..=limit).rev(){
+                ctx.apps=shown;
+                let (w,h)=bar::size_for(st,sh,ctx,Island::Apps,true);
+                if [w,h].into_iter().all(|v|v.is_finite()&&v>0.)&&h<=room{
+                    found=Some((shown,Measured{id:Island::Apps,len:h,depth:w,resting_depth:w}));break;
+                }
+            }
+            let Some((shown,apps))=found else{return Some(result);};
+            result.apps=shown;measured.insert(at,apps);
+        }
+    }
+    result.plan=admit_band(frame,&measured,edge_offset,spacing,MARGIN,old_depth,|i|st.display_profiles.island_anchor(&st.cfg.bar,ctx.monitor,i));
+    Some(result)
+}
+fn beside(st:&State,ctx:Ctx,from:Rect,s:(f32,f32),gap:f32)->Option<Rect>{
+    let edge=side(st,ctx.monitor);
+    if !edge.vertical(){return None;}
+    // Every admitted island and grip is inside this proved band; do not
+    // vary the pane's room with the particular source or preview width.
+    let inset=depth(st,ctx)+gap;
+    frame(st,ctx)?.popover(inset,MARGIN,from.cy(),s)
+}
 /// The strip kept free for the bar.
 pub fn strip(st: &State) -> f32 {
     bar::pill_rest(st) + 5.0 + f32::from(st.cfg.bar.edge_offset)
@@ -20,6 +104,12 @@ pub fn strip(st: &State) -> f32 {
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
+    if let Some((apps,plan))=st.side_layouts.get(&ctx.monitor).filter(|p|p.wanted==side(st,ctx.monitor))
+        .and_then(|p|p.plan.as_ref().map(|plan|(p.apps,plan))) {
+        ctx.apps=apps;return plan.places.clone();
+    }
+    // Unadmitted requested sides deliberately use the exact legacy row.
+    let measure=|ctx:Ctx,i:Island|bar::size_for(st,sh,ctx,i,false).0;
     let spacing = f32::from(st.cfg.bar.panel_gap);
     let order = &st.cfg.bar.order;
     let profile=st.panels(ctx.monitor);
@@ -27,7 +117,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     let mut items: Vec<_> = order
         .iter()
         .filter(|i|profile.is_none_or(|p|p.shows(**i)))
-        .map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } })
+        .map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { measure(*ctx,*i) } })
         .filter(|i| !matches!(i.kind, Island::TrayGroup(_) | Island::Status) || i.w > 0.0)
         .collect();
     // The apps take what the others leave.
@@ -50,7 +140,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         items.retain(|i| i.kind != out);
     }
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
-        i.w = bar::size(st, sh, *ctx, Island::Apps).0;
+        i.w = measure(*ctx,Island::Apps);
     }
     let mut placed = anchored_row(&items, ctx.w, spacing, MARGIN, |i|st.display_profiles.island_anchor(&st.cfg.bar,ctx.monitor,i));
     if let Some((i, s)) = grown {
@@ -94,6 +184,7 @@ fn popover_bounds(st: &State, ctx: Ctx) -> Rect {
 /// Existing view measurement expects to receive the panel room before its
 /// safety margins are subtracted. Use the same envelope as actual placement.
 pub fn popover_room(st: &State, ctx: Ctx) -> Ctx {
+    if vertical(st,ctx){return Ctx{w:(ctx.w-depth(st,ctx)-20.).max(17.),..ctx}}
     let room = popover_bounds(st, ctx);
     Ctx { h: (room.h + 2.0 * MARGIN).min(ctx.h), ..ctx }
 }
@@ -101,11 +192,13 @@ pub fn popover_room(st: &State, ctx: Ctx) -> Ctx {
 /// Keep the whole row clear on both edges, including when a toast makes the
 /// pill taller. The anchor chooses the x-position, never a conflicting y.
 pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
+    if let Some(r)=beside(st,ctx,from,size,10.){return r;}
     popover_geometry::place(popover_bounds(st, ctx), from.cx(), size, st.cfg.bar.edge == Edge::Bottom)
 }
 
 /// The strip under and between the islands; not an input target when the bar hides.
 pub fn edge_strip(st: &State, ctx: Ctx) -> Rect {
+    if vertical(st,ctx){if let Some(r)=frame(st,ctx).and_then(|f|f.strip(depth(st,ctx))){return r}}
     let h = strip(st).min(ctx.h);
     rect(0.0, if st.cfg.bar.edge == Edge::Bottom { ctx.h - h } else { 0.0 }, ctx.w, h)
 }
@@ -113,12 +206,17 @@ pub fn edge_strip(st: &State, ctx: Ctx) -> Rect {
 /// A thin, invisible Show Desktop button at the outer end of the actual
 /// taskbar strip. It fits inside the layout's margin, clear of the tray.
 pub fn desktop_corner(st: &State, ctx: Ctx) -> Rect {
+    if vertical(st,ctx){if let Some(r)=frame(st,ctx).and_then(|f|f.desktop_corner(depth(st,ctx))){return r}}
     let strip = edge_strip(st, ctx);
     let w = 6.0_f32.min(strip.w);
     rect(strip.right() - w, strip.y, w, strip.h)
 }
 
 /// The content-side edge of each panel is an easy-to-hit grip outside its buttons.
+pub fn grip(st:&State,ctx:Ctx,r:Rect)->Rect {
+    let edge=side(st,ctx.monitor);
+    if edge.vertical(){rect(if edge.far(){r.x-8.}else{r.right()},r.y,8.,r.h)}else{island_grip(st,r)}
+}
 pub fn island_grip(st: &State, r: Rect) -> Rect {
     let h = 8.0;
     let y = if st.cfg.bar.edge == Edge::Bottom { r.y - h } else { r.bottom() };
@@ -139,11 +237,26 @@ pub fn anchor_at(x: f32, width: f32) -> smooth_core::config::IslandAnchor {
 
 /// Start is visually independent of the icon that invoked it.
 pub fn start(st: &State, ctx: Ctx, s: (f32, f32)) -> Rect {
+    if vertical(st,ctx){if let Some(r)=frame(st,ctx).and_then(|f|f.popover(depth(st,ctx)+8.,MARGIN,ctx.h/2.,s)){return r}}
     let x = ((ctx.w - s.0) / 2.0).round().max(MARGIN);
     let y = (ctx.h - strip(st) - 10.0 - s.1).max(MARGIN);
     rect(x, y, s.0, s.1)
 }
 
+pub(crate) fn start_side(st:&State,ctx:Ctx)->smooth_core::start_geometry::DockSide{
+    use smooth_core::start_geometry::DockSide;
+    match side(st,ctx.monitor){
+        Side::Top=>DockSide::Top,Side::Bottom=>DockSide::Bottom,Side::Left=>DockSide::Left,Side::Right=>DockSide::Right,
+    }
+}
+pub(crate) fn start_anchor_depth(side:smooth_core::start_geometry::DockSide,ctx:Ctx,r:Rect)->Option<f32>{
+    if ![r.x,r.y,r.w,r.h].into_iter().all(f32::is_finite)||r.w<=0.||r.h<=0.{return None;}
+    use smooth_core::start_geometry::DockSide;
+    Some(match side{
+        DockSide::Top=>r.bottom(),DockSide::Bottom=>ctx.h-r.y,
+        DockSide::Left=>r.right(),DockSide::Right=>ctx.w-r.x,
+    })
+}
 /// Opt-in Start placement; preserve the exact old geometry if the current
 /// composed same-monitor origin or whole viewport cannot admit it.
 /// When combining the separate side-dock preview, pass its admitted axis
@@ -157,6 +270,7 @@ pub fn start_at(st:&State,ctx:Ctx,s:(f32,f32),side:smooth_core::start_geometry::
 /// A panel of size `s` that floats next to `from`, away from the edge.
 pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect {
     let x = (from.cx() - s.0 / 2.0).clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN));
+    if let Some(r)=beside(st,ctx,from,s,gap){return r;}
     let inset = 3.0 + f32::from(st.cfg.bar.edge_offset) + bar::pill_rest(st);
     let y = if st.cfg.bar.edge == Edge::Bottom { from.y.min(ctx.h - inset) - gap - s.1 } else { from.bottom().max(inset) + gap };
     rect(x, y.clamp(MARGIN, (ctx.h - s.1 - MARGIN).max(MARGIN)), s.0, s.1)
@@ -164,6 +278,14 @@ pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect 
 /// A menu at a point: beside the pointer, or next to the bar, never off the screen.
 pub fn at(st: &State, ctx: Ctx, x: f32, y: f32, s: (f32, f32)) -> Rect {
     let bottom = st.cfg.bar.edge == Edge::Bottom;
+    if vertical(st,ctx){
+        if edge_strip(st,ctx).contains(x,y){return popover(st,ctx,rect(x,y,0.,0.),s);}
+        let side=side(st,ctx.monitor);
+        let (left,right)=if side.far(){(MARGIN,ctx.w-depth(st,ctx)-MARGIN)}else{(depth(st,ctx)+MARGIN,ctx.w-MARGIN)};
+        let w=s.0.min((right-left).max(0.));let h=s.1.min((ctx.h-2.*MARGIN).max(0.));
+        let x=if x+w>right{x-w}else{x};let y=if y+h>ctx.h-MARGIN{y-h}else{y};
+        return rect(x.clamp(left,(right-w).max(left)),y.clamp(MARGIN,(ctx.h-h-MARGIN).max(MARGIN)),w,h);
+    }
     if if bottom { y > ctx.h - strip(st) } else { y < strip(st) } {
         return above(st, ctx, rect(x, if bottom { ctx.h - strip(st) } else { strip(st) }, 0.0, 0.0), s, 4.0);
     }
@@ -375,6 +497,32 @@ mod tests {
         assert_eq!(island_grip(&st, bar).y, bar.bottom());
         use smooth_core::config::IslandAnchor::*;
         assert_eq!([0.0, 350.0, 1000.0].map(|x| anchor_at(x, 1024.0)), [Left, Center, Right]);
+    }
+    #[test]
+    fn combined_start_anchors_follow_the_admitted_side_and_fit_a_shorter_viewport(){
+        use smooth_core::{config::Mount,start_geometry::{DockSide,StartAt}};
+        let (ctx,mut st)=screen(940.,860.);
+        st.cfg.search.start_at=StartAt::Pill;
+        for (mount,side,axis,anchor) in [
+            (Mount::Left,Side::Left,DockSide::Left,rect(10.,106.,250.,50.)),
+            (Mount::Right,Side::Right,DockSide::Right,rect(680.,106.,250.,50.)),
+        ]{
+            st.cfg.bar.mount=mount;
+            st.side_layouts.insert(ctx.monitor,SideLayout{wanted:side,revision:1,w:ctx.w,h:ctx.h,
+                plan:Some(BandPlan{depth:320.,places:vec![]}),apps:0});
+            let actual=start_side(&st,ctx);assert_eq!(actual,axis);
+            let band=depth(&st,ctx).max(start_anchor_depth(actual,ctx,anchor).unwrap());
+            assert_eq!(band,320.);
+            let placed=start_at(&st,ctx,(550.,380.),actual,band,Some(anchor));
+            assert_ne!(placed,start(&st,ctx,(550.,380.)));
+            if axis==DockSide::Left {assert!(placed.x>=330.);}else{assert!(placed.right()<=610.);}
+            let short=Ctx{h:420.,..ctx};
+            let fallback=start_at(&st,short,(550.,350.),actual,0.,None);
+            assert_eq!(fallback,start(&st,short,(550.,350.)));
+            assert!(fallback.y>=0.&&fallback.bottom()<=short.h);
+        }
+        st.side_layouts.clear();
+        assert_eq!(start_side(&st,ctx),DockSide::Bottom,"unadmitted Right stays at the original edge");
     }
     #[test]
     fn panels_and_menus_stay_on_the_screen() {

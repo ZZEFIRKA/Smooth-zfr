@@ -28,6 +28,46 @@ pub struct Cx<'a> {
     pub lens: &'a Lens,
 }
 
+/// The measured viewport of a floating panel constrained by an
+/// experimental layout. Use the real current monitor and task count in
+/// every paint, overriding only the admitted logical available width/height.
+#[derive(Clone,Copy,Debug)]
+struct ViewportLayout { ctx:Ctx, scale:f32 }
+impl PartialEq for ViewportLayout {
+    fn eq(&self,other:&Self)->bool{
+        self.ctx.monitor==other.ctx.monitor&&self.ctx.w==other.ctx.w&&self.ctx.h==other.ctx.h&&self.scale==other.scale
+    }
+}
+impl ViewportLayout {
+    fn measured(cx:&Cx,reduced:Option<Ctx>)->Option<Self>{
+        reduced.map(|r|Self{ctx:Ctx{w:r.w,h:r.h,..cx.ctx},scale:cx.scale})
+    }
+    fn for_paint(layout:Option<Self>,current:Ctx)->Ctx{
+        layout.map_or(current,|l|Ctx{w:l.ctx.w,h:l.ctx.h,..current})
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn viewport_identity_tracks_real_viewport_and_scale_not_dock_count(){
+    let c=ViewportLayout{ctx:Ctx{apps:4,monitor:9,w:600.,h:740.},scale:1.25};
+    assert_eq!(c,ViewportLayout{ctx:Ctx{apps:5,..c.ctx},..c});
+    let current=Ctx{apps:13,monitor:9,w:940.,h:864.};
+    let painted=ViewportLayout::for_paint(Some(c),current);
+    assert_eq!((painted.monitor,painted.apps,painted.w,painted.h),(9,13,600.,740.));
+    assert_eq!(ViewportLayout::for_paint(None,current),current);
+    assert_ne!(c,ViewportLayout{ctx:Ctx{w:601.,..c.ctx},..c});
+    assert_ne!(c,ViewportLayout{ctx:Ctx{h:739.,..c.ctx},..c});
+    assert_ne!(c,ViewportLayout{ctx:Ctx{monitor:10,..c.ctx},..c});
+    assert_ne!(c,ViewportLayout{scale:1.5,..c});
+    // 640×480 physical at 200% is a 320×240 logical screen. The
+    // separate keyboard no-room gate owns admission; an admitted reduced
+    // layout must never be treated as the old full height or 100% scale.
+    let small=ViewportLayout{ctx:Ctx{apps:1,monitor:9,w:640./2.,h:480./2.},scale:2.};
+    let reduced=ViewportLayout{ctx:Ctx{h:180.,..small.ctx},..small};
+    assert_ne!(small,reduced);assert_eq!((small.ctx.w,small.ctx.h),(320.,240.));
+}
+
 const TILE: f32 = 480.0;
 /// How much an icon grows right under the pointer.
 const GROWTH: f32 = 1.4;
@@ -91,7 +131,20 @@ fn keyboard_page_navigation_keeps_focus_in_current_viewport(){
 }
 
 /// The scrolled part. It is painted in strips, and only the ones near the view exist.
+static TOUCH_RENDER:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
+fn next_touch_render()->u64{
+    use std::sync::atomic::Ordering::SeqCst;
+    TOUCH_RENDER.fetch_update(SeqCst,SeqCst,|old|old.checked_add(1)).ok().unwrap_or(0)
+}
+#[test]
+fn touch_render_receipts_are_distinct_positive_generations(){
+    let a=next_touch_render();let b=next_touch_render();assert!(a>0&&b>a);
+}
 struct Body {
+    touch_render:u64,
+    // Retained from actual floating panel measurement. Later wheel, focus, touch
+    // and scrollbar paints receive a full-monitor Cx from their caller.
+    viewport:Option<ViewportLayout>,
     clip: ContainerVisual,
     scroller: ContainerVisual,
     strips: BTreeMap<i32, Layer>,
@@ -131,10 +184,13 @@ impl Body {
         thumb.SetOpacity(if rail_width > 0.0 && crate::scrollbar::thumb(area.h,total,0.0).is_some() {0.45} else {0.0})?;
         clip.Children()?.InsertAtTop(&thumb)?;
         host.Children()?.InsertAtTop(&clip)?;
-        Ok(Body { clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, rail_width, area, total, scroll: 0.0, out: Out::default() })
+        Ok(Body { touch_render:0,viewport:None,clip, scroller, strips: BTreeMap::new(), hover, ring: None, focus: None, caret: None, thumb, rail_width, area, total, scroll: 0.0, out: Out::default() })
     }
     fn paint(&mut self, cx: &Cx, w: &What, again: bool) -> Result<()> {
+        // Retire the old hit-map before any partial renderer failure.
+        self.touch_render=0;
         let k = cx.scale;
+        let view_ctx=ViewportLayout::for_paint(self.viewport,cx.ctx);
         let last = ((self.total / TILE).ceil() as i32 - 1).max(0);
         let from = (((self.scroll - TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
         let to = (((self.scroll + self.area.h + TILE * 0.5) / TILE).floor() as i32).clamp(0, last);
@@ -160,7 +216,7 @@ impl Body {
             let out = &mut self.out;
             l.paint(self.area.w, h, k, |p| {
                 p.inner(rect(0.0, -y, self.area.w, self.total), |p| {
-                    let mut ui = Ui::new(p, cx.st, cx.ctx);
+                    let mut ui = Ui::new(p, cx.st, view_ctx);
                     views::body(&mut ui, w);
                     *out = ui.out;
                 })
@@ -189,6 +245,7 @@ impl Body {
                 }
             }
         }
+        self.touch_render=next_touch_render();
         Ok(())
     }
     fn update_ring(&mut self, cx: &Cx, w: &What) -> Result<()> {
@@ -324,6 +381,11 @@ pub const STEP: f32 = 6.0;
 /// One content of the glass. Another panel is a new page fading in; another list under the
 /// same chrome keeps this page and cross-fades only the list.
 pub struct Page {
+    touch_render:u64,
+    viewport:Option<ViewportLayout>,
+    // Restricted grids can change presentation on a live window count or
+    // timer revision without changing outer dimensions. Retire old indices.
+    compact_grid:bool,
     root: ContainerVisual,
     above: ContainerVisual,
     chrome: Layer,
@@ -353,6 +415,9 @@ impl Page {
         glass.content.Children()?.InsertAtTop(&root)?;
         glass.above.Children()?.InsertAtTop(&above)?;
         Ok(Page {
+            touch_render:0,
+            viewport:None,
+            compact_grid:false,
             root,
             above,
             chrome,
@@ -393,6 +458,7 @@ impl Page {
         self.paint_with_body(cx, glass, w, at, true, swap)
     }
     fn paint_with_body(&mut self, cx: &Cx, glass: &Glass, w: &What, at: Rect, redraw_body: bool, swap: bool) -> Result<()> {
+        self.touch_render=0;
         let k = cx.scale;
         let p = px(at, k);
         if (p.w, p.h) != (self.size.w, self.size.h) {
@@ -405,22 +471,41 @@ impl Page {
             }
         }
         let mut out = Out::default();
+        let viewport=self.viewport;
+        let view_ctx=ViewportLayout::for_paint(viewport,cx.ctx);
+        let mut compact_grid=false;
         self.chrome.paint(at.w, at.h, k, |p| {
-            let mut ui = Ui::new(p, cx.st, cx.ctx);
+            let mut ui = Ui::new(p, cx.st, view_ctx);
             if matches!(w, What::Island(_)) {
                 ui.c = cx.st.island_palette();
             }
-            views::draw(&mut ui, w);
+            // Full stock geometry and a vertical full-monitor Switcher
+            // retain the original renderer. Only the exact constrained
+            // viewport may activate a fallback with validated hit bounds.
+            let glass=ui.p.area();
+            match (viewport,w){
+                (Some(_),What::Windows(id)) if !views::widgets::preview_grid_fits(cx.st,view_ctx,id,glass)=>{
+                    compact_grid=true;views::widgets::draw_compact_preview(&mut ui,id);
+                }
+                (Some(v),What::Switcher) if v.ctx.h<cx.ctx.h&&!views::switcher::grid_fits(cx.st,view_ctx,glass)=>{
+                    compact_grid=true;views::switcher::draw_compact(&mut ui);
+                }
+                (Some(_),What::Menu(crate::state::Menu::TimerPresets(revision))) if !views::menu::timer_grid_fits(cx.st,view_ctx,*revision,glass)=>{
+                    compact_grid=true;views::menu::draw_compact_timer(&mut ui,*revision);
+                }
+                _=>views::draw(&mut ui,w),
+            }
             out = ui.out;
         })?;
         self.out = out;
+        self.compact_grid=compact_grid;
         self.parts(cx)?;
         let sprite_palette = if matches!(w, What::Island(_)) { cx.st.island_palette() } else { cx.st.pal };
         self.sprites(cx, &sprite_palette)?;
         match self.out.body {
             Some((area, total)) => {
                 let rail_width=crate::scrollbar::safe_rail_width(area,at.w,self.out.spots.iter().map(|s|s.r));
-                let rebuild = self.body.as_ref().is_none_or(|b| b.area != area || b.total != total || b.rail_width != rail_width);
+                let rebuild = self.body.as_ref().is_none_or(|b| b.area != area || b.total != total || b.rail_width != rail_width || b.viewport!=viewport);
                 if rebuild || swap {
                     let was = self.body.take();
                     let mut b = Body::new(cx, &self.root, area, total,rail_width)?;
@@ -440,6 +525,9 @@ impl Page {
                     self.body = Some(b);
                 }
                 let body = self.body.as_mut().unwrap();
+                // The scroll renderer keeps the very same responsive mode
+                // even after a later event hands it ordinary screen bounds.
+                body.viewport=viewport;
                 if redraw_body || rebuild {
                     body.paint(cx, w, true)?;
                 } else {
@@ -461,6 +549,7 @@ impl Page {
             self.hover(cx, None)?;
             self.focus(cx, w, None)?;
         }
+        self.touch_render=next_touch_render();
         Ok(())
     }
 
@@ -591,14 +680,14 @@ impl Page {
                         l.visual.SetSize(Vector2 { X: r.w, Y: r.h })?;
                         holder.SetSize(Vector2 { X: r.w, Y: r.h })?;
                     }
-                    if fresh {
-                        // It stands on the edge of the screen; the mark turns around its middle.
-                        let ground = if s.draw == Drawn::Mark { r.h / 2.0 } else { self.ground(cx, r.h) };
-                        l.visual.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: ground, Z: 0.0 })?;
-                    }
-                    if fresh && s.magnify {
-                        holder.SetCenterPoint(Vector3 { X: r.w / 2.0, Y: self.ground(cx, r.h), Z: 0.0 })?;
-                        if cx.st.cfg.bar.magnify && !cx.motion.reduced {
+                    // A reused surface may have just fallen back to a safe
+                    // horizontal mount; refresh the actual edge pivot, even
+                    // when the app icon resource itself did not change.
+                    let (x,y)=if s.draw==Drawn::Mark{(r.w/2.,r.h/2.)}else{self.ground(cx,r.w,r.h)};
+                    l.visual.SetCenterPoint(Vector3{X:x,Y:y,Z:0.})?;
+                    if s.magnify {
+                        let (x,y)=self.ground(cx,r.w,r.h);holder.SetCenterPoint(Vector3{X:x,Y:y,Z:0.})?;
+                        if fresh&&cx.st.cfg.bar.magnify && !cx.motion.reduced {
                             cx.lens.attach(&holder.cast()?, 92.0 * k, GROWTH)?;
                         }
                     }
@@ -632,20 +721,18 @@ impl Page {
         Ok(())
     }
     /// Put a held sprite under the pointer.
-    pub fn carry(&self, key: &str, x: f32, k: f32) -> Result<()> {
-        if let Some((l, s)) = self.sprites.get(key).and_then(|l| Some((l.pic.as_ref()?, &l.sprite))) {
-            glide(&l.0, ((x - s.r.w / 2.0) * k).round(), (s.r.y * k).round(), None)?;
+    pub fn carry_axis(&self,key:&str,at:f32,k:f32,vertical:bool)->Result<()> {
+        if let Some((l,s))=self.sprites.get(key).and_then(|l|Some((l.pic.as_ref()?,&l.sprite))){
+            let (x,y)=if vertical{(s.r.x,at-s.r.h/2.)}else{(at-s.r.w/2.,s.r.y)};
+            glide(&l.0,(x*k).round(),(y*k).round(),None)?;
         }
         Ok(())
     }
 
     /// The side of a picture that is towards the edge of the screen.
-    fn ground(&self, cx: &Cx, h: f32) -> f32 {
-        if cx.st.cfg.bar.edge == Edge::Bottom {
-            h
-        } else {
-            0.0
-        }
+    fn ground(&self,cx:&Cx,w:f32,h:f32)->(f32,f32){
+        let side=crate::layout::side(cx.st,cx.ctx.monitor);
+        if side.vertical(){(if side.far(){w}else{0.},h/2.)}else{(w/2.,if side.far(){h}else{0.})}
     }
     /// Let a picture feel what happened to it.
     pub fn poke(&self, cx: &Cx, key: &str, p: Poke) -> Result<()> {
@@ -664,13 +751,14 @@ impl Page {
     }
     /// The pictures come out one after another, starting at the pointer. `x` is where that is on the page.
     pub fn emerge(&self, cx: &Cx, x: f32, after: Duration) -> Result<()> {
-        let down = if cx.st.cfg.bar.edge == Edge::Bottom { 30.0 } else { -30.0 } * cx.scale;
+        let side=crate::layout::side(cx.st,cx.ctx.monitor);let vertical=side.vertical();
+        let (dx,dy)=side.inward(-30.*cx.scale);let down=if vertical{dx}else{dy};
         for l in self.sprites.values().filter(|l| l.sprite.magnify) {
             let Some((_, p)) = &l.pic else { continue };
-            let far = (l.sprite.r.cx() - x).abs();
+            let far=((if vertical{l.sprite.r.cy()}else{l.sprite.r.cx()})-x).abs();
             let after = after + cx.motion.wave(far * 2.2);
             let on = cx.motion.emerge((1.0 - far / 400.0).max(0.0));
-            go(&p.visual, h!("Offset.Y"), on.map(|_| down), 0.0, on, after)?;
+            go(&p.visual,if vertical{h!("Offset.X")}else{h!("Offset.Y")},on.map(|_|down),0.,on,after)?;
             scale(&p.visual, on.map(|_| 0.3), 1.0, on, after)?;
         }
         Ok(())
@@ -951,6 +1039,31 @@ impl Page {
         Ok(choose(b,b.scroll).map_or(PageNavigation::ClearFocus,PageNavigation::Focus))
     }
 
+    /// Both chrome and body must still be the same successfully composed
+    /// page. Zero/overflow and replaced pages never lend a receipt.
+    pub fn touch_stamp(&self,place:Place)->Option<(u64,u64)>{
+        let body=match place{Place::Chrome(_)=>self.touch_render,Place::Body(_)=>self.body.as_ref()?.touch_render};
+        (self.touch_render!=0&&body!=0).then_some((self.touch_render,body))
+    }
+    /// Only the list under the contact scrolls. A button or another column
+    /// elsewhere in the popup cannot accidentally get the same gesture.
+    pub fn touch_list(&self, x: f32, y: f32) -> bool {
+        self.body.as_ref().is_some_and(|b| b.limit() > 0.0 && b.area.contains(x, y))
+    }
+
+    pub fn touch_scroll(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
+        let Some(body) = &mut self.body else { return Ok(false); };
+        let start = body.scroll;
+        body.go(cx, w, start + by, None)?;
+        Ok(body.scroll != start)
+    }
+
+    pub fn touchpad_wheel(&mut self,cx:&Cx,w:&What,delta:i32)->Result<bool>{
+        let Some(body)=&mut self.body else{return Ok(false);};
+        body.go(cx,w,body.scroll-delta as f32/120.0*92.0,None)?;
+        Ok(body.limit()>0.0)
+    }
+
     /// Returns whether there was anything to scroll. The pointer may be anywhere on the page.
     pub fn scroll(&mut self, cx: &Cx, w: &What, by: f32) -> Result<bool> {
         let spring = cx.motion.follow().map(|s| Spring::new(s.omega, 1.0));
@@ -1022,6 +1135,9 @@ fn apply_material(glass: &Glass, style: &GlassStyle, cx: &Cx, what: &What) -> Re
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
+        Self::new_with_viewport(cx,style,overlay,what,r,anchor,None)
+    }
+    pub(crate) fn new_with_viewport(cx:&Cx,style:&GlassStyle,overlay:(f32,f32),what:&What,r:Rect,anchor:(f32,f32),reduced:Option<Ctx>)->Result<Surface>{
         let glass = Glass::new(cx.gfx, overlay)?;
         if matches!(what, What::Menu(_)) {
             glass.over()?;
@@ -1029,6 +1145,7 @@ impl Surface {
         apply_material(&glass, style, cx, what)?;
         glass.set_anchor(anchor.0, anchor.1)?;
         let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
+        s.page.viewport=ViewportLayout::measured(cx,reduced);
         s.glass.move_to(s.shape(cx, r), None)?;
         s.page.paint(cx, &s.glass, what, r, false)?;
         Ok(s)
@@ -1038,6 +1155,13 @@ impl Surface {
     }
     /// Show `what` at `r`. Paints only when `dirty` touches what is shown.
     pub fn update(&mut self, cx: &Cx, what: &What, r: Rect, dirty: u32, spring: Option<Spring>) -> Result<()> {
+        self.update_with_viewport(cx,what,r,dirty,spring,None)
+    }
+    pub(crate) fn update_with_viewport(&mut self,cx:&Cx,what:&What,r:Rect,dirty:u32,spring:Option<Spring>,reduced:Option<Ctx>)->Result<()>{
+        let viewport=ViewportLayout::measured(cx,reduced);
+        let layout_changed=self.page.viewport!=viewport;
+        let prior_compact=self.page.compact_grid;
+        if layout_changed{self.swapped=true;} // retire old positional pointer/focus receipts even when pixel dimensions match
         let key = views::key(cx.st, what);
         let mut change = views::change(&self.key, &key);
         let other = self.what != *what;
@@ -1046,6 +1170,7 @@ impl Surface {
         }
         self.what = what.clone();
         let sized = (px(r, cx.scale).w, px(r, cx.scale).h) != (self.page.size.w, self.page.size.h);
+        if change!=views::Change::Page{self.page.viewport=viewport;}
         if change == views::Change::Content {
             // The chrome is painted again where it stands; only the list cross-fades.
             self.key = key;
@@ -1055,6 +1180,7 @@ impl Surface {
             self.key = key;
             let ring = self.page.ring.as_ref().and_then(|f| f.at());
             let mut next = Page::new(cx, &self.glass)?;
+            next.viewport=viewport;
             // The selection frame crosses over from the old page.
             if let Some(at) = ring {
                 let f = Frame::new(cx.gfx, (px(r, cx.scale).w, px(r, cx.scale).h), (2.0 * cx.scale).round(), cx.st.pal.accent)?;
@@ -1079,9 +1205,13 @@ impl Surface {
             let was = std::mem::replace(&mut self.page, next);
             was.leave(out)?;
             self.old.push((was, Instant::now() + out));
-        } else if sized || other || dirty & views::live_topics(cx.st, what,cx.ctx.monitor) != 0 {
-            let only_selection = matches!(what, What::Clips) && !sized && !other && dirty & views::live_topics(cx.st, what,cx.ctx.monitor) == views::topic::CLIP_SELECTION;
+        } else if layout_changed || sized || other || dirty & views::live_topics(cx.st, what,cx.ctx.monitor) != 0 {
+            let only_selection = matches!(what, What::Clips) && !layout_changed && !sized && !other && dirty & views::live_topics(cx.st, what,cx.ctx.monitor) == views::topic::CLIP_SELECTION;
             self.page.paint_with_body(cx, &self.glass, what, r, !only_selection,false)?;
+            if layout_changed{self.page.hover(cx,None)?;self.page.focus(cx,what,None)?;}
+        }
+        if self.page.compact_grid!=prior_compact{
+            self.swapped=true;self.page.hover(cx,None)?;self.page.focus(cx,what,None)?;
         }
         self.rect = r;
         self.glass.move_to(self.shape(cx, r), if !other && *what==What::Notebook{None}else{spring})
@@ -1093,13 +1223,19 @@ impl Surface {
             p.remove(&self.glass);
         }
         let mut next = Page::new(cx, &self.glass)?;
+        // Palette/restyle rebuilds use a monitor Cx too. Carry the exact last
+        // admitted viewport rather than reverting responsive layout.
+        next.viewport=ViewportLayout::measured(cx,self.page.viewport.map(|l|l.ctx));
         next.paint(cx, &self.glass, &self.what, self.rect, false)?;
         if let (Some(b), Some(old)) = (&mut next.body, &self.page.body) {
             b.resume(cx, &self.what, old.scroll)?;
         }
+        if self.page.compact_grid!=next.compact_grid{self.swapped=true;}
         std::mem::replace(&mut self.page, next).remove(&self.glass);
         Ok(())
     }
+    /// A single-selected preview preserves AltTab's full underlying order.
+    pub(crate) fn compact_switcher(&self)->bool{self.what==What::Switcher&&self.page.compact_grid}
     /// A point of the overlay as a point of the page, if it is on this glass.
     pub fn local(&self, x: f32, y: f32) -> Option<(f32, f32)> {
         self.rect.contains(x, y).then_some((x - self.rect.x, y - self.rect.y))
@@ -1166,6 +1302,329 @@ mod hover_tests {
             }
         }
         smooth_core::i18n::set_language(Lang::En);Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Windows offscreen compositor; no desktop window or user input"]
+    fn restricted_start_renders_the_measured_compact_body_and_exact_more_actions_after_scroll()->Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::restricted_start_renders_the_measured_compact_body_and_exact_more_actions_after_scroll")){return Ok(());}
+        use crate::state::Menu;
+        use crate::search_identity::{invocation,resolve,selected_arrow_control,ArrowResultControl};
+        use smooth_core::{config::{Config,Lang},edit::TextBox};
+        use smooth_platform::util::SystemLook;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;let lens=Lens::new(&gfx)?;
+        let mut cfg=Config::default();cfg.bar.native_start_pins=false;cfg.bar.native_taskbar_pins=false;
+        let mut st=State::new(cfg,SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.apps=(0..60).map(|i|smooth_platform::apps::App{id:format!("fixture-app-{i}"),name:format!("Fixture app {i}"),..Default::default()}).collect();
+        st.browsing=true;st.results=crate::search::results(&st,"");assert_eq!(st.results.len(),60);st.selected=0;
+        let draft=TextBox::new("fixture");st.drafts.insert(Field::Search,draft.clone());st.field=Some(Field::Search);
+        let what=What::Start;
+        let full=Ctx{apps:11,monitor:9,w:940.,h:864.};
+        let check=|s:&Surface,compact:bool|{
+            let b=s.page.body.as_ref().expect("actual scrollable search results");
+            // No fake preview column in the restricted mode; explicit More
+            // is available for every exact app and never retargets a row.
+            let menus:Vec<_>=b.out.spots.iter().filter_map(|spot|invocation(&spot.act).filter(|a|a.is_context()).map(|a|(spot,a))).collect();
+            assert_eq!(menus.len(),if compact{st.results.len()}else{0});
+            let card=s.page.out.spots.iter().filter_map(|sp|selected_arrow_control(&st,&sp.act,sp.role)).any(|k|k==ArrowResultControl::Primary);
+            assert_eq!(card,!compact);
+            for (spot,a) in menus{
+                let index=a.index_hint();let hit=&st.results[index];
+                let Act::Launch(id)=&hit.act else{panic!("fixture app expected");};
+                assert!(matches!(resolve(&st,a),Some((i,Act::Open(What::Menu(Menu::StartApp(current))))) if i==index&&current==*id));
+                assert!(spot.r.right()<=b.area.w-8.0+0.1&&spot.r.w>0.0&&spot.r.h>0.0);
+            }
+            assert!(s.page.edit(Field::Search).is_some());
+            if compact{assert!(b.area.w>=s.rect.w-36.0-0.1);}else{assert!(b.area.w<s.rect.w*0.65);}
+        };
+        // 940 logical pixels minus the real 320-DIP side band and 20-DIP
+        // clearance; a keyboard-reduced height on the same wide monitor.
+        for (available,scale) in [(Ctx{w:600.,h:740.,..full},1.25f32),(Ctx{h:420.,..full},2.0)]{
+            let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx:full,scale,lens:&lens};
+            let style=GlassStyle::new(&gfx,smooth_compose::Backdrop::Solid,scale,1.0)?;
+            let (w,h)=views::start::size(&st,available);let r=rect(0.,0.,w,h);
+            let mut s=Surface::new_with_viewport(&cx,&style,(full.w*scale,full.h*scale),&what,r,(0.5,0.5),Some(available))?;
+            assert_eq!(s.page.viewport.unwrap().ctx,available);
+            assert_eq!(s.page.body.as_ref().unwrap().viewport,s.page.viewport);
+            check(&s,true);
+            // Scroll/focus callbacks intentionally supply the raw monitor Cx,
+            // as real Overlay::with does. Later painted strips must stay compact.
+            s.page.restore_y(&cx,&what,10000.)?;check(&s,true);
+            let b=s.page.body.as_ref().unwrap();let last=b.out.spots.iter().position(|spot|invocation(&spot.act).is_some_and(|a|a.is_context()&&a.index_hint()==59)).unwrap();
+            let p=Place::Body(last);let target=s.page.place(p).unwrap();
+            assert!(s.page.in_view(target));assert_eq!(s.page.hit(target.cx(),target.cy()),Some(p));
+            let at=s.page.offset_y();assert!(at>0.0);
+            s.redo(&cx,&style)?;assert_eq!(s.page.offset_y(),at);check(&s,true);
+            // Same physical pane, same What/key, no dirty topic: only the
+            // measured context transition changes. Force the stock wide mode
+            // and back, without receiving a new editor draft or resetting scroll.
+            let stamp=s.page.touch_render;
+            s.update_with_viewport(&cx,&what,r,0,None,None)?;
+            assert!(s.swapped&&s.page.viewport.is_none());assert_ne!(s.page.touch_render,stamp);check(&s,false);
+            s.swapped=false;
+            let old_scroll=s.page.offset_y();let stamp=s.page.touch_render;
+            s.update_with_viewport(&cx,&what,r,0,None,Some(available))?;
+            assert!(s.swapped);assert_ne!(s.page.touch_render,stamp);check(&s,true);
+            assert_eq!(s.page.offset_y(),old_scroll.clamp(0.0,s.page.body.as_ref().unwrap().limit()));
+            assert_eq!(st.field,Some(Field::Search));assert_eq!(st.drafts.get(&Field::Search),Some(&draft));
+        }
+        Ok(())
+    }
+    // Independent combined-viewport fixtures. Synthetic HWNDs only: these
+    // build an offscreen Surface and inspect its exact hit map; they never
+    // launch, close, activate or request a real desktop thumbnail.
+    fn viewport_windows()->(State,Vec<isize>){
+        use smooth_core::config::{AppsOn,Config,Lang};
+        use smooth_platform::{util::SystemLook,wins::Win};
+        let mut cfg=Config::default();cfg.bar.all_screens=true;cfg.bar.apps_on=AppsOn::Own;
+        cfg.bar.switch_close=true;cfg.home.media=false;
+        let mut st=State::new(cfg,SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.main=9;
+        let local:Vec<_>=(100..106).map(|h|h as isize).collect();
+        st.wins=local.iter().copied().chain([999]).map(|h|Win{hwnd:h,title:format!("Fixture window {h}"),aumid:"Fixture.App".into(),
+            exe:"C:\\Fixture\\App.exe".into(),pid:1,minimized:false,extent:(1920,1080),monitor:if h==999{10}else{9}}).collect();
+        st.tasks=vec![smooth_core::tasks::Task{id:"fixture-app".into(),windows:local.iter().copied().chain([999]).collect(),pinned:false}];
+        st.owner=st.wins.iter().map(|w|(w.hwnd,"fixture-app".into())).collect();
+        st.active=local[0];st.switch=local.clone();st.switch_selected=2;
+        (st,local)
+    }
+    fn verify_viewport_windows(s:&Surface,handles:&[isize],columns:usize,selected:isize){
+        let tiles:Vec<_>=s.page.out.spots.iter().filter_map(|spot|match spot.act{Act::Window(h)=>Some((h,spot)),_=>None}).collect();
+        let closes:Vec<_>=s.page.out.spots.iter().filter_map(|spot|match spot.act{Act::CloseWindow(h)=>Some((h,spot)),_=>None}).collect();
+        assert_eq!(tiles.iter().map(|(h,_)|*h).collect::<Vec<_>>(),handles);
+        assert_eq!(closes.iter().map(|(h,_)|*h).collect::<Vec<_>>(),handles);
+        assert_eq!(s.page.out.thumbs.iter().map(|(h,_)|*h).collect::<Vec<_>>(),handles);
+        let first_y=tiles.first().unwrap().1.r.y;
+        assert_eq!(tiles.iter().take_while(|(_,sp)|(sp.r.y-first_y).abs()<0.1).count(),columns,"actual measured columns");
+        let within=|r:Rect|r.w>0.0&&r.h>0.0&&r.x>=-0.1&&r.y>=-0.1&&r.right()<=s.rect.w+0.1&&r.bottom()<=s.rect.h+0.1;
+        for (i,(handle,tile)) in tiles.iter().enumerate(){
+            let r=tile.r;assert!(within(r),"clipped tile {handle}: {r:?}");
+            assert_eq!(tile.role,Role::Radio(*handle==selected));
+            assert!(tiles.iter().take(i).all(|(_,old)|{let a=old.r;a.right()<=r.x+0.1||r.right()<=a.x+0.1||a.bottom()<=r.y+0.1||r.bottom()<=a.y+0.1}));
+            let close=closes[i].1;let (_,thumb)=s.page.out.thumbs[i];
+            for inner in [close.r,thumb]{
+                assert!(within(inner)&&inner.x>=r.x-0.1&&inner.y>=r.y-0.1&&inner.right()<=r.right()+0.1&&inner.bottom()<=r.bottom()+0.1);
+            }
+            // Every close button and window card uses the same actual hit
+            // rect as paint, including the close button overlay on a card.
+            let close_hit=s.page.hit(close.r.cx(),close.r.cy()).and_then(|p|s.page.spot(p)).unwrap();
+            assert!(matches!(close_hit.act,Act::CloseWindow(h) if h==*handle));
+            let tile_hit=s.page.hit(r.cx(),r.bottom()-4.0).and_then(|p|s.page.spot(p)).unwrap();
+            assert!(matches!(tile_hit.act,Act::Window(h) if h==*handle));
+        }
+    }
+
+    #[test]
+    #[ignore = "Windows native offscreen window preview; no real desktop handles"]
+    fn restricted_viewport_windows_preview_keeps_measured_columns_exact_local_hits_and_thumbnails()->Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::restricted_viewport_windows_preview_keeps_measured_columns_exact_local_hits_and_thumbnails")){return Ok(());}
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;let lens=Lens::new(&gfx)?;
+        let (st,local)=viewport_windows();
+        let what=What::Windows("fixture-app".into());
+        let full=Ctx{apps:7,monitor:9,w:940.,h:864.};
+        assert_eq!(st.windows_on("fixture-app",full.monitor).iter().map(|w|w.hwnd).collect::<Vec<_>>(),local);
+        // 940 - 320 admitted side depth - 20 clearance: two columns, not
+        // the three columns computed from the unreserved monitor width.
+        for scale in [1.25,2.0]{
+            let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx:full,scale,lens:&lens};
+            let style=GlassStyle::new(&gfx,smooth_compose::Backdrop::Solid,scale,1.0)?;
+            let side=Ctx{w:600.,h:740.,..full};
+            let (w,h)=views::size(&st,&gfx.shared,side,&what);let r=rect(0.,0.,w.min(side.w-16.),h.min(side.h-16.));
+            let mut s=Surface::new_with_viewport(&cx,&style,(full.w*scale,full.h*scale),&what,r,(0.5,0.5),Some(side))?;
+            verify_viewport_windows(&s,&local,2,st.active);
+            // Restyle still accepts raw monitor Cx; the previously measured
+            // viewport must survive and keep the actual column count.
+            s.redo(&cx,&style)?;verify_viewport_windows(&s,&local,2,st.active);
+            // A shorter, now wider touch-occluded viewport uses three columns
+            // with smaller thumbnails; render/update uses the new same proof.
+            let short=Ctx{h:390.,..full};let (w,h)=views::size(&st,&gfx.shared,short,&what);
+            let r=rect(0.,0.,w.min(short.w-16.),h.min(short.h-16.));
+            s.update_with_viewport(&cx,&what,r,0,None,Some(short))?;verify_viewport_windows(&s,&local,3,st.active);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Windows native offscreen timer preset menu; no real timer actions"]
+    fn restricted_viewport_timer_presets_keep_all_sixteen_exact_receipts_inside_actual_menu()->Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::restricted_viewport_timer_presets_keep_all_sixteen_exact_receipts_inside_actual_menu")){return Ok(());}
+        use crate::state::Menu;
+        use smooth_core::config::{Config,Lang};
+        use smooth_platform::util::SystemLook;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;let lens=Lens::new(&gfx)?;
+        let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.cfg.home.timer=true;st.cfg.home.timer_presets=(1..=15).chain([1440]).collect();st.retire_timer_actions();
+        let what=What::Menu(Menu::TimerPresets(st.timer_revision));
+        let full=Ctx{apps:7,monitor:9,w:940.,h:864.};
+        let scale=1.5;let style=GlassStyle::new(&gfx,smooth_compose::Backdrop::Solid,scale,1.0)?;
+        let verify=|s:&Surface,st:&State,columns:usize|{
+            let spots=&s.page.out.spots;assert_eq!(spots.len(),16);
+            assert_eq!(spots.iter().take_while(|sp|(sp.r.y-spots[0].r.y).abs()<0.1).count(),columns);
+            let mut targets=Vec::new();
+            for (i,spot) in spots.iter().enumerate(){
+                let Act::TimerPreset(target)=spot.act else{panic!("only validated preset actions");};
+                assert_eq!(target.minutes,st.cfg.home.timer_presets[i]);assert!(target.menu&&st.timer_preset_current(target));
+                assert!(crate::search_identity::activation_key(&spot.act,None).is_some());
+                let r=spot.r;assert!(r.x>=-0.1&&r.y>=-0.1&&r.w>0.0&&r.h>0.0&&r.right()<=s.rect.w+0.1&&r.bottom()<=s.rect.h+0.1,"clipped preset {i}: {r:?}");
+                assert!(spots.iter().take(i).all(|old|{let a=old.r;a.right()<=r.x+0.1||r.right()<=a.x+0.1||a.bottom()<=r.y+0.1||r.bottom()<=a.y+0.1}));
+                assert_eq!(s.page.hit(r.cx(),r.cy()),Some(Place::Chrome(i)));targets.push(target);
+            }
+            targets
+        };
+        let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx:full,scale,lens:&lens};
+        // Narrow measurement uses three columns rather than the raw four.
+        let narrow=Ctx{w:240.,h:330.,..full};let(w,h)=views::size(&st,&gfx.shared,narrow,&what);
+        let r=rect(0.,0.,w.min(narrow.w-16.),h.min(narrow.h-16.));
+        let mut s=Surface::new_with_viewport(&cx,&style,(full.w*scale,full.h*scale),&what,r,(0.0,0.0),Some(narrow))?;
+        verify(&s,&st,3);s.redo(&cx,&style)?;verify(&s,&st,3);
+        // A short viewport uses four columns with reduced row spacing.
+        // Drawing with raw height 864 would clip the fourth preset row.
+        let short=Ctx{w:400.,h:250.,..full};let(w,h)=views::size(&st,&gfx.shared,short,&what);
+        let r=rect(0.,0.,w.min(short.w-16.),h.min(short.h-16.));
+        s.update_with_viewport(&cx,&what,r,0,None,Some(short))?;
+        let receipts=verify(&s,&st,4);
+        st.retire_timer_actions();assert!(receipts.into_iter().all(|target|!st.timer_preset_current(target)));
+        let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx:full,scale,lens:&lens};
+        // Same physical pane, now stale menu revision: no old hit/activation.
+        s.update_with_viewport(&cx,&what,r,views::topic::VIEW,None,Some(short))?;
+        assert!(s.page.out.spots.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Windows native offscreen switcher; no real desktop handles"]
+    fn restricted_viewport_switcher_keeps_all_exact_windows_and_selected_tile()->Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::restricted_viewport_switcher_keeps_all_exact_windows_and_selected_tile")){return Ok(());}
+        use smooth_core::edit::TextBox;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;let lens=Lens::new(&gfx)?;
+        let (mut st,local)=viewport_windows();let filter=TextBox::new("fixture");st.drafts.insert(Field::Filter,filter.clone());
+        let what=What::Switcher;let full=Ctx{apps:7,monitor:9,w:940.,h:864.};let short=Ctx{h:420.,..full};
+        let scale=1.5;let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx:full,scale,lens:&lens};
+        let style=GlassStyle::new(&gfx,smooth_compose::Backdrop::Solid,scale,1.0)?;
+        let (w,h)=views::size(&st,&gfx.shared,short,&what);let r=rect(0.,0.,w.min(short.w-16.),h.min(short.h-16.));
+        let mut s=Surface::new_with_viewport(&cx,&style,(full.w*scale,full.h*scale),&what,r,(0.5,0.5),Some(short))?;
+        verify_viewport_windows(&s,&local,3,local[st.switch_selected]);
+        let picked=s.page.out.spots.iter().find(|sp|matches!(sp.act,Act::Window(h) if h==local[st.switch_selected])).unwrap();
+        assert_eq!(s.page.out.ring.unwrap().0,picked.r);
+        s.redo(&cx,&style)?;verify_viewport_windows(&s,&local,3,local[st.switch_selected]);
+        assert_eq!(st.drafts.get(&Field::Filter),Some(&filter));assert_eq!(st.switch_selected,2);
+        Ok(())
+    }
+    #[test]
+    #[ignore="Windows native offscreen extreme constrained exact grids; no desktop handles or actions"]
+    fn extreme_restricted_grids_keep_exact_scroll_rows_and_selected_switch_target()->Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::extreme_restricted_grids_keep_exact_scroll_rows_and_selected_switch_target")){return Ok(());}
+        use crate::state::Menu;
+        use smooth_core::edit::TextBox;
+        use smooth_platform::wins::Win;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;let lens=Lens::new(&gfx)?;
+        let (mut st,_)=viewport_windows();
+        let local:Vec<_>=(100..145).map(|h|h as isize).collect();
+        st.wins=local.iter().copied().chain([999]).map(|h|Win{hwnd:h,title:format!("Fixture window {h}"),aumid:"Fixture.App".into(),
+            exe:"C:\\Fixture\\App.exe".into(),pid:1,minimized:false,extent:(1920,1080),monitor:if h==999{10}else{9}}).collect();
+        st.tasks[0].windows=local.iter().copied().chain([999]).collect();st.owner=st.wins.iter().map(|w|(w.hwnd,"fixture-app".into())).collect();
+        st.switch=local.clone();st.switch_selected=12;
+        let full=Ctx{apps:7,monitor:9,w:940.,h:864.};let scale=2.;
+        let style=GlassStyle::new(&gfx,smooth_compose::Backdrop::Solid,scale,1.)?;
+        let what=What::Windows("fixture-app".into());
+        let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx:full,scale,lens:&lens};
+        // Unlike the moderate six-window fixture, a 45-window preview on
+        // this admitted side+short viewport cannot have a positive useful
+        // thumbnail/title in every row. Use the actual runtime size helper.
+        for available in [Ctx{h:240.,..full},Ctx{w:320.,h:240.,..full}]{
+            let nominal=views::size(&st,&gfx.shared,available,&what);
+            let(w,h)=views::widgets::restricted_preview_size(&st,available,"fixture-app",nominal);
+            let r=rect(0.,0.,w.min(available.w-16.),h.min(available.h-16.));
+            let mut s=Surface::new_with_viewport(&cx,&style,(full.w*scale,full.h*scale),&what,r,(0.5,0.5),Some(available))?;
+            assert!(s.page.compact_grid&&s.page.out.thumbs.is_empty());
+            let b=s.page.body.as_ref().unwrap();
+            let windows:Vec<_>=b.out.spots.iter().filter_map(|sp|match sp.act{Act::Window(h)=>Some(h),_=>None}).collect();
+            let closes:Vec<_>=b.out.spots.iter().filter_map(|sp|match sp.act{Act::CloseWindow(h)=>Some(h),_=>None}).collect();
+            assert_eq!(windows,local);assert_eq!(closes,local);assert!(b.total>b.area.h&&b.out.thumbs.is_empty());
+            assert!(b.area.w>88.&&b.area.h>=44.&&b.area.bottom()<=s.rect.h);
+            for handle in [local[0],local[20],*local.last().unwrap()]{
+                let b=s.page.body.as_ref().unwrap();
+                let i=b.out.spots.iter().position(|sp|matches!(sp.act,Act::Window(h) if h==handle)).unwrap();
+                let j=b.out.spots.iter().position(|sp|matches!(sp.act,Act::CloseWindow(h) if h==handle)).unwrap();
+                let y=b.out.spots[i].r.y;let pos=b.out.spots[j].r;
+                s.page.restore_y(&cx,&what,y)?;
+                let w=s.page.place(Place::Body(i)).unwrap();let close=s.page.place(Place::Body(j)).unwrap();
+                let body=s.page.body.as_ref().unwrap().area;
+                assert!(w.y>=body.y-0.1&&w.bottom()<=body.bottom()+0.1&&w.right()<=body.right()-7.9);
+                assert!(pos.w>0.&&pos.h>0.&&close.y>=w.y&&close.bottom()<=w.bottom()&&close.right()<=w.right());
+                assert_eq!(s.page.hit(w.x+5.,w.cy()),Some(Place::Body(i)));
+                assert_eq!(s.page.hit(close.cx(),close.cy()),Some(Place::Body(j)));
+            }
+            let old=s.page.offset_y();s.redo(&cx,&style)?;assert_eq!(old,s.page.offset_y());assert!(s.page.compact_grid);
+        }
+        // The narrow short preset menu retains all typed exact actions in a
+        // clipped/scrollable body instead of emitting the last rows below it.
+        st.cfg.home.timer=true;st.cfg.home.timer_presets=(1..=15).chain([1440]).collect();st.retire_timer_actions();
+        let what=What::Menu(Menu::TimerPresets(st.timer_revision));let available=Ctx{w:240.,h:150.,..full};
+        let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx:full,scale,lens:&lens};
+        let(w,h)=views::size(&st,&gfx.shared,available,&what);let r=rect(0.,0.,w.min(available.w-16.),h.min(available.h-16.));
+        let mut s=Surface::new_with_viewport(&cx,&style,(full.w*scale,full.h*scale),&what,r,(0.,0.),Some(available))?;
+        assert!(s.page.compact_grid&&s.page.out.spots.is_empty());
+        let b=s.page.body.as_ref().unwrap();let receipts:Vec<_>=b.out.spots.iter().map(|sp|match sp.act{Act::TimerPreset(t)=>t,_=>panic!("only exact presets")}).collect();
+        assert_eq!(receipts.iter().map(|t|t.minutes).collect::<Vec<_>>(),st.cfg.home.timer_presets);assert!(receipts.iter().all(|t|st.timer_preset_current(*t)));
+        let j=receipts.len()-1;s.page.restore_y(&cx,&what,10000.)?;
+        let last=s.page.place(Place::Body(j)).unwrap();let body=s.page.body.as_ref().unwrap().area;
+        assert!(last.y>=body.y&&last.bottom()<=body.bottom()&&last.right()<=body.right()-7.9);
+        assert_eq!(s.page.hit(last.cx(),last.cy()),Some(Place::Body(j)));
+        st.retire_timer_actions();assert!(receipts.iter().all(|t|!st.timer_preset_current(*t)));
+        let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx:full,scale,lens:&lens};
+        s.swapped=false;s.update_with_viewport(&cx,&what,r,views::topic::VIEW,None,Some(available))?;
+        assert!(s.swapped&&s.page.body.is_none()&&s.page.out.spots.is_empty());
+        // A genuine keyboard-constrained Switcher shows the *same* selected
+        // HWND from all 45 targets. Cycling can reach every hidden grid row;
+        // no phantom selection, negative preview or replacement identity.
+        let filter=TextBox::new("fixture");st.drafts.insert(Field::Filter,filter.clone());
+        let what=What::Switcher;let available=Ctx{h:240.,..full};
+        let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx:full,scale,lens:&lens};
+        let(w,h)=views::size(&st,&gfx.shared,available,&what);let r=rect(0.,0.,w.min(available.w-16.),h.min(available.h-16.));
+        let mut s=Surface::new_with_viewport(&cx,&style,(full.w*scale,full.h*scale),&what,r,(0.5,0.5),Some(available))?;
+        let verify=|s:&Surface,selected:Option<isize>|{
+            assert!(s.compact_switcher());
+            let tiles:Vec<_>=s.page.out.spots.iter().filter_map(|sp|match sp.act{Act::Window(h)=>Some((h,sp)),_=>None}).collect();
+            let closes:Vec<_>=s.page.out.spots.iter().filter_map(|sp|match sp.act{Act::CloseWindow(h)=>Some((h,sp)),_=>None}).collect();
+            assert_eq!(tiles.iter().map(|(h,_)|*h).collect::<Vec<_>>(),selected.into_iter().collect::<Vec<_>>());
+            assert_eq!(closes.iter().map(|(h,_)|*h).collect::<Vec<_>>(),selected.into_iter().collect::<Vec<_>>());
+            for(h,tile)in tiles{let q=tile.r;assert!(q.w>0.&&q.h>0.&&q.x>=0.&&q.y>=0.&&q.right()<=s.rect.w&&q.bottom()<=s.rect.h);
+                let close=closes[0].1.r;assert!(close.w>0.&&close.h>0.&&close.x>=q.x&&close.y>=q.y&&close.right()<=q.right()&&close.bottom()<=q.bottom());
+                assert!(matches!(s.page.hit(close.cx(),close.cy()).and_then(|p|s.page.spot(p)).unwrap().act,Act::CloseWindow(x) if x==h));
+                for(raw,p)in &s.page.out.thumbs{assert_eq!(*raw,h);assert!(p.w>0.&&p.h>0.&&p.x>=q.x&&p.y>=q.y&&p.right()<=q.right()&&p.bottom()<=q.bottom());}
+            }
+            if selected.is_none(){assert!(s.page.out.thumbs.is_empty());}
+        };
+        verify(&s,Some(local[12]));
+        for target in [44,0,crate::switch_session::NO_SELECTION,20]{
+            st.switch_selected=target;
+            let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx:full,scale,lens:&lens};
+            s.update_with_viewport(&cx,&what,r,views::topic::VIEW,None,Some(available))?;
+            verify(&s,local.get(target).copied());s.redo(&cx,&style)?;verify(&s,local.get(target).copied());
+            assert_eq!(st.switch,local);assert_eq!(st.drafts.get(&Field::Filter),Some(&filter));
+        }
+        Ok(())
     }
 
     #[test]

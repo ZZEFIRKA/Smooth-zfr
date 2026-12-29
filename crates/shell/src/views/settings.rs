@@ -441,6 +441,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Apps => tr("Apps"),
         Island::Memory => tr("Memory"),
         Island::Cpu => tr("Processor"),
+        Island::Gpu => tr("Graphics card"),
         Island::Disk => tr("Disks"),
         Island::Network => tr("Network"),
         Island::Ai => tr("AI limits"),
@@ -495,8 +496,8 @@ fn display_panels(l:&mut List) {
         let title=format!("{} {} · {}",tr("Display"),index+1,key.trim_start_matches(r"\\.\"));
         // Preserve the saved Status order through compact/full preset
         // changes. Only an explicit Shared/reset action discards it.
-        let compact=if profile.compact{profile.clone()}else{DisplayPanels{status_order:profile.status_order.clone(),anchor_overrides:profile.anchor_overrides.clone(),..DisplayPanels::apps_and_time()}};
-        let custom=if profile.compact{DisplayPanels{status_order:profile.status_order.clone(),anchor_overrides:profile.anchor_overrides.clone(),..DisplayPanels::default()}}else{profile.clone()};
+        let compact=if profile.compact{profile.clone()}else{DisplayPanels{mount:profile.mount,status_order:profile.status_order.clone(),anchor_overrides:profile.anchor_overrides.clone(),..DisplayPanels::apps_and_time()}};
+        let custom=if profile.compact{DisplayPanels{mount:profile.mount,status_order:profile.status_order.clone(),anchor_overrides:profile.anchor_overrides.clone(),..DisplayPanels::default()}}else{profile.clone()};
         l.pick_actions(&title,if *monitor==st.main{tr("Main display")}else{""},&[
             (tr("Shared"),current.is_none(),change(None)),
             // Re-selecting a preset does not silently reset its explicit
@@ -504,6 +505,14 @@ fn display_panels(l:&mut List) {
             (tr("Apps and time"),profile.compact,change(Some(compact))),
             (tr("Custom"),current.is_some()&&!profile.compact,change(Some(custom))),
         ]);
+        let placement=|mount|{let mut p=profile.clone();p.mount=mount;change(Some(p))};
+        l.pick_actions(tr("Place on the screen"),&title,&[
+            (tr("Shared"),profile.mount==Mount::Shared,placement(Mount::Shared)),
+            (if st.cfg.bar.edge==Edge::Top{tr("Top")}else{tr("Bottom")},profile.mount==Mount::Horizontal,placement(Mount::Horizontal)),
+            (tr("Left"),profile.mount==Mount::Left,placement(Mount::Left)),
+            (tr("Right"),profile.mount==Mount::Right,placement(Mount::Right)),
+        ]);
+        if crate::layout::side_fallback(st,*monitor){l.note(tr("Side placement does not fit every configured panel. The horizontal bar is kept; adjust the layout or placement to retry."));}
         let independent=profile.status_order.is_some();
         let mut next=profile.clone();
         // Snapshot the shared order on first opt-in, not on subsequent
@@ -534,14 +543,16 @@ fn display_anchors(l:&mut List){
     use smooth_core::config::IslandAnchor;
     let st=l.ui.st;
     let title=tr("Panel anchors by display");
-    let help=tr("Choose each panel's left, centre or right anchor");
+    let side_any=st.display_profiles.entries().iter().any(|(m,_)|crate::layout::side(st,*m).vertical());
+    let help=if side_any{tr("Choose each panel's leading, centre or trailing anchor")}else{tr("Choose each panel's left, centre or right anchor")};
     let open=st.settings_choice==Some(SettingsChoice::DisplayAnchors);
     let matches=l.matches(title,help);
     l.button(title,help,if open{tr("Hide")}else{tr("Choose")},Act::SettingsChoice(SettingsChoice::DisplayAnchors));
     if !open&&l.query.is_empty(){return;}
     let query=(open&&matches).then(||std::mem::take(&mut l.query));
-    let side=|anchor|match anchor{IslandAnchor::Left=>tr("Left"),IslandAnchor::Center=>tr("Centre"),IslandAnchor::Right=>tr("Right")};
     for (index,(monitor,_)) in st.display_profiles.entries().iter().enumerate(){
+        let vertical=crate::layout::side(st,*monitor).vertical();
+        let side=|anchor|match anchor{IslandAnchor::Left=>tr(if vertical{"Top"}else{"Left"}),IslandAnchor::Center=>tr("Centre"),IslandAnchor::Right=>tr(if vertical{"Bottom"}else{"Right"})};
         let Some(key)=st.display_profiles.key(*monitor)else{continue;};
         let profile=st.panels(*monitor).cloned().unwrap_or_default();
         let display=format!("{} {} · {}",tr("Display"),index+1,key.trim_start_matches(r"\\.\"));
@@ -565,9 +576,9 @@ fn display_anchors(l:&mut List){
             };
             l.pick_actions(&label,&sub,&[
                 (tr("Shared"),current.is_none(),choose(None)),
-                (tr("Left"),current==Some(IslandAnchor::Left),choose(Some(IslandAnchor::Left))),
-                (tr("Centre"),current==Some(IslandAnchor::Center),choose(Some(IslandAnchor::Center))),
-                (tr("Right"),current==Some(IslandAnchor::Right),choose(Some(IslandAnchor::Right))),
+                (side(IslandAnchor::Left),current==Some(IslandAnchor::Left),choose(Some(IslandAnchor::Left))),
+                (side(IslandAnchor::Center),current==Some(IslandAnchor::Center),choose(Some(IslandAnchor::Center))),
+                (side(IslandAnchor::Right),current==Some(IslandAnchor::Right),choose(Some(IslandAnchor::Right))),
             ]);
         }
     }
@@ -735,9 +746,17 @@ fn page_rows(l: &mut List, p: Page) {
         }
         Page::Bar => {
             l.section(tr("Position"));
-            l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
+            let horizontal=!matches!(cfg.bar.mount,Mount::Left|Mount::Right);
+            let set=|mount,edge:Option<Edge>|Act::Set(Rc::new(move |c:&mut Config|{c.bar.mount=mount;if let Some(e)=edge{c.bar.edge=e;}}));
+            l.pick_actions(tr("Place on the screen"),"",&[
+                (tr("Bottom"),horizontal&&cfg.bar.edge==Edge::Bottom,set(Mount::Shared,Some(Edge::Bottom))),
+                (tr("Top"),horizontal&&cfg.bar.edge==Edge::Top,set(Mount::Shared,Some(Edge::Top))),
+                (tr("Left"),cfg.bar.mount==Mount::Left,set(Mount::Left,None)),
+                (tr("Right"),cfg.bar.mount==Mount::Right,set(Mount::Right,None)),
+            ]);
+            if !cfg.bar.all_screens&&crate::layout::side_fallback(st,st.main){l.note(tr("Side placement does not fit every configured panel. The horizontal bar is kept; adjust the layout or placement to retry."));}
             l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
-            l.slider(tr("Distance from screen edge"), tr("Moves the whole row vertically"), SettingSlider::EdgeOffset);
+            l.slider(tr("Distance from screen edge"), tr("Moves the bar away from its selected edge"), SettingSlider::EdgeOffset);
             if cfg.bar.all_screens {
                 l.pick(
                     tr("Open apps"),
@@ -788,6 +807,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.pick(tr("Drag to restore"),tr("Hold a file over an app icon"),picks!(cfg.bar.drag_delay,bar.drag_delay;tr("Off")=>0,tr("250 ms")=>250,tr("450 ms")=>450,tr("800 ms")=>800));
             l.slider(tr("Hover delay"), tr("Time before a preview appears"), SettingSlider::PreviewDelay);
             l.toggle(tr("Shift + click opens new window"),tr("Only ordinary known taskbar apps"),cfg.bar.shift_click_new_window,|c|c.bar.shift_click_new_window^=true);
+            l.toggle(tr("Experimental touchscreen"),tr("Tap, list scroll and keyboard only; use a mouse for tray and dragging"),cfg.bar.experimental_touch,|c|c.bar.experimental_touch^=true);
             l.toggle(tr("Magnify icons"), "", cfg.bar.magnify, |c| c.bar.magnify ^= true);
             l.toggle(tr("Show names while pointing"), "", cfg.bar.labels, |c| c.bar.labels ^= true);
             let show=st.settings_choice==Some(SettingsChoice::PinReview);
@@ -876,6 +896,29 @@ fn page_rows(l: &mut List, p: Page) {
             l.pick(tr("Metric display"),tr("CPU, memory, disks and network only"),
                 picks!(cfg.bar.meters, bar.meters; tr("Full")=>Meters::Full,tr("Compact")=>Meters::Compact,tr("Number only")=>Meters::Number));
             l.pick(tr("Network speeds"),"",picks!(cfg.bar.bits, bar.bits; tr("Bytes per second")=>false,tr("Bits per second (SI)")=>true));
+            if cfg.bar.order.contains(&Island::Gpu) {
+                use smooth_core::gpu::{Pick,Selection};
+                l.pick(tr("On the graphics card island"), "", picks!(cfg.bar.gpu_shows, bar.gpu_shows; tr("Load") => GpuShows::Load, tr("Dedicated GPU memory") => GpuShows::Memory));
+                l.section(tr("Card to show"));
+                let monitor=l.ui.ctx.monitor;
+                let act=|pick|st.gpu_select(monitor,pick).map_or(Act::None,Act::GpuSelect);
+                l.switch(tr("Automatic"), "", cfg.bar.gpu == Selection::Automatic,act(Pick::Automatic));
+                for (n,card) in st.gpu.cards.iter().enumerate() {
+                    if st.gpu.cards.iter().filter(|other| other.key == card.key).count() != 1
+                        ||st.gpu.cards.iter().filter(|other|other.id==card.id).count()!=1 { continue; }
+                    let pick=Pick::Card{id:card.id,key:card.key};
+                    let name=if st.gpu.cards.iter().filter(|other|other.name.eq_ignore_ascii_case(&card.name)).count()>1{
+                        format!("{} · {}",card.name,n+1)
+                    }else{card.name.clone()};
+                    l.switch(&name,tr("Unique matching model only"),cfg.bar.gpu==pick.selection(),act(pick));
+                }
+                if st.gpu.cards.is_empty() {
+                    l.note(tr("Show the graphics card island on a display to list adapters."));
+                } else if matches!(cfg.bar.gpu, Selection::Card(_)) && st.gpu.chosen().is_none() {
+                    l.note(tr("Selected graphics card unavailable"));
+                    l.note(tr("Choose Automatic, then the model again to reselect"));
+                }
+            }
             l.section(tr("Apps"));
             l.toggle(tr("Middle-click to close an app"), tr("Closes all its windows instead of opening a new one"), cfg.bar.middle_click_closes, |c| c.bar.middle_click_closes ^= true);
             l.section(tr("Background app panels"));
@@ -1587,7 +1630,8 @@ fn workspace_suggestions(l:&mut List){
                 if st.workspace_suggestion_dismissed.as_ref()==Some(&dismissed){l.note(tr("Current layout kept until displays change"));}
                 else if let Some(preview)=Preview::new(cfg,obs,rev,sha){
                     let (edge,screens,count)=preview.summary();
-                    let detail=format!("{} · {} · {} · {count} {}",preview.workspace(),if edge==Edge::Top{tr("Top")}else{tr("Bottom")},
+                    let placement=match preview.mount(){Mount::Left=>tr("Left"),Mount::Right=>tr("Right"),_ if edge==Edge::Top=>tr("Top"),_=>tr("Bottom")};
+                    let detail=format!("{} · {} · {} · {count} {}",preview.workspace(),placement,
                         if screens{tr("On every screen")}else{tr("Main display")},tr("panels"));
                     l.button(tr("Suggested panel profile"),&detail,tr("Apply"),act(Action::Apply(preview.clone())));
                     l.note(tr("Applies the saved shared layout. Individual display settings stay."));
