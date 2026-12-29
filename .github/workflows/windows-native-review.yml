@@ -1,10 +1,8 @@
-name: Windows native review gate
-
-# One isolated review-branch creation; no PR, schedule, dispatch, or main trigger.
+name: 1.9 rebuild optional-controls native gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9.0-rebuild-optional-controls
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -12,40 +10,66 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-review
-  cancel-in-progress: true
+  group: zfr-190-review-native-second
+  cancel-in-progress: false
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9.0-rebuild-optional-controls' && github.event.created }}
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
     steps:
-      - name: Checkout exact review commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Checkout only the exact reviewed source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          ref: e40a511f9de96b45f1d67057c226ffc4510b38fb
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Install pinned Rust MSVC toolchain
-        shell: pwsh
+      - name: Verify source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "e40a511f9de96b45f1d67057c226ffc4510b38fb"
+          test "$(git rev-parse 'HEAD^{tree}')" = "afa15f0740b8744afd29d299153aedc96d589f99"
+          git log -1 --format='%H %T %s'
+      - name: Prepare pinned Windows MSVC toolchain
         run: |
           rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc +1.90.0-x86_64-pc-windows-msvc --version
-
-      - name: Check all Windows-native targets
-        shell: pwsh
-        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --jobs 2
-
-      # Default tests only. The opt-in native desktop, account, hardware and
-      # live Spotify probes stay ignored. Fixtures use memory, loopback HTTP,
-      # uniquely named private kernel objects, and disposable child/files.
-      - name: Run default Windows-native tests
-        shell: pwsh
+      - name: Check Windows-native targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --no-default-features --jobs 2
+      - name: Run default tests only
+        run: SMOOTH_HOME="$RUNNER_TEMP/smooth190-tests" cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --no-default-features --jobs 2 -- --test-threads=1
+      - name: Repeat version, data and input guards explicitly
         run: |
-          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
-          cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-specific"
+          export CARGO_TERM_COLOR=never
+          checked() {
+            local expected="$1"
+            shift
+            cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features --jobs 2 "$@" | tee "$RUNNER_TEMP/exact-fixture.log"
+            grep -Fq "test result: ok. $expected passed; 0 failed" "$RUNNER_TEMP/exact-fixture.log"
+          }
+          checked 2 -p smooth-core --test profile_1_8_3 -- --test-threads=1
+          checked 1 -p smooth-core --lib older_stable_profile_rejects_loss_except_the_reviewed_additive_status_date -- --test-threads=1
+          checked 1 -p smooth-core --lib downgrade_refuses_sealed_and_lossy_stores_without_converting -- --test-threads=1
+          checked 1 -p smooth-core --lib forecast_preserves_measured_zero_but_skips_missing_or_inverted_rows -- --test-threads=1
+          checked 1 -p smooth-core --lib stale_forecast_receipt_cannot_repopulate_a_changed_town_or_schedule_its_retry -- --test-threads=1
+          checked 1 -p smooth-platform --lib queued_old_cover_cannot_overtake_restore_with_a_new_epoch -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth only_the_opted_in_monitor_filters_and_empty_monitor_falls_back_in_original_order -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth frozen_scope_never_expands_after_selected_window_moves_or_the_monitor_changes -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth profile_snapshot_preserves_options_and_never_clobbers_a_backup -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth qr_requires_visible_exact_ordinary_link_and_never_uses_code_offers -- --test-threads=1
+      - name: Run isolated offscreen Settings, Start, clock and Clipboard
+        run: |
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-offscreen"
+          for test in settings_sidebar_search_reaches_fork_controls_at_each_size ui_polish_settings_all_pages_reachable_and_layout_measure_matches_paint ui_polish_start_categories_hide_independently_without_repinning date_formats_keep_the_old_clock_layout_until_chosen clipboard_qr_adds_only_a_bound_button_to_the_existing_link_detail reordered_status_keeps_individual_battery_and_clock_actions_across_scales; do
+            cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --bin smooth --locked --no-default-features --jobs 2 "$test" -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/exact-offscreen.log"
+            grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/exact-offscreen.log"
+          done
