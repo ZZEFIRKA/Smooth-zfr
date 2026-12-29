@@ -19,6 +19,10 @@ macro_rules! choice {
 }
 
 choice!(Edge { Bottom, Top });
+choice!(Mount { Shared, Horizontal, Left, Right });
+impl Mount {
+    pub fn shared(&self)->bool{*self==Self::Shared}
+}
 choice!(IslandAnchor { Center, Left, Right });
 choice!(
     /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
@@ -149,6 +153,8 @@ pub enum Island {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DisplayPanels {
+    #[serde(skip_serializing_if="Mount::shared")]
+    pub mount: Mount,
     pub hidden: Vec<Island>,
     pub time_only: bool,
     pub local_apps: bool,
@@ -328,6 +334,8 @@ pub const APP_ICON_MAX: u16 = 32;
 pub struct Bar {
     /// The Windows display name, never a transient HMONITOR.
     pub displays: BTreeMap<String, DisplayPanels>,
+    #[serde(skip_serializing_if="Mount::shared")]
+    pub mount: Mount,
     pub edge: Edge,
     pub order: Vec<Island>,
     pub all_screens: bool,
@@ -711,6 +719,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             displays: BTreeMap::new(),
+            mount: Mount::Shared,
             edge: Edge::Bottom,
             order: vec![Clipboard, Pill, Apps, Status],
             all_screens: true,

@@ -278,7 +278,7 @@ impl App {
                         let (i, place, down_x) = (*i, *place, *px);
                         self.squeeze(n, Slot::Bar(i), false);
                         self.feel(n, Slot::Bar(i), place, None);
-                        self.start_island_drag(n, i, down_x, x);
+                        self.start_island_drag(n, i, down_x, x,y);
                     }
                     (Slot::Pop, None) if far > WINDOW_DRAG && matches!(self.panel(), Some(What::Windows(_))) => {
                         let (place, px, py) = (*place, *px, *py);
@@ -341,15 +341,15 @@ impl App {
             Grab::App(..) => self.drag_app(n, x),
             Grab::IslandPress { win, island, x: px, y: py } if *win == h && (x - px).hypot(y - py) > ISLAND_DRAG => {
                 let (island, down_x) = (*island, *px);
-                self.start_island_drag(n, island, down_x, x);
+                self.start_island_drag(n, island, down_x, x,y);
             }
             Grab::Island(i, grip) => {
                 let (i, grip) = (*i, *grip);
-                self.drag_island(n, i, x - grip);
+                self.drag_island(n, i, if crate::layout::vertical(&self.st,self.screens[n].ctx){y-grip}else{x-grip});
             }
             Grab::LocalIsland(drag)=>{
                 let (island,grip)=(drag.target.island(),drag.grip);
-                if drag.frame.input==h&&self.local_anchor_drag_current(drag){self.drag_island(n,island,x-grip);}
+                if drag.frame.input==h&&self.local_anchor_drag_current(drag){self.drag_island(n,island,if crate::layout::vertical(&self.st,self.screens[n].ctx){y-grip}else{x-grip});}
                 else{self.cancel_status_drag();}
             }
             Grab::Status(drag) => {
@@ -844,6 +844,7 @@ impl App {
                         }
                     }
                     if !merged {
+                        let x=if crate::layout::vertical(&self.st,self.screens[n].ctx){y}else{x};
                         let anchor = self.snap_anchor(n,x,Some(i));
                         self.place_island(n, i, x - grip, anchor);
                     }
@@ -1152,8 +1153,10 @@ impl App {
             self.persist_pin_settings();
         }
     }
-    fn start_island_drag(&mut self, n: usize, i: Island, down_x: f32, x: f32) {
-        let grip = self.screens[n].island(i).map_or(0.0, |r| down_x - r.cx());
+    fn start_island_drag(&mut self, n: usize, i: Island, down_x: f32, x: f32,y:f32) {
+        let vertical=crate::layout::vertical(&self.st,self.screens[n].ctx);
+        let x=if vertical{y}else{x};
+        let grip = self.screens[n].island(i).map_or(0.0, |r| if vertical{0.}else{down_x-r.cx()});
         if self.soft {
             self.close(false);
         }
@@ -1199,7 +1202,7 @@ impl App {
             self.local_anchor_frame(n,drag.target.island()).as_ref()!=Some(&drag.frame){return;}
         let ctx=self.screens[n].ctx;
         if !local_anchor_drop_zone(crate::layout::edge_strip(&self.st,ctx),ctx.h,x,y){return;}
-        let anchor=crate::layout::anchor_at(x,ctx.w);
+        let anchor=if crate::layout::vertical(&self.st,ctx){crate::layout::anchor_at(y,ctx.h)}else{crate::layout::anchor_at(x,ctx.w)};
         if self.st.display_profiles.island_anchor(&self.st.cfg.bar,drag.target.monitor(),drag.target.island())==anchor{return;}
         let mut applied=false;self.set(|c|{applied=drag.target.apply_proven(&mut c.bar,anchor);});
         if applied{self.persist_pin_settings();}
@@ -1210,6 +1213,7 @@ impl App {
     }
     fn snap_anchor(&self,n:usize,x:f32,skip:Option<Island>)->IslandAnchor {
         let screen=&self.screens[n];
+        if crate::layout::vertical(&self.st,screen.ctx){return crate::layout::anchor_at(x,screen.ctx.h);}
         screen.bar.iter().filter_map(|(i,s)|{
             if Some(*i)==skip{return None;}
             let anchor=self.st.display_profiles.shared_neighbor_anchor(&self.st.cfg.bar,screen.m.id,*i)?;
@@ -1224,9 +1228,10 @@ impl App {
         // gesture may never overwrite a newly explicit built-in local anchor.
         if Island::ALL.contains(&i)&&self.st.panels(self.screens[n].m.id).is_some_and(|p|p.compact||p.anchor_override(i).is_some()){return;}
         let monitor=self.screens[n].m.id;
+        let center=|r:Rect|if crate::layout::vertical(&self.st,self.screens[n].ctx){r.cy()}else{r.cx()};
         let next = self.screens[n].bar.iter()
-            .filter(|b| b.0 != i && self.st.display_profiles.shared_neighbor_anchor(&self.st.cfg.bar,monitor,b.0)==Some(anchor) && b.1.rect.cx() > x)
-            .min_by(|a, b| a.1.rect.x.total_cmp(&b.1.rect.x)).map(|b| b.0);
+            .filter(|b| b.0 != i && self.st.display_profiles.shared_neighbor_anchor(&self.st.cfg.bar,monitor,b.0)==Some(anchor) && center(b.1.rect) > x)
+            .min_by(|a, b| center(a.1.rect).total_cmp(&center(b.1.rect))).map(|b| b.0);
         self.set(|c| {
             c.bar.order.retain(|o| *o != i);
             let at = next.and_then(|k| c.bar.order.iter().position(|o| *o == k)).unwrap_or(c.bar.order.len());

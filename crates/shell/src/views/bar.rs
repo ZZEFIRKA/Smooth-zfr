@@ -39,15 +39,26 @@ struct Flow<'u, 'a, 'p> {
     sh: &'u Shared,
     c: Palette,
     x: f32,
+    down: bool,
+    rows: bool,
+    y: f32,
+    widest: f32,
     h: f32,
 }
 impl<'a, 'p> Flow<'_, 'a, 'p> {
     fn add(&mut self, w: f32, f: impl FnOnce(&mut Ui<'a, 'p>, Rect)) {
-        let r = rect(self.x, 0.0, w, self.h);
+        let r = if self.down {rect(0.,self.x,self.h,w)}else{rect(self.x,self.y,w,self.h)};
         if let Some(ui) = &mut self.ui {
             f(ui, r);
         }
         self.x += w;
+    }
+    fn next_row(&mut self){
+        if self.rows && self.x>6. {
+            self.widest=self.widest.max(self.x+6.);
+            self.y+=self.h;
+            self.x=6.;
+        }
     }
     fn gap(&mut self, w: f32) {
         self.x += w;
@@ -65,12 +76,21 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
     }
 }
 
+fn column(st:&State,ctx:Ctx,i:Island)->(bool,bool){
+    let side=crate::layout::vertical(st,ctx);
+    (side && matches!(i,Island::Apps|Island::TrayGroup(_)), side && i==Island::Status)
+}
+fn short_pill(st:&State,ctx:Ctx,i:Island)->bool{
+    i==Island::Pill && crate::layout::vertical(st,ctx) && matches!(st.pill(),Pill::Idle|Pill::Timer|Pill::Media|Pill::Next(_)|Pill::Agents)
+}
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
     let h = if i == Island::Pill { pill_height(st) } else { height(st) };
-    let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h };
+    if short_pill(st,ctx,i){return (56.,h);}
+    let (down,rows)=column(st,ctx,i);
+    let mut f = Flow { ui: None, sh, c: st.pal, x: 0.0, h, down,rows,y:0.,widest:0. };
     island(&mut f, st, ctx, i);
     let width = if i == Island::Pill && !matches!(st.pill(), Pill::Toast|Pill::Resume) { st.cfg.bar.player_width.clamp(224, 320) as f32 } else { f.x.ceil() };
-    (width, h)
+    if down{(h,width)}else if rows{(width.max(f.widest),if width==0.{0.}else{f.y+h})}else{(width,h)}
 }
 pub fn pill_height(st: &State) -> f32 {
     match st.pill() {
@@ -84,7 +104,7 @@ pub fn draw(ui: &mut Ui, i: Island) {
     let sh = ui.p.shared();
     if let Some(whole) = whole(st, i) {
         let a = ui.p.area();
-        let s = ui.spot(a, &whole.0, a.h / 2.0, whole.1);
+        let s = ui.spot(a, &whole.0, a.h.min(a.w) / 2.0, whole.1);
         s.alt = Act::Open(What::Menu(match i {
             Island::TrayGroup(id) => Menu::TrayGroup(id),
             _ => Menu::Bar,
@@ -92,9 +112,16 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.detail = detail(st, i);
         s.take = st.shot.map(|s| s.id).filter(|_| i == Island::Pill && st.pill() == Pill::Shot);
         // Without words on it, it says them when pointed at.
-        s.tip = if i == Island::Clipboard { Some(format!("{}  ·  Win + V", tr("Stash"))) } else { (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone()) };
+        s.tip = if short_pill(st,ctx,i){Some(whole.0)}else if i == Island::Clipboard { Some(format!("{}  ·  Win + V", tr("Stash"))) } else { (i == Island::Ai && st.cfg.ai.detail == Detail::Rings).then(|| s.detail.clone()) };
     }
-    island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
+    if short_pill(st,ctx,i){
+        let glyph=match st.pill(){Pill::Timer=>g::TIMER,Pill::Next(_)=>g::CALENDAR,Pill::Media=>g::PLAY,_=>g::CLOCK};
+        ui.p.icon(glyph,ui.p.area(),18.,c.text);
+        return;
+    }
+    let (down,rows)=column(st,ctx,i);
+    let h=if down||rows{height(st)}else{h};
+    island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h,down,rows,y:0.,widest:0. }, st, ctx, i);
 }
 
 /// What an island says, in words.
@@ -568,6 +595,7 @@ fn voice_button(f:&mut Flow,st:&State,v:crate::discord::Voice,ears:bool,draggabl
         (true,Some(true))=>tr("Undeafen"),(true,_)=>tr("Deafen"),
         (false,Some(true))=>tr("Unmute microphone"),(false,_)=>tr("Mute microphone"),
     };
+    f.next_row();
     f.add(30.,|ui,r|{
         let c=ui.c;
         let col=match value{Some(true)=>c.bad,Some(false)=>c.text,None=>c.faint};
@@ -620,10 +648,11 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
         let key=item.detach_key().unwrap_or("control:headset");
         if !control_visible(bar,key,only){continue;}
         let chunk = |f:&mut Flow,label:&str,detail:String,act:Act,draw:&mut dyn FnMut(&mut Flow)| {
+            f.next_row();
             let from=f.x;
             let pad=if key=="control:headset"{3.0}else{6.0};
             f.gap(pad);draw(f);f.gap(pad);
-            let r=rect(from,4.0,f.x-from,f.h-8.0);
+            let r=rect(from,f.y+4.0,f.x-from,f.h-8.0);
             if let Some(ui)=&mut f.ui{
                 let spot=ui.spot(r,label,16.0,act);
                 spot.alt=Act::Open(What::Menu(Menu::Bar));

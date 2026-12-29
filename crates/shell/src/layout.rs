@@ -12,6 +12,26 @@ use std::cmp::Ordering;
 mod popover_geometry;
 
 pub const MARGIN: f32 = 8.0;
+use smooth_core::vertical_geometry::{Frame,Side,Seat};
+pub fn side(st:&State,monitor:isize)->Side {
+    use smooth_core::config::Mount;
+    match st.panels(monitor).map(|p|p.mount).filter(|m|*m!=Mount::Shared).unwrap_or(st.cfg.bar.mount){
+        Mount::Left=>Side::Left,Mount::Right=>Side::Right,
+        _ if st.cfg.bar.edge==Edge::Top=>Side::Top,_=>Side::Bottom
+    }
+}
+pub fn vertical(st:&State,ctx:Ctx)->bool {side(st,ctx.monitor).vertical()}
+pub fn depth(st:&State,ctx:Ctx)->f32{
+    if vertical(st,ctx){(96.+f32::from(st.cfg.bar.edge_offset)).min(ctx.w)}else{strip(st)}
+}
+fn frame(st:&State,ctx:Ctx)->Option<Frame>{Frame::new(side(st,ctx.monitor),ctx.w,ctx.h)}
+fn beside(st:&State,ctx:Ctx,from:Rect,s:(f32,f32),gap:f32)->Option<Rect>{
+    let edge=side(st,ctx.monitor);
+    if !edge.vertical(){return None;}
+    let occupied=if edge.far(){ctx.w-from.x}else{from.right()};
+    let inset=depth(st,ctx).max(occupied.min(ctx.w*0.4))+gap;
+    frame(st,ctx)?.popover(inset,MARGIN,from.cy(),s)
+}
 /// The strip kept free for the bar.
 pub fn strip(st: &State) -> f32 {
     bar::pill_rest(st) + 5.0 + f32::from(st.cfg.bar.edge_offset)
@@ -20,6 +40,12 @@ pub fn strip(st: &State) -> f32 {
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
 pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>) -> Vec<(Island, Rect)> {
+    let down=vertical(st,*ctx);
+    let extent=if down{ctx.h}else{ctx.w};
+    let measure=|ctx:Ctx,i:Island|{
+        let size=bar::size(st,sh,ctx,i);
+        if down {size.1}else{size.0}
+    };
     let spacing = f32::from(st.cfg.bar.panel_gap);
     let order = &st.cfg.bar.order;
     let profile=st.panels(ctx.monitor);
@@ -27,7 +53,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     let mut items: Vec<_> = order
         .iter()
         .filter(|i|profile.is_none_or(|p|p.shows(**i)))
-        .map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } })
+        .map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { measure(*ctx,*i) } })
         .filter(|i| !matches!(i.kind, Island::TrayGroup(_) | Island::Status) || i.w > 0.0)
         .collect();
     // The apps take what the others leave.
@@ -39,7 +65,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + spacing).sum();
         let pad=10.0+if hide_start {0.0}else{bar::SLOT};
         let least=10.0+bar::SLOT;
-        let room=ctx.w-MARGIN*2.0-others;
+        let room=extent-MARGIN*2.0-others;
         ctx.apps = fit_apps(n, bar::SLOT, pad, room);
         if ctx.apps >= n.min(4) && room >= least {
             break;
@@ -50,7 +76,16 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         items.retain(|i| i.kind != out);
     }
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
-        i.w = bar::size(st, sh, *ctx, Island::Apps).0;
+        i.w = measure(*ctx,Island::Apps);
+    }
+    if down {
+        let Some(frame)=frame(st,*ctx) else{return vec![]};
+        let off=f32::from(st.cfg.bar.edge_offset);
+        return anchored_row(&items,extent,spacing,MARGIN,|i|st.display_profiles.island_anchor(&st.cfg.bar,ctx.monitor,i))
+            .into_iter().filter_map(|p|{
+                let width=bar::size(st,sh,*ctx,p.kind).0.min(ctx.w-off);
+                frame.place(Seat{at:p.x,len:p.w,off:off+(88.-width).max(0.)/2.,deep:width}).map(|r|(p.kind,r))
+            }).collect()
     }
     let mut placed = anchored_row(&items, ctx.w, spacing, MARGIN, |i|st.display_profiles.island_anchor(&st.cfg.bar,ctx.monitor,i));
     if let Some((i, s)) = grown {
@@ -94,6 +129,7 @@ fn popover_bounds(st: &State, ctx: Ctx) -> Rect {
 /// Existing view measurement expects to receive the panel room before its
 /// safety margins are subtracted. Use the same envelope as actual placement.
 pub fn popover_room(st: &State, ctx: Ctx) -> Ctx {
+    if vertical(st,ctx){return Ctx{w:(ctx.w-depth(st,ctx)-12.).max(17.),..ctx}}
     let room = popover_bounds(st, ctx);
     Ctx { h: (room.h + 2.0 * MARGIN).min(ctx.h), ..ctx }
 }
@@ -101,11 +137,13 @@ pub fn popover_room(st: &State, ctx: Ctx) -> Ctx {
 /// Keep the whole row clear on both edges, including when a toast makes the
 /// pill taller. The anchor chooses the x-position, never a conflicting y.
 pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
+    if let Some(r)=beside(st,ctx,from,size,10.){return r;}
     popover_geometry::place(popover_bounds(st, ctx), from.cx(), size, st.cfg.bar.edge == Edge::Bottom)
 }
 
 /// The strip under and between the islands; not an input target when the bar hides.
 pub fn edge_strip(st: &State, ctx: Ctx) -> Rect {
+    if vertical(st,ctx){if let Some(r)=frame(st,ctx).and_then(|f|f.strip(depth(st,ctx))){return r}}
     let h = strip(st).min(ctx.h);
     rect(0.0, if st.cfg.bar.edge == Edge::Bottom { ctx.h - h } else { 0.0 }, ctx.w, h)
 }
@@ -113,12 +151,17 @@ pub fn edge_strip(st: &State, ctx: Ctx) -> Rect {
 /// A thin, invisible Show Desktop button at the outer end of the actual
 /// taskbar strip. It fits inside the layout's margin, clear of the tray.
 pub fn desktop_corner(st: &State, ctx: Ctx) -> Rect {
+    if vertical(st,ctx){if let Some(r)=frame(st,ctx).and_then(|f|f.desktop_corner(depth(st,ctx))){return r}}
     let strip = edge_strip(st, ctx);
     let w = 6.0_f32.min(strip.w);
     rect(strip.right() - w, strip.y, w, strip.h)
 }
 
 /// The content-side edge of each panel is an easy-to-hit grip outside its buttons.
+pub fn grip(st:&State,ctx:Ctx,r:Rect)->Rect {
+    let edge=side(st,ctx.monitor);
+    if edge.vertical(){rect(if edge.far(){r.x-8.}else{r.right()},r.y,8.,r.h)}else{island_grip(st,r)}
+}
 pub fn island_grip(st: &State, r: Rect) -> Rect {
     let h = 8.0;
     let y = if st.cfg.bar.edge == Edge::Bottom { r.y - h } else { r.bottom() };
@@ -139,6 +182,7 @@ pub fn anchor_at(x: f32, width: f32) -> smooth_core::config::IslandAnchor {
 
 /// Start is visually independent of the icon that invoked it.
 pub fn start(st: &State, ctx: Ctx, s: (f32, f32)) -> Rect {
+    if vertical(st,ctx){if let Some(r)=frame(st,ctx).and_then(|f|f.popover(depth(st,ctx)+8.,MARGIN,ctx.h/2.,s)){return r}}
     let x = ((ctx.w - s.0) / 2.0).round().max(MARGIN);
     let y = (ctx.h - strip(st) - 10.0 - s.1).max(MARGIN);
     rect(x, y, s.0, s.1)
@@ -147,6 +191,7 @@ pub fn start(st: &State, ctx: Ctx, s: (f32, f32)) -> Rect {
 /// A panel of size `s` that floats next to `from`, away from the edge.
 pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect {
     let x = (from.cx() - s.0 / 2.0).clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN));
+    if let Some(r)=beside(st,ctx,from,s,gap){return r;}
     let inset = 3.0 + f32::from(st.cfg.bar.edge_offset) + bar::pill_rest(st);
     let y = if st.cfg.bar.edge == Edge::Bottom { from.y.min(ctx.h - inset) - gap - s.1 } else { from.bottom().max(inset) + gap };
     rect(x, y.clamp(MARGIN, (ctx.h - s.1 - MARGIN).max(MARGIN)), s.0, s.1)
@@ -154,7 +199,8 @@ pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect 
 /// A menu at a point: beside the pointer, or next to the bar, never off the screen.
 pub fn at(st: &State, ctx: Ctx, x: f32, y: f32, s: (f32, f32)) -> Rect {
     let bottom = st.cfg.bar.edge == Edge::Bottom;
-    if if bottom { y > ctx.h - strip(st) } else { y < strip(st) } {
+    if vertical(st,ctx) && edge_strip(st,ctx).contains(x,y){return popover(st,ctx,rect(x,y,0.,0.),s);}
+    if !vertical(st,ctx) && if bottom { y > ctx.h - strip(st) } else { y < strip(st) } {
         return above(st, ctx, rect(x, if bottom { ctx.h - strip(st) } else { strip(st) }, 0.0, 0.0), s, 4.0);
     }
     let top = if y + s.1 > ctx.h - if bottom { strip(st) } else { MARGIN } { y - s.1 } else { y };

@@ -495,14 +495,21 @@ fn display_panels(l:&mut List) {
         let title=format!("{} {} · {}",tr("Display"),index+1,key.trim_start_matches(r"\\.\"));
         // Preserve the saved Status order through compact/full preset
         // changes. Only an explicit Shared/reset action discards it.
-        let compact=if profile.compact{profile.clone()}else{DisplayPanels{status_order:profile.status_order.clone(),anchor_overrides:profile.anchor_overrides.clone(),..DisplayPanels::apps_and_time()}};
-        let custom=if profile.compact{DisplayPanels{status_order:profile.status_order.clone(),anchor_overrides:profile.anchor_overrides.clone(),..DisplayPanels::default()}}else{profile.clone()};
+        let compact=if profile.compact{profile.clone()}else{DisplayPanels{mount:profile.mount,status_order:profile.status_order.clone(),anchor_overrides:profile.anchor_overrides.clone(),..DisplayPanels::apps_and_time()}};
+        let custom=if profile.compact{DisplayPanels{mount:profile.mount,status_order:profile.status_order.clone(),anchor_overrides:profile.anchor_overrides.clone(),..DisplayPanels::default()}}else{profile.clone()};
         l.pick_actions(&title,if *monitor==st.main{tr("Main display")}else{""},&[
             (tr("Shared"),current.is_none(),change(None)),
             // Re-selecting a preset does not silently reset its explicit
             // local-app or hide-Start choices. Switching to it uses PR #7.
             (tr("Apps and time"),profile.compact,change(Some(compact))),
             (tr("Custom"),current.is_some()&&!profile.compact,change(Some(custom))),
+        ]);
+        let placement=|mount|{let mut p=profile.clone();p.mount=mount;change(Some(p))};
+        l.pick_actions(tr("Place on the screen"),&title,&[
+            (tr("Shared"),profile.mount==Mount::Shared,placement(Mount::Shared)),
+            (if st.cfg.bar.edge==Edge::Top{tr("Top")}else{tr("Bottom")},profile.mount==Mount::Horizontal,placement(Mount::Horizontal)),
+            (tr("Left"),profile.mount==Mount::Left,placement(Mount::Left)),
+            (tr("Right"),profile.mount==Mount::Right,placement(Mount::Right)),
         ]);
         let independent=profile.status_order.is_some();
         let mut next=profile.clone();
@@ -723,7 +730,11 @@ fn page_rows(l: &mut List, p: Page) {
         }
         Page::Bar => {
             l.section(tr("Position"));
-            l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
+            let horizontal=if cfg.bar.edge==Edge::Top{tr("Top")}else{tr("Bottom")};
+            l.pick(tr("Place on the screen"), "", picks!(cfg.bar.mount, bar.mount; horizontal=>Mount::Shared,tr("Left")=>Mount::Left,tr("Right")=>Mount::Right));
+            if !matches!(cfg.bar.mount,Mount::Left|Mount::Right) {
+                l.pick(tr("Position"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
+            }
             l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
             l.slider(tr("Distance from screen edge"), tr("Moves the whole row vertically"), SettingSlider::EdgeOffset);
             if cfg.bar.all_screens {

@@ -4388,7 +4388,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// How far the pointer is from the edge the bar is at, if it is on that screen.
     pub fn depth(&self, s: &Overlay) -> Option<i32> {
         let (x, y) = self.pointer();
-        (util::monitor_at(x, y) == s.m.id).then_some(if self.st.cfg.bar.edge == Edge::Bottom { s.m.y + s.m.h - y } else { y - s.m.y })
+        let side=crate::layout::side(&self.st,s.m.id);
+        (util::monitor_at(x, y) == s.m.id).then_some(if side.vertical(){if side.far(){s.m.x+s.m.w-x}else{x-s.m.x}}else if self.st.cfg.bar.edge == Edge::Bottom { s.m.y + s.m.h - y } else { y - s.m.y })
     }
     /// Where along the bar the pointer is, if it is on that screen.
     fn along(&self, s: &Overlay) -> Option<f32> {
@@ -6296,6 +6297,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.later(Tick::Restyle, 95);
         }
         let rebuild = was.general.interface_percent() != now.general.interface_percent()
+            || was.bar.mount!=now.bar.mount
+            || self.screens.iter().any(|s|{
+                let mount=|b:&smooth_core::config::Bar|self.st.display_profiles.profile(b,s.m.id).map(|p|p.mount).unwrap_or_default();
+                mount(&was.bar)!=mount(&now.bar)
+            })
             || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens;
         if rebuild {
             // Settings is restored by start_over itself, preserving the
