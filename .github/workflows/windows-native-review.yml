@@ -4,7 +4,7 @@ name: Windows native review gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9-next-polish-dec30-2216-x64-v4
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -12,12 +12,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-review
+  group: windows-native-review-dec30-2216-v4
   cancel-in-progress: true
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9-next-polish-dec30-2216-x64-v4' && github.event.created }}
     runs-on: windows-2022
     timeout-minutes: 25
     env:
@@ -29,6 +29,15 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Verify exact candidate parent
+        shell: pwsh
+        run: |
+          $raw = git cat-file -p HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $parents = @($raw | Where-Object { $_ -like 'parent *' })
+          if ($parents.Count -ne 1 -or $parents[0] -ne 'parent 2e896745d8322492005401ffeddb8214b361635d') { throw "Wrong source parent" }
+          git show -s --format='%H %T' HEAD
 
       - name: Install pinned Rust MSVC toolchain
         shell: pwsh
@@ -49,3 +58,9 @@ jobs:
         run: |
           $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
           cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+      - name: Run exact changed offscreen accessibility fixture
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci-offscreen'
+          cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --locked --jobs 2 pointer_scroll_repositions_only_same_uia_body_rows -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
