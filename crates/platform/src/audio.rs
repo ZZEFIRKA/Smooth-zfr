@@ -102,6 +102,9 @@ pub enum Cmd {
     ToggleMic,
     Refresh,
     Volume(f32),
+    /// Reconcile the released master slider even if a held drag suppressed the
+    /// previous identical readback. This command never writes endpoint state.
+    VolumeReadback,
     /// Change by hundredths.
     Step(i32),
     /// A physical locally consumed key may carry an optional Windows
@@ -290,6 +293,35 @@ fn route_app(policy: Option<&route::Policy>, controls: &[Control], outputs: &[De
     policy.change(&pids, id).map_err(|failure| smooth_core::i18n::tr(failure.message_key()).into())
 }
 
+/// Keep the shell's temporary master-slider display and native write in sync.
+pub fn master_volume_target(value: f32) -> Option<(f32, bool)> {
+    if !value.is_finite() { return None; }
+    let level = value.clamp(0.0, 1.0);
+    Some((level, level <= 0.001))
+}
+
+fn sound_snapshot_due(previous: &Sound, current: &Sound, force_volume_readback: bool) -> bool {
+    previous != current || force_volume_readback
+}
+
+// Readback is an obligation on the current contiguous master-slider segment,
+// not a barrier between rapid keyboard/UIA absolute values. Never merge
+// across any existing non-master command (including ToggleMute).
+fn merge_master_volume(next: &mut Cmd, incoming: &Cmd, force: &mut bool) -> bool {
+    match (&*next, incoming) {
+        (Cmd::Volume(_) | Cmd::VolumeReadback, Cmd::VolumeReadback) => {
+            *force = true;
+            true
+        }
+        (Cmd::Volume(_) | Cmd::VolumeReadback, Cmd::Volume(level)) => {
+            *force |= matches!(next, Cmd::VolumeReadback);
+            *next = Cmd::Volume(*level);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Runs until the sender is dropped.
 pub fn start(post: Post<Sound>) -> Sender<Cmd> {
     let (tx, rx) = channel();
@@ -306,6 +338,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
         let mut last = Sound::default();
         let mut watch = false;
         let mut next = Cmd::Refresh;
+        let mut force_volume_readback = false;
         let mut cues=feedback::CueQueue::default();
         // Taken from the queue, but not yet its turn.
         let mut kept = None;
@@ -335,9 +368,11 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             if let Some((_, v, _)) = &open {
                 match &next {
                     Cmd::Volume(x) => {
-                        feedback::begin_adjustment();
-                        let _ = v.SetMasterVolumeLevelScalar(x.clamp(0.0, 1.0), std::ptr::null());
-                        let _ = v.SetMute(*x <= 0.001, std::ptr::null());
+                        if let Some((level, mute)) = master_volume_target(*x) {
+                            feedback::begin_adjustment();
+                            let _ = v.SetMasterVolumeLevelScalar(level, std::ptr::null());
+                            let _ = v.SetMute(mute, std::ptr::null());
+                        }
                     }
                     Cmd::Step(n)|Cmd::StepCue(n,..) => {
                         let adjustment=feedback::begin_adjustment();
@@ -428,7 +463,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             if watch {
                 now.sessions = sessions(&controls, policy.as_ref());
             }
-            if now != last {
+            if sound_snapshot_due(&last, &now, force_volume_readback) {
                 last = now.clone();
                 post(now);
             }
@@ -440,11 +475,16 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     Err(_) => break,
                 },
             };
+            force_volume_readback = matches!(next, Cmd::VolumeReadback);
             // A dragged slider sends many values; only the latest matters.
             while let Ok(c) = rx.try_recv() {
+                if merge_master_volume(&mut next, &c, &mut force_volume_readback) { continue; }
                 match (&next, &c) {
                     (_, Cmd::Refresh) => {}
-                    (Cmd::Refresh, _) | (Cmd::Mic(_), Cmd::Mic(_)) | (Cmd::Volume(_), Cmd::Volume(_)) => next = c,
+                    (Cmd::Refresh, _) | (Cmd::Mic(_), Cmd::Mic(_)) => {
+                        force_volume_readback |= matches!(c, Cmd::VolumeReadback);
+                        next = c;
+                    },
                     (Cmd::Session(a, _), Cmd::Session(b, _)) if a == b => next = c,
                     (Cmd::Step(a), Cmd::Step(b)) => next = Cmd::Step(a + b),
                     (Cmd::StepCue(a,old,id),Cmd::StepCue(b,new,next_id)) if id==next_id&&old.same_group(*new) =>
@@ -659,6 +699,43 @@ fn capture(me:u64,app:&str,post:&Post<[f32;BANDS]>,flat:&mut bool)->Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn master_slider_release_republishes_actual_volume_after_a_held_preview() {
+        let last = Sound { device: "fixture".into(), volume: 0.48, ..Default::default() };
+        let observed = last.clone();
+        let held_preview = Sound { volume: 0.5, ..last.clone() };
+        assert_ne!(held_preview, observed);
+        // Ordinary refresh deduplicates a read that was discarded during drag.
+        assert!(!sound_snapshot_due(&last, &observed, false));
+        assert!(sound_snapshot_due(&last, &observed, true));
+        assert!(sound_snapshot_due(&held_preview, &observed, false));
+    }
+
+    #[test]
+    fn master_slider_readback_coalesces_only_contiguous_absolute_edits() {
+        let mut next = Cmd::Volume(0.1);
+        let mut force = false;
+        assert!(merge_master_volume(&mut next, &Cmd::VolumeReadback, &mut force));
+        assert!(force);
+        assert!(merge_master_volume(&mut next, &Cmd::Volume(0.7), &mut force));
+        assert!(merge_master_volume(&mut next, &Cmd::VolumeReadback, &mut force));
+        assert!(matches!(next, Cmd::Volume(x) if x == 0.7));
+        assert!(force);
+        assert!(!merge_master_volume(&mut next, &Cmd::ToggleMute, &mut force));
+        assert!(!merge_master_volume(&mut next, &Cmd::Step(1), &mut force));
+        assert!(!merge_master_volume(&mut next, &Cmd::Mic(0.5), &mut force));
+
+        let mut next = Cmd::VolumeReadback;
+        let mut force = true;
+        assert!(merge_master_volume(&mut next, &Cmd::Volume(0.3), &mut force));
+        assert!(matches!(next, Cmd::Volume(x) if x == 0.3));
+        assert!(force);
+        let mut next = Cmd::ToggleMute;
+        let mut force = false;
+        assert!(!merge_master_volume(&mut next, &Cmd::VolumeReadback, &mut force));
+        assert!(!force);
+    }
+
     #[test]
     fn endpoint_choice_is_exact_unique_and_flow_bound() {
         let d = |id: &str| Device { id: id.into(), name: "same friendly name".into(), headphones: false };

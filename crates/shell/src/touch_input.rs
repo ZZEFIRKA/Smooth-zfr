@@ -220,7 +220,7 @@ impl App{
     }
     fn touch_scroll(&mut self,n:usize,target:&Target,delta:f32)->bool{
         if !target.current(self,n)||!matches!(self.grab,Grab::None)||win::captured(){return false;}
-        matches!(self.screens[n].with(&self.st,self.motion,target.slot,|cx,surface|surface.page.touch_scroll(cx,&target.what,delta)),Some(Ok(true)))
+        self.scroll_body(n,target.slot,|cx,surface|surface.page.touch_scroll(cx,&target.what,delta))
     }
     fn touch_click(&mut self,c:&Contact,button:Button)->bool{
         let h=c.input;let (x,y)=c.from;

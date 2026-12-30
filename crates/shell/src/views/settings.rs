@@ -1295,8 +1295,8 @@ fn page_rows(l: &mut List, p: Page) {
                 Some(t) => l.button(&t.name, &t.region, tr("Remove"), Act::Set(Rc::new(|c| c.weather.town = None))),
                 None => {
                     l.field(tr("Town"), tr("Weather comes from Open-Meteo once you choose one"), Field::Town, tr("Search for a town"));
-                    for t in st.towns.iter().take(6) {
-                        l.button(&t.name, &t.region, tr("Choose"), Act::Town(t.clone()));
+                    for (choice, t) in st.towns.choices(st.draft(Field::Town)) {
+                        l.button(&t.name, &t.region, tr("Choose"), Act::Town(choice));
                     }
                 }
             }

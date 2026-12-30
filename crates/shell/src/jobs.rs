@@ -76,7 +76,7 @@ pub enum Msg {
     Recent(Vec<(String, String)>),
     Files(u64, String, Vec<os::files::Hit>),
     Weather(u64, Option<Weather>),
-    Towns(Vec<Town>),
+    Towns(u64, Vec<Town>),
     Events(u64, Option<Vec<(String, Option<Vec<Event>>, Option<CopyKind>)>>),
     Github(Vec<(Date, u8, u32)>),
     Limits(u64, u64, Vec<Plan>, Found),
@@ -520,11 +520,11 @@ pub fn weather(link: &Link, ticket: Ticket, t: &Town) {
     // Finish the exact ticket even when the worker could not start.
     if started.is_err() { link.send(Msg::Weather(id, None)); }
 }
-pub fn towns(link: &Link, name: &str) {
+pub fn towns(link: &Link, id: u64, name: &str) {
     let lang = smooth_core::i18n::language_code();
     let url = format!("https://geocoding-api.open-meteo.com/v1/search?count=6&language={lang}&name={}", smooth_core::search::encode(name));
     let link = link.clone();
-    thread("towns", move || link.send(Msg::Towns(os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));
+    thread("towns", move || link.send(Msg::Towns(id, os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));
 }
 /// A complete calendar or its last complete copy. At most one worker per
 /// app; an invalidated request stops at the next network/parse boundary.

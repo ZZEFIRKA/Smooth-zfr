@@ -1282,10 +1282,11 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                     self.say(tr("Copied"), &t);
                 }
             }
-            Act::Town(t) => {
-                self.st.drafts.insert(Field::Town, TextBox::default());
-                self.set_field(None);
-                self.set(|c| c.weather.town = Some(t));
+            Act::Town(choice) => {
+                if at.slot == Slot::Sheet && self.shown.panel.as_ref().is_some_and(|p| p.monitor == at.monitor)
+                    && self.screen(at.monitor).and_then(|screen| screen.surface(Slot::Sheet)).is_some_and(|s| Some(&s.what) == self.panel()) {
+                    self.choose_town(choice);
+                }
             }
             Act::Set(f) => self.set(|c| f(c)),
             Act::DisplayProfile(edit) => self.edit_display_profile(edit,at),
@@ -1648,6 +1649,17 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         });
         self.persist_pin_settings();self.show_folder(None);
     }
+    fn choose_town(&mut self, choice: smooth_core::feeds::TownChoice) {
+        if !self.local_anchor_inputs_current() || self.shown.menu.is_some()
+            || !matches!(self.panel(), Some(What::Settings(_))) || self.st.cfg.weather.town.is_some() {
+            return;
+        }
+        let Some(town) = self.st.towns.choice(self.st.draft(Field::Town), choice).cloned() else { return; };
+        self.st.drafts.insert(Field::Town, TextBox::default());
+        self.set_field(None);
+        self.set(|c| c.weather.town = Some(town));
+    }
+
     /// Enter in a field, or the button next to it.
     pub fn submit(&mut self, f: Field) {
         if f==Field::WifiPassword {
@@ -1769,11 +1781,12 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
             Field::WifiPassword => {}, // handled above, without duplicating a secret
 
             Field::Town => {
-                if let Some(t) = self.st.towns.first().cloned() {
-                    clear(self);
-                    self.set_field(None);
-                    self.set(|c| c.weather.town = Some(t));
-                }
+                if self.st.field != Some(f) || !self.front().is_some_and(|(n,slot)| {
+                    slot == Slot::Sheet && self.screens[n].surface(slot).is_some_and(|s|
+                        Some(&s.what) == self.panel() && s.page.edit(f).is_some())
+                }) { return; }
+                let choice = self.st.towns.choices(&text).next().map(|(choice, _)| choice);
+                if let Some(choice) = choice { self.choose_town(choice); }
             }
             Field::SpotifyClient => {
                 if self.begin_spotify_login(Some(&text)){clear(self);self.set_field(None);}

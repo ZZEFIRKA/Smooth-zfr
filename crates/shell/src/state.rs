@@ -6,7 +6,7 @@ use smooth_core::config::{Agents, Config, Island, Lang};
 #[cfg(test)] use smooth_core::config::AppsOn;
 use smooth_core::date::Date;
 use smooth_core::edit::TextBox;
-use smooth_core::feeds::{Town, Weather};
+use smooth_core::feeds::{TownChoice, TownSearch, Weather};
 use smooth_core::ics::{Event, EventKey, HiddenEvent};
 use smooth_core::release::{Release, Version};
 use smooth_core::stash::{Sort, Stash};
@@ -583,7 +583,7 @@ pub enum Act {
     Reveal(String),
     Copy(String),
     CopySetting(String),
-    Town(Town),
+    Town(TownChoice),
     Set(Change),
     DisplayProfile(smooth_core::display_profiles::Edit),
     StatusSelect(smooth_core::display_profiles::StatusTarget,smooth_core::status_order::Item),
@@ -1057,7 +1057,7 @@ pub struct State {
 
     pub weather: Option<Weather>,
     pub weather_detail: smooth_core::feeds::ForecastDetail,
-    pub towns: Vec<Town>,
+    pub towns: TownSearch,
     pub calendar_busy:bool,
     agenda_edit_generation:u64,
     pub cleared_calendar:Vec<smooth_core::calendar_reminders::NoticeKey>,
@@ -1342,7 +1342,7 @@ impl State {
             tray_access_generation: 1,
             weather: None,
             weather_detail: Default::default(),
-            towns: vec![],
+            towns: Default::default(),
             events: vec![],
             local_calendar: Default::default(),
             calendar_busy:false,calendar_sources:vec![],cleared_calendar:vec![],calendar_notices:vec![],

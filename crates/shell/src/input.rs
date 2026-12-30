@@ -384,6 +384,17 @@ fn obscured_keyboard_suspends_raw_editor_input_but_keeps_native_lifecycle(){
     assert!(!blocked_keyboard_raw_input(true,&Ev::Move(12,5,8)));
 }
 
+fn preview_master_volume(
+    sound: &mut audio::Sound,
+    worker: &std::sync::mpsc::Sender<audio::Cmd>,
+    value: f32,
+) -> bool {
+    let Some((level, muted)) = audio::master_volume_target(value) else { return false };
+    if worker.send(audio::Cmd::Volume(level)).is_err() { return false; }
+    (sound.volume, sound.muted) = (level, muted);
+    true
+}
+
 impl App {
     fn index(&self, win: isize) -> Option<usize> {
         self.screens.iter().position(|s| s.input == win)
@@ -1481,12 +1492,9 @@ impl App {
                 self.dirty |= topic::SOUND;
             }
             Slide::Volume => {
-                if self.st.sound.muted && v > 0.0 {
-                    let _ = self.to.audio.send(audio::Cmd::ToggleMute);
+                if preview_master_volume(&mut self.st.sound, &self.to.audio, v) {
+                    self.dirty |= topic::SOUND;
                 }
-                (self.st.sound.volume, self.st.sound.muted) = (v, false);
-                let _ = self.to.audio.send(audio::Cmd::Volume(v));
-                self.dirty |= topic::SOUND;
             }
             Slide::App(exe) => {
                 for x in self.st.sound.sessions.iter_mut().filter(|x| x.exe.eq_ignore_ascii_case(exe)) {
@@ -1543,6 +1551,9 @@ impl App {
         }
     }
     fn slide_end(&mut self, s: &Slide) {
+        if matches!(s, Slide::Volume) {
+            let _ = self.to.audio.send(audio::Cmd::VolumeReadback);
+        }
         // Reconcile the released preview with the actual/quantized hardware
         // level, including a rejected or disconnected target.
         if matches!(s, Slide::Brightness(_)) {
@@ -1818,6 +1829,7 @@ impl App {
                     // Read back a continuously adjusted brightness without
                     // sending another scalar on the retiring geometry.
                     if matches!(s,Slide::Brightness(_)){let _=self.to.light.send(smooth_platform::power::Cmd::Refresh);}
+                    if matches!(s,Slide::Volume){let _=self.to.audio.send(audio::Cmd::VolumeReadback);}
                 }
                 Grab::BookGrip(..)=>{} // leave live drafts/preferences unsaved here
                 _=>unreachable!(),
@@ -2333,7 +2345,11 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Field::PaletteCode => self.dirty |= topic::VIEW,
-            Field::Town => self.later(Tick::Towns, 350),
+            Field::Town => {
+                self.st.towns.retire();
+                self.dirty |= topic::VIEW;
+                self.later(Tick::Towns, 350);
+            }
             Field::MusicFilter => {
                 self.st.music_scroll_extent=None;
                 self.st.music_offset = [0; 3];
@@ -2431,18 +2447,19 @@ impl App {
                 return self.act(Act::Folder(name), self.keyboard());
             }
             VK_ESCAPE => {
-                match self.st.field {
-                    Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::SettingsSearch | Field::Filter | Field::Clips | Field::MusicFilter) => {
+                match escape_edit(&self.st) {
+                    EscapeEdit::Clear(f) => {
                         self.st.drafts.insert(f, TextBox::default());
                         self.dirty |= topic::EDIT;
                         self.edited(f);
                     }
-                    Some(Field::WifiPassword) => {
+                    EscapeEdit::StopRecording => self.set_field(None),
+                    EscapeEdit::ForgetWifi => {
                         self.set_field(None);
                         self.forget_password();
                         self.dirty |= topic::VIEW;
                     }
-                    _ => self.close(true),
+                    EscapeEdit::Close => self.close(true),
                 }
                 return;
             }
@@ -2454,9 +2471,9 @@ impl App {
             }
             VK_PRIOR | VK_NEXT if !menu && self.st.field.is_none() && self.focus.is_none() => {
                 if let Some((n,slot))=self.front() {
-                    let scrolled=self.screens[n].with(&self.st,self.motion,slot,|cx,s| {
+                    let scrolled=self.scroll_body(n,slot,|cx,s| {
                         let what=s.what.clone(); s.page.page_scroll(cx,&what,k==VK_NEXT)
-                    }).is_some_and(|r|r.unwrap_or(false));
+                    });
                     if scrolled {self.reveal=false;return;}
                 }
             }
@@ -3365,6 +3382,21 @@ fn legacy_headset_local_menu_does_not_require_a_native_callback(){
     assert!(!local_headset_right(Slot::Bar(Island::Status),&other,Button::Right));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EscapeEdit { Clear(Field), StopRecording, ForgetWifi, Close }
+
+fn escape_edit(st: &State) -> EscapeEdit {
+    match st.field {
+        // Leaving the recorder restores the last accepted binding and
+        // re-enables its normal keyboard policy, without closing Settings.
+        Some(Field::CustomShortcut(_)) => EscapeEdit::StopRecording,
+        Some(Field::WifiPassword) => EscapeEdit::ForgetWifi,
+        Some(f @ (Field::Search | Field::SettingsSearch | Field::Filter | Field::Clips | Field::MusicFilter))
+            if !st.draft(f).is_empty() => EscapeEdit::Clear(f),
+        _ => EscapeEdit::Close,
+    }
+}
+
 /// A global panel shortcut is local to the pointer monitor. Bare Win may
 /// dismiss any hard panel on that monitor; a dedicated shortcut toggles
 /// only its own panel. Over another screen, show the requested panel there.
@@ -3447,6 +3479,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn master_slider_enqueues_one_absolute_edit_without_toggling_stale_mute() {
+        let (worker, rx) = std::sync::mpsc::channel();
+        let mut sound = audio::Sound { volume: 0.7, muted: true, ..Default::default() };
+        for (requested, level, muted) in [(0.3, 0.3, false), (0.001, 0.001, true),
+                                           (0.0, 0.0, true), (2.0, 1.0, false)] {
+            assert!(preview_master_volume(&mut sound, &worker, requested));
+            assert_eq!((sound.volume, sound.muted), (level, muted));
+            assert!(matches!(rx.try_recv(), Ok(audio::Cmd::Volume(value)) if value == level));
+            assert!(rx.try_recv().is_err());
+        }
+        assert!(!preview_master_volume(&mut sound, &worker, f32::NAN));
+        assert!(rx.try_recv().is_err());
+        drop(rx);
+        assert!(!preview_master_volume(&mut sound, &worker, 0.6));
+        assert_eq!((sound.volume, sound.muted), (1.0, false));
+    }
+
+    #[test]
     fn locked_layout_rejects_only_existing_drag_gestures_not_clicks_or_start() {
         let press=|slot,button,drag,status:Option<StatusItem>,take|Grab::Press{
             win:1,slot,place:Place::Body(0),label:"fixture".into(),search:None,tray:None,local_headset_menu:false,
@@ -3493,6 +3543,33 @@ mod tests {
         for g in [Grab::Pin("start".into()),Grab::Window,Grab::Settings(0.,0.),Grab::DesktopPress{win:1,x:0.,y:0.,foreground:2},Grab::BookGrip(1,0.,0.,[0.;4])]{
             assert!(!g.locked_cancel_at(true,100.,0.,true,true));
         }
+    }
+
+    #[test]
+    fn escape_cancels_only_shortcut_recording_without_closing_settings() {
+        use smooth_core::custom_shortcuts::Action;
+        let look = smooth_platform::util::SystemLook {
+            dark: true, transparency: true, animations: false, h24: true,
+            language: smooth_core::config::Lang::En,
+        };
+        let mut st = State::new(Default::default(), look);
+        for action in Action::ALL {
+            let field = Field::CustomShortcut(action);
+            st.field = Some(field);
+            assert_eq!(escape_edit(&st), EscapeEdit::StopRecording);
+            // A proposed binding, including a rejected duplicate, isn't a
+            // committed edit and doesn't make Escape clear the draft in place.
+            st.drafts.insert(field, TextBox::new("Ctrl+Shift+F8"));
+            assert_eq!(escape_edit(&st), EscapeEdit::StopRecording);
+        }
+        st.field = Some(Field::SettingsSearch);
+        assert_eq!(escape_edit(&st), EscapeEdit::Close);
+        st.drafts.insert(Field::SettingsSearch, TextBox::new("shortcut"));
+        assert_eq!(escape_edit(&st), EscapeEdit::Clear(Field::SettingsSearch));
+        st.field = Some(Field::WifiPassword);
+        assert_eq!(escape_edit(&st), EscapeEdit::ForgetWifi);
+        st.field = None;
+        assert_eq!(escape_edit(&st), EscapeEdit::Close);
     }
 
     #[test]

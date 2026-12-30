@@ -141,9 +141,9 @@ fn spot_role(st:&State,slot:Slot,spot:&Spot,key:&Option<crate::search_identity::
     if bound_tray&&key.is_none(){Role::Label}else{spot.navigation_role(st)}
 }
 
-/// Wheel/rail can move a body without a later Draw. Change only the existing
-/// accessibility geometry on that exact composition; do not make a new
-/// provider/action, change focus, announce a choice, or ask Windows anything.
+/// Wheel, rail, Page keys and direct touch can move a body without a later
+/// Draw. Update existing accessibility geometry on that exact composition;
+/// do not create an action/provider, change focus, or announce a choice.
 pub(crate) fn body_scrolled(a:&App,n:usize,slot:Slot,before:f32) {
     let Some(s)=a.screens.get(n).filter(|s|s.profile_inputs_ready())else{return;};
     if matches!(slot,Slot::Bar(i) if !s.side.shows(i)||!a.st.bar_shows(s.m.id,i)){return;}
@@ -645,6 +645,29 @@ mod tests {
             assert!(first_provider.get(|n|n.hidden).unwrap());
             assert!(!last_provider.get(|n|n.hidden).unwrap());
             assert_eq!(last_provider.get(|n|n.search.clone()).unwrap(),last_node.search);
+
+            // The generic Page Up and continuous touch routes also paint
+            // this same body without a later full accessibility publish.
+            let before=s.page.offset_y();
+            let old_bounds=last_provider.get(|n|n.r).unwrap();
+            assert!(s.page.page_scroll(&cx,&what,false)?);
+            assert!(s.page.offset_y()<before);
+            assert_eq!(last_provider.get(|n|n.r).unwrap(),old_bounds,"a body paint alone leaves the provider at old bounds");
+            reposition_body(win,slot,&s,scale,&st,ctx.monitor,None,before);
+            check(&first_provider,first,&s);check(&last_provider,last,&s);
+            assert_ne!(last_provider.get(|n|n.r).unwrap(),old_bounds);
+
+            let before=s.page.offset_y();
+            let old_bounds=last_provider.get(|n|n.r).unwrap();
+            assert!(s.page.touch_scroll(&cx,&what,-48.)?);
+            assert!(s.page.offset_y()<before);
+            reposition_body(win,slot,&s,scale,&st,ctx.monitor,None,before);
+            check(&first_provider,first,&s);check(&last_provider,last,&s);
+            assert_ne!(last_provider.get(|n|n.r).unwrap(),old_bounds);
+            assert_eq!(last_provider.get(|n|n.search.clone()).unwrap(),last_node.search);
+            assert!(Rc::ptr_eq(&snap(another),&initial));
+            assert_eq!(snap(win).node(chrome.id).unwrap().r,chrome.r);
+            assert_eq!(snap(win).focus,first_node.id);
             SNAPS.with_borrow_mut(|snaps|{snaps.remove(&win);snaps.remove(&another);});
         }
         Ok(())
@@ -841,6 +864,35 @@ mod tests {
         assert!(!Ask::Value(None,0.5).matches(&None,Role::Field));
         assert!(!Ask::Text(None,TextValue::new("mock".into())).matches(&None,Role::Button));
     }
+    #[test]
+    fn weather_town_choose_button_is_bound_to_the_actual_batch() {
+        use crate::state::Field;
+        use smooth_core::{config::Lang, edit::TextBox, feeds::Town};
+        let mut st = State::new(Default::default(), smooth_platform::util::SystemLook {
+            dark: true, transparency: true, animations: false, h24: true, language: Lang::En,
+        });
+        let mut choose = |name: &str| {
+            st.drafts.insert(Field::Town, TextBox::new(name));
+            st.towns.retire();
+            let id = st.towns.begin(name).unwrap();
+            assert!(st.towns.finish(id, name, vec![Town {
+                name: name.into(), region: String::new(), lat: 1.0, lon: 2.0,
+            }]));
+            let target = st.towns.choices(name).next().unwrap().0;
+            mock_spot(Act::Town(target), Act::None, Some("Choose"))
+        };
+        let old = choose("London");
+        let new = choose("Paris");
+        let before = spot_key(&st, 1, Slot::Sheet, &old, None);
+        let after = spot_key(&st, 1, Slot::Sheet, &new, None);
+        assert!(before.is_some() && after.is_some());
+        assert!(!Ask::Press(before, Role::Button).matches(&after, Role::Button));
+        assert_ne!(crate::search_identity::pointer_key(&st,1,Slot::Sheet,&old,None),
+            crate::search_identity::pointer_key(&st,1,Slot::Sheet,&new,None));
+        assert!(!crate::ui::action_available(&st, &old.act));
+        assert!(crate::ui::action_available(&st, &new.act));
+    }
+
     #[test]
     fn status_access_is_bound_to_the_actual_same_named_pin(){
         use smooth_core::{config::Lang,status_order::Item as Key};

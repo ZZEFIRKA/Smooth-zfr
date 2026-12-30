@@ -11,6 +11,66 @@ pub struct Town {
     pub lon: f64,
 }
 
+/// One exact suggestion in one completed geocoding request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TownChoice(u64, usize);
+
+/// Ephemeral suggestions bound to an exact editor revision, not just its
+/// text: typing A → B → A must not revive the older A request or button.
+#[derive(Default)]
+pub struct TownSearch {
+    serial: u64,
+    request: Option<TownRequest>,
+}
+
+struct TownRequest {
+    id: u64,
+    query: String,
+    rows: Option<Vec<Town>>,
+}
+
+impl TownSearch {
+    pub fn retire(&mut self) {
+        self.request = None;
+    }
+
+    pub fn begin(&mut self, draft: &str) -> Option<u64> {
+        self.retire();
+        let query = draft.trim();
+        query.chars().nth(1)?;
+        let id = self.serial.checked_add(1)?;
+        self.serial = id;
+        self.request = Some(TownRequest { id, query: query.into(), rows: None });
+        Some(id)
+    }
+
+    pub fn finish(&mut self, id: u64, draft: &str, mut rows: Vec<Town>) -> bool {
+        let Some(r) = self.request.as_mut().filter(|r| {
+            r.id == id && r.query == draft.trim() && r.rows.is_none()
+        }) else { return false; };
+        rows.truncate(6);
+        r.rows = Some(rows);
+        true
+    }
+
+    pub fn choices(&self, draft: &str) -> impl Iterator<Item = (TownChoice, &Town)> {
+        self.visible(draft).into_iter().flat_map(|(id, rows)| {
+            rows.iter().enumerate().map(move |(i, town)| (TownChoice(id, i), town))
+        })
+    }
+
+    pub fn choice(&self, draft: &str, choice: TownChoice) -> Option<&Town> {
+        let (id, rows) = self.visible(draft)?;
+        if id != choice.0 { return None; }
+        rows.get(choice.1)
+    }
+
+    fn visible(&self, draft: &str) -> Option<(u64, &[Town])> {
+        let r = self.request.as_ref().filter(|r| r.query == draft.trim())?;
+        Some((r.id, r.rows.as_deref()?))
+    }
+}
+
 /// Open-Meteo's geocoding answer: every town of that name, so the user can pick.
 pub fn towns(json: &str) -> Vec<Town> {
     let v: Value = serde_json::from_str(json).unwrap_or_default();
@@ -326,6 +386,53 @@ mod tests {
         assert_eq!(t[1].region, "Ontario, Canada");
         assert!(towns("{}").is_empty() && towns("x").is_empty());
     }
+    #[test]
+    fn weather_town_edit_retires_keyboard_and_row_choices_before_debounce() {
+        let read = |name| towns(&format!(r#"{{"results":[{{"name":"{name}","latitude":1,"longitude":2}}]}}"#));
+        let mut search = TownSearch::default();
+        let id = search.begin("  London ").unwrap();
+        assert!(search.finish(id, "London", read("London")));
+        let london = search.choices("London").next().unwrap().0;
+        assert_eq!(search.choice("London", london).unwrap().name, "London");
+        assert!(search.choices("Paris").next().is_none());
+
+        search.retire();
+        assert!(search.choices("Paris").next().is_none());
+        assert!(search.choice("London", london).is_none());
+        assert_eq!(search.begin(" P "), None);
+        let id = search.begin("Paris").unwrap();
+        assert!(search.choices("Paris").next().is_none());
+        assert!(search.finish(id, "Paris", read("Paris")));
+        let paris = search.choices("Paris").next().unwrap().0;
+        assert_eq!(search.choice("Paris", paris).unwrap().name, "Paris");
+        assert!(search.choice("Paris", london).is_none());
+        assert_eq!(search.begin(" P "), None);
+        assert!(search.choice("Paris", paris).is_none());
+        assert!(search.choices("Paris").next().is_none());
+    }
+
+    #[test]
+    fn weather_town_old_completion_cannot_replace_newest_or_revive_same_text() {
+        let mut search = TownSearch::default();
+        let older = search.begin("London").unwrap();
+        search.retire();
+        let middle = search.begin("Paris").unwrap();
+        search.retire();
+        let current = search.begin("London").unwrap();
+        let row = Town { name: "Latest London".into(), region: String::new(), lat: 1.0, lon: 2.0 };
+        assert!(!search.finish(older, "London", vec![]));
+        assert!(!search.finish(current, "Paris", vec![]));
+        assert!(search.choices("London").next().is_none());
+        assert!(search.finish(current, "London", vec![row; 7]));
+        assert!(!search.finish(middle, "London", vec![]));
+        assert!(!search.finish(current, "London", vec![]));
+        assert_eq!(search.choices("London").count(), 6);
+
+        search.retire(); // same draft but language or configured town changed
+        assert!(!search.finish(current, "London", vec![]));
+        assert!(search.choices("London").next().is_none());
+    }
+
     #[test]
     fn reads_weather() {
         let w = weather(
