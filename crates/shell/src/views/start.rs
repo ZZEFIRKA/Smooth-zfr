@@ -1064,6 +1064,139 @@ fn aliased_local_addition_keeps_saved_slot_and_folder_without_stale_manual_dupli
     assert!(st.cfg.bar.start_local_added.is_empty());
 }
 
+#[test]
+fn exact_raw_start_pin_edits_preserve_unrelated_folders_across_cold_and_live_reads() {
+    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+    let first = NativePin { id: "rawA".into(), target: r"C:\A.exe".into(), ..Default::default() };
+    let other = NativePin { id: "rawB".into(), model: "rawA".into(), target: r"C:\B.exe".into(), ..Default::default() };
+    let native = NativeStart { pins: vec![first, other.clone()], folders: None };
+    let absent = NativeStart { pins: vec![other], folders: None };
+    let catalogue = vec![
+        smooth_platform::apps::App { id: "canonicalA".into(), target: r"C:\A.exe".into(), ..Default::default() },
+        smooth_platform::apps::App { id: "canonicalB".into(), target: r"C:\B.exe".into(), ..Default::default() },
+        smooth_platform::apps::App { id: "before".into(), ..Default::default() },
+        smooth_platform::apps::App { id: "after".into(), ..Default::default() },
+    ];
+    let ids = |xs: &[&str]| xs.iter().map(|s| (*s).into()).collect::<Vec<String>>();
+    let mut cfg = Config::default();
+    cfg.bar.start_pins = Some(ids(&["before", "rawA", "canonicalB", "after"]));
+    cfg.bar.start_local_added = cfg.bar.start_pins.clone().unwrap();
+    cfg.bar.folders.insert("A group".into(), ids(&["before", "rawA"]));
+    cfg.bar.folders.insert("B group".into(), ids(&["canonicalB"]));
+    cfg.bar.pins = Some(ids(&["dock"]));
+    cfg.bar.start_native_seen = Some(native.observations(&catalogue.iter().map(|app| app.pin_identity()).collect::<Vec<_>>()));
+    let path = std::env::temp_dir().join(format!("smooth-start-exact-raw-{}.toml", std::process::id()));
+    let roundtrip = |cfg: &Config| {
+        cfg.save(&path).unwrap();
+        let saved = Config::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        saved
+    };
+    let apply = |st: &mut State| {
+        if let Some(cfg) = st.reconciled_start_config() { st.cfg = cfg; st.cfg.repair(); st.rebuild_native_start(); }
+    };
+    // Before Windows exports anything new, an actual cold cached tile can be
+    // unpinned; its exact raw slot/folder membership must be removed too.
+    let mut cold = State::new(roundtrip(&cfg), look);
+    assert_eq!(pinned(&cold), ["canonicalA", "canonicalB", "before", "after"]);
+    assert_eq!(cold.start_layout().folders["A group"], ["canonicalA", "before"]);
+    let (_, _, Act::StartPin(id, false)) = crate::search::start_pin_action(&cold, "canonicalA") else { panic!("expected unpin on the cached tile") };
+    let edit = crate::acts::start_pin_edit(&cold, &id, false);
+    edit(&mut cold.cfg);
+    cold.cfg.repair(); cold.rebuild_native_start();
+    assert_eq!(cold.cfg.bar.start_pins.as_deref().unwrap(), ["before", "canonicalB", "after"]);
+    assert_eq!(cold.cfg.bar.start_local_added, ["before", "canonicalB", "after"]);
+    assert_eq!(cold.cfg.bar.folders["A group"], ["before"]);
+    assert_eq!(cold.cfg.bar.folders["B group"], ["canonicalB"]);
+    let mut restarted = State::new(roundtrip(&cold.cfg), look);
+    restarted.apps = catalogue.clone();
+    restarted.accept_native_start(None, ReadStatus::Partial);
+    assert_eq!(pinned(&restarted), ["canonicalB", "before", "after"]);
+    restarted.accept_native_start(Some(absent.clone()), ReadStatus::Read);
+    apply(&mut restarted);
+    assert_eq!(pinned(&restarted), ["canonicalB", "before", "after"]);
+    assert!(restarted.cfg.bar.start_local_hidden.is_empty());
+    assert_eq!(restarted.start_layout().folders["B group"], ["canonicalB"]);
+    // A real subsequent Windows re-pin is new intent, not the old local slot.
+    restarted.accept_native_start(Some(native.clone()), ReadStatus::Read);
+    apply(&mut restarted);
+    assert_eq!(pinned(&restarted), ["canonicalA", "canonicalB", "before", "after"]);
+    assert_eq!(restarted.cfg.bar.start_pins.as_deref().unwrap(), ["before", "canonicalB", "after"]);
+
+    // A profile retaining the explicit raw local pin migrates that exact
+    // slot (not an unrelated group or the dock). This also works when first
+    // fresh export after upgrade is already missing native A.
+    for first_export in [native.clone(), absent.clone()] {
+        let mut kept = State::new(roundtrip(&cfg), look);
+        kept.apps = catalogue.clone();
+        kept.accept_native_start(Some(first_export), ReadStatus::Read);
+        apply(&mut kept);
+        assert_eq!(kept.cfg.bar.start_pins.as_deref().unwrap(), ["before", "canonicalA", "canonicalB", "after"]);
+        assert_eq!(kept.cfg.bar.start_local_added, ["before", "canonicalA", "canonicalB", "after"]);
+        assert_eq!(kept.cfg.bar.folders["A group"], ["before", "canonicalA"]);
+        assert_eq!(kept.cfg.bar.folders["B group"], ["canonicalB"]);
+        assert_eq!(kept.effective_pins(), ["dock"]);
+        kept.accept_native_start(Some(absent.clone()), ReadStatus::Read);
+        apply(&mut kept);
+        assert_eq!(pinned(&kept), ["canonicalB", "before", "canonicalA", "after"]);
+        assert_eq!(kept.start_layout().folders["A group"], ["before", "canonicalA"]);
+        let (_, _, Act::StartPin(id, false)) = crate::search::start_pin_action(&kept, "canonicalA") else { panic!("expected unpin on the still-local tile") };
+        let edit = crate::acts::start_pin_edit(&kept, &id, false);
+        edit(&mut kept.cfg);
+        kept.cfg.repair(); kept.rebuild_native_start();
+        assert_eq!(pinned(&kept), ["canonicalB", "before", "after"]);
+        assert_eq!(kept.cfg.bar.folders["A group"], ["before"]);
+        assert_eq!(kept.cfg.bar.folders["B group"], ["canonicalB"]);
+    }
+}
+
+#[test]
+fn native_only_raw_folder_membership_does_not_move_a_distinct_pin_or_create_local_addition() {
+    use smooth_core::{config::Config, pins::{NativePin, NativeStart, ReadStatus}};
+    let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
+    let before = NativeStart { pins: vec![
+        NativePin { id: "rawA".into(), target: r"C:\A.exe".into(), ..Default::default() },
+        NativePin { id: "rawB".into(), model: "rawA".into(), target: r"C:\B.exe".into(), ..Default::default() },
+    ], folders: None };
+    let absent = NativeStart { pins: vec![before.pins[1].clone()], folders: None };
+    let catalogue = vec![
+        smooth_platform::apps::App { id: "canonicalA".into(), target: r"C:\A.exe".into(), ..Default::default() },
+        smooth_platform::apps::App { id: "canonicalB".into(), target: r"C:\B.exe".into(), ..Default::default() },
+    ];
+    let mut cfg = Config::default();
+    cfg.bar.start_pins = Some(vec!["rawA".into(), "canonicalB".into()]);
+    cfg.bar.folders.insert("A group".into(), vec!["rawA".into()]);
+    cfg.bar.folders.insert("B group".into(), vec!["canonicalB".into()]);
+    cfg.bar.start_native_seen = Some(before.observations(&catalogue.iter().map(|app| app.pin_identity()).collect::<Vec<_>>()));
+    for first_export in [before.clone(), absent.clone()] {
+        let mut st = State::new(cfg.clone(), look);
+        assert_eq!(tiles(&st), [("A group".into(), true), ("B group".into(), true)]);
+        st.apps = catalogue.clone();
+        let apply = |st: &mut State| {
+            if let Some(cfg) = st.reconciled_start_config() { st.cfg = cfg; st.cfg.repair(); st.rebuild_native_start(); }
+        };
+        st.accept_native_start(Some(first_export), ReadStatus::Read);
+        apply(&mut st);
+        assert_eq!(st.cfg.bar.start_pins.as_deref().unwrap(), ["canonicalA", "canonicalB"]);
+        assert_eq!(st.cfg.bar.folders["A group"], ["canonicalA"]);
+        assert_eq!(st.cfg.bar.folders["B group"], ["canonicalB"]);
+        assert!(st.cfg.bar.start_local_added.is_empty());
+        st.accept_native_start(Some(absent.clone()), ReadStatus::Read);
+        apply(&mut st);
+        assert_eq!(pinned(&st), ["canonicalB"]);
+        assert_eq!(tiles(&st), [("B group".into(), true)]);
+        assert!(st.cfg.bar.start_local_added.is_empty());
+        let mut restarted = State::new(st.cfg.clone(), look);
+        assert_eq!(tiles(&restarted), [("B group".into(), true)]);
+        restarted.apps = catalogue.clone();
+        restarted.accept_native_start(Some(before.clone()), ReadStatus::Read);
+        apply(&mut restarted);
+        assert_eq!(tiles(&restarted), [("A group".into(), true), ("B group".into(), true)]);
+        assert!(restarted.cfg.bar.start_local_added.is_empty());
+    }
+}
+
 /// Optional on-host software test. Reads Windows 11's actual supported pinnedList export
 /// and taskbar metadata; never activates a window or changes native pins/config. A caller can
 /// supply a sanitized pin-only profile path; only aggregates are printed, no app IDs or settings.

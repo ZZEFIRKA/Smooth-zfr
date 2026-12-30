@@ -3,7 +3,7 @@
 use crate::gfx::Gfx;
 use smooth_shapes::color::Color;
 use smooth_shapes::{rect, Rect};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use windows::core::*;
@@ -47,10 +47,26 @@ pub struct Shared {
     /// Figures of equal width, so clocks and percentages do not wobble.
     tabular: IDWriteTypography,
     widths: RefCell<Widths>,
+    /// A fixed-size aggregate for the actual percentage style. Literal cache
+    /// eviction does not require measuring all 101 numbers again.
+    percentage_width: Cell<Option<((u32, u16), f32)>>,
 }
 
 /// The size of a line of text, by its text, size and weight.
 type Widths = HashMap<(String, u32, u16), (f32, f32)>;
+
+fn percentage_span(mut measure: impl FnMut(&str) -> f32) -> (f32, bool) {
+    let mut width = 0.0f32;
+    let mut complete = true;
+    let mut include = |text: &str| {
+        let measured = measure(text);
+        if measured.is_finite() && measured > 0.0 { width = width.max(measured); }
+        else { complete = false; }
+    };
+    include("–");
+    for value in 0..=100 { include(&format!("{value}%")); }
+    (width, complete)
+}
 
 impl Shared {
     pub(crate) fn new(factory: &ID2D1Factory1) -> Result<Self> {
@@ -63,6 +79,7 @@ impl Shared {
                 dwrite,
                 tabular,
                 widths: Default::default(),
+                percentage_width: Default::default(),
                 formats: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
                 locale: Default::default(),
@@ -76,6 +93,7 @@ impl Shared {
         *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
         self.formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
+        self.percentage_width.set(None);
     }
     /// Choose the locale of normal text (e.g. ja-JP) without changing the
     /// configured font family or the dedicated icon-font formats.
@@ -84,6 +102,7 @@ impl Shared {
         *self.locale.borrow_mut() = tag.into();
         self.formats.borrow_mut().retain(|key, _| key.4);
         self.widths.borrow_mut().clear();
+        self.percentage_width.set(None);
     }
     pub fn has_family(&self, name: &str) -> bool {
         unsafe {
@@ -149,6 +168,17 @@ impl Shared {
             w.insert(key, out);
         }
         out
+    }
+    /// Stable width of the exact 0–100% labels and the unavailable dash.
+    /// A font may not implement tabular figures, so measuring only "88%"
+    /// or "100%" cannot prove every usable percentage fits. Reuse typography
+    /// and its font/locale invalidations; retry if any measurement failed.
+    pub fn percentage_width(&self, size: f32, weight: u16) -> f32 {
+        let key = ((size * 100.0) as u32, weight);
+        if let Some((_, width)) = self.percentage_width.get().filter(|(style, _)| *style == key) { return width; }
+        let (width, complete) = percentage_span(|text| self.measure(text, size, weight, None).0);
+        if complete { self.percentage_width.set(Some((key, width))); }
+        width
     }
     /// Which character is at `x`.
     pub fn char_at(&self, text: &str, size: f32, weight: u16, x: f32) -> usize {
@@ -500,6 +530,48 @@ impl Drop for Painter<'_> {
 #[cfg(test)]
 mod locale_tests {
     use super::*;
+
+    #[test]
+    fn percentage_span_measures_every_label_including_proportional_digits() {
+        let mut measured = Vec::new();
+        let (width, complete) = percentage_span(|text| {
+            measured.push(text.to_owned());
+            match text { "99%" => 39.5, "100%" => 35.0, "–" => 10.0, _ => 18.0 }
+        });
+        assert_eq!((width, complete), (39.5, true));
+        assert_eq!(measured.len(), 102);
+        assert_eq!(measured[0], "–");
+        assert!(measured[1..].iter().enumerate().all(|(value, text)| *text == format!("{value}%")));
+        assert_eq!(percentage_span(|text| if text == "9%" { 0.0 } else { 12.0 }), (12.0, false));
+        assert_eq!(percentage_span(|text| if text == "–" { 40.0 } else { 12.0 }), (40.0, true));
+    }
+
+    #[test]
+    fn percentage_width_uses_current_font_locale_and_one_cache_entry() {
+        let shared = crate::gfx::Gfx::fonts().unwrap();
+        let key = (1250, 500);
+        shared.set_locale("en-US");
+        let width = shared.percentage_width(12.5, 500);
+        assert!(width > 0.0);
+        assert!((0..=100).all(|value| shared.measure(&format!("{value}%"), 12.5, 500, None).0 <= width));
+        assert!(shared.measure("–", 12.5, 500, None).0 <= width);
+        assert_eq!(shared.percentage_width.get(), Some((key, width)));
+        let count = shared.widths.borrow().len();
+        assert_eq!(shared.percentage_width(12.5, 500), width);
+        assert_eq!(shared.widths.borrow().len(), count);
+        shared.widths.borrow_mut().clear(); // ordinary literal cache eviction
+        assert_eq!(shared.percentage_width(12.5, 500), width);
+        assert!(shared.widths.borrow().is_empty());
+        shared.set_locale("ru-RU");
+        assert_eq!(shared.percentage_width.get(), None);
+        assert!(shared.percentage_width(12.5, 500) > 0.0);
+        assert!(shared.percentage_width.get().is_some());
+        shared.set_family("Arial");
+        assert_eq!(shared.percentage_width.get(), None);
+        let width = shared.percentage_width(12.5, 500);
+        assert!(width > 0.0);
+        assert!((0..=100).all(|value| shared.measure(&format!("{value}%"), 12.5, 500, None).0 <= width));
+    }
 
     #[test]
     fn changing_locale_invalidates_only_text_formats_and_measurements() {

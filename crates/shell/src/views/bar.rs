@@ -936,15 +936,9 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
     let badges=if accessories {device_battery::pinned(st)} else {Vec::new()};
     let badge_key=|badge:&device_battery::Badge<'_>|StatusItem::battery(badge.pin.id.as_deref(),&badge.pin.name);
     let (value_width,shown)=if badges.is_empty(){(0.,0)}else{
-        let mut measured=[false;101];
-        let mut value_width=["–","88%"].into_iter().map(|s|f.sh.measure(s,12.5,500,None).0).fold(0.0,f32::max);
-        for badge in &badges{
-            if let Some(charge)=badge.charge{
-                let i=usize::from(charge.percent);
-                if !measured[i]{measured[i]=true;value_width=value_width.max(f.sh.measure(&charge.text(),12.5,500,None).0);}
-            }
-        }
-        let value_width=value_width.ceil()+1.0;
+        // An update from 99% to 100% (or back to unavailable) must not
+        // change another pinned device's admission or move its hit target.
+        let value_width=f.sh.percentage_width(12.5,500).ceil()+1.0;
         let each=6.0+19.0+2.0+value_width;
         let overflow=f.sh.measure(&format!("+{}",badges.len()),12.5,500,None).0.ceil()+1.0+18.0+16.0+4.0;
         (value_width,device_battery::visible_badges(badges.len(),(ctx.w*0.32).max(overflow),each,overflow))
@@ -2535,6 +2529,63 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    #[ignore="Windows synthetic offscreen battery measurements; no real desktop or wireless devices"]
+    fn battery_percentage_changes_preserve_status_order_overflow_and_geometry()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::battery_percentage_changes_preserve_status_order_overflow_and_geometry")){return Ok(());}
+        use smooth_core::config::{BatteryPin,Lang};
+        use smooth_platform::radio_battery::{Device,Kind,Source};
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.now=13*3600+5*60;
+        let total=8usize;
+        st.radio_devices=Some((0..total).map(|id|Device{id:format!("receiver:{id}"),name:format!("Fixture {id}"),
+            kind:Kind::Mouse,battery:Some(99),charging:None,source:Source::Hidpp,container:None,estimated:false}).collect());
+        st.cfg.bar.battery_pins=st.radio_devices.as_ref().unwrap().iter().map(|d|BatteryPin{name:d.name.clone(),id:Some(d.id.clone())}).collect();
+        let cfg=st.cfg.clone();
+        let measure=|text:&str|gfx.shared.measure(text,12.5,500,None).0;
+        let width99=["–","88%","99%"].into_iter().map(measure).fold(0.0,f32::max).ceil()+1.0;
+        let width100=width99.max(measure("100%").ceil()+1.0);
+        assert!(width100>width99,"the default tabular font needs a third digit at 100%");
+        let each=|width|6.0+19.0+2.0+width;
+        let overflow=measure(&format!("+{total}")).ceil()+1.0+18.0+16.0+4.0;
+        // Exact old admission admitted all eight at 99% but ejected an
+        // unrelated battery at 100%; choose a budget between those limits.
+        let ctx=Ctx{apps:0,monitor:1,w:(total as f32*(each(width99)+each(width100))*0.5)/0.32,h:1080.0};
+        let budget=(ctx.w*0.32).max(overflow);
+        assert_eq!(device_battery::visible_badges(total,budget,each(width99),overflow),total);
+        assert!(device_battery::visible_badges(total,budget,each(width100),overflow)<total);
+        let admitted=device_battery::visible_badges(total,budget,each(gfx.shared.percentage_width(12.5,500).ceil()+1.0),overflow);
+        assert!(admitted>0&&admitted<total);
+        for scale in [1.0f32,1.5,2.0]{
+            let mut expected=None;
+            for level in [None,Some(99),Some(100),Some(7)]{
+                st.radio_devices.as_mut().unwrap()[0].battery=level;
+                let (w,h)=size_for(&st,&gfx.shared,ctx,Island::Status,false);
+                let mut spots=Vec::new();
+                gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                    let mut ui=Ui::new(p,&st,ctx);draw(&mut ui,Island::Status);
+                    spots=ui.out.spots.iter().filter_map(|s|s.status.clone().map(|key|(key,s.r))).collect();
+                    assert_eq!(spots.iter().filter(|(k,_)|matches!(k,StatusItem::Battery(_))).count(),admitted);
+                    assert_eq!(spots.iter().filter(|(k,_)|*k==StatusItem::MoreBatteries).count(),1);
+                    let first=ui.out.spots.iter().find(|s|s.status.as_ref()==Some(&StatusItem::Battery("receiver:0".into()))).unwrap();
+                    assert!(matches!(first.act,Act::Toggle(What::Quick(Quick::Bluetooth))));
+                    if let Some(level)=level{assert!(first.detail.contains(&format!("{level}%")));}
+                    else{assert!(first.detail.contains(tr("Battery level unavailable")));}
+                })?;
+                let layout=(w,h,spots);
+                if let Some(previous)=&expected{assert_eq!(previous,&layout);}
+                else{expected=Some(layout);}
+            }
+        }
+        assert_eq!(st.cfg,cfg);
+        Ok(())
+    }
+
     #[test]
     #[ignore="Windows synthetic offscreen layout-lock preservation; no live shell or devices"]
     fn locked_bar_keeps_status_dock_and_detached_hit_maps_unchanged()->windows::core::Result<()>{

@@ -1780,26 +1780,26 @@ impl State {
     pub fn start_aliases(&self, id: &str) -> Vec<String> {
         if let Some(source) = self.native_start.as_ref().filter(|_| !self.using_cached_start()) {
             let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
-            if let Some((_, aliases)) = source.resolved(&apps).into_iter().find(|(key, aliases)| key.eq_ignore_ascii_case(id) || aliases.iter().any(|a| a.eq_ignore_ascii_case(id))) {
-                return aliases;
+            if let Some(record) = smooth_core::pins::NativePinObservation::for_edit(&source.observations(&apps), id) {
+                return record.edit_aliases();
             }
         }
-        if let Some(record) = self.cfg.bar.start_native_seen.as_ref().and_then(|seen| seen.iter().find(|pin| pin.names(id))) {
-            return record.aliases.clone();
+        if let Some(record) = self.cfg.bar.start_native_seen.as_ref().and_then(|seen| smooth_core::pins::NativePinObservation::for_edit(seen, id)) {
+            return record.edit_aliases();
         }
         vec![id.to_owned()]
     }
     pub fn native_start_pin_key(&self, id: &str) -> Option<String> {
         if let Some(source) = self.native_start.as_ref().filter(|_| !self.using_cached_start()) {
             let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
-            if let Some(record) = source.observations(&apps).into_iter().find(|pin| pin.names(id)) {
-                return Some(record.raw);
+            if let Some(record) = smooth_core::pins::NativePinObservation::for_edit(&source.observations(&apps), id) {
+                return Some(record.raw.clone());
             }
             // A complete fresh snapshot can prove the pin is not currently native.
             if self.native_start_status == smooth_core::pins::ReadStatus::Read { return None; }
         }
         self.cfg.bar.start_native_seen.as_ref()
-            .and_then(|seen| seen.iter().find(|pin| pin.names(id))).map(|pin| pin.raw.clone())
+            .and_then(|seen| smooth_core::pins::NativePinObservation::for_edit(seen, id)).map(|pin| pin.raw.clone())
     }
     pub fn change_start_pin(&self, cfg: &mut smooth_core::config::Config, id: &str, on: bool) {
         if on && unresolved_window(id) { return; }
@@ -1869,6 +1869,12 @@ impl State {
         let former = bar.start_restore_v2_once.as_ref().and_then(|_| bar.start_native_seen.clone());
         let previous_hidden = if bar.start_restore_v2_once.is_some() { bar.start_local_hidden.clone() } else { Vec::new() };
         let current = source.observations(&apps);
+        // Folder-only or native-derived fallback slots may use a proven raw
+        // link even when there is no independent local addition. Preserve
+        // that exact membership without creating a local pin on native removal.
+        let raw_alias_changes = smooth_core::pins::exact_raw_start_alias_changes(
+            bar.start_pins.iter().flatten().chain(bar.folders.values().flatten()),
+            &current, bar.start_native_seen.as_deref().unwrap_or_default());
         let local_alias_changes = smooth_core::pins::reconcile_start_history(current,
             bar.start_pins.as_deref().unwrap_or_default(), &mut bar.start_local_added,
             &mut bar.start_local_hidden, &mut bar.start_native_seen, &mut bar.start_protect_legacy);
@@ -1880,7 +1886,7 @@ impl State {
         // The same proven local identity remap applies to its saved fallback
         // slot and folder membership. Otherwise a manual-mode unpin could
         // leave behind another copy under the former catalogue id.
-        for (old, new) in local_alias_changes {
+        for (old, new) in local_alias_changes.into_iter().chain(raw_alias_changes) {
             if let Some(pins) = &mut bar.start_pins {
                 if pins.iter().any(|p| p.eq_ignore_ascii_case(&old)) {
                     smooth_core::pins::coalesce_local_alias(pins, &new, std::slice::from_ref(&old));
