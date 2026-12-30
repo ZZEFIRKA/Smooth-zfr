@@ -408,16 +408,20 @@ pub fn subscription_checked(text: &str, source: u64, from: Date, to: Date, to_lo
     fn reference<'z>(masters: &HashMap<&str, Clock<'z>>, r: &Raw<'z>, t: Stamp<'z>) -> Stamp<'z> {
         t.reference(masters.get(r.uid.as_str()).copied().unwrap_or(t.clock))
     }
-    let mut moved = HashSet::<(&str, Identity)>::new();
+    let mut moved = HashMap::<(&str, Identity), bool>::new();
+    let mut cancelled_series = HashSet::new();
     let mut ranges = HashMap::<&str, Identity>::new();
     for r in raws.iter().filter(|r| !r.uid.is_empty()) {
-        let Some(id) = r.recurrence_id else { continue };
+        let Some(id) = r.recurrence_id else {
+            if r.cancelled { cancelled_series.insert(r.uid.as_str()); }
+            continue;
+        };
         let id = reference(&masters,r,id);
         if let Some(&clock) = masters.get(r.uid.as_str()) {
             id.in_clock(clock)?; // mismatched date/instant cannot safely cancel a master
         }
         let identity = id.identity(false)?;
-        moved.insert((r.uid.as_str(),identity));
+        moved.entry((r.uid.as_str(),identity)).and_modify(|cancelled| *cancelled |= r.cancelled).or_insert(r.cancelled);
         if r.range_change {
             ranges.entry(r.uid.as_str()).and_modify(|old| { if identity_at_or_after(*old,identity) { *old=identity; } }).or_insert(identity);
         }
@@ -427,7 +431,14 @@ pub fn subscription_checked(text: &str, source: u64, from: Date, to: Date, to_lo
     let mut output_text = 0usize;
     for r in &raws {
         let Some(start) = r.start else { continue };
-        if r.cancelled { continue; }
+        if r.cancelled || cancelled_series.contains(r.uid.as_str()) { continue; }
+        // A feed with both live and cancelled records for the same original
+        // occurrence must not advertise it. This parser does not resolve
+        // revision precedence; file order is not authority to reactivate it.
+        if let Some(original) = r.recurrence_id.filter(|_| !r.uid.is_empty()) {
+            let identity = reference(&masters,r,original).identity(false)?;
+            if moved.get(&(r.uid.as_str(),identity)) == Some(&true) { continue; }
+        }
         let all_day = start.clock == Clock::Date;
         let initial = start.concrete(false)?;
         let span = match r.end {
@@ -481,7 +492,7 @@ pub fn subscription_checked(text: &str, source: u64, from: Date, to: Date, to_lo
             // an all-day date with an instant or float with a different series.
             if !(s.clock == start.clock || s.clock.absolute() && start.clock.absolute()) { return true; }
             let Some(identity) = s.identity(generated) else { return true };
-            if skip.contains(&identity) || !r.recurrence_present && (moved.contains(&(r.uid.as_str(), identity))
+            if skip.contains(&identity) || !r.recurrence_present && (moved.contains_key(&(r.uid.as_str(), identity))
                 || ranges.get(r.uid.as_str()).is_some_and(|cut| identity_at_or_after(identity,*cut))) { return true; }
             let Some(actual) = s.concrete(generated) else { return true };
             // Ordinary UTC RDATE inherits the master's nominal civil

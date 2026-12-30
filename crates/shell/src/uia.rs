@@ -1,14 +1,14 @@
 //! What screen readers and other tools see: every screen is a small tree of groups with buttons,
 //! switches, sliders and fields in them.
 //!
-//! The answers come from a copy of what is shown, made after every repaint, so a question never
-//! has to wait for the program or look into it halfway through a change.
+//! The answers come from a copy of what is shown, made after every repaint and repositioned after pointer scrolling. A question
+//! never has to wait for the program or look into it halfway through a change.
 // The names of the constants come from Windows.
 #![allow(non_upper_case_globals)]
 use crate::app::App;
 use crate::overlay::Slot;
 use crate::state::{Field, State, What};
-use crate::surface::Place;
+use crate::surface::{Place,Surface};
 use crate::ui::{Role, Spot};
 use crate::win::{self, Ev};
 use smooth_core::config::Island;
@@ -78,10 +78,12 @@ struct Node {
     hidden: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone,Default)]
 struct Snap {
     nodes: Vec<Node>,
     focus: usize,
+    /// Composition authority for position-only body scroll updates.
+    body_epochs: HashMap<usize,u64>,
 }
 impl Snap {
     fn node(&self, id: usize) -> Option<&Node> {
@@ -133,6 +135,51 @@ fn group_key(st:&State,monitor:isize,slot:Slot)->Option<crate::search_identity::
 }
 fn role_kind(role:Option<Role>)->Option<std::mem::Discriminant<Role>>{role.map(|r|std::mem::discriminant(&r))}
 
+fn spot_role(st:&State,slot:Slot,spot:&Spot,key:&Option<crate::search_identity::ActivationKey>)->Role {
+    let bound_tray=matches!(slot,Slot::Bar(Island::TrayGroup(_)))
+        || crate::search_identity::status_headset_spot(slot,spot);
+    if bound_tray&&key.is_none(){Role::Label}else{spot.navigation_role(st)}
+}
+
+/// Wheel/rail can move a body without a later Draw. Change only the existing
+/// accessibility geometry on that exact composition; do not make a new
+/// provider/action, change focus, announce a choice, or ask Windows anything.
+pub(crate) fn body_scrolled(a:&App,n:usize,slot:Slot,before:f32) {
+    let Some(s)=a.screens.get(n).filter(|s|s.profile_inputs_ready())else{return;};
+    if matches!(slot,Slot::Bar(i) if !s.side.shows(i)||!a.st.bar_shows(s.m.id,i)){return;}
+    let Some(surface)=s.surface(slot)else{return;};
+    reposition_body(s.input,slot,surface,s.scale,&a.st,s.m.id,a.search_menu_for(slot),before);
+}
+
+fn reposition_body(win:isize,slot:Slot,surface:&Surface,scale:f32,st:&State,monitor:isize,
+    guard:Option<&crate::search_identity::MenuGuard>,before:f32) {
+    let after=surface.page.offset_y();
+    if !before.is_finite()||!after.is_finite()||before==after||surface.scroll_epoch==0{return;}
+    let Some(group)=accessibility::encode(surface_id(slot),Part::Group)else{return;};
+    let px=|r:Rect|crate::surface::px(r.offset(surface.rect.x,surface.rect.y),scale);
+    SNAPS.with_borrow_mut(|snaps|{
+        let Some(shared)=snaps.get_mut(&win)else{return;};
+        if shared.body_epochs.get(&group)!=Some(&surface.scroll_epoch){return;}
+        let snap=Rc::make_mut(shared);
+        // Keep the installed key, role, name and text. If a lazy strip
+        // recomposed a different row, retire that position until Draw can
+        // issue a new snapshot; don't attach its bounds to an old target.
+        snap.nodes.retain_mut(|node|{
+            if node.parent!=group{return true;}
+            let Some((_,place @ Place::Body(_)))=decode(node.id)else{return true;};
+            let (Some(spot),Some(r))=(surface.page.spot(place),surface.page.place(place))else{return false;};
+            let key=spot_key(st,monitor,slot,spot,guard);
+            let name_matches=if spot.detail.is_empty(){node.name==spot.label}
+                else{node.name.strip_prefix(spot.label.as_str()).and_then(|s|s.strip_prefix(", "))==Some(spot.detail.as_str())};
+            if node.search!=key||role_kind(node.role)!=role_kind(Some(spot_role(st,slot,spot,&key)))||!name_matches{return false;}
+            node.r=px(r);
+            node.hidden=!surface.page.in_view(r);
+            true
+        });
+        if snap.focus!=0&&snap.node(snap.focus).is_none(){snap.focus=0;}
+    });
+}
+
 /// Copy what is shown now.
 pub fn publish(a: &App) {
     let all = a.screens.iter().map(|s| {
@@ -147,14 +194,13 @@ pub fn publish(a: &App) {
             let px = |r: Rect| crate::surface::px(r, s.scale);
             let node = Node { id:group,parent:0,name:crate::views::title(&a.st,&f.what),role:None,search:group_search,r:px(f.rect),value:0.,text:None,secret:false,hidden:false };
             out.nodes.push(node.clone());
+            if f.page.has_scroll_body(){out.body_epochs.insert(group,f.scroll_epoch);}
             for p in f.page.order() {
                 let (Some(spot), Some(r)) = (f.page.spot(p), f.page.place(p)) else { continue };
                 let field=a.st.field_for_action(&spot.act);
                 let Some(id)=encode(slot,p) else{continue;};
                 let search=spot_key(&a.st,s.m.id,slot,spot,a.search_menu_for(slot));
-                let bound_tray = matches!(slot,Slot::Bar(Island::TrayGroup(_)))
-                    || crate::search_identity::status_headset_spot(slot,spot);
-                let role=if bound_tray && search.is_none(){Role::Label}else{spot.navigation_role(&a.st)};
+                let role=spot_role(&a.st,slot,spot,&search);
                 if role.focusable() && field.is_some() && field==a.st.field {out.focus=id;}
                 let hidden = matches!(p, Place::Body(_)) && !f.page.in_view(r);
                 out.nodes.push(Node {
@@ -515,6 +561,96 @@ mod tests {
     use super::*;
     use crate::state::Act;
     #[test]
+    #[ignore="Windows offscreen real Start body; synthetic accessibility snapshot, no desktop input"]
+    fn pointer_scroll_repositions_only_same_uia_body_rows()->Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(),"::pointer_scroll_repositions_only_same_uia_body_rows")){return Ok(());}
+        use crate::surface::Cx;
+        use crate::ui::Ctx;
+        use smooth_compose::{Backdrop,Gfx,GlassStyle,parts::Lens};
+        use smooth_core::{config::{Config,Lang},rect};
+        use smooth_motion::Motion;
+        use smooth_platform::util::SystemLook;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;let lens=Lens::new(&gfx)?;
+        let mut cfg=Config::default();cfg.bar.native_start_pins=false;cfg.bar.native_taskbar_pins=false;
+        let mut st=State::new(cfg,SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.apps=(0..60).map(|i|smooth_platform::apps::App{id:format!("uia-scroll-{i}"),name:format!("Fixture app {i:02}"),..Default::default()}).collect();
+        st.browsing=true;st.results=crate::search::results(&st,"");assert_eq!(st.results.len(),60);
+        let what=What::Start;let ctx=Ctx{apps:0,monitor:42,w:520.,h:480.};
+        let slot=Slot::Pop;let group=accessibility::encode(surface_id(slot),Part::Group).unwrap();
+        let win=-760;let another=-761;
+        for scale in [1.0,1.5]{
+            let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx,scale,lens:&lens};
+            let style=GlassStyle::new(&gfx,Backdrop::Solid,scale,1.0)?;
+            let (w,h)=crate::views::start::size(&st,ctx);
+            let mut s=Surface::new(&cx,&style,(ctx.w*scale,ctx.h*scale),&what,rect(11.,17.,w,h),(0.5,0.5))?;
+            let fixture_row=|i|{
+                s.page.order().into_iter().find(|&p|{
+                    matches!(p,Place::Body(_))&&s.page.spot(p).and_then(|sp|crate::search_identity::invocation(&sp.act))
+                        .is_some_and(|candidate|candidate.is_primary()&&candidate.index_hint()==i)
+                }).expect("actual scrollable search row")
+            };
+            let (first,last,obsolete)=(fixture_row(0),fixture_row(59),fixture_row(58));
+            let original_node=|place:Place|{
+                let spot=s.page.spot(place).unwrap();let r=s.page.place(place).unwrap();
+                let key=spot_key(&st,ctx.monitor,slot,spot,None);
+                let name=if spot.detail.is_empty(){spot.label.clone()}else{format!("{}, {}",spot.label,spot.detail)};
+                Node{id:encode(slot,place).unwrap(),parent:group,name,role:Some(spot_role(&st,slot,spot,&key)),search:key,
+                    r:crate::surface::px(r.offset(s.rect.x,s.rect.y),scale),value:spot.value,text:None,secret:false,
+                    hidden:matches!(place,Place::Body(_))&&!s.page.in_view(r)}
+            };
+            let (first_node,last_node,mut obsolete_node,chrome)=(original_node(first),original_node(last),original_node(obsolete),original_node(Place::Chrome(0)));
+            assert!(!first_node.hidden&&last_node.hidden);
+            assert!(first_node.search.is_some()&&last_node.search.is_some()&&first_node.search!=last_node.search);
+            obsolete_node.search=first_node.search.clone();
+            let first_provider=Item::new(win,&first_node);let last_provider=Item::new(win,&last_node);
+            let obsolete_provider=Item::new(win,&obsolete_node);
+            let initial=Rc::new(Snap{nodes:vec![first_node.clone(),last_node.clone(),obsolete_node,chrome.clone()],
+                focus:first_node.id,body_epochs:HashMap::from([(group,s.scroll_epoch)])});
+            SNAPS.with_borrow_mut(|snaps|{snaps.insert(win,initial.clone());snaps.insert(another,initial.clone());});
+
+            let before=s.page.offset_y();
+            assert!(s.page.scroll(&cx,&what,-100.)?); // may accept input while clamped
+            reposition_body(win,slot,&s,scale,&st,ctx.monitor,None,before);
+            assert!(Rc::ptr_eq(&snap(win),&initial));
+            assert!(s.page.scroll(&cx,&what,96.)?); // ordinary wheel layout path
+            assert!(s.page.offset_y()>before);
+            // Reject a replaced body even if the rectangle now looks the same.
+            let exact_epoch=s.scroll_epoch;s.scroll_epoch=exact_epoch+1;
+            reposition_body(win,slot,&s,scale,&st,ctx.monitor,None,before);
+            assert!(Rc::ptr_eq(&snap(win),&initial));
+            s.scroll_epoch=exact_epoch;
+            reposition_body(win,slot,&s,scale,&st,ctx.monitor,None,before);
+            let check=|provider:&Item,place:Place,surface:&Surface|{
+                let current=surface.page.place(place).unwrap();
+                assert_eq!(provider.get(|n|(n.r,n.hidden)).unwrap(),(crate::surface::px(current.offset(surface.rect.x,surface.rect.y),scale),
+                    !surface.page.in_view(current)));
+            };
+            check(&first_provider,first,&s);check(&last_provider,last,&s);
+            assert!(first_provider.get(|n|n.r.y).unwrap()<first_node.r.y);
+            assert!(obsolete_provider.get(|_|()).is_err(),"an old activation key must not gain the replacement row bounds");
+            assert!(Rc::ptr_eq(&snap(another),&initial),"no other window snap changed");
+            assert_eq!(snap(win).node(chrome.id).unwrap().r,chrome.r);
+            assert_eq!(snap(win).focus,first_node.id);
+
+            let rail=s.page.body_rail().expect("actual Start scrollbar");
+            let grip=rail.grip(rail.track.cx(),rail.track.y+1.,s.page.offset_y()).unwrap();
+            let before=s.page.offset_y();
+            assert!(s.page.drag_scrollbar(&cx,&what,rail.track.bottom()+100.,grip)?);
+            reposition_body(win,slot,&s,scale,&st,ctx.monitor,None,before);
+            check(&first_provider,first,&s);check(&last_provider,last,&s);
+            assert!(first_provider.get(|n|n.hidden).unwrap());
+            assert!(!last_provider.get(|n|n.hidden).unwrap());
+            assert_eq!(last_provider.get(|n|n.search.clone()).unwrap(),last_node.search);
+            SNAPS.with_borrow_mut(|snaps|{snaps.remove(&win);snaps.remove(&another);});
+        }
+        Ok(())
+    }
+
+    #[test]
     fn positional_accessibility_item_cannot_activate_replacement_search_action() {
         use crate::state::{Hit, IconRef, State, Session};
         use crate::search_identity::{self, Target};
@@ -535,12 +671,12 @@ mod tests {
         let old = make_node(&old_act);
         let provider = Item::new(win, &old);
         let queued = Ask::Press(old.search.clone(),old.role.unwrap());
-        SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![old], focus: id })));
+        SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![old], focus: id, ..Snap::default() })));
         assert!(provider.get(|node| node.name == "Open").unwrap());
         st.results[0] = make_hit(Act::Session(Session::Lock));
         let new = make_node(&search_identity::primary(&st, 0, true));
         assert_ne!(queued, Ask::Press(new.search.clone(),new.role.unwrap()));
-        SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![new], focus: id })));
+        SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![new], focus: id, ..Snap::default() })));
         assert!(provider.get(|_| ()).is_err());
         assert!(provider.again().get(|_| ()).is_err());
         SNAPS.with_borrow_mut(|s| s.remove(&win));
@@ -560,13 +696,13 @@ mod tests {
             let provider = Item::new(win, &old);
             let queued = Ask::Press(old.search.clone(),old.role.unwrap());
             let focused = Ask::Focus(old.search.clone(),old.role.unwrap());
-            SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![old], focus: id })));
+            SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![old], focus: id, ..Snap::default() })));
             assert!(provider.get(|node| node.name == "Copy").unwrap());
             let new = make_node(&new_act);
             let current = Item::new(win, &new);
             assert_ne!(queued, Ask::Press(new.search.clone(),new.role.unwrap()));
             assert_ne!(focused, Ask::Focus(new.search.clone(),new.role.unwrap()));
-            SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![new], focus: id })));
+            SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![new], focus: id, ..Snap::default() })));
             assert!(provider.get(|_| ()).is_err());
             assert!(provider.again().get(|_| ()).is_err());
             assert!(current.get(|_| ()).is_ok());
@@ -585,13 +721,13 @@ mod tests {
         let old=make(&Act::WifiPasswordField(old_prompt.clone()));let provider=Item::new(win,&old);
         let queued=Ask::Text(old.search.clone(),TextValue::new("synthetic-secret".into()));
         assert!(!format!("{queued:?}").contains("synthetic-secret"));assert!(!format!("{queued:?}").contains("private-fixture-ssid"));
-        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap{nodes:vec![old],focus:id})));
+        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap { nodes: vec![old], focus: id, ..Snap::default() })));
         assert!(provider.get(|n|n.secret).unwrap());
         let replacement=make(&Act::WifiPasswordField(new_prompt.clone()));
         assert!(!queued.matches(&replacement.search,replacement.role.unwrap()));
         let submit=Ask::Press(crate::search_identity::activation_key(&Act::WifiPasswordSubmit(old_prompt),None),Role::Button);
         assert!(!submit.matches(&crate::search_identity::activation_key(&Act::WifiPasswordSubmit(new_prompt),None),Role::Button));
-        let next=Item::new(win,&replacement);SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap{nodes:vec![replacement],focus:id})));
+        let next=Item::new(win,&replacement);SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap { nodes: vec![replacement], focus: id, ..Snap::default() })));
         assert!(provider.get(|_|()).is_err());assert!(next.get(|_|()).is_ok());SNAPS.with_borrow_mut(|s|s.remove(&win));
     }
     #[test]
@@ -629,10 +765,10 @@ mod tests {
             assert!(queued.matches(&current_same.search,role));
             assert!(!queued.matches(&replacement.search,role));
             assert!(!focus.matches(&replacement.search,role));
-            SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap{nodes:vec![old],focus:id})));
+            SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap { nodes: vec![old], focus: id, ..Snap::default() })));
             assert!(provider.get(|_|()).is_ok());
             let next=Item::new(win,&replacement);
-            SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap{nodes:vec![replacement],focus:id})));
+            SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap { nodes: vec![replacement], focus: id, ..Snap::default() })));
             assert!(provider.get(|_|()).is_err());
             assert!(provider.again().get(|_|()).is_err());
             assert!(next.get(|_|()).is_ok());
@@ -651,9 +787,9 @@ mod tests {
             search:crate::search_identity::activation_key(&Act::Slide(Slide::Brightness(Target{monitor:11,ticket})),None),
             r:Rect::default(),value:0.5,text:None,secret:false,hidden:false};
         let old=make(1);let provider=Item::new(win,&old);let request=Ask::Value(old.search.clone(),0.9);
-        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap{nodes:vec![old],focus:id})));
+        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap { nodes: vec![old], focus: id, ..Snap::default() })));
         assert!(provider.get(|_|()).is_ok());let next=make(2);assert!(!request.matches(&next.search,next.role.unwrap()));
-        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap{nodes:vec![next],focus:id})));
+        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap { nodes: vec![next], focus: id, ..Snap::default() })));
         assert!(provider.get(|_|()).is_err());SNAPS.with_borrow_mut(|s|s.remove(&win));
     }
 
@@ -681,11 +817,11 @@ mod tests {
         let make=|role|Node{id,parent:1,name:"Synthetic".into(),role:Some(role),search:None,
             r:Rect::default(),value:0.,text:None,secret:false,hidden:false};
         let old=make(Role::Label);let provider=Item::new(win,&old);
-        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap{nodes:vec![old],focus:0})));
+        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap { nodes: vec![old], focus: 0, ..Snap::default() })));
         assert!(provider.get(|n|n.role==Some(Role::Label)).unwrap());
         assert!(provider.press(Role::invokes).is_err());
         let next=make(Role::Button);
-        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap{nodes:vec![next],focus:id})));
+        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap { nodes: vec![next], focus: id, ..Snap::default() })));
         assert!(provider.get(|_|()).is_err());
         assert!(provider.press(Role::invokes).is_err());
         SNAPS.with_borrow_mut(|s|s.remove(&win));
@@ -763,7 +899,7 @@ mod tests {
         let make=|search|Node{id,parent:accessibility::encode(surface_id(slot),Part::Group).unwrap(),
             name:"Clock".into(),role:Some(Role::Button),search,r:Rect::default(),value:0.,text:None,secret:false,hidden:false};
         let old=make(Some(key));let provider=Item::new(win,&old);
-        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap{nodes:vec![old],focus:id})));
+        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap { nodes: vec![old], focus: id, ..Snap::default() })));
         assert!(provider.get(|_|()).is_ok());
         let old_group=group_key(&st,17,slot);
         st.cfg.bar.remove_tray_group(a);st.invalidate_tray_access();
@@ -774,7 +910,7 @@ mod tests {
         let new=make(spot_key(&st,17,slot,&clock,None));
         assert_ne!(old_group,group_key(&st,17,slot));
         assert!(!request.matches(&new.search,new.role.unwrap()));
-        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap{nodes:vec![new],focus:id})));
+        SNAPS.with_borrow_mut(|s|s.insert(win,Rc::new(Snap { nodes: vec![new], focus: id, ..Snap::default() })));
         assert!(provider.get(|_|()).is_err());
         SNAPS.with_borrow_mut(|s|s.remove(&win));
     }
@@ -809,12 +945,12 @@ mod tests {
             assert!(old.search.is_some());
             let provider = Item::new(win, &old);
             let queued = Ask::Press(old.search.clone(),old.role.unwrap());
-            SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![old], focus: id })));
+            SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![old], focus: id, ..Snap::default() })));
             assert!(provider.get(|_| ()).is_ok());
             let replacement = make(&b);
             assert!(!queued.matches(&replacement.search,replacement.role.unwrap()));
             let current = Item::new(win, &replacement);
-            SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![replacement], focus: id })));
+            SNAPS.with_borrow_mut(|s| s.insert(win, Rc::new(Snap { nodes: vec![replacement], focus: id, ..Snap::default() })));
             assert!(provider.get(|_| ()).is_err());
             assert!(provider.again().get(|_| ()).is_err());
             assert!(current.get(|_| ()).is_ok());

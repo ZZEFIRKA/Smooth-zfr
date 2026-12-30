@@ -1066,13 +1066,24 @@ impl App {
             &&!win::hibernate_invalidation_pending(frame.input,frame.show,|_,_|true)
             &&drag.matches_paint(&s.page,&self.st)
     }
+    /// Do not treat a clamped/no-op or failed composition as a new UIA view.
+    fn scroll_body(&mut self, n:usize, slot:Slot, scroll:impl FnOnce(&crate::surface::Cx,&mut crate::surface::Surface)->windows::core::Result<bool>)->bool {
+        let done=self.screens[n].with(&self.st,self.motion,slot,|cx,surface|{
+            let before=surface.page.offset_y();
+            (before,scroll(cx,surface))
+        });
+        let Some((before,Ok(true)))=done else{return false;};
+        // Overlay::with has already published the new hit geometry.
+        crate::uia::body_scrolled(self,n,slot,before);
+        true
+    }
     fn drag_scrollbar(&mut self,n:usize,slot:Slot,what:&What,key:&crate::views::Key,frame:ScrollFrame,drag:&ScrollDrag,y:f32)->bool{
         if !self.scrollbar_paint_current(n,slot,what,key,frame,drag){return false;}
         let local_y=y-frame.rect.y;
         match drag{
-            ScrollDrag::Body{grip,..}=>self.screens[n].with(&self.st,self.motion,slot,|cx,s|{
+            ScrollDrag::Body{grip,..}=>self.scroll_body(n,slot,|cx,s|{
                 s.page.drag_scrollbar(cx,what,local_y,*grip)
-            }).is_some_and(|r|r.unwrap_or(false)),
+            }),
             ScrollDrag::Music{rail,grip,..}=>{
                 let Some(to)=rail.offset(local_y,*grip)else{return false;};
                 if self.st.music_offset[rail.col]!=to{
@@ -2063,7 +2074,7 @@ impl App {
             if steps!=0{self.volume(steps);}
             return;
         }
-        let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
+        self.scroll_body(n,slot,|cx,s|{
             let what = s.what.clone();
             if fine{s.page.touchpad_wheel(cx,&what,delta)}else{s.page.scroll(cx,&what,-(delta as f32/120.0)*NOTCH)}
         });

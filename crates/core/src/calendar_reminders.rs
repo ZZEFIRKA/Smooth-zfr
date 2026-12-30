@@ -297,6 +297,50 @@ mod tests {
         assert_eq!(read(&duplicate,&[]).len(),2);
     }
     #[test]
+    fn cancellations_retire_only_the_exact_source_series_or_original_occurrence() {
+        let day=Date::new(2026,12,28);
+        let at=day.at(660);
+        let cfg=on(vec![15]);
+        let master="BEGIN:VEVENT\nUID:series\nDTSTART:20261227T100000Z\nRRULE:FREQ=DAILY;COUNT=3\nSUMMARY:Series\nEND:VEVENT";
+        let moved="BEGIN:VEVENT\nUID:series\nRECURRENCE-ID:20261228T100000Z\nDTSTART:20261228T110000Z\nSUMMARY:Moved\nEND:VEVENT";
+        let sibling="BEGIN:VEVENT\nUID:series\nRECURRENCE-ID:20261229T100000Z\nDTSTART:20261228T110000Z\nSUMMARY:Sibling\nEND:VEVENT";
+        let other="BEGIN:VEVENT\nUID:other\nDTSTART:20261228T110000Z\nSUMMARY:Other UID\nEND:VEVENT";
+        // Same original instant written in its named timezone, no DTSTART:
+        // the moved DTSTART (11:00Z) also belongs to an untouched occurrence.
+        let cancel="BEGIN:VEVENT\nUID:series\nRECURRENCE-ID;TZID=America/New_York:20261228T050000\nSTATUS:CANCELLED\nEND:VEVENT";
+        let cancel_master="BEGIN:VEVENT\nUID:series\nSTATUS:CANCELLED\nEND:VEVENT";
+        let read=|source,rows:&[&str]|{
+            let body=format!("BEGIN:VCALENDAR\n{}\nEND:VCALENDAR",rows.join("\n"));
+            crate::ics::subscription_checked(&body,source,day.add(-1),day.add(3),&|t|t).unwrap()
+        };
+        let independent=moved.replace("SUMMARY:Moved","SUMMARY:Other feed");
+        let second=read(2,&[&independent]);
+        let take=|events:&[Event]| collect(&[],[("fixture-first",events),("fixture-second",&second[..])],
+            &[],&cfg,at,at,Some,fixture_digest);
+        let titles=|rows:Vec<Notice>|{
+            let mut rows:Vec<_>=rows.into_iter().map(|n|(n.title,n.key.lead)).collect();
+            rows.sort_unstable();
+            rows
+        };
+        let original=take(&read(1,&[master,moved,sibling,other]));
+        let (ledger,_,_)=Ledger::new(at-900).plan(at-900,&cfg,&original);
+        assert_eq!(titles(ledger.notices(&original)),[("Moved".into(),15),("Other UID".into(),15),
+            ("Other feed".into(),15),("Sibling".into(),15)]);
+
+        for rows in [[cancel,master,moved,sibling,other],[master,moved,sibling,other,cancel]] {
+            let recent=take(&read(1,&rows));
+            assert_eq!(titles(ledger.notices(&recent)),[("Other UID".into(),15),("Other feed".into(),15),("Sibling".into(),15)]);
+            let (started,_,_)=ledger.plan(at,&cfg,&recent);
+            assert_eq!(titles(started.notices(&recent)),[("Other UID".into(),0),("Other feed".into(),0),("Sibling".into(),0)]);
+        }
+        let cancelled_only=read(1,&[moved,cancel]);
+        let cancelled_only=collect(&[],[("fixture-first",&cancelled_only[..])],&[],&cfg,at,at,Some,fixture_digest);
+        assert!(Ledger::new(at).plan(at,&cfg,&cancelled_only).1.is_none());
+
+        let series_cancelled=take(&read(1,&[master,moved,sibling,cancel_master,other]));
+        assert_eq!(titles(ledger.notices(&series_cancelled)),[("Other UID".into(),15),("Other feed".into(),15)]);
+    }
+    #[test]
     fn distant_wall_clock_jump_cannot_replay_aged_delivery() {
         let events=[candidate(1,10000)];
         let cfg=on(vec![5]);

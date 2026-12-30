@@ -527,6 +527,32 @@ impl CatalogFocus {
     }
 }
 
+/// A live window with unreadable executable and AUMID is still a task.
+fn task_window_owner(st: &State, w: &wins::Win, apps: &[(&str, &str)]) -> String {
+    if w.aumid.is_empty() && w.exe.is_empty() {
+        // An empty shared ID would merge unrelated windows into one blank
+        // tile. Listed PID is already in this enumeration's window receipt:
+        // a recycled HWND now belonging to another listed process must not
+        // resolve an old tile. This is not a launcher or usage identity.
+        return format!("smooth:unresolved-window:{}:{}", w.hwnd, w.pid);
+    }
+    let id = if st.known_browser_profile(&w.aumid) {
+        // Keep ambiguous profiles available as neutral running-only items,
+        // not as a guessed browser-wide application.
+        st.browser_window_owner(w).unwrap_or_else(|| format!("smooth:unresolved-window:{}", w.hwnd))
+    } else {
+        smooth_core::tasks::match_app(&w.aumid, &w.exe, apps).map(|i| &st.apps[i])
+            .filter(|a| !st.browser_profiles.claimed(&a.id) && !a.browser_profile_hint())
+            .map(|a| a.id.clone()).unwrap_or_else(|| if !w.exe.is_empty() { w.exe.clone() } else { w.aumid.clone() })
+    };
+    st.catalog_window_owner(w.hwnd, &w.aumid, id)
+}
+
+/// The screen-time store can only attribute time to an actual app ID.
+fn task_usage_owner(owner: Option<&String>) -> String {
+    owner.filter(|id| !unresolved_window(id)).cloned().unwrap_or_default()
+}
+
 enum FocusTarget {
     Window { handle: isize, pid: u32, catalog: Option<CatalogFocus> },
     App { id: String, known: Vec<isize>, flashed: Option<isize> },
@@ -814,6 +840,91 @@ fn hosted_catalog_focus_keeps_content_frame_and_monitor_leases_distinct() {
     assert!(CatalogFocus::new(0, 11, None).is_none());
     assert!(CatalogFocus::new(22, 0, None).is_none());
     assert!(CatalogFocus::new(22, 11, Some(0)).is_none());
+}
+
+#[test]
+fn unreadable_task_owners_keep_distinct_live_tiles_and_never_become_app_ids() {
+    use smooth_core::{config::AppsOn, tasks};
+    let mut st = State::new(Config::default(), os::util::SystemLook {
+        dark: true, transparency: false, animations: false, h24: true, language: smooth_core::config::Lang::En,
+    });
+    st.cfg.bar.native_start_pins = false;
+    st.cfg.bar.native_taskbar_pins = false;
+    st.cfg.bar.follow_start_pins = false;
+    st.cfg.bar.pins = Some(vec!["known".into()]);
+    st.cfg.bar.all_screens = true;
+    st.main = 1;
+    st.display_profiles.replace(vec![(1, "primary".into()), (2, "secondary".into())]);
+    st.apps.push(os::apps::App { id: "known".into(), target: r"C:\Fixture\known.exe".into(), ..Default::default() });
+    let config = st.cfg.clone();
+    let window = |hwnd, pid, monitor, title: &str, aumid: &str, exe: &str| wins::Win {
+        hwnd, pid, monitor, title: title.into(), aumid: aumid.into(), exe: exe.into(),
+        minimized: false, extent: (800, 600),
+    };
+    let publish = |st: &mut State, list: Vec<wins::Win>| {
+        let apps: Vec<_> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
+        let pairs: Vec<_> = list.iter().map(|w| (w.hwnd, task_window_owner(st, w, &apps))).collect();
+        let pins = st.effective_pins();
+        let unpinned = st.active_dock_unpins();
+        st.tasks = tasks::arrange(&mut st.order, &pins, &pairs, &unpinned);
+        st.owner = pairs.into_iter().collect();
+        st.wins = list;
+    };
+    let first = window(10, 100, 1, "First fixture", "", "");
+    let second = window(20, 200, 2, "Second fixture", "", "");
+    let known_a = window(30, 300, 1, "Known A", "known", "");
+    let known_b = window(40, 300, 2, "Known B", "", r"C:\Fixture\known.exe");
+    publish(&mut st, vec![first.clone(), second.clone(), known_a.clone(), known_b.clone()]);
+    let a = st.owner[&10].clone();
+    let b = st.owner[&20].clone();
+    assert!(unresolved_window(&a) && unresolved_window(&b));
+    assert_ne!(a, b);
+    assert_eq!(st.app_name(&a), first.title);
+    assert_eq!(st.app_name(&b), second.title);
+    assert_eq!((st.owner[&30].as_str(), st.owner[&40].as_str()), ("known", "known"));
+
+    let handles = |st: &State, id: &str, monitor| {
+        st.windows_on(id, monitor).iter().map(|w| w.hwnd).collect::<Vec<_>>()
+    };
+    for monitor in [1, 2] {
+        assert_eq!(st.tasks_on(monitor).len(), 3);
+        assert_eq!(handles(&st, &a, monitor), [10]);
+        assert_eq!(handles(&st, &b, monitor), [20]);
+        assert_eq!(handles(&st, "known", monitor), [30, 40]);
+    }
+    st.cfg.bar.apps_on = AppsOn::Own;
+    assert_eq!(st.tasks_on(1).len(), 2);
+    assert_eq!(st.tasks_on(2).len(), 2);
+    assert_eq!(handles(&st, &a, 1), [10]);
+    assert!(handles(&st, &a, 2).is_empty());
+    assert_eq!(handles(&st, &b, 2), [20]);
+    assert!(handles(&st, &b, 1).is_empty());
+    assert_eq!(handles(&st, "known", 2), [40]);
+    assert!(!st.tasks.iter().find(|t| t.id == b).unwrap().pinned);
+    assert!(matches!(st.browser_launch(&b), os::apps::ProfileLaunch::Blocked));
+    assert_eq!(task_usage_owner(st.owner.get(&20)), "");
+    assert_eq!(task_usage_owner(st.owner.get(&40)), "known");
+    let mut proposed = st.cfg.clone();
+    assert!(!st.change_dock_pin(&mut proposed, &b, true));
+    st.change_start_pin(&mut proposed, &b, true);
+    assert_eq!(proposed, st.cfg);
+
+    // Reuse before an empty poll: old tile ID cannot target the new process.
+    // An unobserved, same-PID reuse is not proved by this window receipt.
+    let replacement = window(20, 201, 2, "Replacement fixture", "", "");
+    publish(&mut st, vec![first, replacement, known_a.clone(), known_b.clone()]);
+    let next = st.owner[&20].clone();
+    assert_ne!(next, b);
+    assert_eq!(st.app_name(&next), "Replacement fixture");
+    assert!(handles(&st, &b, 2).is_empty());
+    assert_eq!(crate::views::title(&st, &What::Windows(b)), tr("Open window"));
+    assert_eq!(handles(&st, &next, 2), [20]);
+    publish(&mut st, vec![known_a, known_b]);
+    assert!(handles(&st, &next, 2).is_empty());
+    assert_eq!(crate::views::title(&st, &What::Windows(next)), tr("Open window"));
+    assert_eq!(st.tasks_on(2).len(), 1);
+    st.cfg.bar.apps_on = config.bar.apps_on;
+    assert_eq!(st.cfg, config);
 }
 
 #[test]
@@ -2959,7 +3070,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.st.attention.remove(&h);
             self.dirty |= topic::APPS;
         }
-        self.used.0 = self.st.owner.get(&h).cloned().unwrap_or_default();
+        self.used.0 = task_usage_owner(self.st.owner.get(&h));
     }
 
     fn media_event(&mut self, event:media::MediaEvent) {
@@ -4792,20 +4903,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // failed refresh and uses fresh targets after complete native reads.
         // Missing Steam libraries never dissolve ordinary Win32 grouping.
         let apps:Vec<(&str,&str)>=st.apps.iter().map(|a|(a.id.as_str(),a.target.as_str())).collect();
-        let mut owner = HashMap::new();
-        for w in &list {
-            let id = if st.known_browser_profile(&w.aumid) {
-                // A known/ambiguous profile does not silently become the
-                // browser-wide group. Keep its actual window available as a
-                // neutral running-only item while profile proof is missing.
-                st.browser_window_owner(w).unwrap_or_else(|| format!("smooth:unresolved-window:{}", w.hwnd))
-            } else {
-                smooth_core::tasks::match_app(&w.aumid, &w.exe, &apps).map(|i| &st.apps[i])
-                    .filter(|a| !st.browser_profiles.claimed(&a.id) && !a.browser_profile_hint())
-                    .map(|a| a.id.clone()).unwrap_or_else(|| if !w.exe.is_empty() { w.exe.clone() } else { w.aumid.clone() })
-            };
-            owner.insert(w.hwnd,st.catalog_window_owner(w.hwnd,&w.aumid,id));
-        }
+        let owner: HashMap<_, _> = list.iter().map(|w| (w.hwnd, task_window_owner(st, w, &apps))).collect();
         let pairs: Vec<(isize, String)> = list.iter().map(|w| (w.hwnd, owner[&w.hwnd].clone())).collect();
         let pins = st.effective_pins();
         if self.pins_were != pins {

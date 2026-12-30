@@ -1618,6 +1618,9 @@ impl State {
     pub fn app_name(&self, id: &str) -> String {
         if unresolved_window(id) {
             if let Some(w) = self.wins.iter().find(|w| self.owner.get(&w.hwnd).is_some_and(|owner| owner == id)) { return w.title.clone(); }
+            // A retiring pane can still hold an old neutral task key. Its
+            // accessible label is not an executable name or a raw HWND/PID.
+            return smooth_core::i18n::tr("Open window").into();
         }
         if let Some(p) = self.browser_profiles.display(id) {
             return format!("{} ({})", os::util::file_stem(p.shortcut()), p.label());
