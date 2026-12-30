@@ -177,10 +177,11 @@ struct ActionTarget{bound:TrustedRoot,root:IUIAutomationElement,timed:IUIAutomat
 #[repr(i64)]
 #[derive(Clone,Copy,Debug)]
 enum BeforeNative{Queue=1,Root=2,Automation=3,Target=4,Phase=5,Retired=6}
-fn trace_command(stage:i64,began:Instant,code:i64){
+fn trace_command(stage:i64,began:Instant,code:i64){trace_command_fields(stage,began,[code,0,0]);}
+fn trace_command_fields(stage:i64,began:Instant,[code,exact,missing]:[i64;3]){
     // Opt-in numeric diagnostics only: never a device/account/title, voice
     // phase, clipboard, path or credentials.
-    smooth_platform::shell_trace::note("discord.command",[stage,began.elapsed().as_millis().min(i64::MAX as u128)as i64,code,0,0]);
+    smooth_platform::shell_trace::note("discord.command",[stage,began.elapsed().as_millis().min(i64::MAX as u128)as i64,code,exact,missing]);
 }
 impl ActionTarget{
     fn locate(bound:&TrustedRoot,ears:bool,for_action:bool,allowed:&impl Fn()->bool)->Result<Self,BeforeNative>{
@@ -366,7 +367,46 @@ fn clear_phase(p:UncertainPhase){
     let mut store=UNCERTAIN.lock().unwrap_or_else(|e|e.into_inner());let slot=&mut store[usize::from(p.ears)];
     if *slot==Some(p){*slot=None;}
 }
-struct PendingToggle{request:Request,phase:UncertainPhase,until:Instant,bound:TrustedRoot}
+/// Evidence for the existing stage-12 trace row only, computed from the
+/// already-required fresh read. "Unchanged" describes the provider's report,
+/// not whether Discord actually applied the action or later published it.
+#[derive(Default)]
+struct UnconfirmedEvidence{unchanged:u8,unproved:u8}
+impl UnconfirmedEvidence{
+    fn record(&mut self,measured:Option<bool>,before:bool){
+        match measured{
+            Some(phase) if phase==before=>self.unchanged=self.unchanged.saturating_add(1),
+            None=>self.unproved=self.unproved.saturating_add(1),
+            Some(_)=>{},
+        }
+    }
+    fn fields(&self,root_proved:bool)->[i64;3]{
+        // Stage 12 code: 1 = original root no longer proved, 2 = no
+        // fresh exact phase, 3 = at least one fresh same-phase read.
+        // Counts separate mixed observations without exposing the phase,
+        // requested control, window identity or intermediate trace rows.
+        let code=if !root_proved{1}else if self.unchanged==0{2}else{3};
+        [code,i64::from(self.unchanged),i64::from(self.unproved)]
+    }
+}
+#[test]
+fn unconfirmed_trace_distinguishes_same_phase_from_missing_proof_without_logging_phase(){
+    let mut missing=UnconfirmedEvidence::default();
+    missing.record(None,false);
+    missing.record(None,true);
+    assert_eq!(missing.fields(true),[2,0,2]);
+    assert_eq!(missing.fields(false),[1,0,2]);
+
+    // Muted and unmuted give the same receipt for equivalent evidence.
+    for before in [false,true]{
+        let mut same=UnconfirmedEvidence::default();
+        same.record(Some(before),before);
+        same.record(None,before);
+        assert_eq!(same.fields(true),[3,1,1]);
+        assert_eq!(same.fields(false),[1,1,1]);
+    }
+}
+struct PendingToggle{request:Request,phase:UncertainPhase,until:Instant,bound:TrustedRoot,trace:UnconfirmedEvidence}
 impl PendingToggle{
     fn observe(&self,allowed:&impl Fn()->bool)->Option<(bool,Instant)>{
         // Do not keep the pre-action element or pattern. React/Electron can
@@ -375,8 +415,9 @@ impl PendingToggle{
         // native root, unique automation id and process. Read only.
         read_fresh_target(||ActionTarget::locate(&self.bound,self.phase.ears,false,allowed).ok(),|fresh|fresh.read_phase(allowed))
     }
-    fn outcome(&self,phase:Option<bool>,now:Instant)->Confirmation{
-        confirmation(self.bound.current(),self.phase.before,phase,now<=self.until)
+    fn outcome(&self,phase:Option<bool>,now:Instant)->(Confirmation,bool){
+        let root_proved=self.bound.current();
+        (confirmation(root_proved,self.phase.before,phase,now<=self.until),root_proved)
     }
 }
 // The binding is owned by that one observation; callers cannot carry a
@@ -544,7 +585,7 @@ fn run(link:&Link,epoch:u64,flags:&Flags,rx:mpsc::Receiver<Request>,initial:Requ
                     // to finish/retire even when native preflight consumed
                     // part of the ordinary observation lease.
                     lease=lease.max(until+SAMPLE);
-                    pending=Some(PendingToggle{request:r,phase,bound:target.bound,until});
+                    pending=Some(PendingToggle{request:r,phase,bound:target.bound,until,trace:UnconfirmedEvidence::default()});
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 Err(stage)=>{trace_command(stage as i64,began,0);flags.done(r);notice=Some(CommandNotice::BeforeNative);}
@@ -602,14 +643,16 @@ fn run(link:&Link,epoch:u64,flags:&Flags,rx:mpsc::Receiver<Request>,initial:Requ
                 else{value=q.mask(value);}
             }
         }
-        if let Some(p)=pending.as_ref(){
-            match p.outcome(measured,Instant::now()){
+        if let Some(p)=pending.as_mut(){
+            let (outcome,root_proved)=p.outcome(measured,Instant::now());
+            if smooth_platform::shell_trace::enabled(){p.trace.record(measured,p.phase.before);}
+            match outcome{
                 Confirmation::Confirmed=>{let p=pending.take().unwrap();trace_command(11,began,0);clear_phase(p.phase);flags.done(p.request);refresh_at=Instant::now();},
                 Confirmation::Pending=>{value=p.phase.mask(value);},
                 Confirmation::Retired=>{
                     let p=pending.take().unwrap();value=p.phase.mask(value);flags.done(p.request);
                     let col=usize::from(p.phase.ears);quarantine[col]=Some(p.phase);refresh_at=Instant::now();
-                    trace_command(12,began,0);notice=Some(CommandNotice::Unconfirmed);
+                    trace_command_fields(12,began,p.trace.fields(root_proved));notice=Some(CommandNotice::Unconfirmed);
                 },
             }
         }

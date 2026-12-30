@@ -137,7 +137,7 @@ fn rejected_store(label: &'static str) -> String {
 }
 
 // This is not a format conversion or recovery workflow. The comparison uses
-// the pinned 1.8.3 decoder types, which 1.9.0 intentionally retains. Check
+// the pinned 1.8.3 decoder types, which the reviewed 1.9.1 source retains. Check
 // again after the parent exits, before the older process can open any store.
 fn profile_compatible(root: &Path, pair: release::rollback::ProfilePair) -> Result<(), String> {
     match pair {
