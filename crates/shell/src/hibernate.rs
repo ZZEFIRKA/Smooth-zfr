@@ -37,7 +37,7 @@ fn interactive_session()->Option<u32>{
 }
 /// Both native windows must be the current thread's real Smooth overlay,
 /// visible, not iconic or desktop-cloaked. A previous hitmap is not proof.
-fn native_visible(h:isize)->bool{
+pub(crate) fn native_visible(h:isize)->bool{
     use windows::Win32::{Graphics::Dwm::{DwmGetWindowAttribute,DWMWA_CLOAKED},
         System::Threading::{GetCurrentProcessId,GetCurrentThreadId},UI::WindowsAndMessaging::*};
     unsafe{

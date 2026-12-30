@@ -298,9 +298,8 @@ impl App {
             if at.slot!=Slot::Menu || !matches!(menu,Some((What::Menu(Menu::App(old)),m)) if old==id&&m==at.monitor)
                 || !current_voice(id,*proof){self.close_menu();return;}
         }
-        if let (Act::Discord(v,ears),Some((What::Menu(Menu::DiscordVoice(id,proof)),m)))=(&a,menu) {
-            if at.slot==Slot::Menu && (m!=at.monitor || v.instance!=Some(*proof) || !current_voice(id,*proof)
-                || !(if *ears{self.st.cfg.bar.discord_ears}else{self.st.cfg.bar.discord_mic})) {self.close_menu();return;}
+        if let Act::Discord(v,ears)=&a{
+            if !self.discord_rendered_source(*v,*ears,at){if at.slot==Slot::Menu{self.close_menu();}return;}
         }
         // This is a fixed, typed, explicit menu action, not a command or URL
         // that any stale search/tray/config record can supply.
@@ -1062,7 +1061,7 @@ impl App {
                 if !self.run.trial && !self.run.hands_off && b.discord_enabled && (if ears{b.discord_ears}else{b.discord_mic})
                     && self.discord_fresh() && self.display_focus_current() && self.st.discord==Some(v) && v.value(ears).is_some()
                     && v.instance.is_some_and(|p|p.live()){
-                    if crate::discord::probe(&self.link,Some((v,ears))){self.after(Tick::Discord,260);}
+                    if crate::discord::probe(&self.link,Some((v,ears)),b.discord_mode==2){self.after(Tick::Discord,260);}
                     else {self.say(tr("Try again"),"Discord");}
                 }
             }
@@ -1310,6 +1309,45 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
                 }
             }),
         }
+    }
+
+    /// Reprove the actual visible originating widget/menu, not just a
+    /// cached matching voice state and HWND. An explicit task menu remains
+    /// available independently of the resting widget's hide/group setting.
+    fn discord_rendered_source(&self,v:crate::discord::Voice,ears:bool,at:At)->bool{
+        use smooth_core::config::Island;
+        let bar=&self.st.cfg.bar;
+        if !self.discord_fresh()||!self.local_anchor_inputs_current()||!bar.discord_enabled
+            ||!(if ears{bar.discord_ears}else{bar.discord_mic})||self.st.discord!=Some(v)||v.value(ears).is_none()
+            ||!v.instance.is_some_and(|p|p.live()){return false;}
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone
+            &&!s.touch_workspace_blocked()&&s.input!=s.show&&crate::hibernate::native_visible(s.input)&&crate::hibernate::native_visible(s.show)
+            &&!crate::win::hibernate_invalidation_pending(s.input,s.show,|_,_|true))else{return false;};
+        let Some(surface)=screen.surface(at.slot)else{return false;};
+        let hidden=bar.hidden_controls.iter().any(|k|k=="control:voice");
+        let source=match at.slot{
+            Slot::Menu=>self.shown.menu.as_ref().is_some_and(|p|p.monitor==at.monitor&&p.what==surface.what
+                &&matches!(&p.what,What::Menu(Menu::DiscordVoice(id,proof)) if v.instance==Some(*proof)
+                    &&self.st.discord_on_task(id,at.monitor).is_some_and(|voice|voice.instance==Some(*proof)))),
+            Slot::Bar(i)=>{
+                if self.shown.menu.is_some()||surface.what!=What::Island(i)||!screen.side.shows(i)||!self.st.bar_shows(at.monitor,i){return false;}
+                match i{
+                    Island::Status=>bar.discord_mode==0&&!hidden&&!self.st.time_only(at.monitor)
+                        &&!bar.tray_groups.iter().any(|g|g.icons.iter().any(|k|k=="control:voice")),
+                    Island::TrayGroup(id)=>bar.discord_mode==0&&!hidden
+                        &&bar.tray_group(id).is_some_and(|g|g.icons.iter().any(|k|k=="control:voice")),
+                    Island::Apps=>(match bar.discord_mode{1=>self.st.discord_hover==Some(at.monitor),2=>v.call,_=>false})
+                        &&self.st.tasks_on(at.monitor).iter().filter(|task|self.st.discord_on_task(&task.id,at.monitor).is_some_and(|voice|voice.instance==v.instance)).count()==1,
+                    _=>false,
+                }
+            }
+            _=>false,
+        };
+        if !source{return false;}
+        let rows=surface.page.order().into_iter().filter(|place|screen.spot(at.slot,*place).is_some_and(|(spot,r)|
+            r==at.from&&matches!(&spot.act,Act::Discord(current,e) if *current==v&&*e==ears)
+            &&surface.page.whole_row_visible(*place,surface.rect)&&screen.hit(&self.st,r.cx(),r.cy())==Some((at.slot,Some(*place))))).count();
+        rows==1&&!crate::win::hibernate_invalidation_pending(screen.input,screen.show,|_,_|true)&&self.display_focus_current()
     }
 
     fn focus_app(&mut self, id: String, monitor: isize) {

@@ -78,50 +78,51 @@ impl TrustedRoot{
 }
 struct Controls {voice:Voice,bound:TrustedRoot,automation:IUIAutomation,root:IUIAutomationElement,mic:Option<Toggle>,ears:Option<Toggle>,complete:bool}
 const PROOF_BUDGET:Duration=Duration::from_secs(2);
+// Microsoft UIA action patterns may set focus by default. This private
+// client explicitly disables AutoSetFocus and verifies the setting before
+// supplying any action pattern. A provider with no such proof is read-only.
+fn automation(action:bool)->windows::core::Result<(IUIAutomation,IUIAutomation2)>{unsafe{
+    let u:IUIAutomation=CoCreateInstance(&CUIAutomation8,None,CLSCTX_INPROC_SERVER)?;
+    let timed=u.cast::<IUIAutomation2>()?;
+    timed.SetConnectionTimeout(900)?;timed.SetTransactionTimeout(900)?;
+    let no_focus=timed.SetAutoSetFocus(false).is_ok()&&timed.AutoSetFocus().is_ok_and(|v|!v.as_bool());
+    if action&&!no_focus{return Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));}
+    Ok((u,timed))
+}}
+// Zero exact matches is proved absence; error/duplicate/foreign identity
+// never becomes a negative observation in the initial multi-root scan.
+fn find_exact(u:&IUIAutomation,root:&IUIAutomationElement,bound:&TrustedRoot,id:&str,current:&impl Fn()->bool)->Result<Option<IUIAutomationElement>,()>{unsafe{
+    if !current(){return Err(());}
+    let cond=u.CreatePropertyCondition(UIA_AutomationIdPropertyId,&VARIANT::from(id)).map_err(|_|())?;
+    let all=root.FindAll(TreeScope_Descendants,&cond).map_err(|_|())?;
+    let element=match all.Length().map_err(|_|())?{
+        0=>{if !current(){return Err(());}return Ok(None);},
+        1=>all.GetElement(0).map_err(|_|())?,
+        _=>return Err(()),
+    };
+    if element.CurrentAutomationId().map_err(|_|())?.to_string()!=id||!bound.descendant(&element)||!current(){return Err(());}
+    Ok(Some(element))
+}}
+fn voice_id(ears:bool)->&'static str{if ears{"user-panel-deafen"}else{"user-panel-mute"}}
 fn locate(bound:&TrustedRoot,allowed:&impl Fn()->bool)->Option<Controls>{
     let v=bound.voice;let start=Instant::now();let current=||allowed()&&start.elapsed()<=PROOF_BUDGET&&bound.current();
     if !current(){return None;}
     unsafe{
-        // Bound native provider connection/transaction time on supported
-        // Windows; if this provider has gone away, never activate its HWND.
-        let u:IUIAutomation=CoCreateInstance(&CUIAutomation8,None,CLSCTX_INPROC_SERVER).ok()?;
-        let timed=u.cast::<IUIAutomation2>().ok()?;
-        timed.SetConnectionTimeout(900).ok()?;timed.SetTransactionTimeout(900).ok()?;
+        let(u,_)=automation(false).ok()?;
         let root=u.ElementFromHandle(util::hwnd(v.hwnd)).ok()?;
         if !bound.root_current(&root){return None;}
-        let find=|id:&str|->Result<Option<IUIAutomationElement>,()>{
-            if !current(){return Err(());}
-            let cond=u.CreatePropertyCondition(UIA_AutomationIdPropertyId,&VARIANT::from(id)).map_err(|_|())?;
-            let all=root.FindAll(TreeScope_Descendants,&cond).map_err(|_|())?;
-            let element=match all.Length().map_err(|_|())?{
-                0=>{if !current(){return Err(());}return Ok(None);},
-                1=>all.GetElement(0).map_err(|_|())?,
-                _=>return Err(()),
-            };
-            if element.CurrentAutomationId().map_err(|_|())?.to_string()!=id||!bound.descendant(&element)||!current(){return Err(());}
-            Ok(Some(element))
-        };
-        let toggle=|id:&str|->Result<Option<Toggle>,()>{
-            let Some(element)=find(id)?else{return Ok(None);};
+        let toggle=|ears:bool|->Result<Option<Toggle>,()>{
+            let Some(element)=find_exact(&u,&root,bound,voice_id(ears),&current)?else{return Ok(None);};
             let pattern=element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).map_err(|_|())?;
             if !current(){return Err(());}
             Ok(Some(Toggle{element,pattern}))
         };
-        let mic=toggle("user-panel-mute");let ears=toggle("user-panel-deafen");
-        // Missing (zero exact matches) is different from an inaccessible or
-        // duplicate provider. Initial multi-root selection must prove both
-        // results on each candidate before granting any toggle authority.
-        let complete=mic.is_ok()&&ears.is_ok();
-        let mic=mic.ok().flatten();let ears=ears.ok().flatten();
-        // Do not infer a call from a title. Retain the old exact IDs, with
-        // the bounded existing localized disconnect-button fallback.
-        let call=find("disconnect").is_ok_and(|v|v.is_some())||find("voice-disconnect").is_ok_and(|v|v.is_some())||["Disconnect","Отключиться"].iter().any(|name|{
-            if !current(){return false;}
-            let Ok(cond)=u.CreatePropertyCondition(UIA_NamePropertyId,&VARIANT::from(*name))else{return false;};
-            root.FindFirst(TreeScope_Descendants,&cond).is_ok_and(|b|bound.descendant(&b)&&b.CurrentControlType().is_ok_and(|t|t==UIA_ButtonControlTypeId))
-        });
-        if !current()||!bound.root_current(&root){return None;}
-        Some(Controls{voice:Voice{call,..v},bound:bound.clone(),automation:u,root,mic,ears,complete})
+        let mic=toggle(false);let ears=toggle(true);
+        let complete=mic.is_ok()&&ears.is_ok();let mic=mic.ok().flatten();let ears=ears.ok().flatten();
+        // Optional call detection is NOT part of the voice-control proof.
+        // Its absent/slow descendants must not discard both valid toggles.
+        if !current()||!bound.root_current(&root)||!current(){return None;}
+        Some(Controls{voice:v,bound:bound.clone(),automation:u,root,mic,ears,complete})
     }
 }
 fn state_pattern(p:&IUIAutomationTogglePattern)->Option<bool>{
@@ -132,34 +133,87 @@ impl Controls{
     fn sample(&self,allowed:&impl Fn()->bool)->Option<Voice>{
         let start=Instant::now();let current=||allowed()&&start.elapsed()<=PROOF_BUDGET&&self.bound.root_current(&self.root);
         if !current(){return None;}
-        let sample=|toggle:&Option<Toggle>|{
+        let sample=|toggle:&Option<Toggle>,ears:bool|{
             let t=toggle.as_ref()?;
-            if !self.bound.descendant(&t.element)||!unsafe{t.element.CurrentIsEnabled().ok()?.as_bool()}{return None;}
-            state_pattern(&t.pattern)
+            if !current()||!self.bound.descendant(&t.element)||!unsafe{t.element.CurrentIsEnabled().ok()?.as_bool()}
+                ||unsafe{t.element.CurrentAutomationId().ok()?.to_string()}!=voice_id(ears){return None;}
+            let phase=state_pattern(&t.pattern)?;
+            (self.bound.descendant(&t.element)&&current()).then_some(phase)
         };
-        let mut v=self.voice;v.muted=sample(&self.mic);v.deaf=sample(&self.ears);
-        current().then_some(v)
+        let mut v=self.voice;v.muted=sample(&self.mic,false);v.deaf=sample(&self.ears,true);
+        // A slow/unreadable second control does not erase the other already
+        // current exact read; a disappeared native root still retires both.
+        self.bound.current().then_some(v)
     }
-    /// None means no mutation was attempted. Once the one native call is
-    /// issued, even an error is uncertain until a read-only confirmation.
-    fn press(&self,before:Voice,ears:bool,allowed:&impl Fn()->bool)->Option<bool>{
-        let now=self.sample(allowed)?;
-        if !same_root(before,now)||before.value(ears)?!=now.value(ears)?{return None;}
-        let toggle=if ears{self.ears.as_ref()?}else{self.mic.as_ref()?};let id=if ears{"user-panel-deafen"}else{"user-panel-mute"};
+    fn observe_call(&mut self,allowed:&impl Fn()->bool){
+        let start=Instant::now();let current=||allowed()&&start.elapsed()<=Duration::from_millis(950)&&self.bound.root_current(&self.root);
+        if !current(){if allowed(){self.voice.call=false;}return;}
+        // Only used by the existing "In calls" mode; a missing/slow call
+        // affordance cannot retire the independently proved voice controls.
+        let call=unsafe{
+            ["disconnect","voice-disconnect"].into_iter().any(|id|{
+                if !current(){return false;}
+                let Ok(c)=self.automation.CreatePropertyCondition(UIA_AutomationIdPropertyId,&VARIANT::from(id))else{return false;};
+                self.root.FindFirst(TreeScope_Descendants,&c).is_ok_and(|b|self.bound.descendant(&b)&&current())
+            })||["Disconnect","Отключиться"].into_iter().any(|name|{
+                if !current(){return false;}
+                let Ok(c)=self.automation.CreatePropertyCondition(UIA_NamePropertyId,&VARIANT::from(name))else{return false;};
+                self.root.FindFirst(TreeScope_Descendants,&c).is_ok_and(|b|self.bound.descendant(&b)&&b.CurrentControlType().is_ok_and(|t|t==UIA_ButtonControlTypeId)&&current())
+            })
+        };
+        if allowed(){self.voice.call=call&&current();}
+    }
+}
+/// Exact one-control action proof. Do not first re-scan the entire Discord
+/// UI, another toggle or optional voice-disconnect affordances on click.
+struct ActionTarget{bound:TrustedRoot,root:IUIAutomationElement,timed:IUIAutomation2,control:Toggle,ears:bool}
+#[repr(i64)]
+#[derive(Clone,Copy,Debug)]
+enum BeforeNative{Queue=1,Root=2,Automation=3,Target=4,Phase=5,Retired=6}
+fn trace_command(stage:i64,began:Instant,code:i64){
+    // Opt-in numeric diagnostics only: never a device/account/title, voice
+    // phase, clipboard, path or credentials.
+    smooth_platform::shell_trace::note("discord.command",[stage,began.elapsed().as_millis().min(i64::MAX as u128)as i64,code,0,0]);
+}
+impl ActionTarget{
+    fn locate(bound:&TrustedRoot,ears:bool,allowed:&impl Fn()->bool)->Result<Self,BeforeNative>{
+        let current=||allowed()&&bound.current();
+        if !current(){return Err(BeforeNative::Root);}
         unsafe{
-            if !allowed()||!self.bound.root_current(&self.root){return None;}
-            let cond=self.automation.CreatePropertyCondition(UIA_AutomationIdPropertyId,&VARIANT::from(id)).ok()?;
-            let all=self.root.FindAll(TreeScope_Descendants,&cond).ok()?;if all.Length().ok()?!=1{return None;}
-            let current=all.GetElement(0).ok()?;
-            if !self.automation.CompareElements(&toggle.element,&current).ok()?.as_bool()||!self.bound.descendant(&current)
-                ||!current.CurrentIsEnabled().ok()?.as_bool()||current.CurrentAutomationId().ok()?.to_string()!=id{return None;}
-            let pattern=current.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).ok()?;
-            if !allowed()||!self.bound.root_current(&self.root)||state_pattern(&pattern)!=before.value(ears)
-                ||!allowed()||!self.bound.descendant(&current)||!self.bound.root_current(&self.root)||!allowed(){return None;}
-            Some(pattern.Toggle().is_ok())
+            let(u,timed)=automation(true).map_err(|_|BeforeNative::Automation)?;
+            let root=u.ElementFromHandle(util::hwnd(bound.voice.hwnd)).map_err(|_|BeforeNative::Root)?;
+            if !bound.root_current(&root)||!current(){return Err(BeforeNative::Root);}
+            let element=find_exact(&u,&root,bound,voice_id(ears),&current).map_err(|_|BeforeNative::Target)?.ok_or(BeforeNative::Target)?;
+            let pattern=element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId).map_err(|_|BeforeNative::Target)?;
+            if !current(){return Err(BeforeNative::Retired);}
+            Ok(Self{bound:bound.clone(),root,timed,control:Toggle{element,pattern},ears})
         }
     }
-
+    fn current(&self,allowed:&impl Fn()->bool)->bool{
+        allowed()&&self.bound.root_current(&self.root)&&self.bound.descendant(&self.control.element)&&allowed()
+    }
+    fn read_phase(&self,allowed:&impl Fn()->bool)->Option<bool>{
+        if !self.current(allowed)||unsafe{self.control.element.CurrentAutomationId().ok()?.to_string()}!=voice_id(self.ears){return None;}
+        let value=state_pattern(&self.control.pattern)?;
+        self.current(allowed).then_some(value)
+    }
+    /// A native return value (even an HRESULT error) means the effect may
+    /// have been attempted. Never fall back to another pattern or retry it.
+    fn submit(&self,before:Voice,allowed:&impl Fn()->bool)->Result<i64,BeforeNative>{
+        if !same_root(self.bound.voice,before)||!self.current(allowed){return Err(BeforeNative::Root);}
+        unsafe{
+            let e=&self.control.element;
+            if !e.CurrentIsEnabled().map_err(|_|BeforeNative::Target)?.as_bool()||e.CurrentAutomationId().map_err(|_|BeforeNative::Target)?.to_string()!=voice_id(self.ears){return Err(BeforeNative::Target);}
+            if self.timed.AutoSetFocus().map_err(|_|BeforeNative::Automation)?.as_bool(){return Err(BeforeNative::Automation);}
+            if !self.current(allowed){return Err(BeforeNative::Retired);}
+            // Make the actual phase the final slow UIA read. Only the cheap
+            // retained native-process/window proof and deadline follow it;
+            // do not leave a second full UIA walk between phase and Toggle.
+            if state_pattern(&self.control.pattern)!=before.value(self.ears)||before.value(self.ears).is_none(){return Err(BeforeNative::Phase);}
+            if !allowed()||!self.bound.current()||!allowed(){return Err(BeforeNative::Retired);}
+            Ok(self.control.pattern.Toggle().map_or_else(|e|i64::from(e.code().0),|_|0))
+        }
+    }
 }
 // Prefer only a previously proved exact root still alive. If no such root
 // exists, accept one unique window exposing either exact control; never
@@ -249,7 +303,28 @@ type Command=Option<(Voice,bool)>;
 #[derive(Clone,Copy)]
 enum Request{Refresh,Toggle{before:Voice,ears:bool,issued:Instant}}
 impl Request{fn new(command:Command)->Self{command.map_or(Self::Refresh,|(before,ears)|Self::Toggle{before,ears,issued:Instant::now()})}}
-const COMMAND_AGE:Duration=Duration::from_millis(1200);
+const COMMAND_QUEUE_AGE:Duration=Duration::from_millis(1200);
+const COMMAND_PROOF_AGE:Duration=Duration::from_millis(2500);
+fn command_admitted(queued:Duration)->bool{queued<=COMMAND_QUEUE_AGE}
+fn command_live(proof:Duration,authorized:bool)->bool{authorized&&proof<=COMMAND_PROOF_AGE}
+fn defer_background(executing:bool,confirming:bool,queued:bool)->bool{!executing&&!confirming&&queued}
+#[test]
+fn a_queued_voice_click_interrupts_only_ordinary_background_reads(){
+    assert!(defer_background(false,false,true));
+    assert!(!defer_background(true,false,true));
+    assert!(!defer_background(false,true,true));
+    assert!(!defer_background(false,false,false));
+}
+#[test]
+fn discord_queue_deadline_and_targeted_native_proof_are_independent_bounded_leases(){
+    assert!(command_admitted(Duration::from_millis(1199)));
+    assert!(!command_admitted(Duration::from_millis(1201)));
+    assert!(command_live(Duration::from_millis(1800),true));
+    assert!(!command_live(Duration::from_millis(2501),true));
+    assert!(!command_live(Duration::from_millis(1),false));
+}
+#[derive(Clone,Copy,Debug)]
+pub enum CommandNotice{BeforeNative,Unconfirmed}
 const CONFIRM_AGE:Duration=Duration::from_millis(1800);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Confirmation{Pending,Confirmed,Retired}
@@ -281,7 +356,7 @@ fn clear_phase(p:UncertainPhase){
     let mut store=UNCERTAIN.lock().unwrap_or_else(|e|e.into_inner());let slot=&mut store[usize::from(p.ears)];
     if *slot==Some(p){*slot=None;}
 }
-struct PendingToggle{request:Request,phase:UncertainPhase,until:Instant}
+struct PendingToggle{request:Request,phase:UncertainPhase,until:Instant,target:ActionTarget}
 impl PendingToggle{
     fn outcome(&self,value:Option<Voice>,now:Instant)->Confirmation{
         // Missing observations are not proof that the actual root changed.
@@ -310,7 +385,7 @@ fn async_toggle_requires_read_only_inverse_phase_and_never_replays(){
 const LEASE:Duration=Duration::from_secs(7);
 const SAMPLE:Duration=Duration::from_millis(200);
 #[derive(Default)]
-struct Flags{refresh:AtomicBool,command:AtomicBool,running:AtomicBool}
+struct Flags{refresh:AtomicBool,command:AtomicBool,running:AtomicBool,calls:AtomicBool}
 impl Flags{
     fn flag(&self,r:Request)->&AtomicBool{if matches!(r,Request::Refresh){&self.refresh}else{&self.command}}
     fn admit(&self,r:Request)->bool{self.flag(r).compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok()}
@@ -324,16 +399,17 @@ pub fn current(epoch:u64)->bool{epoch!=0&&CURRENT.load(Ordering::Acquire)==epoch
 pub fn stop(){CURRENT.store(0,Ordering::Release);LEVEL_EPOCH.fetch_add(1,Ordering::AcqRel);}
 // Refresh wakes are coalesced; only one real state-changing command may be
 // pending/executing. A hung old UIA provider never spawns parallel workers.
-pub fn probe(link:&Link,command:Command)->bool{
+pub fn probe(link:&Link,command:Command,need_call:bool)->bool{
     let request=Request::new(command);let mut slot=WORKER.lock().unwrap_or_else(|e|e.into_inner());
     if let Some(w)=slot.as_ref().filter(|w|w.flags.running.load(Ordering::Acquire)){
         if !current(w.epoch){return false;}
+        w.flags.calls.store(need_call,Ordering::Release);
         if !w.flags.admit(request){return matches!(request,Request::Refresh);}
         if w.tx.try_send(request).is_ok(){return true;}w.flags.done(request);return false;
     }
     let Ok(previous)=NEXT.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|n.checked_add(1))else{return false;};
     let epoch=previous+1;CURRENT.store(epoch,Ordering::Release);
-    let flags=Arc::new(Flags::default());flags.running.store(true,Ordering::Release);let _=flags.admit(request);
+    let flags=Arc::new(Flags::default());flags.running.store(true,Ordering::Release);flags.calls.store(need_call,Ordering::Release);let _=flags.admit(request);
     let (tx,rx)=mpsc::sync_channel(2);let l=link.clone();let owner=flags.clone();
     // On Windows 10/11 the MTA thread holds only UI Automation handles;
     // no opening, foreground request, synthetic click or Discord credentials.
@@ -349,71 +425,123 @@ pub fn probe(link:&Link,command:Command)->bool{
 }
 fn run(link:&Link,epoch:u64,flags:&Flags,rx:mpsc::Receiver<Request>,initial:Request){
     let mut request=Some(initial);let mut controls=None::<Controls>;let mut preferred=None;let mut observed=None;
-    let mut last=None;let mut meter=None;let mut lease=Instant::now()+LEASE;let mut refresh_at=Instant::now();
+    let mut last=None;let mut meter=None;let mut lease=Instant::now()+LEASE;let mut refresh_at=Instant::now();let mut call_at=Instant::now();
     let mut pending=None::<PendingToggle>;let mut quarantine=remembered_phases();
     while current(epoch)&&Instant::now()<lease{
-        let began=Instant::now();let allowed=||current(epoch)&&began.elapsed()<=PROOF_BUDGET;
-        let requested=request.take();let refresh=matches!(requested,Some(Request::Refresh));
+        let began=Instant::now();let requested=request.take();let refresh=matches!(requested,Some(Request::Refresh));
+        let command=matches!(requested,Some(Request::Toggle{..}));
         if requested.is_some(){lease=began+LEASE;}
         if refresh{flags.done(Request::Refresh);}
-        let mut failed=false;
-        let rebound=refresh||began>=refresh_at||matches!(requested,Some(Request::Toggle{..}));
-        if rebound{
-            (observed,controls,preferred)=resolve(preferred.take(),&allowed);
-            refresh_at=Instant::now()+Duration::from_millis(if preferred.is_some(){1200}else{2500});
+        let mut notice=None;
+        // A queued explicit action has priority over costly optional or
+        // unrelated observations. Its native write still requires a newly
+        // resolved unique exact control on the already trusted same root.
+        if !command&&pending.is_none()&&!flags.command.load(Ordering::Acquire)&&(refresh||began>=refresh_at){
+            let allowed=||current(epoch)&&!flags.command.load(Ordering::Acquire)&&began.elapsed()<=PROOF_BUDGET;
+            let old_call=controls.as_ref().map(|c|c.voice).filter(|v|v.call);
+            let next=resolve(preferred.clone(),&allowed);
+            // A newly queued user command is not evidence that the old
+            // trusted root or controls vanished. Stop the ordinary scan at
+            // the next native read boundary and keep its last real receipt.
+            if !flags.command.load(Ordering::Acquire){
+                (observed,controls,preferred)=next;
+                if let Some(c)=controls.as_mut(){c.voice.call=old_call.is_some_and(|v|same_root(v,c.voice));}
+                refresh_at=Instant::now()+Duration::from_millis(if preferred.is_some(){1200}else{2500});
+            }
         }
         if let Some(r@Request::Toggle{before,ears,issued})=requested{
-            let command_current=||allowed()&&issued.elapsed()<=COMMAND_AGE;
-            // Exactly one explicit receipt. A native error after the call is
-            // also an uncertain effect, not permission to send another.
+            let queue=began.checked_duration_since(issued).filter(|age|command_admitted(*age));
+            let allowed=||command_live(began.elapsed(),current(epoch));
             let phase=UncertainPhase::new(before,ears);
-            let submitted=if phase.is_some()&&pending.is_none()&&quarantine[usize::from(ears)].is_none()&&command_current()
-                &&preferred.as_ref().is_some_and(|v|same_root(v.voice,before)){
-                controls.as_ref().and_then(|c|c.press(before,ears,&command_current))
-            }else{None};
-            if let (Some(_),Some(phase))=(submitted,phase){
-                // Record even if stop/rebuild revoked the generation while
-                // the one native call was returning. The next observer
-                // inherits only this exact unresolved phase, never the action.
-                remember_phase(phase);
-                pending=Some(PendingToggle{request:r,phase,until:Instant::now()+CONFIRM_AGE});
-                std::thread::sleep(Duration::from_millis(25));
-            }else{flags.done(r);failed=true;}
+            let selected=(||->Result<(UncertainPhase,ActionTarget,i64),BeforeNative>{
+                if queue.is_none(){return Err(BeforeNative::Queue);}
+                let phase=phase.ok_or(BeforeNative::Phase)?;
+                if pending.is_some()||quarantine[usize::from(ears)].is_some(){return Err(BeforeNative::Retired);}
+                let root=preferred.as_ref().filter(|v|same_root(v.voice,before)&&v.current()).ok_or(BeforeNative::Root)?;
+                let target=ActionTarget::locate(root,ears,&allowed)?;
+                let hr=target.submit(before,&allowed)?;
+                Ok((phase,target,hr))
+            })();
+            match selected{
+                Ok((phase,target,hr))=>{
+                    // Capture the uncertainty even if revoked while the
+                    // sole native call returned. Never replay a second method.
+                    trace_command(10,began,hr);remember_phase(phase);
+                    pending=Some(PendingToggle{request:r,phase,target,until:Instant::now()+CONFIRM_AGE});
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(stage)=>{trace_command(stage as i64,began,0);flags.done(r);notice=Some(CommandNotice::BeforeNative);}
+            }
         }
-        let value=controls.as_ref().and_then(|c|c.sample(&allowed)).or_else(||observed.filter(|v|live(*v)).map(unknown));
-        let mut value=if allowed(){value}else{observed.filter(|v|live(*v)).map(unknown)};
-        // A timed-out/missing read must never immediately expose the old
-        // same-phase cached toggle. Only a later genuinely fresh rebind and
-        // actual state may clear this quarantine, without any native write.
+        if defer_background(command,pending.is_some(),flags.command.load(Ordering::Acquire)){
+            match rx.recv_timeout(SAMPLE){Ok(next)=>request=Some(next),Err(mpsc::RecvTimeoutError::Timeout)=>{},Err(_)=>break}
+            continue;
+        }
+        // A pending target's independent read-back has priority. It is not
+        // required to survive some unrelated full UIA read or provider delay.
+        let read_at=Instant::now();let read_allowed=||current(epoch)&&read_at.elapsed()<=PROOF_BUDGET;
+        let mut readback=None;
+        if let Some(p)=pending.as_mut(){
+            if let Some(value)=p.target.read_phase(&read_allowed){readback=Some((p.target.bound.voice,p.phase.ears,value));}
+            else if read_allowed()&&Instant::now()<=p.until&&p.target.bound.current(){
+                // Only a read-only rebind of the original trusted root, never
+                // another native activation after an uncertain return.
+                if let Ok(target)=ActionTarget::locate(&p.target.bound,p.phase.ears,&read_allowed){
+                    readback=target.read_phase(&read_allowed).map(|v|(target.bound.voice,p.phase.ears,v));p.target=target;
+                }
+            }
+        }
+        let sample_at=Instant::now();let confirming=pending.is_some();
+        let sample_allowed=||current(epoch)&&sample_at.elapsed()<=PROOF_BUDGET&&!defer_background(command,confirming,flags.command.load(Ordering::Acquire));
+        let mut value=controls.as_ref().and_then(|c|c.sample(&sample_allowed)).or_else(||observed.filter(|v|live(*v)).map(unknown));
+        if defer_background(command,confirming,flags.command.load(Ordering::Acquire)){
+            // Do not publish a cooperatively cancelled read as an
+            // unavailable control. The targeted user command wins next.
+            match rx.recv_timeout(SAMPLE){Ok(next)=>request=Some(next),Err(mpsc::RecvTimeoutError::Timeout)=>{},Err(_)=>break}
+            continue;
+        }
+        if let Some((root,ears,actual))=readback{
+            // Merge only actual same-root fields; if the other reader is
+            // unavailable keep that other field unknown, not invented.
+            let mut next=value.filter(|v|same_root(*v,root)).unwrap_or_else(||unknown(root));
+            // These are two real but non-atomic observations of the same
+            // control. A conflicting later phase is not authority for the
+            // earlier value; leave only that control unavailable this turn.
+            let phase=match next.value(ears){Some(later) if later!=actual=>None,_=>Some(actual)};
+            if ears{next.deaf=phase;}else{next.muted=phase;}value=Some(next);
+        }
         for slot in &mut quarantine{
             if let Some(q)=*slot{
-                if q.resolved(value,controls.is_some()){clear_phase(q);*slot=None;}
+                if q.resolved(value,controls.is_some()||readback.is_some()){clear_phase(q);*slot=None;}
                 else{value=q.mask(value);}
             }
         }
         if let Some(p)=pending.as_ref(){
             match p.outcome(value,Instant::now()){
-                Confirmation::Confirmed=>{let p=pending.take().unwrap();clear_phase(p.phase);flags.done(p.request);},
+                Confirmation::Confirmed=>{let p=pending.take().unwrap();trace_command(11,began,0);clear_phase(p.phase);flags.done(p.request);refresh_at=Instant::now();},
                 Confirmation::Pending=>{value=p.phase.mask(value);},
                 Confirmation::Retired=>{
                     let p=pending.take().unwrap();value=p.phase.mask(value);flags.done(p.request);
-                    // New read-only proof on the next loop. No replay or
-                    // automatic attempt to invert an unconfirmed state.
-                    let col=usize::from(p.phase.ears);quarantine[col]=Some(p.phase);refresh_at=Instant::now();failed=true;
+                    let col=usize::from(p.phase.ears);quarantine[col]=Some(p.phase);refresh_at=Instant::now();
+                    trace_command(12,began,0);notice=Some(CommandNotice::Unconfirmed);
                 },
             }
         }
         if !current(epoch){break;}
-        // Refresh receipts renew freshness even if no state changed. Fast
-        // background samples only repaint on a changed actual observation.
-        if value!=last||requested.is_some()||failed{link.send(Msg::Discord(epoch,began,value,failed));last=value;}
+        let seen=if readback.is_some(){read_at}else{sample_at};
+        if value!=last||requested.is_some()||notice.is_some(){link.send(Msg::Discord(epoch,seen,value,notice));last=value;}
         let reading=value.and_then(|v|v.instance.map(|b|(b,v.muted)));
         if refresh||meter!=reading{
             meter=reading;let l=link.clone();let e=LEVEL_EPOCH.fetch_add(1,Ordering::AcqRel)+1;
             if value.is_some_and(|v|v.muted==Some(false)){util::thread("Discord level",move||monitor_level(&l,value,e,epoch));}
         }
-        if !value.is_some_and(|v|v.muted.is_some()||v.deaf.is_some())&&preferred.is_some(){
-            refresh_at=refresh_at.min(Instant::now()+Duration::from_millis(450));
+        if !value.is_some_and(|v|v.muted.is_some()||v.deaf.is_some())&&preferred.is_some(){refresh_at=refresh_at.min(Instant::now()+Duration::from_millis(450));}
+        // In ordinary Widget/hover mode do not query unrelated call controls
+        // at all. In-calls mode gets a separate bounded read-only cadence.
+        if !flags.calls.load(Ordering::Acquire){if let Some(c)=controls.as_mut(){c.voice.call=false;}}
+        else if pending.is_none()&&!flags.command.load(Ordering::Acquire)&&Instant::now()>=call_at{
+            if let Some(c)=controls.as_mut(){c.observe_call(&||current(epoch)&&!flags.command.load(Ordering::Acquire));}
+            call_at=Instant::now()+Duration::from_secs(3);
         }
         match rx.recv_timeout(SAMPLE){Ok(next)=>request=Some(next),Err(mpsc::RecvTimeoutError::Timeout)=>{},Err(_)=>break}
     }

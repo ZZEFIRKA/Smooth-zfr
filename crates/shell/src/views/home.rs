@@ -103,7 +103,7 @@ pub fn draw(ui: &mut Ui) {
     ui.text(&capital(&long_date(st.today())), rect(head.x, head.y + 28.0, head.w, 18.0), 12.5, 400, c.dim);
 
     if h.media && st.track.is_some() {
-        media(ui, a.cut_top(116.0));
+        media(ui, a.cut_top(116.0),false);
         a.cut_top(10.0);
     }
     if h.timer {
@@ -199,7 +199,7 @@ fn player_target(st: &State, source: &str) -> Option<Act> {
     Some(Act::Launch(st.apps[idx].id.clone()))
 }
 
-fn media(ui: &mut Ui, r: Rect) {
+fn media(ui: &mut Ui, r: Rect, panel_progress:bool) {
     let (st, c) = (ui.st, ui.c);
     let Some(t) = &st.track else { return };
     let tint = music_color(st);
@@ -226,7 +226,7 @@ fn media(ui: &mut Ui, r: Rect) {
     ui.text(&t.title, rect(top.x, top.y, top.w, 21.0), 14.5, 600, c.text);
     ui.text(if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist }, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
     let mut keys = a.cut_bottom(32.0);
-    let now = st.native_seek_position(t);
+    let now = if panel_progress{st.native_panel_position(t,std::time::Instant::now())}else{st.native_seek_position(t)};
     if t.duration > 0.0 {
         let line = rect(a.x, a.y + 3.0, a.w, 14.0);
         let bar = rect(line.x, line.cy() - 2.0, line.w, 4.0);
@@ -832,7 +832,7 @@ fn spotify_volume_denied_current(st:&State,lookup:impl FnOnce(crate::spotify_web
 
 pub fn music(ui: &mut Ui) {
     if ui.st.external_media() {
-        return media(ui, ui.p.area().inset(14., 14.));
+        return media(ui, ui.p.area().inset(14., 14.),true);
     }
     use crate::spotify::Command::*;
     use smooth_core::color::rgb;
@@ -1071,19 +1071,26 @@ pub fn music(ui: &mut Ui) {
         if on {ui.p.circle(k.cx(),k.bottom()-3.,2.,green);}
         if enabled{ui.spot(k,label,17.0,act).tip=Some(label.into());}
     }
-    if let Some((pos,len))=selected.and_then(|d|d.progress) {
-        // Read-only progress from this actual Connect player. Stale proof
-        // retains the frozen measured position, visually muted and labeled
-        // by the existing track/title target above. No seek authority.
+    if let Some(progress)=st.spotify_panel_progress(std::time::Instant::now()) {
+        // The currently selected regular Spotify song may run a bounded
+        // local display clock between actual GETs. No seek authority; stale,
+        // paused, episodes and unknown playback retain measured position.
+        let (pos,len)=(progress.position_ms,progress.duration_ms);
         let (now,seek,end)=footer.progress_parts();
         ui.center(&countdown((pos/1000) as i64),now,10.5,400,c.dim);
         ui.center(&countdown((len/1000) as i64),end,10.5,400,c.dim);
         let b=seek.center(seek.w,3.0);
         ui.p.fill(b,1.5,c.track);
         ui.p.fill(rect(b.x,b.y,b.w*(pos as f64/len as f64) as f32,b.h),1.5,if web_stale{c.faint}else{c.dim});
+        if progress.estimated&&seek.w>0.&&seek.h>0.{
+            // Explain the read-only local estimate without adding text or a
+            // clickable seek hit target to the original footer layout.
+            let spot=ui.spot(seek,tr("Estimated position between player updates"),0.,Act::None);
+            spot.role=Role::Label;spot.glow=None;spot.tip=Some(tr("Estimated position between player updates").into());
+        }
     }else if let Some(t)=t.filter(|t|selected.is_none()&&t.duration>0.0) {
         let (now,seek,end)=footer.progress_parts();
-        let position=st.native_seek_position(t);
+        let position=st.native_panel_position(t,std::time::Instant::now());
         ui.center(&countdown(position as i64),now,10.5,400,c.dim);
         ui.center(&countdown(t.duration as i64),end,10.5,400,c.dim);
         if t.can_seek{player_line(ui,seek,(position/t.duration) as f32,Slide::Seek(st.media_source),tr("Seek"));}

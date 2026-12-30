@@ -44,11 +44,15 @@ impl ProgressObservation {
         if position_ms>duration_ms{return None;}
         Self::new(position_ms as f64/1000.,duration_ms as f64/1000.,requested,requested.checked_add(WEB_TTL)?,0.0)
     }
-    pub fn fraction(self,now:Instant)->Option<f32>{
+    /// The original measured-at-sampling timeline position, which remains
+    /// bounded even if the passive projection has since expired.
+    pub fn sampled_position(self)->f64{self.seconds}
+    pub fn position(self,now:Instant)->Option<f64>{
         if now>=self.until{return None;}
         let age=now.checked_duration_since(self.sampled)?.as_secs_f64();
-        Some(((self.seconds+age*self.rate).min(self.duration)/self.duration) as f32)
+        Some((self.seconds+age*self.rate).min(self.duration))
     }
+    pub fn fraction(self,now:Instant)->Option<f32>{Some((self.position(now)?/self.duration)as f32)}
     /// A visual-only wake, never another media/provider read. Static values
     /// need only an expiry repaint, and a live line moves at most once/sec.
     pub fn next_paint(self,now:Instant)->Option<Instant>{

@@ -37,6 +37,24 @@ pub(crate) mod tray_popup;
 use windows::Win32::System::WinRT::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Changes that revoke the original voice-widget geometry/visibility.
+fn discord_voice_source_changed(old:&smooth_core::config::Bar,new:&smooth_core::config::Bar)->bool{
+    let hidden=|b:&smooth_core::config::Bar|b.hidden_controls.iter().any(|k|k=="control:voice");
+    let groups=|b:&smooth_core::config::Bar|b.tray_groups.iter().filter(|g|g.icons.iter().any(|k|k=="control:voice")).map(|g|(g.id,g.icons.clone())).collect::<Vec<_>>();
+    old.discord_enabled!=new.discord_enabled||old.discord_mic!=new.discord_mic||old.discord_ears!=new.discord_ears
+        ||old.discord_mode!=new.discord_mode||old.discord_voice_grouped!=new.discord_voice_grouped
+        ||hidden(old)!=hidden(new)||groups(old)!=groups(new)||old.all_screens!=new.all_screens
+        ||old.displays!=new.displays||old.order!=new.order||old.status_order!=new.status_order
+        ||old.positions!=new.positions||old.edge!=new.edge||old.mount!=new.mount
+}
+#[test]
+fn discord_origin_retirement_covers_voice_hide_mode_and_group_without_other_control_toggles(){
+    let old=smooth_core::config::Bar::default();let mut new=old.clone();
+    new.discord_mode=2;assert!(discord_voice_source_changed(&old,&new));new=old.clone();
+    new.discord_voice_grouped=true;assert!(discord_voice_source_changed(&old,&new));new=old.clone();
+    new.hidden_controls.push("control:voice".into());assert!(discord_voice_source_changed(&old,&new));new=old.clone();
+    new.hidden_controls.push("control:weather".into());assert!(!discord_voice_source_changed(&old,&new));
+}
 /// The one legacy first-time detachment may happen only after a real
 /// enabled control is recognized and no layout preference was already made.
 /// Grouped Voice opts in to a new presentation, not an automatic move.
@@ -92,6 +110,7 @@ pub enum Tick {BookSave, DragRestore, TouchHold, TouchFling,
     MediaRefresh,
     /// Visual-only progress repaint or expiry; never requests media.
     PillProgress,
+    MusicProgress,
     LostTrack,
     Inbox,
     Second,
@@ -1578,7 +1597,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let target=self.media_refresh_target();
         let changed=self.to.media_refresh.revise(target,composed);
         let active=self.to.media_refresh.active();
-        let wants_progress=active&&self.pill_progress_surface_visible()&&self.st.pill()==Pill::Media;
+        // The actual timeline properties were already read; an open native
+        // Music footer also needs its optional real rate evidence, independent
+        // of the user-visible optional pill line.
+        let music=self.music_progress_surface_visible();
+        let wants_progress=active&&(self.pill_progress_surface_visible()&&self.st.pill()==Pill::Media||music&&self.st.track.is_some());
+        if !music{self.cancel(Tick::MusicProgress);}
         let previously=media::PILL_PROGRESS.swap(wants_progress,std::sync::atomic::Ordering::Relaxed);
         if changed||previously&&!wants_progress{self.retire_pill_progress();}
         if !active{self.cancel(Tick::MediaRefresh);}
@@ -1587,9 +1611,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     fn retire_pill_progress(&mut self){
         if let Some(track)=&mut self.st.track{
-            if track.pill_progress.take().is_some()&&self.st.cfg.bar.song_progress{self.dirty|=topic::PILL;}
+            if track.pill_progress.take().is_some(){
+                if self.st.cfg.bar.song_progress{self.dirty|=topic::PILL;}
+                self.dirty|=topic::MEDIA_PROGRESS;
+            }
         }
-        self.cancel(Tick::PillProgress);
+        self.cancel(Tick::PillProgress);self.cancel(Tick::MusicProgress);
     }
     fn clear_media_refresh(&mut self) {
         self.to.media_refresh.revise(None,false);
@@ -1650,12 +1677,28 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         else{self.cancel(Tick::PillProgress);}
     }
 
+    /// Only the currently composed visible Music pop may schedule a local
+    /// elapsed repaint. Never wake the hidden/displaced popup or a different
+    /// monitor, trial view, keyboard-obscured pane or stale display receipt.
+    fn music_progress_surface_visible(&self)->bool{
+        !self.run.hands_off&&!self.run.trial&&!self.quit&&self.spotify_music_composed()
+            &&self.shown.panel.as_ref().and_then(|p|self.screen(p.monitor)).is_some_and(|s|!s.touch_workspace_blocked())
+    }
+    fn sync_music_progress(&mut self,composed:bool){
+        let now=Instant::now();
+        let wake=if composed&&self.music_progress_surface_visible(){
+            let web=!self.st.external_media()&&self.st.spotify.connect_selected(self.st.track.is_some()).is_some();
+            if web{self.st.spotify_panel_progress(now).and_then(|p|p.next)}else{self.st.native_panel_wake(now)}
+        }else{None};
+        if let Some(wake)=wake{self.at(Tick::MusicProgress,wake);}else{self.cancel(Tick::MusicProgress);}
+    }
+
     fn demand(&mut self, composed: bool) {
         self.sync_desktop_index(composed);
         self.sync_notification_demand();
         if composed { self.sync_stats_scope(true); self.sync_power_scope(true); self.sync_media_refresh(true); }
         else { self.clear_stats_scope(); self.clear_power_scope(); self.clear_media_refresh(); self.revoke_spotify_demand(); self.reset_spotify_control(); }
-        self.sync_pill_progress(composed);
+        self.sync_pill_progress(composed);self.sync_music_progress(composed);
         let layout_visible=self.keyboard_layout_visible();
         if !composed||!self.layout_hint_allowed(layout_visible){self.clear_layout_hint();}
         match idle_poll::layout_timer(layout_visible, self.waiting(Tick::KeyboardLayout)) {
@@ -1752,6 +1795,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 // changed, erase the old line from the composed surface.
                 if self.pill_progress_surface_visible(){self.dirty|=topic::PILL;}
             }
+            Tick::MusicProgress=>{
+                // Presentation only; demand re-arms the next exact second or
+                // expiry after the actual Music composition. No HTTP/UIA or
+                // native media request is issued by this tick.
+                if self.music_progress_surface_visible(){self.dirty|=topic::MEDIA_PROGRESS;}
+            }
             Tick::LostTrack => {
                 let prior=self.st.spotify.connect_selected(self.st.track.is_some()).is_some();
                 let external=self.st.external_media();
@@ -1812,7 +1861,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                             }
                         }
                     }
-                    crate::discord::probe(&self.link,None);
+                    crate::discord::probe(&self.link,None,self.st.cfg.bar.discord_mode==2);
                 }
                 self.after(Tick::Discord,if self.st.discord.is_some(){1400}else{3200});
             }
@@ -2931,7 +2980,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             // Keep at most the existing short grace period for the exact
             // same session. Repeated absence cannot postpone retirement.
             if let Some(previous)=&mut self.st.track{
-                if previous.pill_progress.take().is_some()&&self.st.cfg.bar.song_progress{self.dirty|=topic::PILL;}
+                if previous.pill_progress.take().is_some(){
+                    if self.st.cfg.bar.song_progress{self.dirty|=topic::PILL;}
+                    self.dirty|=topic::MEDIA_PROGRESS;
+                }
             }
             if !self.waiting(Tick::LostTrack){self.after(Tick::LostTrack,2200);}
             return;
@@ -2947,8 +2999,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             if let (Some(prior),Some(next))=(&mut self.st.track,&track){
                 let now=Instant::now();
                 let changed=prior.pill_progress.and_then(|p|p.fraction(now))!=next.pill_progress.and_then(|p|p.fraction(now));
+                let renewed=prior.pill_progress!=next.pill_progress;
                 prior.pill_progress=next.pill_progress;
                 if changed&&self.st.cfg.bar.song_progress{self.dirty|=topic::PILL;}
+                if renewed{self.dirty|=topic::MEDIA_PROGRESS;}
             }
             return;
         }
@@ -3331,7 +3385,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.dirty|=topic::ALL;
                 }
             }
-            Msg::Discord(epoch,observed_at,voice,failed) => {
+            Msg::Discord(epoch,observed_at,voice,notice) => {
                 // Reject a late result from a revoked observer, a disabled
                 // profile, or an over-budget/out-of-order native read.
                 if !st.cfg.bar.discord_enabled||!self.visible||self.quit||self.run.hands_off||self.run.trial
@@ -3357,7 +3411,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                         }
                     });
                 }
-                if failed {self.say(tr("That did not work"),"Discord");}
+                if let Some(notice)=notice{
+                    self.say(tr("Discord Voice"),tr(match notice{
+                        crate::discord::CommandNotice::BeforeNative=>"Discord control unavailable. Try again.",
+                        crate::discord::CommandNotice::Unconfirmed=>"Discord did not confirm the change. Check in Discord.",
+                    }));
+                }
             }
             Msg::RadioDevices(snapshot) => {
                 // Disable/reselection invalidates every old queued and in-flight batch.
@@ -5116,7 +5175,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.st.spotify.volume=None;self.st.spotify.read_only_volume=None;
         self.st.spotify.read_only_volume_at=None;self.st.spotify.volume_report_stale=false;self.st.spotify.provider=None;
         self.st.spotify.connect=None;self.st.spotify.native_target=None;self.st.spotify.transient_player=false;
-        self.st.spotify.player_observed_at=None;self.st.spotify.volume_observed_at=None;
+        self.st.spotify.player_observed_at=None;self.st.spotify.player_progress_stamp=None;self.st.spotify.volume_observed_at=None;
+        self.cancel(Tick::MusicProgress);
         self.st.spotify.volume_failure_serial=0;self.st.spotify.control_view=0;
         self.st.spotify_volume.retain_source(None);
         self.dirty|=topic::MEDIA;
@@ -6822,9 +6882,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if was.general.hibernate_menu!=self.st.cfg.general.hibernate_menu{
             self.retire_hibernate_offers();
         }
-        if was.bar.discord_enabled!=self.st.cfg.bar.discord_enabled || was.bar.discord_mic!=self.st.cfg.bar.discord_mic
-            ||was.bar.discord_ears!=self.st.cfg.bar.discord_ears{
-            // Cancel pending exact actions on any per-control opt-out.
+        if discord_voice_source_changed(&was.bar,&self.st.cfg.bar){
+            // Retire exact originating visibility/placement on any explicit
+            // voice opt-out or geometry/monitor change. In-flight native
+            // effects retain the worker's same-phase uncertainty only.
             self.stop_discord();if self.discord_demand(){self.after(Tick::Discord,0);}
         }
         self.saver_wave_changed(saver_was);

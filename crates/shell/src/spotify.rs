@@ -2,6 +2,7 @@
 //! UI Automation objects stay on the background MTA thread.
 use smooth_core::i18n::tr;
 use crate::spotify_volume::{Source,Mode,Scope,ProviderKey};
+#[path="spotify_progress.rs"] pub(crate) mod progress;
 use smooth_platform::{util, wins};
 use std::time::Duration;
 use windows::{
@@ -117,6 +118,9 @@ pub web:bool,pub playing:bool,pub ids:std::collections::HashMap<(usize,usize),St
     /// A successful player observation distinguishes remote/unknown from a
     /// transient Web failure. Only fresh proof can change provider identity.
     pub player_observed_at:Option<std::time::Instant>,
+    /// Original completion of the GET carrying this track's actual progress.
+    /// Display only; never renews transport/volume freshness.
+    pub player_progress_stamp:Option<progress::Stamp>,
     pub volume_observed_at:Option<std::time::Instant>,
     pub volume_failure_serial:u64,
     /// The UI's exact authorized view; set when publishing its control scope.
@@ -184,10 +188,20 @@ impl Snapshot {
         if !self.web||!proof.web||self.transient_player||proof.transient_player||proof.player_issue.is_some()||!same_volume||!self.same_player_phase(proof)
             ||proof.player_observed_at.is_none()||proof.player_observed_at<=self.player_observed_at{return false;}
         self.player_observed_at=proof.player_observed_at;
+        self.player_progress_stamp=proof.player_progress_stamp;
         if let (Some(a),Some(b))=(&mut self.connect,&proof.connect){a.progress=b.progress;}
         true
     }
     pub fn preserve_measured_volume(&mut self,old:&Self){
+        // The progress receipt is separately attached to its exact actual
+        // GET, not a local animation or unrelated library/volume freshness.
+        if self.web&&old.web&&!self.transient_player&&!old.transient_player&&self.player_issue.is_none()
+            &&self.auth==old.auth&&self.provider==old.provider&&self.volume_failure_serial==old.volume_failure_serial
+            &&self.same_player_phase(old)&&old.player_progress_stamp.zip(self.player_progress_stamp)
+                .is_some_and(|(prior,incoming)|prior.requested>incoming.requested){
+            self.player_progress_stamp=old.player_progress_stamp;
+            if let (Some(a),Some(b))=(&mut self.connect,&old.connect){a.progress=b.progress;}
+        }
         // A slow full library result may complete after a newer exact
         // same-player post-volume observation. Don't rewind its age or
         // measured progress, but keep unrelated new/denied player state.
@@ -226,7 +240,8 @@ impl Snapshot {
         self.player_issue=player.player_issue;
         self.connect=player.connect;self.volume=player.volume;self.read_only_volume=player.read_only_volume;
         self.read_only_volume_at=player.read_only_volume_at;self.volume_report_stale=player.volume_report_stale;
-        self.player_observed_at=player.player_observed_at;self.volume_observed_at=player.volume_observed_at;self.volume_failure_serial=player.volume_failure_serial;
+        self.player_observed_at=player.player_observed_at;self.player_progress_stamp=player.player_progress_stamp;
+        self.volume_observed_at=player.volume_observed_at;self.volume_failure_serial=player.volume_failure_serial;
         self.transient_player=player.transient_player;
         self.playing=player.playing;self.liked=player.liked;self.shuffle=player.shuffle;self.repeat=player.repeat;self.repeat_mode=player.repeat_mode;
         self.library_label=player.library_label;
@@ -1133,6 +1148,7 @@ impl RecentPlayer{
         s.connect=self.connect.clone();s.volume=None;
         s.read_only_volume=self.reported;s.read_only_volume_at=self.reported_at;
         s.volume_report_stale=true;s.player_observed_at=Some(self.seen);
+        s.player_progress_stamp=None; // cached measured position only, never restart an elapsed estimate
         s.volume_observed_at=None;
         s.playing=self.playing;s.liked=self.liked;s.shuffle=self.shuffle;s.repeat=self.repeat;
         s.transient_player=true;
@@ -1519,6 +1535,22 @@ fn collection_only_append_preserves_player_queue_and_auth_and_exact_selection(){
     assert_eq!(q.items[0].0,"Queue item");assert_eq!(q.ids.get(&(2,0)).map(String::as_str),Some("queue:exact"));assert_eq!(q.art.get(&(2,0)).map(String::as_str),Some("cover:exact"));assert_eq!(q.volume.as_ref().unwrap().1,23);assert_eq!(q.player_observed_at,Some(now));
     let row=q.collection_receipt(0).unwrap();assert!(matches!(row,ConnectRows::PagedCollection{position:52,..}));
     let mut same_name=q.clone();same_name.collection=Some("playlist:B".into());assert!(q.collection_replaced(&same_name));
+}
+#[test]
+fn later_exact_progress_receipt_survives_slow_library_without_volume_or_other_device_authority(){
+    let t=std::time::Instant::now();let later=t+Duration::from_secs(2);let provider=ProviderKey{web:true,view:7,revision:4};
+    let device=ConnectPlayer{id:"a".into(),name:"Spotify Desktop".into(),computer:true,title:"Song".into(),artist:"A".into(),uri:Some("spotify:track:one".into()),artwork:None,playing:true,liked:None,progress:Some((1500,10000))};
+    let old=Snapshot{web:true,provider:Some(provider),auth:Some(crate::spotify_web::fixture_ticket()),playing:true,connect:Some(device),
+        player_observed_at:Some(t),player_progress_stamp:progress::Stamp::new(t,t),..Default::default()};
+    let mut actual=old.clone();actual.player_observed_at=Some(later);actual.player_progress_stamp=progress::Stamp::new(later,later);actual.connect.as_mut().unwrap().progress=Some((3500,10000));
+    let mut stale=old.clone();stale.preserve_measured_volume(&actual);
+    assert_eq!(stale.connect.as_ref().unwrap().progress,Some((3500,10000)));
+    assert_eq!(stale.player_progress_stamp,actual.player_progress_stamp);
+    assert_eq!(stale.player_observed_at,Some(t),"presentation cannot renew transport or volume authority");
+    let mut different=old.clone();different.connect.as_mut().unwrap().id="different".into();different.preserve_measured_volume(&actual);
+    assert_eq!(different.player_progress_stamp,old.player_progress_stamp);
+    let mut paused=old.clone();paused.connect.as_mut().unwrap().playing=false;paused.playing=false;paused.preserve_measured_volume(&actual);
+    assert_eq!(paused.player_progress_stamp,old.player_progress_stamp);
 }
 #[test]
 fn exact_post_volume_player_receipt_can_refresh_age_without_borrowing_another_phase(){

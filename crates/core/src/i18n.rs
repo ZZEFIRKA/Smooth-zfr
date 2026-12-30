@@ -384,6 +384,8 @@ macro_rules! supplemental_texts {
 }
 
 supplemental_texts! {
+    "Discord control unavailable. Try again." => ("Управление Discord недоступно. Повторите попытку.", "Sterowanie Discord niedostępne. Spróbuj ponownie."),
+    "Discord did not confirm the change. Check in Discord." => ("Discord не подтвердил изменение. Проверьте в Discord.", "Discord nie potwierdził zmiany. Sprawdź w Discordzie."),
     "Discord Voice" => ("Голос Discord", "Głos Discord"),
     "Combine voice controls" => ("Объединить управление голосом", "Połącz sterowanie głosem"),
     "Move microphone and headphones together; each has its own switch" => ("Перемещать микрофон и наушники вместе; у каждого своя кнопка", "Przesuwaj mikrofon i słuchawki razem; każdy ma osobny przełącznik"),
@@ -544,6 +546,7 @@ supplemental_texts! {
         "Last known" => ("Последнее", "Ostatnie znane"),
         "Last known track" => ("Последний известный трек", "Ostatni znany utwór"),
         "Last known position" => ("Последняя известная позиция", "Ostatnia znana pozycja"),
+        "Estimated position between player updates" => ("Расчётное время между обновлениями плеера", "Szacowana pozycja między aktualizacjami odtwarzacza"),
         "Spotify denied volume (HTTP 403)" => ("Spotify отклонил изменение громкости (HTTP 403)", "Spotify odmówił zmiany głośności (HTTP 403)"),
         "Spotify Connect refused volume changes (HTTP 403)." => ("Spotify Connect отклонил изменение громкости (HTTP 403).", "Spotify Connect odmówił zmiany głośności (HTTP 403)."),
         "Spotify accepted the volume request but readback was rate limited." => ("Spotify принял команду, но временно ограничил чтение громкости.", "Spotify przyjął zmianę głośności, ale tymczasowo ograniczył odczyt."),

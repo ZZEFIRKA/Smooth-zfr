@@ -363,11 +363,12 @@ impl Api {
     fn get_scoped(&self,path:&str,allowed:&impl Fn()->bool)->Result<Value>{
         scoped_read(allowed,||self.get(path))
     }
-    fn player(&self,allowed:&impl Fn()->bool)->Result<(Value,Instant)>{
-        // A successful read must retain its conservative request-start time,
-        // not appear newly observed if a sibling's 429 arrives meanwhile.
+    fn player(&self,allowed:&impl Fn()->bool)->Result<(Value,Instant,Instant)>{
+        // A successful read retains conservative request-start freshness.
+        // Its actual completion is recorded separately for visual elapsed
+        // time, and survives slow subsequent collection pagination unchanged.
         let started=Instant::now();
-        self.get_scoped("me/player",allowed).map(|p|(p,started))
+        self.get_scoped("me/player",allowed).map(|p|(p,started,Instant::now()))
     }
     fn collection_page(&self,uri:&str,offset:usize,limit:usize,allowed:&impl Fn()->bool)->Result<TrackPage>{
         let path=collection_path(uri).ok_or(tr("Library changed. Try again."))?;
@@ -454,7 +455,7 @@ pub struct Library {
     collection_paging:Option<Paging>,
     collection_cache:Vec<CachedCollection>,
     player: Value,
-    player_seen:Option<Instant>,
+    player_seen:Option<(Instant,Instant)>,
     liked_read: LikedRead,
     transport_stale: bool,
     reads: ReadAccess,
@@ -770,7 +771,7 @@ impl Library {
                 return if superseded(){Ok(VolumeOutcome::Superseded)}else{Err(changed().into())};
             };
             let report=|lib:&Self,player:&Value,seen:Instant,actual:u8,confirmed:bool|VolumeOutcome::Measured{
-                actual,seen,confirmed,player:Box::new(lib.player_snapshot(Some((player,seen)),true,false))
+                actual,seen,confirmed,player:Box::new(lib.player_snapshot(Some((player,seen,Instant::now())),true,false))
             };
             // Even when this preflight reports the requested value, an
             // earlier accepted absolute intent can still be applying. Every
@@ -808,7 +809,7 @@ impl Library {
         })()
     }
 
-    fn run(&mut self,ticket:Ticket,cmd:&Command,manual_refresh:bool,player_proof:&mut Option<(Value,Instant)>,allowed:impl Fn()->bool,mut early:impl FnMut(Snapshot))->Result<RunOutcome> {
+    fn run(&mut self,ticket:Ticket,cmd:&Command,manual_refresh:bool,player_proof:&mut Option<(Value,Instant,Instant)>,allowed:impl Fn()->bool,mut early:impl FnMut(Snapshot))->Result<RunOutcome> {
         let api=scoped_read(&allowed,||Api::new(ticket))?;
         // Obtain the player/device before unrelated playlist/queue reads. An
         // error in a library endpoint cannot erase an authoritative remote
@@ -819,7 +820,7 @@ impl Library {
             *player_proof=Some(proof.clone());
             // The very same actual GET can make volume available while
             // unrelated library pages load. No extra network request.
-            early(self.player_snapshot(Some((&proof.0,proof.1)),true,false));
+            early(self.player_snapshot(Some((&proof.0,proof.1,proof.2)),true,false));
             Some(proof)
         }else{None};
         if let Command::Device(action,id)=cmd {
@@ -830,12 +831,12 @@ impl Library {
                     // take several GETs. Do that read-only work FIRST, then
                     // acquire the actual final active-device proof. Never
                     // dispatch to the device from before those pages.
-                    let (prepared,(player,seen))=paging::prepare_then_player(&allowed,changed,||{
+                    let (prepared,(player,seen,received))=paging::prepare_then_player(&allowed,changed,||{
                         if let ConnectAction::Select(rows,index,uri)=action{
                             Ok(Some(lib.prepared_playback(&api,rows,*index,uri,&allowed)?.to_string()))
                         }else{Ok(None)}
                     },||api.player(&allowed))?;
-                    *player_proof=Some((player.clone(),seen));
+                    *player_proof=Some((player.clone(),seen,received));
                     let (verb,path,body,device_write)=match action {
                         ConnectAction::Transport(control,uri,playing)=>{
                             let (verb,path)=bound_transport(control,&player,uri,*playing)?;
@@ -894,9 +895,9 @@ impl Library {
                     // playlist or collection pages before the current player
                     // reports back. The normal read can refresh the library
                     // separately and yield to the next rendered mutation.
-                    let (player,seen)=api.player(&allowed)?;
+                    let (player,seen,received)=api.player(&allowed)?;
                     copy.liked_read.keep_player(player["item"]["uri"].as_str());
-                    copy.player=player;copy.player_seen=Some(seen);
+                    copy.player=player;copy.player_seen=Some((seen,received));
                     Ok(())
                 },
             );
@@ -1027,8 +1028,8 @@ impl Library {
         if let Err(error)=result{q.status=error;}
         (q,terminal)
     }
-    fn load_queue(&mut self, api: &Api, prefetched: Option<(Value,Instant)>,manual_refresh:bool, allowed: &impl Fn()->bool, liked:&mut LikedRead) -> Result<()> {
-        let (player,seen)=match prefetched{Some(proof)=>proof,None=>api.player(allowed)?};
+    fn load_queue(&mut self, api: &Api, prefetched: Option<(Value,Instant,Instant)>,manual_refresh:bool, allowed: &impl Fn()->bool, liked:&mut LikedRead) -> Result<()> {
+        let (player,seen,received)=match prefetched{Some(proof)=>proof,None=>api.player(allowed)?};
         // History is independent of the queue. Do not incur an extra request or
         // discard history on devices that do not expose a Connect queue.
         let (queue,key)=if self.history{(api.get_scoped("me/player/recently-played?limit=50",allowed)?,"items")}
@@ -1060,7 +1061,7 @@ impl Library {
                 }
             }
         }
-        self.player = player;self.player_seen=Some(seen);
+        self.player = player;self.player_seen=Some((seen,received));
 
         self.queue = queue[key].as_array().into_iter().flatten().filter_map(|v| Row::from(v.get("track").unwrap_or(v), tr("Track"))).collect();
         if allowed(){Ok(())}else{Err(changed())}
@@ -1096,9 +1097,10 @@ impl Library {
         }
     }
 
-    fn player_snapshot(&self,observed:Option<(&Value,Instant)>,_read_only:bool,_failed:bool)->Snapshot{
-        let player=observed.map(|(p,_)|p);
-        let player_observed_at=observed.map(|(_,seen)|seen);
+    fn player_snapshot(&self,observed:Option<(&Value,Instant,Instant)>,_read_only:bool,_failed:bool)->Snapshot{
+        let player=observed.map(|(p,_,_)|p);
+        let player_observed_at=observed.map(|(_,seen,_)|seen);
+        let player_progress_stamp=observed.and_then(|(_,seen,received)|crate::spotify::progress::Stamp::new(seen,received));
         let device=player.map(|p|&p["device"]);
         let mut proof=player.and_then(connect_player);
         if let Some(d)=&mut proof{
@@ -1109,7 +1111,7 @@ impl Library {
         let volume_observed_at=volume.as_ref().and(player_observed_at);
         // A read-only scalar needs its own exact Spotify device proof too.
         let reported=proof.as_ref().and_then(|_|device.and_then(reported_volume));
-        Snapshot{web:true,connect:proof,player_observed_at,volume_observed_at,playing:player.is_some_and(|p|p["is_playing"]==true),
+        Snapshot{web:true,connect:proof,player_observed_at,player_progress_stamp,volume_observed_at,playing:player.is_some_and(|p|p["is_playing"]==true),
             liked,library_label:tr(if liked{"Remove from Liked Songs"}else{"Save to Liked Songs"}).into(),
             volume,read_only_volume:reported,read_only_volume_at:reported.and(player_observed_at),
             shuffle:player.is_some_and(|p|p["shuffle_state"]==true),
@@ -1134,9 +1136,9 @@ impl Library {
         let result=if !allowed(){Err(changed())}
             else{scoped_read(&allowed,||Api::new(ticket)).and_then(|api|api.player(&allowed))};
         if allowed(){
-            if let Ok((player,_))=&result{self.liked_read.keep_player(player["item"]["uri"].as_str());}
+            if let Ok((player,_,_))=&result{self.liked_read.keep_player(player["item"]["uri"].as_str());}
         }
-        let mut q=self.player_snapshot(result.as_ref().ok().map(|(p,seen)|(p,*seen)),true,result.is_err());
+        let mut q=self.player_snapshot(result.as_ref().ok().map(|(p,seen,received)|(p,*seen,*received)),true,result.is_err());
         if allowed() {
             q.player_issue=result.as_ref().err().map(|e|PlayerIssue::failed(e));
             self.reads.observed_player(q.player_issue);
@@ -1177,7 +1179,7 @@ impl Library {
             }
         }
         let status=self.outcome_status(cmd,outcome);
-        let proof=if fresh{self.player_seen.map(|seen|(&self.player,seen))}else{player_proof.as_ref().map(|(p,seen)|(p,*seen))};
+        let proof=if fresh{self.player_seen.map(|(seen,received)|(&self.player,seen,received))}else{player_proof.as_ref().map(|(p,seen,received)|(p,*seen,*received))};
         let mut q=self.player_snapshot(proof,read_only,failed);
         self.rows(&mut q, true);
         q.player_issue=player_issue.or_else(||(!fresh&&!read_only).then(||self.reads.player.map(PlayerIssue::Denied)).flatten());

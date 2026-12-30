@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub enum Msg {
     AppRecent(smooth_core::recent_labels::Request,smooth_core::recent_labels::Read),
     DiscordLevel(u32,u64,bool),
-    Discord(u64,Instant,Option<crate::discord::Voice>,bool),
+    Discord(u64,Instant,Option<crate::discord::Voice>,Option<crate::discord::CommandNotice>),
     BookScan(u64,Result<crate::notebook::Index,()>),
     ProjectPicked(Result<Option<String>, ()>),
     PortableSettingsPicked(u64,crate::settings_file::Outcome),

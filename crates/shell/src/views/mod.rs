@@ -50,6 +50,8 @@ pub mod topic {
     pub const PLAYERS: u32 = 1 << 26;
     pub const GPU_CARDS: u32 = 1 << 27;
     pub const DISK_TARGETS: u32 = 1 << 28;
+    /// Actual composed Music presentation clock, not a provider refresh.
+    pub const MEDIA_PROGRESS: u32 = 1 << 29;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -85,7 +87,7 @@ pub fn topics(w: &What) -> u32 {
     use smooth_core::config::Island as I;
     use topic::*;
     match w {
-        What::Music => MEDIA | ICONS | VIEW | EDIT | SOUND,
+        What::Music => MEDIA | ICONS | VIEW | EDIT | SOUND | MEDIA_PROGRESS,
         What::Notebook => VIEW | EDIT | CLOCK,
         What::Calendar => AGENDA | CLOCK | CLOCK_SECONDS | EDIT | VIEW | NOTES | LISTS | ICONS,
         What::Island(I::Clipboard) => LISTS | VIEW,

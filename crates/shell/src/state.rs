@@ -1983,6 +1983,29 @@ impl State {
         os::media::ProgressObservation::measured_web(position,duration,q.player_observed_at?)
             .filter(|p|p.fraction(now).is_some())
     }
+    /// One actual selected Web track, display-only. Exact bound view/account,
+    /// active device, track URI and original GET age guard local progression.
+    /// A native metadata fallback or stale/held observation cannot lend it rate.
+    pub(crate) fn spotify_panel_progress(&self,now:Instant)->Option<crate::spotify::progress::Frame>{
+        let q=&self.spotify;let native=self.track.is_some();
+        let d=q.connect_selected(native).filter(|_|!native||q.web_action_ready(now))?;
+        let (position,duration)=d.progress?;let view=crate::spotify::view_epoch();
+        let live=q.control_view==view&&q.provider.is_some_and(|p|p.web&&p.view==view)&&q.auth.is_some()
+            &&q.auth==crate::spotify_web::connection()&&!crate::spotify_web::login_pending()
+            &&!d.id.trim().is_empty()&&q.web_action_ready(now)&&!self.spotify_action_pending();
+        crate::spotify::progress::web_frame(position,duration,d.uri.as_deref(),d.playing&&q.playing,live,q.player_progress_stamp,now)
+    }
+    pub(crate) fn native_panel_position(&self,t:&os::media::Track,now:Instant)->f64{
+        if self.seek_preview_current(){return self.native_seek_position(t);}
+        t.pill_progress.map(|p|p.position(now).unwrap_or_else(||p.sampled_position())).unwrap_or_else(||self.native_seek_position(t))
+    }
+    pub(crate) fn native_panel_wake(&self,now:Instant)->Option<Instant>{
+        let t=self.track.as_ref()?;
+        if self.media_source==0||self.seek_preview_current(){return None;}
+        // Unlike the historical display fallback, the new visual-only wake
+        // requires the actual existing native passive timeline/rate proof.
+        t.pill_progress.and_then(|p|p.next_paint(now))
+    }
     pub fn spotify_control(&self)->Option<&(crate::spotify_volume::Source,u8)>{
         if self.external_media()||self.spotify.control_view!=crate::spotify::view_epoch()
             ||!self.spotify.provider.is_some_and(|p|p.web&&p.view==self.spotify.control_view)
