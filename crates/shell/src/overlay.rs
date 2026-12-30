@@ -1078,7 +1078,7 @@ impl Overlay {
             Some(win::ClickLayer {
                 rect: f.rect,
                 edge: matches!(f.what, What::Island(_)).then(|| (self.to_the_edge(st,f.rect),layout::vertical(st,self.ctx))),
-                page: f.page.click_page(|spot| click_policy(st,&f.what,slot,spot),|act|self.drop_policy(st,act),
+                page: f.page.click_page(f.scroll_epoch,|spot| click_policy(st,&f.what,slot,spot),|act|self.drop_policy(st,act),
                     if !self.kept_off && st.cfg.home.stash {
                         use crate::drop_policy::Policy;
                         if f.what==What::Island(Island::Pill) {Some((rect(0.0,0.0,f.rect.w,f.rect.h),Policy::Pill))}

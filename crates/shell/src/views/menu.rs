@@ -123,11 +123,17 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
                 return vec![i(QUESTION,tr("Discord controls unavailable"),Act::None)];
             };
             let mut rows=vec![i(QUESTION,&format!("Discord · {}",tr("Voice controls")),Act::None)];
-            if let Some(muted)=v.muted.filter(|_|st.cfg.bar.discord_mic){
-                rows.push(i(g::MIC,tr(if muted{"Unmute microphone"}else{"Mute microphone"}),Act::Discord(v,false)));
+            // An enabled but unreadable toggle is still identifiable by
+            // its icon; it never creates a stale clickable action.
+            if st.cfg.bar.discord_mic{
+                let act=v.muted.map_or(Act::None,|_|Act::Discord(v,false));
+                let caption=v.muted.map_or(tr("Discord controls unavailable"),|muted|tr(if muted{"Unmute microphone"}else{"Mute microphone"}));
+                rows.push(i(g::MIC,caption,act));
             }
-            if let Some(deaf)=v.deaf.filter(|_|st.cfg.bar.discord_ears){
-                rows.push(i(g::HEADPHONES,tr(if deaf{"Undeafen"}else{"Deafen"}),Act::Discord(v,true)));
+            if st.cfg.bar.discord_ears{
+                let act=v.deaf.map_or(Act::None,|_|Act::Discord(v,true));
+                let caption=v.deaf.map_or(tr("Discord controls unavailable"),|deaf|tr(if deaf{"Undeafen"}else{"Deafen"}));
+                rows.push(i(g::HEADPHONES,caption,act));
             }
             rows
         }

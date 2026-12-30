@@ -229,7 +229,7 @@ impl App{
         let (Some(t),Some(b))=(&c.target,&c.button)else{return false;};
         self.touch.action_point=Some((self.screens[n].m.x.saturating_add(x),self.screens[n].m.y.saturating_add(y)));
         self.touch.action_receipt=Some((t.slot,b.clone()));
-        self.press(h,button,x,y,None,super::MouseChord::Ordinary);
+        self.press(h,button,x,y,None,super::MouseChord::Ordinary,None);
         // Synchronous one-shot only. Never hand a touch-created Grab back to
         // the event loop, and do not release an unrelated native capture.
         let allowed=match &self.grab{Grab::Press{win,..}|Grab::SpotifyVolume{win,..}=>*win==h,Grab::Slide(..)|Grab::Text(..)=>true,_=>false};

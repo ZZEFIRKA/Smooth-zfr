@@ -779,6 +779,13 @@ pub fn music_rows(st: &State, col: usize) -> Vec<(usize, &(String, String))> {
         words.iter().all(|w|name.contains(w)||artist.contains(w))
     }).collect()
 }
+/// Fast exact count for a held local scrollbar; the usual unfiltered
+/// collection does not need to allocate a row vector for each mouse move.
+pub(crate) fn music_row_count(st:&State,col:usize)->usize{
+    if st.draft(Field::MusicFilter).trim().is_empty(){
+        [&st.spotify.library,&st.spotify.tracks,&st.spotify.items][col].len()
+    }else{music_rows(st,col).len()}
+}
 fn player_line(ui: &mut Ui, r: Rect, v: f32, slide: Slide, label: &str) {
     let v = v.clamp(0.0, 1.0);
     let b = r.center(r.w, 3.0);
@@ -812,8 +819,8 @@ pub(crate) fn transport_action(st:&State,cmd:smooth_platform::media::Cmd)->Act {
 /// its error to another source or a later view.
 fn spotify_volume_denied_current(st:&State,lookup:impl FnOnce(crate::spotify_web::Ticket,&str)->bool)->bool{
     let q=&st.spotify;let view=crate::spotify::view_epoch();
-    q.control_view==view&&q.provider.is_some_and(|p|p.web&&p.view==view)&&!q.transient_player&&q.fresh_player(std::time::Instant::now())
-        &&q.auth.zip(q.connect_selected(st.track.is_some())).is_some_and(|(auth,d)|lookup(auth,&d.id))
+    q.control_view==view&&q.provider.is_some_and(|p|p.web&&p.view==view)&&q.fresh_player(std::time::Instant::now())
+        &&q.auth.zip(q.connect.as_ref().filter(|d|!d.id.trim().is_empty())).is_some_and(|(auth,d)|lookup(auth,&d.id))
 }
 
 pub fn music(ui: &mut Ui) {
@@ -853,6 +860,7 @@ pub fn music(ui: &mut Ui) {
     ui.icon_button(top.cut_right(34.0), g::RESTART, tr("Refresh"), command(Read));
     top.cut_right(8.0);
     ui.field(top, Field::MusicFilter, tr("Filter here or press Enter to search Spotify"), Some(g::SEARCH), 13.0);
+    ui.out.music_scroll_scope=Some(crate::ui::MusicScrollScope::current(st));
     for (col, column) in layout.columns.into_iter().enumerate() {
         let area=column.area;
         ui.p.fill(area, 12.0, if c.dark { rgb(0x111113).alpha(0.92) } else { c.card });
@@ -899,10 +907,15 @@ pub fn music(ui: &mut Ui) {
         let rows = music_rows(st, col);
         let cap=column.capacity();
         let off = st.music_offset[col].min(rows.len().saturating_sub(cap));
-        if cap>0 && rows.len() > cap {
-            let span = cap as f32 * column.row_height;
-            let unit = span / rows.len() as f32;
-            ui.p.fill(rect(area.right() - 4.0, list.y + off as f32 * unit, 2.0, cap as f32 * unit), 1.0, c.faint);
+        // This is the actual independent pointer track, not a decorative
+        // progress stripe. The original columns, rows, gaps and footer stay
+        // where they were; only the real unused margin owns the scrollbar.
+        if let Some(rail)=crate::scrollbar::MusicRail::new(col,column,rows.len()){
+            if let Some(mark)=rail.rail.mark(off as f32,2.0){
+                ui.p.fill(mark,1.0,c.faint);
+                ui.out.music_rails[col]=Some(rail);
+                ui.out.music_rail_offsets[col]=off;
+            }
         }
         if rows.is_empty() && list.h>=22.0 {
             if col == 1 && !q.ready {
@@ -1068,10 +1081,14 @@ pub fn music(ui: &mut Ui) {
             // but never restore a slider or claim the old scalar is current.
             let label=if stale{tr("Last known value")}else{tr("Read-only")};
             let text=format!("{value}% · {label}");
-            let reason=tr(if denied{"Spotify denied volume (HTTP 403)"}else{"Adjust in Spotify"});
+            let target=connect.map(|d|{
+                let name=d.name.chars().filter(|c|!c.is_control()&&!matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).take(48).collect::<String>();
+                format!("Spotify Connect · {name}")
+            });
+            let reason=if denied{tr("Spotify denied volume (HTTP 403)")}else{target.as_deref().unwrap_or(tr("Adjust in Spotify"))};
             ui.text(&text,right.cut_top(18.0),11.5,500,c.dim);
             ui.text(reason,right.cut_top(18.0),10.5,400,c.dim);
-            format!("{text} · {reason}")
+            if denied{target.as_deref().map_or_else(||format!("{text} · {reason}"),|target|format!("{text} · {reason} · {target}"))}else{format!("{text} · {reason}")}
         }else if denied{
             let label=tr("Volume unavailable");let reason=tr("Spotify denied volume (HTTP 403)");
             ui.text(label,right.cut_top(18.0),10.5,400,c.dim);
@@ -1261,6 +1278,24 @@ fn spotify_volume_denial_matches_current_device_even_without_any_scalar(){
     st.spotify.player_observed_at=Some(Instant::now()-Duration::from_secs(21));assert!(!spotify_volume_denied_current(&st,denied));
 }
 
+#[test]
+fn exact_connect_readback_does_not_disappear_or_grant_mutation_when_native_metadata_is_shown(){
+    use crate::spotify::{self,ConnectPlayer};use crate::spotify_volume::ProviderKey;
+    use smooth_core::config::{Config,Lang};use smooth_platform::{media::Track,util::SystemLook};
+    use std::time::{Duration,Instant};
+    let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+    let view=spotify::view_epoch();let now=Instant::now();let auth=crate::spotify_web::fixture_ticket();
+    st.cfg.bar.spotify_only=true;st.spotify.web=true;st.spotify.provider=Some(ProviderKey{web:true,view,revision:1});st.spotify.control_view=view;st.spotify.auth=Some(auth);
+    st.spotify.connect=Some(ConnectPlayer{id:"remote".into(),name:"Remote Spotify device".into(),computer:false,title:"".into(),artist:"".into(),uri:None,artwork:None,playing:false,liked:None,progress:None});
+    st.track=Some(Track{app:"Spotify.exe".into(),title:"Local metadata".into(),artist:"A".into(),cover:None,playing:true,position:0.,duration:10.,at:now,pill_progress:None,can_next:true,can_prev:true,can_toggle:true,can_seek:true,sources:1});
+    st.spotify.player_observed_at=Some(now);st.spotify.read_only_volume=Some(20);st.spotify.read_only_volume_at=Some(now);
+    assert!(st.spotify.connect_selected(true).is_none());assert!(st.spotify_control().is_none());assert_eq!(st.spotify_reported_volume().map(|(value,_)|value),Some(20));
+    st.spotify.transient_player=true;assert_eq!(st.spotify_reported_volume(),Some((20,true)));assert!(st.spotify_control().is_none());
+    assert!(spotify_volume_denied_current(&st,|ticket,id|ticket==auth&&id=="remote"));
+    st.spotify.auth=None;assert!(st.spotify_reported_volume().is_none());st.spotify.auth=Some(auth);
+    st.spotify.control_view=view.wrapping_add(1);assert!(st.spotify_reported_volume().is_none());st.spotify.control_view=view;
+    st.spotify.read_only_volume_at=Some(now-Duration::from_secs(21));assert!(st.spotify_reported_volume().is_none());
+}
 #[test]
 #[ignore="requires isolated Windows offscreen rendering; synthetic internal Spotify provider only"]
 fn spotify_internal_volume_is_read_only_without_live_device_authority()->windows::core::Result<()> {

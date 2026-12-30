@@ -43,7 +43,7 @@ pub enum Ime {
 pub enum Ev {
     Move(isize, i32, i32),
     Leave(isize),
-    Press(isize, Button, i32, i32, Option<NativeTrayDown>, MouseChord),
+    Press(isize, Button, i32, i32, Option<NativeTrayDown>, MouseChord, Option<ScrollDown>),
     Release(isize, Button, i32, i32, Option<NativeTrayUp>, MouseChord),
     /// The mouse was taken away in the middle of a drag.
     Lost,
@@ -139,15 +139,49 @@ pub(crate) struct ClickBody {
     pub scroll: f32,
     pub spots: Vec<ClickSpot>,
 }
+/// Actual rendered rail including the thumb's scroll position when the
+/// native press arrived, not a later current list or new filtered collection.
+#[derive(Clone,Debug,PartialEq)]
+pub(crate) enum RenderedRail{
+    Body{rail:crate::scrollbar::Rail,offset:f32},
+    Music{rail:crate::scrollbar::MusicRail,offset:usize,scope:crate::ui::MusicScrollScope},
+}
+impl RenderedRail{
+    pub(crate) fn track(&self)->Rect{match self{Self::Body{rail,..}=>rail.track,Self::Music{rail,..}=>rail.rail.track}}
+}
+#[derive(Clone,Debug,PartialEq)]
+pub(crate) struct ScrollDown{
+    input:isize,epoch:u64,panel:Rect,scale:f32,surface:u64,pub rail:RenderedRail,
+}
+impl ScrollDown{
+    pub(crate) fn matches_frame(&self,input:isize,epoch:u64,panel:Rect,scale:f32,surface:u64)->bool{
+        self.input==input&&self.epoch==epoch&&self.panel==panel&&self.scale==scale&&self.surface==surface&&surface!=0
+    }
+}
+/// An obsolete rail down (or an ordinary down whose point became a rail)
+/// must be consumed, not reinterpreted as a new control.
+pub(crate) enum ScrollPress<'a>{Ordinary,Stale,Bound(&'a ScrollDown)}
+pub(crate) fn scroll_press<'a>(down:Option<&'a ScrollDown>,current:Option<&ScrollDown>)->ScrollPress<'a>{
+    match (down,current){
+        (None,None)=>ScrollPress::Ordinary,
+        (Some(old),Some(now)) if old==now=>ScrollPress::Bound(old),
+        _=>ScrollPress::Stale,
+    }
+}
 #[derive(Clone, Debug)]
 pub(crate) struct ClickPage {
     pub chrome: Vec<ClickSpot>,
     pub body: Option<ClickBody>,
+    /// Independent passive pointer rails; never a foreground loan or OLE
+    /// target and never a lower app's action.
+    pub rails:Vec<RenderedRail>,
+    pub scroll_epoch:u64,
     pub stash: Option<(Rect,crate::drop_policy::Policy)>,
 }
 impl ClickPage {
     fn drop_at(&self,x:f32,y:f32)->crate::drop_policy::Policy {
         use crate::drop_policy::Policy;
+        if self.rail_at(x,y).is_some(){return Policy::Reject;}
         if let Some((r,p))=self.stash.filter(|(r,_)|r.contains(x,y)) {let _=r;return p;}
         let (spots,x,y)=match self.body.as_ref().filter(|b|b.area.contains(x,y)) {
             Some(b)=>(&b.spots,x-b.area.x,y-b.area.y+b.scroll),None=>(&self.chrome,x,y),
@@ -163,7 +197,13 @@ impl ClickPage {
         };
         spots.iter().rev().find(|s| s.rect.contains(x, y))
     }
-    fn intent(&self,x:f32,y:f32,button:Button)->Option<ClickIntent>{self.spot_at(x,y)?.policy.intent(button)}
+    fn rail_at(&self,x:f32,y:f32)->Option<&RenderedRail>{
+        if self.scroll_epoch==0||self.spot_at(x,y).is_some(){return None;}
+        self.rails.iter().find(|r|r.track().contains(x,y))
+    }
+    fn intent(&self,x:f32,y:f32,button:Button)->Option<ClickIntent>{
+        if self.rail_at(x,y).is_some(){return None;}self.spot_at(x,y)?.policy.intent(button)
+    }
 }
 #[derive(Clone, Debug)]
 pub(crate) struct ClickLayer {
@@ -201,6 +241,15 @@ impl ClickMap {
         // visible drop zones. A blank top panel still masks everything below.
         self.layers.iter().find(|l|l.rect.contains(x,y)).map_or(Policy::Reject,|l|l.page.drop_at(x-l.rect.x,y-l.rect.y))
     }
+    fn scroll_down(&self,input:isize,epoch:u64,x:i32,y:i32)->Option<ScrollDown>{
+        if self.scale<=0.||!self.scale.is_finite()||input==0||epoch==u64::MAX{return None;}
+        let(x,y)=(x as f32/self.scale,y as f32/self.scale);
+        let(layer,(x,y))=self.layers.iter().find_map(|layer|layer.point(x,y).map(|p|(layer,p)))?;
+        let rail=layer.page.rail_at(x,y)?.clone();
+        Some(ScrollDown{input,epoch,panel:layer.rect,scale:self.scale,surface:layer.page.scroll_epoch,rail})
+    }
+    #[cfg(test)]
+    fn rail_at(&self,x:i32,y:i32)->bool{self.scroll_down(1,1,x,y).is_some()}
     fn intent(&self, x: i32, y: i32, button: Button) -> Option<ClickIntent> {
         if self.scale <= 0.0 || !self.scale.is_finite() { return None; }
         let (dx, dy) = (x as f32 / self.scale, y as f32 / self.scale);
@@ -257,6 +306,10 @@ pub(crate) fn drag_interaction_enabled()->bool {let (stash,hover)=DROP_ACCESS.ge
 pub(crate) fn drop_at(input:isize,x:i32,y:i32)->crate::drop_policy::Policy {
     let (stash,hover)=DROP_ACCESS.get();
     CLICK_MAPS.with_borrow(|maps|maps.get(&input).map_or(crate::drop_policy::Policy::Reject,|map|map.drop_at(x,y))).allowed(stash,hover)
+}
+pub(crate) fn scrollbar_down(input:isize,x:i32,y:i32)->Option<ScrollDown>{
+    if !display_inputs_current(){return None;}
+    CLICK_MAPS.with_borrow(|maps|maps.get(&input)?.scroll_down(input,display_epoch(),x,y))
 }
 fn click_intent(input: isize, x: i32, y: i32, button: Button) -> Option<ClickIntent> {
     let intent=CLICK_MAPS.with_borrow(|maps| maps.get(&input).and_then(|map| map.intent(x, y, button)))?;
@@ -380,7 +433,7 @@ mod click_activation_tests {
     use super::*;
     use smooth_core::rect;
     fn spot(r: Rect, policy: ClickPolicy) -> ClickSpot { ClickSpot { native_tray:None, rect: r, policy, drop:crate::drop_policy::Policy::Reject } }
-    fn page(spots: Vec<ClickSpot>) -> ClickPage { ClickPage { chrome: spots, body: None, stash:None } }
+    fn page(spots: Vec<ClickSpot>) -> ClickPage { ClickPage { chrome: spots, body: None, rails:vec![],scroll_epoch:1,stash:None } }
     #[test]
     fn tray_os_input_matches_exact_message_stamp_and_native_down_identity(){
         use crate::app::tray_popup::RenderedTray;
@@ -432,7 +485,7 @@ mod click_activation_tests {
         use crate::drop_policy::Policy;
         let mut lower=page(vec![ClickSpot{native_tray:None,rect:rect(0.,0.,100.,100.),policy:ClickPolicy::App,drop:Policy::Hover}]);
         lower.stash=Some((rect(0.,0.,20.,20.),Policy::Pill));
-        let upper=ClickPage{chrome:vec![],body:Some(ClickBody{area:rect(5.,5.,30.,30.),scroll:40.,spots:vec![ClickSpot{native_tray:None,rect:rect(0.,40.,10.,30.),policy:ClickPolicy::App,drop:Policy::Hover}]}),stash:None};
+        let upper=ClickPage{chrome:vec![],body:Some(ClickBody{area:rect(5.,5.,30.,30.),scroll:40.,spots:vec![ClickSpot{native_tray:None,rect:rect(0.,40.,10.,30.),policy:ClickPolicy::App,drop:Policy::Hover}]}),rails:vec![],scroll_epoch:1,stash:None};
         let map=ClickMap{scale:2.,layers:vec![ClickLayer{rect:rect(10.,10.,40.,40.),edge:None,page:upper},ClickLayer{rect:rect(0.,0.,100.,100.),edge:Some((rect(0.,100.,100.,10.),false)),page:lower}],desktop:Some(rect(500.,500.,12.,20.))};
         assert_eq!(map.drop_at(10,10),Policy::Pill);
         assert_eq!(map.drop_at(30,30),Policy::Hover,"scrolled actual app spot");
@@ -471,13 +524,55 @@ mod click_activation_tests {
         assert_eq!(activation_button(WM_MOUSEWHEEL), None);
     }
     #[test]
+    fn passive_scroll_rail_uses_actual_top_layer_and_fractional_dpi_without_foreground_or_drop(){
+        for scale in [1.0,1.25,1.5,2.0]{
+            let lower=ClickLayer{rect:rect(0.,0.,200.,200.),edge:None,page:page(vec![spot(rect(0.,0.,200.,200.),ClickPolicy::App)])};
+            let mut list=page(vec![spot(rect(0.,10.,30.,70.),ClickPolicy::App)]);
+            list.rails=vec![RenderedRail::Body{rail:crate::scrollbar::Rail::new(rect(30.,10.,6.,70.),70.,210.).unwrap(),offset:0.}];
+            let top=ClickLayer{rect:rect(40.,50.,50.,100.),edge:None,page:list};
+            let mut map=ClickMap{scale,layers:vec![top,lower],desktop:None};
+            let physical=|x:f32,y:f32|((x*scale).round()as i32,(y*scale).round()as i32);
+            let(x,y)=physical(73.,80.);
+            assert!(map.rail_at(x,y));
+            let original=map.scroll_down(1,1,x,y).unwrap();
+            assert!(matches!(scroll_press(Some(&original),Some(&original)),ScrollPress::Bound(_)));
+            assert!(original.matches_frame(1,1,map.layers[0].rect,scale,1));
+            assert!(!original.matches_frame(2,1,map.layers[0].rect,scale,1));
+            assert!(matches!(scroll_press(None,Some(&original)),ScrollPress::Stale));
+            // An unchanged rail has a different thumb after a new list
+            // scroll. The old press cannot grip it as if freshly clicked.
+            let RenderedRail::Body{rail, ..}=original.rail.clone()else{unreachable!()};
+            map.layers[0].page.rails[0]=RenderedRail::Body{rail,offset:12.};
+            let moved=map.scroll_down(1,1,x,y).unwrap();
+            assert!(matches!(scroll_press(Some(&original),Some(&moved)),ScrollPress::Stale));
+            map.layers[0].page.rails[0]=original.rail.clone();map.layers[0].page.scroll_epoch=2;
+            let newer=map.scroll_down(1,1,x,y).unwrap();
+            assert!(matches!(scroll_press(Some(&original),Some(&newer)),ScrollPress::Stale));
+            map.layers[0].page.scroll_epoch=1;
+            assert_eq!(map.intent(x,y,Button::Left),None);
+            assert_eq!(map.intent(x,y,Button::Right),None);
+            assert_eq!(map.drop_at(x,y),crate::drop_policy::Policy::Reject);
+            let(rx,ry)=physical(60.,80.);assert!(!map.rail_at(rx,ry));assert!(map.allows(rx,ry,Button::Left));
+            let(ftx,fty)=physical(73.,145.);assert!(!map.rail_at(ftx,fty));
+            // An actually overlaid pane masks even an otherwise valid rail.
+            map.layers.insert(0,ClickLayer{rect:rect(70.,70.,10.,40.),edge:None,page:page(vec![])});
+            assert!(!map.rail_at(x,y));assert!(!map.allows(x,y,Button::Left));
+            assert!(matches!(scroll_press(Some(&original),map.scroll_down(1,1,x,y).as_ref()),ScrollPress::Stale));
+            // The very same pixel now holds a different ordinary action.
+            map.layers[0].page.chrome.push(spot(rect(0.,0.,10.,40.),ClickPolicy::App));
+            assert!(map.allows(x,y,Button::Left));
+            assert!(matches!(scroll_press(Some(&original),map.scroll_down(1,1,x,y).as_ref()),ScrollPress::Stale));
+            assert!(matches!(scroll_press(None,None),ScrollPress::Ordinary));
+        }
+    }
+    #[test]
     fn top_layer_and_body_scroll_occlude_other_actions_even_on_blank_space() {
         let below = ClickLayer { rect: rect(0., 0., 100., 100.), edge: None,
             page: page(vec![spot(rect(0., 0., 100., 100.), ClickPolicy::App)]) };
         let above = ClickLayer { rect: rect(10., 10., 50., 50.), edge: None,
             page: ClickPage {
                 chrome: vec![spot(rect(0., 0., 50., 50.), ClickPolicy::Passive)],
-                stash:None,
+                stash:None,rails:vec![],scroll_epoch:1,
                 body: Some(ClickBody { area: rect(5., 10., 40., 20.), scroll: 30.,
                     spots: vec![
                         spot(rect(0., 30., 40., 10.), ClickPolicy::Left),
@@ -695,19 +790,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let modifier=mouse_chord(w);
-                let native=tray_down(me,Button::Left,x,y);
-                click_foreground_if_requested(h,Button::Left,x,y,native);
-                push(Ev::Press(me,Button::Left,x,y,native,modifier));
+                // Bind the actual topmost published rail in this native
+                // message before any delayed App event or repaint.
+                let scroll=scrollbar_down(me,x,y);
+                let native=if scroll.is_some(){TRAY_DOWN.set(None);CLICK_PENDING.set(None);None}
+                    else{tray_down(me,Button::Left,x,y)};
+                if scroll.is_none(){click_foreground_if_requested(h,Button::Left,x,y,native);}
+                push(Ev::Press(me,Button::Left,x,y,native,modifier,scroll));
             }
             WM_RBUTTONDOWN => {
                 let native=tray_down(me,Button::Right,x,y);
                 click_foreground_if_requested(h,Button::Right,x,y,native);
-                push(Ev::Press(me,Button::Right,x,y,native,MouseChord::Ordinary));
+                push(Ev::Press(me,Button::Right,x,y,native,MouseChord::Ordinary,None));
             }
             WM_MBUTTONDOWN => {
                 TRAY_DOWN.set(None);
                 click_foreground_if_requested(h,Button::Middle,x,y,None);
-                push(Ev::Press(me,Button::Middle,x,y,None,MouseChord::Ordinary));
+                push(Ev::Press(me,Button::Middle,x,y,None,MouseChord::Ordinary,None));
             }
             WM_LBUTTONUP=>{let modifier=mouse_chord(w);push(Ev::Release(me,Button::Left,x,y,tray_up(me,Button::Left,x,y),modifier));},
             WM_RBUTTONUP=>push(Ev::Release(me,Button::Right,x,y,tray_up(me,Button::Right,x,y),MouseChord::Ordinary)),

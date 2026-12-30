@@ -7,7 +7,7 @@ use std::collections::HashSet;
 pub enum Item {
     Weather, Desktop, DiscordMic, DiscordEars, Discord, Layout, Tray, Power,
     Battery(String), LegacyBattery(String), MoreBatteries, HeadsetFallback,
-    Network, Sound, Clock, VirtualDesktop,
+    Network, Sound, Clock, VirtualDesktop, DiscordVoice,
 }
 impl Item {
     const FIXED: &'static [(Self, &'static str)] = &[
@@ -15,7 +15,7 @@ impl Item {
         (Self::DiscordEars,"discord-ears"),(Self::Discord,"discord"),(Self::Layout,"layout"),
         (Self::Tray,"tray"),(Self::Power,"power"),(Self::MoreBatteries,"more-batteries"),
         (Self::HeadsetFallback,"headset-fallback"),(Self::Network,"network"),
-        (Self::Sound,"sound"),(Self::Clock,"clock"),(Self::VirtualDesktop,"virtual-desktops"),
+        (Self::Sound,"sound"),(Self::Clock,"clock"),(Self::VirtualDesktop,"virtual-desktops"),(Self::DiscordVoice,"discord-voice"),
     ];
     pub fn battery(id: Option<&str>, name: &str) -> Self {
         id.map_or_else(||Self::LegacyBattery(name.to_lowercase()), |id|Self::Battery(id.to_owned()))
@@ -39,7 +39,7 @@ impl Item {
     pub fn detach_key(&self) -> Option<&'static str> {
         Some(match self {
             Self::Weather=>"control:weather",Self::Desktop=>"control:desktop",
-            Self::DiscordMic|Self::DiscordEars=>"control:voice",Self::Discord=>"control:discord",
+            Self::DiscordMic|Self::DiscordEars|Self::DiscordVoice=>"control:voice",Self::Discord=>"control:discord",
             Self::Layout=>"control:layout",Self::Tray=>"control:tray",Self::Power=>"control:power",
             Self::HeadsetFallback=>"control:headset",Self::Network=>"control:network",
             Self::Sound=>"control:sound",Self::Clock=>"control:clock",_=>return None,
@@ -47,7 +47,7 @@ impl Item {
     }
     pub fn defaults(batteries: impl IntoIterator<Item=Self>) -> Vec<Self> {
         Self::FIXED[..8].iter().map(|(i,_)|i.clone()).chain(batteries)
-            .chain(Self::FIXED[8..].iter().map(|(i,_)|i.clone()).filter(|i|*i!=Self::VirtualDesktop)).collect()
+            .chain(Self::FIXED[8..].iter().map(|(i,_)|i.clone()).filter(|i|!matches!(i,Self::VirtualDesktop|Self::DiscordVoice))).collect()
     }
 }
 
@@ -85,12 +85,18 @@ impl Order {
     pub fn complete(&self, default: &[Item]) -> Vec<Item> {
         let mut order=self.0.clone();
         let mut next=None;
-        for item in default.iter().rev() {
+        // A grouped item has its own learned slot. On first opt-in use the
+        // earliest legacy voice position, without deleting either old slot.
+        for item in default.iter().rev().filter(|i|**i!=Item::DiscordVoice) {
             let index=match order.iter().position(|key|key==item) {
                 Some(i)=>i,
                 None=>{let i=next.unwrap_or(order.len());order.insert(i,item.clone());i}
             };
             next=Some(index);
+        }
+        if default.contains(&Item::DiscordVoice)&&!order.contains(&Item::DiscordVoice){
+            let at=order.iter().position(|i|matches!(i,Item::DiscordMic|Item::DiscordEars)).unwrap_or(order.len());
+            order.insert(at,Item::DiscordVoice);
         }
         order
     }
@@ -145,6 +151,32 @@ mod tests {
     use Item::*;
     fn mouse(id:&str)->Item {Item::battery(Some(id),"Same name")}
 
+    #[test]
+    fn discord_voice_opt_in_keeps_old_slots_and_learns_one_group_position(){
+        use crate::config::Config;
+        let mut c=Config::parse("[bar]\nstatus_order=[\"discord-ears\",\"clock\",\"discord-mic\",\"weather\"]\ndiscord_mic=false\ndiscord_ears=true\nhidden_controls=[\"control:weather\"]\n");
+        let before=c.clone();let old=c.bar.default_status_order();
+        let original=c.bar.status_order.complete(&old);
+        assert!(!original.contains(&DiscordVoice)&&!c.bar.discord_voice_grouped);
+        assert!(!toml::to_string(&c).unwrap().contains("discord_voice_grouped"));
+        c.bar.discord_voice_grouped=true;let d=c.bar.default_status_order();
+        let projected=c.bar.status_order.complete(&d);
+        assert_eq!(projected.iter().filter(|i|**i!=DiscordVoice).cloned().collect::<Vec<_>>(),original);
+        assert_eq!(projected.iter().position(|i|*i==DiscordVoice).unwrap()+1,projected.iter().position(|i|*i==DiscordEars).unwrap());
+        let visible=projected.iter().filter(|i|matches!(i,DiscordVoice|Clock|Weather)).cloned().collect::<Vec<_>>();
+        assert!(c.bar.status_order.move_before(&d,&visible,&DiscordVoice,Some(&Weather)));
+        let chosen=c.bar.status_order.clone();
+        assert_eq!(c.bar.status_order.complete(&d).iter().filter(|i|matches!(i,DiscordVoice|Clock|Weather)).cloned().collect::<Vec<_>>(),[Clock,DiscordVoice,Weather]);
+        assert_eq!(c.bar.discord_mic,before.bar.discord_mic);assert_eq!(c.bar.discord_ears,before.bar.discord_ears);
+        assert_eq!(c.bar.hidden_controls,before.bar.hidden_controls);assert_eq!(c.bar.tray_groups,before.bar.tray_groups);
+        c.save_workspace("Voice layout".into());
+        let raw=toml::to_string(&c).unwrap();assert_eq!(Config::parse(&raw),c);assert!(Config::downgrade_profile(raw.into_bytes()));
+        assert!(!Config::downgrade_profile(b"[bar]\ndiscord_voice_grouped=1\n".to_vec()));
+        assert!(!Config::downgrade_profile(b"[bar]\nstatus_order=[\"discord-voice\",\"discord-voice\"]\n".to_vec()));
+        c.bar.discord_voice_grouped=false;
+        assert_eq!(c.bar.status_order,chosen);
+        assert_eq!(c.bar.status_order.complete(&old).iter().filter(|i|**i!=DiscordVoice).cloned().collect::<Vec<_>>(),original);
+    }
     #[test]
     fn same_name_pins_move_independently_and_inactive_slots_remain() {
         let (a,b)=(mouse("one"),mouse("two"));

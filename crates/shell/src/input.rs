@@ -54,8 +54,9 @@ pub enum Grab {
     /// source and input window for the entire held gesture.
     SpotifyVolume { win: isize, slot: Slot, rect: Rect, pace: crate::spotify_volume::Drag },
     Text(Field, Slot, Option<WifiPrompt>),
-    /// A captured independent body gutter, never a launch/control press.
-    Scrollbar { win:isize, slot:Slot, what:What, key:crate::views::Key, grip:f32 },
+    /// A captured independent body or Spotify-column gutter, never a
+    /// content action or a player/network command.
+    Scrollbar { win:isize, slot:Slot, what:What, key:crate::views::Key, frame:ScrollFrame, drag:ScrollDrag },
     /// Drag the centre of Settings, keeping the point originally under the pointer.
     Settings(f32, f32),
     /// An app being moved along the bar, with the original relative order
@@ -74,6 +75,55 @@ pub enum Grab {
     Window,
 }
 
+/// The held pointer belongs to the exact composed monitor/surface, not
+/// the next panel or its scaled geometry at the same slot number.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct ScrollFrame{input:isize,show:isize,monitor:isize,epoch:u64,surface:u64,rect:Rect,scale:f32}
+impl ScrollFrame{
+    fn new(screen:&crate::overlay::Overlay,surface:&crate::surface::Surface)->Self{
+        Self{input:screen.input,show:screen.show,monitor:screen.m.id,epoch:win::display_epoch(),surface:surface.scroll_epoch,rect:surface.rect,scale:screen.scale}
+    }
+}
+#[derive(Clone,Debug)]
+pub enum ScrollDrag{
+    Body{rail:crate::scrollbar::Rail,grip:f32},
+    Music{rail:crate::scrollbar::MusicRail,grip:f32,scope:crate::ui::MusicScrollScope},
+}
+impl ScrollDrag{
+    /// This is the exact App press-route construction also exercised by
+    /// the real offscreen Surface fixture. The native map is a separate
+    /// passive receipt; never reinterpret an unmatched current row.
+    pub(crate) fn at(page:&crate::surface::Page,st:&State,x:f32,y:f32,native_rail:&win::RenderedRail)->Option<Self>{
+        let rendered=page.rendered_scroll_rail_at(x,y)?;
+        if &rendered!=native_rail{return None;}
+        let drag=match rendered{
+            win::RenderedRail::Body{rail,offset}=>Self::Body{rail,grip:rail.grip(x,y,offset)?},
+            win::RenderedRail::Music{rail,offset,scope}=>{
+                if st.music_offset[rail.col].min(rail.total-rail.cap)!=offset{return None;}
+                Self::Music{rail,grip:rail.rail.grip(x,y,offset as f32)?,scope}
+            }
+        };
+        drag.matches_paint(page,st).then_some(drag)
+    }
+    pub(crate) fn matches_paint(&self,page:&crate::surface::Page,st:&State)->bool{
+        match self{
+            Self::Body{rail,..}=>page.body_rail()==Some(*rail),
+            Self::Music{rail,scope,..}=>!st.external_media()&&page.music_rail(rail.col)==Some(*rail)
+                &&page.out.music_scroll_scope.as_ref()==Some(scope)&&scope.matches(st)
+                &&crate::views::home::music_row_count(st,rail.col)==rail.total,
+        }
+    }
+}
+fn scroll_capture_current(owner:isize,event_input:isize,native_capture:isize)->bool{
+    owner!=0&&event_input==owner&&native_capture==owner
+}
+#[test]
+fn scrollbar_requires_the_exact_native_capture_not_a_foreign_or_missing_owner(){
+    assert!(scroll_capture_current(17,17,17));
+    for (a,b,c) in [(0,0,0),(17,18,17),(17,17,0),(17,17,18)]{
+        assert!(!scroll_capture_current(a,b,c));
+    }
+}
 const STATUS_SLOT:Slot=Slot::Bar(Island::Status);
 
 #[derive(PartialEq)]
@@ -92,6 +142,21 @@ impl StatusFrame {
     }
 }
 
+fn join_voice_rect(old:&mut Rect,next:Rect)->bool{
+    const EPS:f32=0.1;
+    if (old.w-30.).abs()>EPS||(next.w-30.).abs()>EPS||(old.y-next.y).abs()>EPS
+        ||(old.h-next.h).abs()>EPS||(old.right()-next.x).abs()>EPS{return false;}
+    *old=rect(old.x,old.y,old.w+next.w,old.h);true
+}
+#[test]
+fn grouped_voice_only_joins_its_two_adjacent_nonoverlapping_icons(){
+    let mut r=rect(10.,4.,30.,34.);
+    assert!(!join_voice_rect(&mut r,rect(39.,4.,30.,34.)));
+    assert!(!join_voice_rect(&mut r,rect(40.,5.,30.,34.)));
+    assert!(join_voice_rect(&mut r,rect(40.,4.,30.,34.)));
+    assert_eq!(r,rect(10.,4.,60.,34.));
+    assert!(!join_voice_rect(&mut r,rect(70.,4.,30.,34.)));
+}
 /// The physical input window, exact rendered rows and saved order are a
 /// lease for one drop. It cannot be inherited by a replacement composition.
 pub struct StatusDrag {
@@ -343,9 +408,9 @@ impl App {
                     }
                 }
             }
-            Ev::Press(h,b,x,y,native,modifier)=>{
+            Ev::Press(h,b,x,y,native,modifier,scroll)=>{
                 if self.touch.in_progress(){self.cancel_touch_input();}
-                self.press(h,b,x,y,native,modifier);
+                self.press(h,b,x,y,native,modifier,scroll);
             },
             Ev::Release(h,b,x,y,native,modifier)=>self.release(h,b,x,y,native,modifier),
             // Letting go ourselves also reports this, perhaps after the next press.
@@ -492,9 +557,10 @@ impl App {
                     self.dirty|=topic::VIEW;
                 }
             }
-            Grab::Scrollbar { win,slot,what,key,grip } => {
-                let (win,slot,what,key,grip)=(*win,*slot,what.clone(),key.clone(),*grip);
-                if win!=h || !self.drag_scrollbar(n,slot,&what,&key,y,grip) {win::capture(None);self.let_go();}
+            Grab::Scrollbar { win,slot,what,key,frame,drag } => {
+                let (win,slot,what,key,frame,drag)=(*win,*slot,what.clone(),key.clone(),*frame,drag.clone());
+                if !scroll_capture_current(win,h,util::id(unsafe{GetCapture()}))
+                    ||!self.drag_scrollbar(n,slot,&what,&key,frame,&drag,y){self.cancel_scrollbar_drag();}
             }
             Grab::SpotifyVolume { win, .. } => {
                 if *win == h && util::id(unsafe { GetCapture() }) == h {
@@ -761,7 +827,7 @@ impl App {
     pub(crate) fn retire_shift_click(&mut self){
         if let Grab::Press{shift_click,..}=&mut self.grab{shift_click.retire();}
     }
-    fn press(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayDown>,modifier:MouseChord) {
+    fn press(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayDown>,modifier:MouseChord,scroll:Option<win::ScrollDown>) {
         let Some(n)=self.index(h)else{return;};
         let touch_tap=self.touch.action_point.is_some();
         if self.cancel_status_drag(){return;}
@@ -775,6 +841,7 @@ impl App {
             win::capture(None);
             return self.let_go();
         }
+        let pixels=(x,y);
         let (x, y) = self.screens[n].point(x, y);
         if self.touch.action_point.is_none(){self.point(n, Some((x, y)));}
         self.hide_tip();
@@ -786,22 +853,37 @@ impl App {
             // The menu was in the way of whatever is under it: this click only closed it.
             return;
         }
-        if self.touch.action_point.is_none()&&button==Button::Left {
-            let scrollbar=hit.and_then(|(slot,_)| {
-                let s=self.screens[n].surface(slot)?;
-                let (lx,ly)=s.local(x,y)?;
-                Some((slot,s.what.clone(),s.page.scrollbar_at(lx,ly)?))
-            });
-            if let Some((slot,what,grip))=scrollbar {
-                // The rail is a passive blank margin and does not activate or
-                // launch underlying content, including on mouse-up elsewhere.
-                self.reveal=false;
-                win::capture(Some(h));
-                let key=crate::views::key(&self.st,&what);
-                self.grab=Grab::Scrollbar{win:h,slot,what:what.clone(),key:key.clone(),grip};
-                self.drag_scrollbar(n,slot,&what,&key,y,grip);
-                self.watch_outside();
-                return;
+        if self.touch.action_point.is_none()&&button==Button::Left{
+            let current=win::scrollbar_down(h,pixels.0,pixels.1);
+            match win::scroll_press(scroll.as_ref(),current.as_ref()){
+                win::ScrollPress::Ordinary=>{},
+                win::ScrollPress::Stale=>return,
+                win::ScrollPress::Bound(down)=>{
+                    let scrollbar=hit.and_then(|(slot,_)|{
+                        let screen=&self.screens[n];let s=screen.surface(slot)?;
+                        let(lx,ly)=s.local(x,y)?;let frame=ScrollFrame::new(screen,s);
+                        if !down.matches_frame(frame.input,frame.epoch,frame.rect,frame.scale,frame.surface){return None;}
+                        let drag=ScrollDrag::at(&s.page,&self.st,lx,ly,&down.rail)?;
+                        Some((slot,s.what.clone(),frame,drag))
+                    });
+                    if let Some((slot,what,frame,drag))=scrollbar{
+                        // Passive rail: capture only this exact real input window.
+                        // Never activate an app, re-page Spotify or borrow focus.
+                        self.reveal=false;
+                        let capture=util::id(unsafe{GetCapture()});
+                        if capture!=0&&capture!=h{return;} // never steal another gesture's native capture
+                        if capture==0{win::capture(Some(h));}
+                        if scroll_capture_current(h,h,util::id(unsafe{GetCapture()})){
+                            let key=crate::views::key(&self.st,&what);
+                            self.grab=Grab::Scrollbar{win:h,slot,what:what.clone(),key:key.clone(),frame,drag:drag.clone()};
+                            if !self.drag_scrollbar(n,slot,&what,&key,frame,&drag,y){self.cancel_scrollbar_drag();}
+                            self.watch_outside();
+                        }
+                    }
+                    // Old rail with obsolete actual composition is not
+                    // permission to click a replacement row.
+                    return;
+                }
             }
         }
         let grip = self.screens[n].island_grip_at(&self.st, x, y);
@@ -942,19 +1024,63 @@ impl App {
         };
         self.watch_outside();
     }
-    fn drag_scrollbar(&mut self,n:usize,slot:Slot,what:&What,key:&crate::views::Key,y:f32,grip:f32)->bool {
-        if crate::views::key(&self.st,what)!=*key {return false;}
-        if self.screens[n].surface(slot).is_none_or(|s| &s.what!=what) {return false;}
-        self.screens[n].with(&self.st,self.motion,slot,|cx,s| {
-            let local_y=y-s.rect.y;
-            s.page.drag_scrollbar(cx,what,local_y,grip)
-        }).is_some_and(|r|r.unwrap_or(false))
+    fn scrollbar_paint_current(&self,n:usize,slot:Slot,what:&What,key:&crate::views::Key,frame:ScrollFrame,drag:&ScrollDrag)->bool{
+        let Some(screen)=self.screens.get(n)else{return false;};
+        let Some(s)=screen.surface(slot)else{return false;};
+        let logical=match slot{
+            Slot::Menu=>self.shown.menu.as_ref().is_some_and(|p|p.monitor==frame.monitor&&p.what==*what),
+            Slot::Bar(i) if matches!(what,What::Island(_))=>screen.side.shows(i)&&self.st.bar_shows(frame.monitor,i),
+            _=>self.shown.panel.as_ref().is_some_and(|p|p.monitor==frame.monitor&&p.what==*what),
+        };
+        let visible=|h|unsafe{use windows::Win32::UI::WindowsAndMessaging::{IsIconic,IsWindowVisible};
+            h!=0&&IsWindowVisible(util::hwnd(h)).as_bool()&&!IsIconic(util::hwnd(h)).as_bool()};
+        logical&&self.local_anchor_inputs_current()&&screen.profile_inputs_ready()&&screen.side!=Side::Gone
+            &&visible(frame.input)&&visible(frame.show)&&frame.surface!=0
+            &&(self.shown.menu.is_none()||slot==Slot::Menu)&&s.what==*what&&crate::views::key(&self.st,what)==*key
+            &&ScrollFrame::new(screen,s)==frame
+            &&!win::hibernate_invalidation_pending(frame.input,frame.show,|_,_|true)
+            &&drag.matches_paint(&s.page,&self.st)
     }
-    fn end_scrollbar(&mut self,win:isize,slot:Slot,what:&What,key:&crate::views::Key) {
-        if crate::views::key(&self.st,what)!=*key {return;}
-        if let Some(n)=self.index(win) {
-            if let Some(s)=self.screens[n].surface(slot).filter(|s|&s.what==what) {let _=s.page.release_scrollbar();}
+    fn drag_scrollbar(&mut self,n:usize,slot:Slot,what:&What,key:&crate::views::Key,frame:ScrollFrame,drag:&ScrollDrag,y:f32)->bool{
+        if !self.scrollbar_paint_current(n,slot,what,key,frame,drag){return false;}
+        let local_y=y-frame.rect.y;
+        match drag{
+            ScrollDrag::Body{grip,..}=>self.screens[n].with(&self.st,self.motion,slot,|cx,s|{
+                s.page.drag_scrollbar(cx,what,local_y,*grip)
+            }).is_some_and(|r|r.unwrap_or(false)),
+            ScrollDrag::Music{rail,grip,..}=>{
+                let Some(to)=rail.offset(local_y,*grip)else{return false;};
+                if self.st.music_offset[rail.col]!=to{
+                    self.st.music_offset[rail.col]=to;self.dirty|=topic::MEDIA;
+                }
+                true
+            }
         }
+    }
+    fn end_scrollbar(&mut self,win:isize,slot:Slot,what:&What,key:&crate::views::Key,frame:ScrollFrame,drag:&ScrollDrag){
+        let ScrollDrag::Body{rail,..}=drag else{return;};
+        if let Some(screen)=self.index(win).and_then(|n|self.screens.get(n)){
+            // Reset only the same composed thumb's visual feedback, even if
+            // a native visibility event has already revoked scrolling.
+            if let Some(s)=screen.surface(slot).filter(|s|s.what==*what&&crate::views::key(&self.st,what)==*key
+                &&ScrollFrame::new(screen,s)==frame&&s.page.body_rail()==Some(*rail)){
+                let _=s.page.release_scrollbar();
+            }
+        }
+    }
+    pub(crate) fn cancel_scrollbar_drag(&mut self){
+        let Grab::Scrollbar{win,..}=&self.grab else{return;};let owner=*win;
+        if util::id(unsafe{GetCapture()})==owner{win::capture(None);}
+        self.let_go();
+    }
+    pub(crate) fn cancel_scrollbars_on(&mut self,monitors:&[isize]){
+        if matches!(&self.grab,Grab::Scrollbar{frame,..} if monitors.contains(&frame.monitor)){self.cancel_scrollbar_drag();}
+    }
+    pub(crate) fn retire_stale_scrollbar(&mut self){
+        let stale=matches!(&self.grab,Grab::Scrollbar{win,slot,what,key,frame,drag,..}
+            if !scroll_capture_current(*win,*win,util::id(unsafe{GetCapture()}))
+                ||self.index(*win).is_none_or(|n|!self.scrollbar_paint_current(n,*slot,what,key,*frame,drag)));
+        if stale{self.cancel_scrollbar_drag();}
     }
     /// What was pressed gives way and lights up at that point; `None` when it is let go.
     fn feel(&mut self, n: usize, slot: Slot, place: Place, at: Option<(f32, f32)>) {
@@ -1005,8 +1131,13 @@ impl App {
         let status_captured=matches!(&self.grab,Grab::Status(drag) if drag.win==h&&self.status_drag_current(drag));
         let local_captured=matches!(&self.grab,Grab::LocalIsland(drag) if drag.frame.input==h&&self.local_anchor_drag_current(drag));
         let shift_captured=matches!(&self.grab,Grab::Press{win,shift_click,..} if *win==h&&shift_click.armed())&&util::id(unsafe{GetCapture()})==h;
+        let native_capture=util::id(unsafe{GetCapture()});
+        let scrollbar_captured=matches!(&self.grab,Grab::Scrollbar{win,..}
+            if button==Button::Left&&scroll_capture_current(*win,h,native_capture));
+        let scrollbar_owned=matches!(&self.grab,Grab::Scrollbar{win,..} if scroll_capture_current(*win,*win,native_capture));
         let grab = std::mem::replace(&mut self.grab, Grab::None);
-        if self.touch.action_point.is_some(){win::release_touch_capture(h);}else{win::capture(None);}
+        if self.touch.action_point.is_some(){win::release_touch_capture(h);}
+        else if !matches!(&grab,Grab::Scrollbar{..})||scrollbar_owned{win::capture(None);}
         match grab {
             Grab::Press {win,slot,place,label,search,button:b,tray,local_headset_menu,status,shift_click,x:px,y:py,..} if win==h&&b==button=>{
                 self.squeeze(n, slot, false);
@@ -1068,9 +1199,9 @@ impl App {
                 self.feel(n, slot, place, None);
             }
             Grab::BookGrip(..)=>{self.book_save();}
-            Grab::Scrollbar{win,slot,what,key,grip} => {
-                if win==h && button==Button::Left {self.drag_scrollbar(n,slot,&what,&key,y,grip);}
-                self.end_scrollbar(win,slot,&what,&key);
+            Grab::Scrollbar{win,slot,what,key,frame,drag} => {
+                if scrollbar_captured{self.drag_scrollbar(n,slot,&what,&key,frame,&drag,y);}
+                self.end_scrollbar(win,slot,&what,&key,frame,&drag);
             }
             Grab::SpotifyVolume { win, slot, rect, pace } => {
                 let commit = spotify_captured && win == h && button == Button::Left;
@@ -1154,7 +1285,7 @@ impl App {
                     self.feel(n, slot, place, None);
                 }
             }
-            Grab::Scrollbar{win,slot,what,key,..} => self.end_scrollbar(win,slot,&what,&key),
+            Grab::Scrollbar{win,slot,what,key,frame,drag} => self.end_scrollbar(win,slot,&what,&key,frame,&drag),
             Grab::SpotifyVolume { win, slot, rect, pace } => {
                 // Capture loss is not a proved mouse-up for this gesture.
                 // Retire its unsent target; already queued writes are not replayed.
@@ -1391,7 +1522,8 @@ impl App {
             self.say(tr("Spotify volume"), tr("Playback moved to another device. Try again."));
             return;
         }
-        let id=crate::spotify::request_volume(&self.link,source.clone(),percent,self.st.spotify.control_view,self.st.spotify.auth,self.st.spotify.volume_deadline());
+        let Some(provider)=self.st.spotify.provider else{return;};
+        let Some(id)=crate::spotify::request_volume(&self.link,source.clone(),percent,self.st.spotify.control_view,self.st.spotify.auth,provider,self.st.spotify.volume_deadline())else{return;};
         self.st.spotify_volume.sent(id, source, percent, actual);
     }
 
@@ -1548,7 +1680,7 @@ impl App {
         };
         if !visible(s.input)||!visible(s.show){return None;}
         let surface=s.surface(STATUS_SLOT).filter(|s|s.what==What::Island(Island::Status))?;
-        let mut rows=Vec::new();
+        let mut rows:Vec<(StatusItem,Rect)>=Vec::new();
         let mut seen=std::collections::HashSet::new();
         for p in surface.page.order(){
             let Some((spot,r))=s.spot(STATUS_SLOT,p)else{continue;};
@@ -1556,8 +1688,15 @@ impl App {
             if !spot.native_tray_snapshot_current(&self.st){continue;}
             if ![r.x,r.y,r.w,r.h].into_iter().all(f32::is_finite)||r.w<=0.||r.h<=0. {return None;}
             if s.hit(&self.st,r.cx(),r.cy())!=Some((STATUS_SLOT,Some(p))) {continue;}
-            if !seen.insert(key.clone()){return None;}
-            rows.push((key.clone(),r));
+            if *key==StatusItem::DiscordVoice&&(!self.st.cfg.bar.discord_voice_grouped||spot.drag.as_deref()!=Some("control:voice")){return None;}
+            if !seen.insert(key.clone()){
+                // The two independently clickable icons are one contiguous
+                // reorder receipt only in explicitly grouped Discord Voice.
+                if !self.st.cfg.bar.discord_voice_grouped||*key!=StatusItem::DiscordVoice
+                    ||spot.drag.as_deref()!=Some("control:voice"){return None;}
+                let (last,old)=rows.last_mut()?;
+                if &*last!=key||!join_voice_rect(old,r){return None;}
+            }else{rows.push((key.clone(),r));}
         }
         let vertical=crate::layout::vertical(&self.st,s.ctx);
         rows.sort_by(|(_,a),(_,b)|axis_center(*a,vertical).total_cmp(&axis_center(*b,vertical)));
@@ -1601,6 +1740,7 @@ impl App {
     /// an Apps preview; do not turn a retiring coordinate into a pin write.
     pub(crate) fn cancel_side_geometry_gesture(&mut self){
         if matches!(self.grab,Grab::None){return;}
+        if matches!(self.grab,Grab::Scrollbar{..}){self.cancel_scrollbar_drag();return;}
         // Unlike a real release, admission retirement cannot send a pending
         // seek, apply preview scale, or save note content through the grip.
         // Already-issued continuous mixer/brightness edits are not undone.

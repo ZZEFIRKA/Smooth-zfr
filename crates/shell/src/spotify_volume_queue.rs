@@ -12,6 +12,7 @@ impl<T> Latest<T>{
         if self.next.is_none(){self.scheduled=false;}
         self.next.take()
     }
+    pub fn pending(&self)->Option<&T>{self.next.as_ref()}
     pub fn failed_wake(&mut self){self.next=None;self.scheduled=false;}
 }
 
@@ -20,7 +21,9 @@ fn latest_absolute_volume_has_one_marker_until_drain(){
     let mut slot=Latest::new();
     assert!(slot.submit(10));assert!(!slot.submit(11));
     assert_eq!(slot.take(),Some(11)); // in flight
+    assert_eq!(slot.pending(),None);
     for v in 12..100{assert!(!slot.submit(v));}
+    assert_eq!(slot.pending(),Some(&99));
     assert_eq!(slot.take(),Some(99));
     assert!(!slot.submit(100));
     assert_eq!(slot.take(),Some(100));

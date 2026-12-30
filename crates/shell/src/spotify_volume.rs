@@ -81,6 +81,52 @@ impl<Auth: Copy+Eq> Denied<Auth> {
     }
 }
 pub fn denied_put(method:&str,code:u32)->bool { method=="PUT"&&code==403 }
+
+/// A live explicit absolute intent is not a no-op merely because the
+/// preceding GET already reports that scalar: a previous accepted PUT may
+/// still be applying. Only a retired/superseded intent is omitted.
+pub fn admitted_absolute(requested:u8,_measured_before:u8,current:bool,superseded:bool)->Option<u8>{
+    (current&&!superseded).then_some(requested.min(100))
+}
+#[test]
+fn new_same_level_absolute_intent_is_not_skipped_while_previous_write_can_lag(){
+    assert_eq!(admitted_absolute(15,55,true,false),Some(15));
+    assert_eq!(admitted_absolute(55,55,true,false),Some(55));
+    assert_eq!(admitted_absolute(55,55,true,true),None);
+    assert_eq!(admitted_absolute(55,55,false,false),None);
+}
+
+/// Player endpoints can acknowledge a write before the device reports it.
+/// Read-only verification has a small bounded schedule; no repeated PUT.
+/// A measured different value is not proof of quantization or rejection.
+pub struct ReadbackPlan {requested:u8,attempts:usize,started:std::time::Instant}
+impl ReadbackPlan {
+    pub fn new(requested:u8,started:std::time::Instant)->Self{Self{requested:requested.min(100),attempts:0,started}}
+    pub fn next(&mut self,now:std::time::Instant)->Option<std::time::Duration>{
+        use std::time::Duration;
+        let delay=*([0,250,750,1750].get(self.attempts)?) as u64;
+        if self.attempts>0&&now.checked_duration_since(self.started)? >= Duration::from_secs(3){return None;}
+        self.attempts+=1;Some((self.started+Duration::from_millis(delay)).saturating_duration_since(now))
+    }
+    pub fn confirmed(&self,measured:u8)->bool{self.requested==measured}
+}
+#[test]
+fn accepted_volume_confirmation_waits_for_a_real_match_without_repeating_the_write(){
+    use std::time::{Duration,Instant};
+    let t=Instant::now();let mut plan=ReadbackPlan::new(15,t);
+    assert_eq!(plan.next(t),Some(Duration::ZERO));assert!(!plan.confirmed(55));
+    assert_eq!(plan.next(t),Some(Duration::from_millis(250)));assert!(!plan.confirmed(55));
+    assert_eq!(plan.next(t+Duration::from_millis(250)),Some(Duration::from_millis(500)));assert!(plan.confirmed(15));
+    let mut persistent=ReadbackPlan::new(15,t);
+    for _ in 0..4{assert!(persistent.next(t).is_some());assert!(!persistent.confirmed(55));}
+    assert!(persistent.next(t).is_none());
+    let mut slow=ReadbackPlan::new(15,t);assert!(slow.next(t).is_some());assert!(slow.next(t+Duration::from_secs(3)).is_none());
+    // New B wants 55 while accepted A15 has not landed; its preflight 55
+    // is not a completion receipt. B must send its own explicit intent,
+    // then verify from actual post-write data (which can still report A).
+    let mut b=ReadbackPlan::new(55,t);assert!(b.next(t).is_some());assert!(!b.confirmed(15));
+    assert!(b.confirmed(55));
+}
 pub fn retry_delay(header:Option<i64>)->i64 { header.unwrap_or(120).max(1) }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ProviderKey { pub web:bool, pub view:u64, pub revision:u64 }

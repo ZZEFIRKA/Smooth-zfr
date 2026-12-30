@@ -560,6 +560,9 @@ pub struct Bar {
     pub discord_placed:bool,
     pub discord_mic:bool,
     pub discord_ears:bool,
+    /// A single movable Discord Voice item; individual controls and old positions remain intact.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub discord_voice_grouped:bool,
     pub hidden_controls: Vec<String>,
     pub wireless_icons: bool,
     pub sharp_tray: bool,
@@ -961,7 +964,7 @@ impl Default for Bar {
             virtual_desktop_indicator: false,
             tray_groups: vec![],
             positions: vec![IslandPosition{island:Status,anchor:IslandAnchor::Right}],
-            wheel_audio:true,discord_enabled:true, discord_mode:0,discord_placed:false,discord_mic:false,discord_ears:true,
+            wheel_audio:true,discord_enabled:true, discord_mode:0,discord_placed:false,discord_mic:false,discord_ears:true,discord_voice_grouped:false,
             hidden_controls: vec!["control:network".into(),"control:power".into()],
             wireless_icons: true,
             sharp_tray: true,
@@ -988,6 +991,10 @@ impl Bar {
     pub fn default_status_order(&self)->Vec<crate::status_order::Item>{
         use crate::status_order::Item;
         let mut order=Item::defaults(self.battery_pins.iter().map(|pin|Item::battery(pin.id.as_deref(),&pin.name)));
+        if self.discord_voice_grouped {
+            let at=order.iter().position(|item|*item==Item::DiscordMic).unwrap_or(order.len());
+            order.insert(at,Item::DiscordVoice);
+        }
         if self.virtual_desktop_indicator {
             let at=order.iter().position(|item|*item==Item::Clock).unwrap_or(order.len());
             order.insert(at,Item::VirtualDesktop);
@@ -1406,8 +1413,9 @@ impl Config {
         fn remove_desktop_slot(table:&mut toml::Table)->bool{
             let Some(value)=table.get_mut("status_order")else{return true;};
             let Some(rows)=value.as_array_mut()else{return false;};
-            if !rows.iter().all(|v|v.as_str().is_some())||rows.iter().filter(|v|v.as_str()==Some("virtual-desktops")).count()>1{return false;}
-            rows.retain(|v|v.as_str()!=Some("virtual-desktops"));true
+            if !rows.iter().all(|v|v.as_str().is_some())
+                ||["virtual-desktops","discord-voice"].into_iter().any(|key|rows.iter().filter(|v|v.as_str()==Some(key)).count()>1){return false;}
+            rows.retain(|v|!matches!(v.as_str(),Some("virtual-desktops"|"discord-voice")));true
         }
         fn projected_desktop_slots(root:&mut toml::Table)->bool{
             if let Some(Table(bar))=root.get_mut("bar"){
@@ -1449,7 +1457,7 @@ impl Config {
         // Accept only their exact known booleans; never extend the frozen old shape or
         // drop an unknown nested layout field. The raw backup keeps the key.
         if let Some(Table(bar))=original.get_mut("bar"){
-            for reviewed in ["locked","song_progress","bits"]{
+            for reviewed in ["locked","song_progress","bits","discord_voice_grouped"]{
                 if let Some(extra)=bar.remove(reviewed){if extra.as_bool().is_none(){return false;}}
             }
             // Idle appearance is strictly global and additive. Preserve the

@@ -7,6 +7,7 @@ pub mod apps;
 pub mod audio;
 pub mod clipboard;
 pub mod desktop_index;
+pub mod discord_owner;
 mod counters;
 pub mod gpu;
 pub mod elevated_input;

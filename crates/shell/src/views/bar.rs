@@ -896,10 +896,12 @@ pub(crate) fn tray_source(st: &State, island: Island, idx: usize, marker: Option
         !icon.hidden || st.cfg.bar.show_hidden_tray, icon.of_windows())
 }
 
-fn voice_buttons(f:&mut Flow,st:&State,v:crate::discord::Voice,detached:bool){
-    for ears in [false,true] {voice_button(f,st,v,ears,detached,false);}
+fn voice_buttons(f:&mut Flow,st:&State,v:crate::discord::Voice,draggable:bool,status:Option<StatusItem>){
+    let grouped=st.cfg.bar.discord_voice_grouped;
+    if grouped&&(st.cfg.bar.discord_mic||st.cfg.bar.discord_ears){f.next_row();}
+    for ears in [false,true] {voice_button(f,st,v,ears,draggable,status.clone(),!grouped);}
 }
-fn voice_button(f:&mut Flow,st:&State,v:crate::discord::Voice,ears:bool,draggable:bool,status:bool){
+fn voice_button(f:&mut Flow,st:&State,v:crate::discord::Voice,ears:bool,draggable:bool,status:Option<StatusItem>,new_row:bool){
     if !(if ears{st.cfg.bar.discord_ears}else{st.cfg.bar.discord_mic}) {return}
     let value=v.value(ears);
     let caption=match (ears,value){
@@ -907,7 +909,7 @@ fn voice_button(f:&mut Flow,st:&State,v:crate::discord::Voice,ears:bool,draggabl
         (true,Some(true))=>tr("Undeafen"),(true,_)=>tr("Deafen"),
         (false,Some(true))=>tr("Unmute microphone"),(false,_)=>tr("Mute microphone"),
     };
-    f.next_row();
+    if new_row{f.next_row();}
     f.add(30.,|ui,r|{
         let c=ui.c;
         let col=match value{Some(true)=>c.bad,Some(false)=>c.text,None=>c.faint};
@@ -915,10 +917,12 @@ fn voice_button(f:&mut Flow,st:&State,v:crate::discord::Voice,ears:bool,draggabl
         if !ears && value==Some(true){
             ui.p.segment((r.cx()-7.,r.cy()+7.),(r.cx()+7.,r.cy()-7.),2.,c.bad);
         }
-        let s=ui.spot(r.center(30.,34.),caption,10.,if value.is_some(){Act::Discord(v,ears)}else{Act::None});
-        s.tip=Some(format!("Discord · {caption}"));
+        // A vertical Apps row is only 30 DIP tall; do not overlap its neighbour.
+        let hit=r.center(30.0f32.min(r.w),34.0f32.min(r.h));
+        let s=ui.spot(hit,caption,10.,if value.is_some(){Act::Discord(v,ears)}else{Act::None});
+        s.tip=Some(format!("{} · {caption}",tr("Discord Voice")));
         if draggable {s.drag=Some("control:voice".into());s.alt=Act::Open(What::Menu(Menu::Bar));}
-        if status {s.status=Some(if ears{StatusItem::DiscordEars}else{StatusItem::DiscordMic});}
+        s.status=status;
     });
 }
 fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
@@ -1006,8 +1010,11 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
             Desktop=>if bar.desktop_button{
                 chunk(f,tr("Show desktop"),String::new(),Act::ShowDesktop,&mut |f|f.icon('\u{E7F4}',15.0,c.text));
             },
-            DiscordMic|DiscordEars=>if let Some(v)=voice.filter(|_|bar.discord_mode==0){
-                voice_button(f,st,v,*item==DiscordEars,true,only.is_none());
+            DiscordMic|DiscordEars=>if let Some(v)=voice.filter(|_|bar.discord_mode==0&&!bar.discord_voice_grouped){
+                voice_button(f,st,v,*item==DiscordEars,true,only.is_none().then(||item.clone()),true);
+            },
+            DiscordVoice=>if let Some(v)=voice.filter(|_|bar.discord_mode==0&&bar.discord_voice_grouped){
+                voice_buttons(f,st,v,true,only.is_none().then_some(DiscordVoice));
             },
             Discord=>if let Some(v)=voice{
                 let label=match v.muted{Some(false)=>tr("Unmuted"),Some(true)=>tr("Muted"),None=>tr("Discord controls unavailable")};
@@ -1164,7 +1171,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         });
         if let Some(v)=st.discord.filter(|v|st.cfg.bar.discord_enabled && t.windows.contains(&v.hwnd) && match st.cfg.bar.discord_mode{
             1=>st.discord_hover==Some(ctx.monitor),2=>v.call,_=>false
-        }) { voice_buttons(f,st,v,false); }
+        }) { voice_buttons(f,st,v,false,None); }
     }
     if n < tasks.len() {
         f.add(SLOT, |ui, r| {
@@ -2387,6 +2394,52 @@ mod tests {
             }
         }
         smooth_core::i18n::set_language(Lang::En);Ok(())
+    }
+
+    #[test]
+    #[ignore="Windows synthetic offscreen Discord voice layout; no account or native UIA"]
+    fn discord_voice_is_one_ordered_item_with_two_distinct_icons_and_no_unavailable_action()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::discord_voice_is_one_ordered_item_with_two_distinct_icons_and_no_unavailable_action")){return Ok(());}
+        use crate::discord::Voice;
+        use smooth_core::config::Lang;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        let mut st=State::new(Default::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        let v=Voice{hwnd:10,pid:2,muted:Some(false),deaf:Some(true),call:true,instance:None};
+        st.discord=Some(v);st.cfg.bar.discord_mic=true;st.cfg.bar.discord_ears=true;
+        let ctx=Ctx{apps:1,monitor:1,w:1920.,h:1080.};
+        let render=|st:&State,side:bool,island_id:Island|->windows::core::Result<Vec<Spot>>{
+            let (w,h)=size_for(st,&gfx.shared,ctx,island_id,side);let mut spots=Vec::new();
+            gfx.offscreen(w.ceil()as u32,h.ceil()as u32,1.,|p|{
+                let mut ui=Ui::new(p,st,ctx);let (down,rows)=column(side,island_id);let row_h=height(st);
+                island(&mut Flow{ui:Some(&mut ui),sh:&gfx.shared,c:st.island_palette(),x:0.,down,rows,y:0.,widest:0.,h:row_h},st,ctx,island_id,side);
+                spots=ui.out.spots.into_iter().filter(|s|s.drag.as_deref()==Some("control:voice")).collect();
+                assert!(spots.iter().all(|s|s.r.x>=0.&&s.r.y>=0.&&s.r.right()<=w+0.1&&s.r.bottom()<=h+0.1));
+            })?;Ok(spots)
+        };
+        for side in [false,true]{
+            st.cfg.bar.discord_voice_grouped=false;let old=render(&st,side,Island::Status)?;
+            assert_eq!(old.iter().filter_map(|s|s.status.clone()).collect::<Vec<_>>(),[StatusItem::DiscordMic,StatusItem::DiscordEars]);
+            st.cfg.bar.discord_voice_grouped=true;let grouped=render(&st,side,Island::Status)?;
+            assert_eq!(grouped.len(),2);assert!(grouped.iter().all(|s|s.status==Some(StatusItem::DiscordVoice)));
+            assert!(matches!(grouped[0].act,Act::Discord(x,false) if x==v));assert!(matches!(grouped[1].act,Act::Discord(x,true) if x==v));
+            assert!(grouped[0].r.right()<=grouped[1].r.x+0.1&&grouped[0].r.y==grouped[1].r.y);
+            st.discord=Some(Voice{muted:None,..v});let lost=render(&st,side,Island::Status)?;
+            assert!(matches!(lost[0].act,Act::None)&&matches!(lost[1].act,Act::Discord(_,true)));
+            assert_eq!(lost.iter().map(|s|s.r).collect::<Vec<_>>(),grouped.iter().map(|s|s.r).collect::<Vec<_>>());
+            st.discord=Some(v);st.cfg.bar.discord_mic=false;let one=render(&st,side,Island::Status)?;assert_eq!(one.len(),1);
+            assert!(matches!(one[0].act,Act::Discord(_,true)));st.cfg.bar.discord_mic=true;
+            st.cfg.bar.hidden_controls.push("control:voice".into());assert!(render(&st,side,Island::Status)?.is_empty());
+            st.cfg.bar.hidden_controls.retain(|k|k!="control:voice");
+            let id=st.cfg.bar.place_tray_icon("control:voice".into(),None,None).unwrap();
+            assert!(render(&st,side,Island::Status)?.is_empty());let detached=render(&st,side,Island::TrayGroup(id))?;
+            assert_eq!(detached.len(),2);assert!(detached.iter().all(|s|s.status.is_none()));assert!(detached[0].r.right()<=detached[1].r.x+0.1);
+            st.cfg.bar.remove_tray_group(id);
+        }
+        Ok(())
     }
 
     #[test]

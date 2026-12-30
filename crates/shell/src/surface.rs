@@ -294,14 +294,19 @@ impl Body {
     }
     /// Put the mark on the right edge where the scrolling has got to.
     fn mark(&self, k: f32, spring: Option<Spring>) -> Result<()> {
-        let Some(thumb) = crate::scrollbar::thumb(self.area.h,self.total,self.scroll) else {
+        let Some(mark)=self.rail().and_then(|r|r.mark(self.scroll,4.0))else{
+            // A wheel-only view must not paint an apparently draggable
+            // strip over actual content when it has no safe independent lane.
+            self.thumb.StopAnimation(h!("Opacity"))?;
             self.thumb.SetOpacity(0.0)?;
             return self.thumb.SetSize(Vector2 {X:0.0,Y:0.0});
         };
-        let width = if self.rail_width > 0.0 {4.0} else {3.0};
-        let x = if self.rail_width > 0.0 {self.area.w+(self.rail_width-width)/2.0} else {(self.area.w-4.0).max(0.0)};
-        self.thumb.SetSize(Vector2 { X: (width*k).round(), Y: thumb.height*k })?;
-        glide(&self.thumb,(x*k).round(),thumb.top*k,spring)
+        let x=mark.x-self.area.x;let y=mark.y-self.area.y;
+        self.thumb.SetSize(Vector2 { X: (mark.w*k).round().max(1.), Y: mark.h*k })?;
+        glide(&self.thumb,(x*k).round(),y*k,spring)
+    }
+    fn rail(&self)->Option<crate::scrollbar::Rail>{
+        crate::scrollbar::Rail::body(self.area,self.rail_width,self.total)
     }
     fn go(&mut self, cx: &Cx, w: &What, to: f32, spring: Option<Spring>) -> Result<()> {
         let to = to.clamp(0.0, self.limit());
@@ -313,6 +318,7 @@ impl Body {
         glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
         // Show for a moment where we are.
         self.mark(cx.scale, spring)?;
+        if self.rail().is_none(){return Ok(());}
         if cx.motion.reduced { return self.thumb.SetOpacity(if self.rail_width > 0.0 {0.45}else{0.0}); }
         let a = cx.gfx.compositor.CreateScalarKeyFrameAnimation()?;
         for (t, v) in [(0.1, 1.0), (0.6, 1.0), (1.0, if self.rail_width > 0.0 {0.45} else {0.0})] {
@@ -823,12 +829,13 @@ impl Page {
     }
     /// Snapshot the same exact spot/body geometry used by hit(), including the scroll
     /// position and occluding passive spots. WndProc can read it without borrowing App.
-    pub(crate) fn click_page(&self, classify: impl Fn(&Spot) -> crate::win::ClickPolicy, drop:impl Fn(&Act)->crate::drop_policy::Policy, stash:Option<(Rect,crate::drop_policy::Policy)>) -> crate::win::ClickPage {
+    pub(crate) fn click_page(&self, scroll_epoch:u64,classify: impl Fn(&Spot) -> crate::win::ClickPolicy, drop:impl Fn(&Act)->crate::drop_policy::Policy, stash:Option<(Rect,crate::drop_policy::Policy)>) -> crate::win::ClickPage {
         use crate::win::{ClickBody, ClickPage, ClickSpot};
         let spots = |out: &Out| out.spots.iter().map(|s| ClickSpot { native_tray:s.native_tray, rect: s.r, policy: classify(s), drop:drop(&s.act) }).collect();
         ClickPage {
             chrome: spots(&self.out),
             body: self.body.as_ref().map(|b| ClickBody { area: b.area, scroll: b.scroll, spots: spots(&b.out) }),
+            rails:self.rendered_scroll_rails(),scroll_epoch,
             stash,
         }
     }
@@ -992,15 +999,35 @@ impl Page {
             None => Ok(()),
         }
     }
+    /// The exact independent rails must be safe over their entire track,
+    /// not just at the current thumb. No action gets masked by a rail.
+    fn rail_clear(&self,r:Rect)->bool{
+        !self.out.spots.iter().any(|s|s.r.x<r.right()&&s.r.right()>r.x&&s.r.y<r.bottom()&&s.r.bottom()>r.y)
+    }
+    pub(crate) fn body_rail(&self)->Option<crate::scrollbar::Rail>{
+        self.body.as_ref()?.rail().filter(|r|self.rail_clear(r.track))
+    }
+    pub(crate) fn music_rail(&self,col:usize)->Option<crate::scrollbar::MusicRail>{
+        self.out.music_rails.get(col).copied().flatten().filter(|r|r.col==col&&self.rail_clear(r.rail.track))
+    }
+    pub(crate) fn rendered_scroll_rails(&self)->Vec<crate::win::RenderedRail>{
+        use crate::win::RenderedRail;
+        self.body_rail().and_then(|rail|Some(RenderedRail::Body{rail,offset:self.body.as_ref()?.scroll})).into_iter()
+            .chain((0..3).filter_map(|col|Some(RenderedRail::Music{rail:self.music_rail(col)?,
+                offset:self.out.music_rail_offsets[col],scope:self.out.music_scroll_scope.clone()?}))).collect()
+    }
+    pub(crate) fn rendered_scroll_rail_at(&self,x:f32,y:f32)->Option<crate::win::RenderedRail>{
+        self.rendered_scroll_rails().into_iter().find(|r|r.track().contains(x,y))
+    }
     /// The independent rail never masks an actual content or chrome action.
+    #[cfg(test)]
     pub fn scrollbar_at(&self,x:f32,y:f32)->Option<f32> {
-        if self.out.spots.iter().any(|s|s.r.contains(x,y)) {return None;}
-        let b=self.body.as_ref()?;
-        crate::scrollbar::grab(b.area,b.rail_width,b.total,b.scroll,x,y)
+        self.body_rail()?.grip(x,y,self.body.as_ref()?.scroll)
     }
     pub fn drag_scrollbar(&mut self,cx:&Cx,w:&What,y:f32,grip:f32)->Result<bool> {
-        let Some(b)=self.body.as_mut().filter(|b|b.rail_width>0.0) else {return Ok(false);};
-        let Some(to)=crate::scrollbar::offset(b.area,b.total,y,grip) else {return Ok(false);};
+        let Some(rail)=self.body_rail()else{return Ok(false);};
+        let Some(b)=self.body.as_mut()else{return Ok(false);};
+        let Some(to)=rail.offset(y,grip)else{return Ok(false);};
         b.go(cx,w,to,None)?;
         b.thumb.StopAnimation(h!("Opacity"))?;
         b.thumb.SetOpacity(1.0)?;
@@ -1101,6 +1128,8 @@ pub struct Surface {
     key: views::Key,
     /// The list under the chrome changed since anyone asked: places have new numbers.
     pub swapped: bool,
+    /// Stable through a scroll repaint, retired for a distinct composition.
+    pub(crate) scroll_epoch:u64,
     pub glass: Glass,
     pub page: Page,
     old: Vec<(Page, Instant)>,
@@ -1108,6 +1137,19 @@ pub struct Surface {
     pub rect: Rect,
 }
 
+fn changed_scroll_surface(change:views::Change,other:bool,sized:bool,layout:bool)->bool{
+    change!=views::Change::InPlace||other||sized||layout
+}
+#[test]
+fn scrolling_does_not_revoke_its_own_surface_epoch(){
+    use views::Change::*;
+    assert!(!changed_scroll_surface(InPlace,false,false,false));
+    assert!(changed_scroll_surface(Page,false,false,false));
+    assert!(changed_scroll_surface(Content,false,false,false));
+    for (a,b,c) in [(true,false,false),(false,true,false),(false,false,true)]{
+        assert!(changed_scroll_surface(InPlace,a,b,c));
+    }
+}
 fn apply_material(glass: &Glass, style: &GlassStyle, cx: &Cx, what: &What) -> Result<()> {
     let cfg = &cx.st.cfg;
     let custom = Color::parse(&cfg.look.outline_color);
@@ -1144,7 +1186,7 @@ impl Surface {
         }
         apply_material(&glass, style, cx, what)?;
         glass.set_anchor(anchor.0, anchor.1)?;
-        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
+        let mut s = Surface { what: what.clone(), key: views::key(cx.st, what), swapped: false, scroll_epoch:next_touch_render(),page: Page::new(cx, &glass)?, glass, old: vec![], rect: r };
         s.page.viewport=ViewportLayout::measured(cx,reduced);
         s.glass.move_to(s.shape(cx, r), None)?;
         s.page.paint(cx, &s.glass, what, r, false)?;
@@ -1170,6 +1212,7 @@ impl Surface {
         }
         self.what = what.clone();
         let sized = (px(r, cx.scale).w, px(r, cx.scale).h) != (self.page.size.w, self.page.size.h);
+        if changed_scroll_surface(change,other,sized,layout_changed){self.scroll_epoch=next_touch_render();}
         if change!=views::Change::Page{self.page.viewport=viewport;}
         if change == views::Change::Content {
             // The chrome is painted again where it stands; only the list cross-fades.
@@ -1660,6 +1703,15 @@ mod hover_tests {
             assert!(s.page.scrollbar_at(first.cx()+area.x,first.cy()+area.y).is_none());
             assert!(s.page.hit(x,y).is_none(),"rail does not overlap a launch or chrome action");
             let grip=s.page.scrollbar_at(x,y).expect("visible drag lane");
+            assert!(crate::win::prove_display_epoch(crate::win::display_epoch()));
+            let input=-9191;
+            crate::win::publish_click_map(input,crate::win::ClickMap{scale,layers:vec![crate::win::ClickLayer{rect:s.rect,edge:None,
+                page:s.page.click_page(s.scroll_epoch,|_|crate::win::ClickPolicy::Left,|_|crate::drop_policy::Policy::Reject,None)}],desktop:None});
+            let native=crate::win::scrollbar_down(input,((s.rect.x+x)*scale).round()as i32,((s.rect.y+y)*scale).round()as i32).expect("native receipt");
+            assert!(native.matches_frame(input,crate::win::display_epoch(),s.rect,scale,s.scroll_epoch));
+            assert!(matches!(crate::input::ScrollDrag::at(&s.page,&st,x,y,&native.rail),Some(crate::input::ScrollDrag::Body{..})));
+            assert!(matches!(crate::win::scroll_press(None,Some(&native)),crate::win::ScrollPress::Stale));
+            crate::win::forget_click_map(input);
             assert!(s.page.drag_scrollbar(&cx,&what,area.bottom()+100.,grip)?);
             assert!((s.page.offset_y()-(total-area.h)).abs()<0.01);
             let b=s.page.body.as_ref().unwrap();
@@ -1693,6 +1745,94 @@ mod hover_tests {
         assert!(s.page.page_scroll(&cx,&what,false)?);
         assert!(s.page.offset_y()<total-area.h);
         s.page.release_scrollbar()?;
+        Ok(())
+    }
+    #[test]
+    #[ignore="Windows offscreen compositor; synthetic Spotify lists and passive hit maps only"]
+    fn spotify_three_rendered_scrollbars_accept_exact_native_map_and_keep_independent_offsets()->Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::spotify_three_rendered_scrollbars_accept_exact_native_map_and_keep_independent_offsets")){return Ok(());}
+        use smooth_core::config::{Config,Lang};
+        use smooth_platform::util::SystemLook;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;let lens=Lens::new(&gfx)?;
+        let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.cfg.bar.spotify_only=true;st.spotify.ready=true;st.spotify.web=true;
+        st.spotify.auth=Some(crate::spotify_web::fixture_ticket());
+        st.spotify.provider=Some(crate::spotify_volume::ProviderKey{web:true,view:crate::spotify::view_epoch(),revision:77});
+        st.spotify.control_view=crate::spotify::view_epoch();
+        st.spotify.collection=Some("spotify:playlist:fixture".into());st.spotify.heading="Fixture tracks".into();
+        st.spotify.connect=Some(crate::spotify::ConnectPlayer{id:"fixture-device".into(),name:"Fixture".into(),computer:true,
+            title:"Fixture now".into(),artist:"Artist".into(),uri:Some("spotify:track:now".into()),artwork:None,playing:false,liked:Some(false),progress:None});
+        st.spotify.library=(0..51).map(|i|(format!("Library {i}"),"Artist".into())).collect();
+        st.spotify.tracks=(0..62).map(|i|(format!("Track {i}"),"Artist".into())).collect();
+        st.spotify.items=(0..73).map(|i|(format!("Queue {i}"),"Artist".into())).collect();
+        for(col,count) in [51,62,73].into_iter().enumerate(){for i in 0..count{st.spotify.ids.insert((col,i),format!("spotify:track:fixture-{col}-{i}"));}}
+        let what=What::Music;assert!(crate::win::prove_display_epoch(crate::win::display_epoch()));
+        for (monitor,scale,w,h) in [(1,1.0,728.,460.),(2,1.25,510.,330.),(8,1.5,400.,260.),(9,2.0,400.,172.)]{
+            st.music_offset=[0;3];st.spotify.player_observed_at=Some(std::time::Instant::now());
+            let ctx=Ctx{apps:0,monitor,w:w+50.,h:h+50.};
+            let style=GlassStyle::new(&gfx,smooth_compose::Backdrop::Solid,scale,1.0)?;
+            let mut surface={
+                let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx,scale,lens:&lens};
+                Surface::new(&cx,&style,(ctx.w*scale,ctx.h*scale),&what,rect(17.,21.,w,h),(0.5,0.5))?
+            };
+            let old_epoch=surface.scroll_epoch;
+            let input=-9200-monitor;
+            let publish=|s:&Surface|{
+                crate::win::publish_click_map(input,crate::win::ClickMap{scale,layers:vec![crate::win::ClickLayer{rect:s.rect,edge:None,
+                    page:s.page.click_page(s.scroll_epoch,|_|crate::win::ClickPolicy::Left,|_|crate::drop_policy::Policy::Reject,None)}],desktop:None});
+            };
+            let native=|s:&Surface,x:f32,y:f32|crate::win::scrollbar_down(input,((s.rect.x+x)*scale).round()as i32,((s.rect.y+y)*scale).round()as i32);
+            publish(&surface);
+            let mut held=None;
+            for col in 0..3{
+                let Some(rail)=surface.page.music_rail(col)else{
+                    assert_eq!(smooth_core::player_layout::Player::new(rect(0.,0.,w,h)).columns[col].capacity(),0,"a visible overflowing list lacks its painted rail");
+                    continue;
+                };
+                let mark=rail.rail.mark(0.,2.).unwrap();
+                let (x,y)=(mark.cx(),mark.cy());
+                let down=native(&surface,x,y).expect("actual scroll_down");
+                assert!(down.matches_frame(input,crate::win::display_epoch(),surface.rect,scale,surface.scroll_epoch));
+                assert!(surface.page.hit(x,y).is_none(),"rail must not cover an actual Spotify row");
+                let column=smooth_core::player_layout::Player::new(rect(0.,0.,w,h)).columns[col];
+                let row_x=column.rows.cx();let row_y=column.rows.y+column.row_height/2.;
+                assert!(native(&surface,row_x,row_y).is_none(),"ordinary list row is not a scrollbar");
+                if col==0{assert!(surface.page.hit(row_x,row_y).is_some(),"actual library row remains an action");}
+                let Some(drag)=crate::input::ScrollDrag::at(&surface.page,&st,x,y,&down.rail)else{panic!("actual native rail not accepted")};
+                let crate::input::ScrollDrag::Music{rail:original,grip,..}=&drag else{panic!("wrong pane")};
+                assert_eq!(*original,rail);assert!(drag.matches_paint(&surface.page,&st));
+                assert!(matches!(crate::win::scroll_press(None,Some(&down)),crate::win::ScrollPress::Stale));
+                let prior=st.music_offset;
+                st.music_offset[col]=rail.offset(rail.rail.track.bottom()+200.,*grip).unwrap();
+                assert_eq!(st.music_offset[col],rail.total-rail.cap);
+                assert!(crate::input::ScrollDrag::at(&surface.page,&st,x,y,&down.rail).is_none(),
+                    "a new down cannot inherit the old rendered offset before repaint");
+                assert!(drag.matches_paint(&surface.page,&st),"the existing captured drag retains its lease");
+                for i in 0..3{if i!=col{assert_eq!(st.music_offset[i],prior[i]);}}
+                held=Some(drag);
+            }
+            let footer=smooth_core::player_layout::Player::new(rect(0.,0.,w,h)).footer;
+            assert!(native(&surface,footer.volume.cx(),footer.volume.cy()).is_none());
+            assert!(native(&surface,footer.keys.cx(),footer.keys.cy()).is_none());
+            {
+                let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx,scale,lens:&lens};
+                let r=surface.rect;
+                surface.update(&cx,&what,r,crate::views::topic::MEDIA,None)?;
+            }
+            assert_eq!(surface.scroll_epoch,old_epoch,"own offset repaint must preserve the captured pane");
+            let held=held.expect("at least one scrollable column");
+            assert!(held.matches_paint(&surface.page,&st));
+            publish(&surface);
+            // Equal-size new filtered collection cannot inherit the old grip.
+            st.spotify.history=!st.spotify.history;
+            assert!(!held.matches_paint(&surface.page,&st));
+            st.spotify.history=!st.spotify.history;
+            crate::win::forget_click_map(input);
+        }
         Ok(())
     }
     #[test]

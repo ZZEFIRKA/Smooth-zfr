@@ -384,6 +384,9 @@ macro_rules! supplemental_texts {
 }
 
 supplemental_texts! {
+    "Discord Voice" => ("Голос Discord", "Głos Discord"),
+    "Combine voice controls" => ("Объединить управление голосом", "Połącz sterowanie głosem"),
+    "Move microphone and headphones together; each has its own switch" => ("Перемещать микрофон и наушники вместе; у каждого своя кнопка", "Przesuwaj mikrofon i słuchawki razem; każdy ma osobny przełącznik"),
     "Hibernate" => ("Гибернация", "Hibernacja"),
     "Show Hibernate" => ("Показывать гибернацию", "Pokaż hibernację"),
     "Only when available in Windows power options" => ("Только если доступна в параметрах питания Windows", "Tylko gdy dostępna w opcjach zasilania Windows"),

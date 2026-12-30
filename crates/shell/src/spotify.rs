@@ -142,7 +142,30 @@ impl Snapshot {
     pub fn volume_deadline(&self)->Option<std::time::Instant>{
         Some(self.volume_observed_at?.min(self.player_observed_at?)+Duration::from_secs(20))
     }
+    fn same_player_phase(&self,other:&Self)->bool{
+        self.connect.as_ref().zip(other.connect.as_ref()).is_some_and(|(a,b)|
+            a.id==b.id&&a.name==b.name&&a.computer==b.computer&&a.uri==b.uri&&a.title==b.title&&a.artist==b.artist&&a.artwork==b.artwork&&a.playing==b.playing)
+            &&self.playing==other.playing&&self.shuffle==other.shuffle&&self.repeat_mode==other.repeat_mode
+    }
+    /// A post-write GET is the same actual player endpoint, so it can
+    /// renew the player proof only when the exact already rendered device,
+    /// track and action phase are unchanged. Never borrow stale transport.
+    pub fn renew_player_from_volume(&mut self,proof:&Self)->bool{
+        let same_volume=self.volume.as_ref().zip(proof.volume.as_ref()).is_some_and(|((Source::Web(a,_),_),(Source::Web(b,_),_))|a==b);
+        if !self.web||!proof.web||self.transient_player||proof.transient_player||proof.player_issue.is_some()||!same_volume||!self.same_player_phase(proof)
+            ||proof.player_observed_at.is_none()||proof.player_observed_at<=self.player_observed_at{return false;}
+        self.player_observed_at=proof.player_observed_at;
+        if let (Some(a),Some(b))=(&mut self.connect,&proof.connect){a.progress=b.progress;}
+        true
+    }
     pub fn preserve_measured_volume(&mut self,old:&Self){
+        // A slow full library result may complete after a newer exact
+        // same-player post-volume observation. Don't rewind its age or
+        // measured progress, but keep unrelated new/denied player state.
+        if self.auth==old.auth&&self.provider==old.provider&&self.volume_failure_serial==old.volume_failure_serial
+            &&self.volume.is_some()&&old.volume.is_some()&&self.player_issue.is_none(){
+            self.renew_player_from_volume(old);
+        }
         if let (Some((Source::Web(id,epoch),level)),Some((Source::Web(prior,prior_epoch),actual)))=(&mut self.volume,&old.volume){
             if id.as_str()==prior.as_str()&&self.auth==old.auth&&self.provider==old.provider&&self.volume_failure_serial==old.volume_failure_serial{
                 *epoch=*prior_epoch;
@@ -637,7 +660,7 @@ fn internal_volume_slider(label:&str,id:&str)->bool {
     let other=|s:&str|["seek","progress","position","mute","перемот","прогресс","pozycja","postęp"]
         .iter().any(|word|s.contains(word));
     if other(&label)||other(&id){return false;}
-    matches!(label.as_str(),"volume"|"volume slider"|"volume control"|"громкость"|"регулятор громкости"|"głośność"|"regulacja głośności")
+    matches!(label.as_str(),"volume"|"volume slider"|"volume control"|"change volume"|"громкость"|"регулятор громкости"|"głośność"|"regulacja głośności")
         || matches!(id.as_str(),"volume"|"volume-bar"|"volume-slider"|"volume-control"|"control-volume"|"playback-volume")
 }
 fn unique_volume_slot(matching:impl IntoIterator<Item=bool>)->Option<usize>{
@@ -685,6 +708,9 @@ fn volume_value(desk:&DesktopWindow,u:&IUIAutomation,bar:&Element,allowed:&impl 
 #[test]
 fn native_volume_must_be_the_unique_internal_slider_and_a_valid_measured_scalar(){
     assert!(internal_volume_slider("Volume",""));
+    assert!(internal_volume_slider("Change volume",""));
+    assert!(!internal_volume_slider("Change volume","playback-progressbar"));
+    assert!(!internal_volume_slider("Change volume now",""));
     assert!(internal_volume_slider("Громкость",""));
     assert!(internal_volume_slider("Głośność","volume-bar"));
     assert!(internal_volume_slider("","volume-slider"));
@@ -968,8 +994,12 @@ fn read(cmd:&Command,desk:Option<&DesktopWindow>,allowed:&impl Fn()->bool,effect
 #[path="spotify_volume_queue.rs"] mod volume_queue;
 use volume_queue::Latest;
 #[derive(Clone)]
-struct VolumeRequest { id:u64, source:Source, percent:u8, view:u64, auth:Option<crate::spotify_web::Ticket>,until:Option<std::time::Instant> }
+struct VolumeRequest { id:u64, source:Source, percent:u8, view:u64, auth:Option<crate::spotify_web::Ticket>,provider:ProviderKey,until:Option<std::time::Instant> }
 impl VolumeRequest{
+    fn superseded_by(&self,next:Option<&Self>)->bool{
+        next.is_some_and(|next|next.id>self.id&&next.view==self.view&&next.auth==self.auth&&next.source==self.source&&next.provider==self.provider)
+    }
+    fn superseded(&self)->bool{self.superseded_by(WEB_VOLUME.lock().unwrap().pending())}
     fn current(&self)->bool{
         view_epoch()==self.view&&self.auth.is_some()&&self.until.is_some_and(|t|std::time::Instant::now()<t)&&accepts(&self.source)&&!crate::spotify_web::login_pending()&&crate::spotify_web::connection()==self.auth
     }
@@ -1027,9 +1057,16 @@ fn action_done(link:&crate::jobs::Link,t:ActionTicket,note:Option<String>){
     if view_epoch()==t.view{link.send(crate::jobs::Msg::SpotifyActionDone(t,note));}
 }
 static READING:AtomicBool=AtomicBool::new(false);
-static PLAYER_READING:AtomicBool=AtomicBool::new(false);
-struct PlayerSlot;
-impl Drop for PlayerSlot{fn drop(&mut self){PLAYER_READING.store(false,SeqCst);}}
+#[path="spotify_refresh_policy.rs"] mod refresh_policy;
+pub(crate) use refresh_policy::{Cadence,PLAYER_MS};
+use refresh_policy::PlayerDemand;
+type PlayerLease=PlayerDemand<crate::spotify_web::Ticket>;
+static PLAYER_READING:Mutex<Option<PlayerLease>>=Mutex::new(None);
+struct PlayerSlot(PlayerLease);
+impl Drop for PlayerSlot{fn drop(&mut self){let mut pending=PLAYER_READING.lock().unwrap();if *pending==Some(self.0){*pending=None;}}}
+fn priority_player(automatic:bool,player:bool,view:u64,auth:Option<crate::spotify_web::Ticket>)->bool {
+    refresh_policy::yield_library(automatic,player,auth.map(|auth|PlayerDemand{view,auth}),*PLAYER_READING.lock().unwrap())
+}
 pub fn view_epoch()->u64 {VIEW.load(SeqCst)}
 pub fn reset_view() {let _=rotate_view(None);}
 pub fn rotate_view(source:Option<&Source>)->(u64,Option<Source>){
@@ -1131,12 +1168,13 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
             let mut desktop_published:Option<DesktopReceipt>=None;
             let mut desktop_actions=DesktopActions::default();
             let mut recent:Option<RecentPlayer>=None;
+            let mut bootstrap=refresh_policy::Bootstrap::new();
             for (epoch,expected,cmd,action,manual_refresh) in rx {
                 if matches!(cmd,Command::Read){READING.store(false,SeqCst);}
                 let player_only=matches!(cmd,Command::Player(_));
                 // Hold the single slot for the entire actual call, even when
                 // visible demand revokes it or a library command runs first.
-                let _player_slot=player_only.then(||PlayerSlot);
+                let _player_slot=if let Command::Player(auth)=&cmd{Some(PlayerSlot(PlayerDemand{view:epoch,auth:*auth}))}else{None};
                 if view_epoch()!=epoch {if let Some(t)=action{action_done(&link,t,None);}continue;}
                 let automatic=!manual_refresh&&expected.is_none()&&action.is_none()&&matches!(cmd,Command::Read|Command::Queue|Command::Player(_));
                 if automatic&&action_waiting(epoch){continue;}
@@ -1157,6 +1195,14 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                 if !player_read && expected.is_none() && matches!(cmd,Command::Read|Command::Queue) {
                     if let Some(ticket)=connection {web.adopt_preload(ticket);}
                 }
+                let cold=automatic&&!player_read&&web.library_bootstrap_needed();
+                let boot_deadline=bootstrap.begin(connection.map(|auth|PlayerDemand{view:epoch,auth}),cold,std::time::Instant::now());
+                let boot_expired=||boot_deadline.is_some_and(|until|std::time::Instant::now()>=until);
+                let priority_waits=||boot_deadline.is_none()&&priority_player(automatic,player_only,epoch,connection);
+                if priority_waits(){
+                    if cold&&connection.is_some(){crate::spotify_web::maintain_library();}
+                    continue;
+                }
                 let provider=ProviderKey{web:connection.is_some(),view:epoch,revision};
                 // Rebind a previously rendered library only after the worker
                 // verifies the same account. Do not wait for every playlist page.
@@ -1171,7 +1217,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                 if let Some(t)=action{if moved||connection.is_none(){action_done(&link,t,Some(tr("Playback moved to another device. Try again.").into()));continue;}}
                 let cmd=if moved{Command::Read}else{cmd};
                 let allowed=||view_epoch()==epoch&&crate::spotify_web::connection()==connection
-                    &&(!automatic||!action_waiting(epoch))&&action.is_none_or(action_current);
+                    &&(!automatic||!action_waiting(epoch))&&!boot_expired()&&!priority_waits()&&action.is_none_or(action_current);
                 let failure=volume_failure();
                 let read_only=matches!(cmd,Command::Player(_)|Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..));
                 let mut snap=if let Some(ticket)=connection{
@@ -1222,7 +1268,15 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                 }
                 // A cancelled automatic pagination cannot wipe a newer visible
                 // player's proof or cached rows just when the user presses Next.
-                if automatic&&action_waiting(epoch){continue;}
+                if automatic&&(action_waiting(epoch)||boot_expired()||priority_waits()){
+                    // A very large/slow first collection can finish via the
+                    // existing exact-account collection preloader. It never
+                    // binds a player or grants write authority. It is already
+                    // single-flight and rate/denial scoped. Later full reads
+                    // may adopt only its independently completed rows.
+                    if cold&&connection.is_some()&&!action_waiting(epoch){crate::spotify_web::maintain_library();}
+                    continue;
+                }
                 if let Some(ticket)=connection{
                     let current_failure=volume_failure();
                     snap.volume_failure_serial=current_failure.1;
@@ -1264,8 +1318,11 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
 }
 pub fn request_player(link:&crate::jobs::Link){
     let Some(ticket)=crate::spotify_web::connection() else{return;};
-    if crate::spotify_web::login_pending()||PLAYER_READING.swap(true,SeqCst){return;}
-    if action_waiting(view_epoch())||worker(link).send((view_epoch(),None,Command::Player(ticket),None,false)).is_err(){PLAYER_READING.store(false,SeqCst);}
+    let view=view_epoch();
+    if crate::spotify_web::login_pending()||action_waiting(view){return;}
+    let lease=PlayerDemand{view,auth:ticket};
+    {let mut pending=PLAYER_READING.lock().unwrap();if pending.is_some(){return;}*pending=Some(lease);}
+    if worker(link).send((view,None,Command::Player(ticket),None,false)).is_err(){drop(PlayerSlot(lease));}
 }
 fn request_from(link:&crate::jobs::Link,cmd:Command,expected:Option<ProviderKey>,manual_refresh:bool){
     // All Device writes must pass through the exact, bounded action slot.
@@ -1310,9 +1367,9 @@ fn web_volume_worker(link:&crate::jobs::Link)->&'static Sender<()>{
                     let req=WEB_VOLUME.lock().unwrap().take();
                     let Some(req)=req else{break;};
                     if last!=req.auth{web=Default::default();last=req.auth;}
-                    let result=match (&req.source,req.auth){
+                    let mut result=match (&req.source,req.auth){
                         (Source::Web(device,_),Some(ticket)) if req.current()&&!web_volume_denied(ticket,device)=>
-                            web.set_volume(ticket,device,req.percent,||req.current()&&!web_volume_denied(ticket,device)),
+                            web.set_volume(ticket,device,req.percent,||req.current()&&!web_volume_denied(ticket,device),||req.superseded()),
                         _=>Err(tr("Playback moved to another device. Try again.").into()),
                     };
                     // The server denied this exact authorized request.
@@ -1324,27 +1381,38 @@ fn web_volume_worker(link:&crate::jobs::Link)->&'static Sender<()>{
                                 WEB_DENIED.lock().unwrap().hold(auth,device));
                         }
                     }
-                    // Old responses do not revoke or notify another UI.
+                    // A newer explicit target should not be lost because its
+                    // predecessor's transport/readback timed out. Exact 403,
+                    // 429, authentication/device/capability loss still retire
+                    // authority and never re-arm a queued gesture.
                     if result.is_err(){
-                        let mut failure=WEB_FAILURE.lock().unwrap();
-                        if req.current()&&CONTROL.revoke(&req.source){
-                            *failure=(req.view,failure.1.saturating_add(1));
+                        // Classifying a transient stale failure and retiring
+                        // its control epoch are one decision with admission
+                        // of a newer same-source gesture. Never hold the
+                        // queue mutex across HTTP or while sending UI events.
+                        let queue=WEB_VOLUME.lock().unwrap();
+                        if req.superseded_by(queue.pending())&&result.as_ref().is_err_and(|e|!e.must_retire()){
+                            result=Ok(crate::spotify_web::VolumeOutcome::Superseded);
+                        }else{
+                            let mut failure=WEB_FAILURE.lock().unwrap();
+                            if req.current()&&CONTROL.revoke(&req.source){
+                                *failure=(req.view,failure.1.saturating_add(1));
+                            }
                         }
                     }
-                    let observed=result.as_ref().map(|(_,seen)|*seen).unwrap_or_else(|_|std::time::Instant::now());
-                    link.send(crate::jobs::Msg::SpotifyVolume(req.view,req.id,req.source,req.percent,result.map(|(v,_)|v).map_err(crate::spotify_web::VolumeError::message),observed));
+                    link.send(crate::jobs::Msg::SpotifyVolume(req.view,req.id,req.source,req.percent,req.auth,req.provider,result.map_err(crate::spotify_web::VolumeError::message)));
                 }
             }
         });tx
     })
 }
-pub fn request_volume(link:&crate::jobs::Link,source:Source,percent:u8,view:u64,auth:Option<crate::spotify_web::Ticket>,until:Option<std::time::Instant>)->u64 {
+pub fn request_volume(link:&crate::jobs::Link,source:Source,percent:u8,view:u64,auth:Option<crate::spotify_web::Ticket>,provider:ProviderKey,until:Option<std::time::Instant>)->Option<u64> {
     static NEXT:AtomicU64=AtomicU64::new(1);let id=NEXT.fetch_add(1,SeqCst);
-    let req=VolumeRequest{id,source:source.clone(),percent:percent.min(100),view,auth,until};
-    let wake=WEB_VOLUME.lock().unwrap().submit(req);
+    let req=VolumeRequest{id,source:source.clone(),percent:percent.min(100),view,auth,provider,until};
+    let wake={let mut queue=WEB_VOLUME.lock().unwrap();if !req.current(){return None;}queue.submit(req)};
     let failed=if wake&&web_volume_worker(link).send(()).is_err(){WEB_VOLUME.lock().unwrap().failed_wake();true}else{false};
-    if failed{CONTROL.revoke(&source);link.send(crate::jobs::Msg::SpotifyVolume(view,id,source,percent,Err(tr("Playback moved to another device. Try again.").into()),std::time::Instant::now()));}
-    id
+    if failed{CONTROL.revoke(&source);link.send(crate::jobs::Msg::SpotifyVolume(view,id,source,percent,auth,provider,Err(tr("Playback moved to another device. Try again.").into())));}
+    Some(id)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Playback {
@@ -1375,6 +1443,27 @@ fn native_transport_state_takes_priority_and_web_is_a_fallback() {
 }
 
 
+#[test]
+fn exact_post_volume_player_receipt_can_refresh_age_without_borrowing_another_phase(){
+    let t=std::time::Instant::now();let newer=t+Duration::from_secs(2);
+    let provider=ProviderKey{web:true,view:7,revision:4};
+    let device=ConnectPlayer{id:"pc".into(),name:"Spotify Desktop".into(),computer:true,title:"Song".into(),artist:"A".into(),uri:Some("track:a".into()),artwork:None,playing:true,liked:Some(true),progress:Some((1500,10000))};
+    let old=Snapshot{web:true,provider:Some(provider),auth:Some(crate::spotify_web::fixture_ticket()),playing:true,connect:Some(device),
+        volume:Some((Source::Web("pc".into(),5),55)),player_observed_at:Some(t),volume_observed_at:Some(t),..Default::default()};
+    let mut actual=old.clone();actual.player_observed_at=Some(newer);actual.volume_observed_at=Some(newer);actual.volume=Some((Source::Web("pc".into(),0),15));
+    actual.connect.as_mut().unwrap().progress=Some((3500,10000));actual.connect.as_mut().unwrap().liked=None;
+    let mut current=old.clone();assert!(current.renew_player_from_volume(&actual));
+    assert_eq!(current.player_observed_at,Some(newer));assert_eq!(current.connect.as_ref().unwrap().progress,Some((3500,10000)));
+    assert_eq!(current.connect.as_ref().unwrap().liked,Some(true));
+    let mut late=old.clone();actual.provider=old.provider;actual.auth=old.auth;
+    late.preserve_measured_volume(&actual);assert_eq!(late.player_observed_at,Some(newer));
+    assert!(matches!(late.volume,Some((Source::Web(_,0),15))));
+    for different in ["track:b","track:c"]{let mut phase=actual.clone();phase.connect.as_mut().unwrap().uri=Some(different.into());
+        assert!(!old.clone().renew_player_from_volume(&phase));}
+    let mut phase=actual.clone();phase.shuffle=true;assert!(!old.clone().renew_player_from_volume(&phase));
+    phase=actual.clone();phase.transient_player=true;assert!(!old.clone().renew_player_from_volume(&phase));
+    phase=actual.clone();phase.volume=None;assert!(!old.clone().renew_player_from_volume(&phase));
+}
 #[test]
 fn delayed_player_read_does_not_replace_newer_measured_volume(){
     let t=std::time::Instant::now();

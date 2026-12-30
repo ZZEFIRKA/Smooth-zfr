@@ -349,6 +349,7 @@ impl Api {
         if crate::spotify_volume::denied_put(method,code){return Err(VolumeError::Denied);}
         if let Some(seconds)=limited{return Err(VolumeError::RateLimited{seconds,accepted:false});}
         if !allowed(){return Err(changed().into());}
+        if matches!(code,401|403){return Err(VolumeError::Authority(format!("Spotify: HTTP {code}")));}
         if !(200..300).contains(&code){return Err(format!("Spotify: HTTP {code}").into());}
         if method=="GET"&&!rate_response_current(self.1,permit){
             return Err(VolumeError::RateLimited{seconds:rate_remaining(self.1).unwrap_or(1),accepted:false});
@@ -604,7 +605,13 @@ fn verified_volume(device: &Value, expected_device: &str) -> Result<u8> {
     Ok(actual)
 }
 #[derive(Debug,PartialEq,Eq)]
-pub enum VolumeError {Denied,RateLimited{seconds:i64,accepted:bool},Other(String)}
+pub enum VolumeError {Denied,RateLimited{seconds:i64,accepted:bool},Authority(String),Other(String)}
+/// A received scalar is a real observation, not an echo of the requested
+/// value. A superseded gesture never revokes or acknowledges its successor.
+pub enum VolumeOutcome {
+    Measured {actual:u8,seen:Instant,confirmed:bool,player:Box<Snapshot>},
+    Superseded,
+}
 impl From<String> for VolumeError {
     fn from(error:String)->Self {Self::Other(error)}
 }
@@ -612,12 +619,13 @@ impl From<&str> for VolumeError {
     fn from(error:&str)->Self {Self::Other(error.to_owned())}
 }
 impl VolumeError {
+    pub fn must_retire(&self)->bool{matches!(self,Self::Denied|Self::RateLimited{..}|Self::Authority(_))}
     pub fn message(self)->String {
         match self {
             Self::Denied=>tr("Spotify Connect refused volume changes (HTTP 403).").into(),
             Self::RateLimited{accepted:false,..}=>tr("Spotify rate limit. Retry later.").into(),
             Self::RateLimited{accepted:true,..}=>tr("Spotify accepted the volume request but readback was rate limited.").into(),
-            Self::Other(error)=>error,
+            Self::Authority(error)|Self::Other(error)=>error,
         }
     }
 }
@@ -659,7 +667,8 @@ impl Library {
         };
         playback(rows,index,uri,context)
     }
-    pub fn set_volume(&mut self,ticket:Ticket,expected_device:&str,percent:u8,allowed:impl Fn()->bool)->std::result::Result<(u8,Instant),VolumeError> {
+    pub fn set_volume(&mut self,ticket:Ticket,expected_device:&str,percent:u8,allowed:impl Fn()->bool,superseded:impl Fn()->bool)->std::result::Result<VolumeOutcome,VolumeError> {
+        if superseded(){return Ok(VolumeOutcome::Superseded);}
         if let Some(seconds)=rate_remaining(ticket){
             return Err(VolumeError::RateLimited{seconds,accepted:false});
         }
@@ -669,33 +678,48 @@ impl Library {
             }else{VolumeError::Other(error)})?;
             let observed=Instant::now();
             let player=api.volume_exchange("me/player","GET",&allowed,None)?;
-            let (device, _) = volume_device(&player["device"]).ok_or(tr("Start playback on a Spotify device that supports remote volume."))?;
+            let (device, before) = volume_device(&player["device"]).ok_or_else(||
+                VolumeError::Authority(tr("Start playback on a Spotify device that supports remote volume.").into()))?;
             if device != expected_device {
-                return Err(tr("Spotify playback moved to another device. Refresh and try again.").into());
+                return Err(VolumeError::Authority(tr("Spotify playback moved to another device. Refresh and try again.").into()));
             }
-            if !allowed(){return Err(tr("Playback moved to another device. Try again.").into());}
-            let percent = percent.min(100);
+            let Some(percent)=crate::spotify_volume::admitted_absolute(percent,before,allowed(),superseded())else{
+                return if superseded(){Ok(VolumeOutcome::Superseded)}else{Err(changed().into())};
+            };
+            let report=|lib:&Self,player:&Value,seen:Instant,actual:u8,confirmed:bool|VolumeOutcome::Measured{
+                actual,seen,confirmed,player:Box::new(lib.player_snapshot(Some((player,seen)),true,false))
+            };
+            // Even when this preflight reports the requested value, an
+            // earlier accepted absolute intent can still be applying. Every
+            // new explicit (not superseded) target needs its own single PUT.
             api.volume_exchange(&format!("me/player/volume?volume_percent={percent}&device_id={}", encode(device)),"PUT",&allowed,Some(observed))?;
-            // Never turn the successful HTTP acknowledgement into a fabricated percent.
-            // Query the same device. A device may quantize or apply the command asynchronously.
-            let mut actual = None;
-            for sample in 0..2 {
-                if sample>0 {
+            // One accepted PUT. Player endpoint ordering is not guaranteed by
+            // Spotify, so a first/second stale read is not a failed setter.
+            // A newer explicit gesture need not wait for this read-only tail.
+            let mut plan=crate::spotify_volume::ReadbackPlan::new(percent,Instant::now());
+            let mut actual=None;
+            while let Some(delay)=plan.next(Instant::now()){
+                let due=Instant::now()+delay;
+                loop {
+                    if superseded(){return Ok(VolumeOutcome::Superseded);}
                     if !allowed(){return Err(changed().into());}
-                    std::thread::sleep(Duration::from_millis(180));
+                    let remaining=due.saturating_duration_since(Instant::now());
+                    if remaining.is_zero(){break;}
+                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
                 }
                 let seen=Instant::now();
                 let observed=api.volume_exchange("me/player","GET",&allowed,None).map_err(|error|
                     match error{
                         VolumeError::RateLimited{seconds,..}=>VolumeError::RateLimited{seconds,accepted:true},
+                        VolumeError::Authority(error)=>VolumeError::Authority(format!("{} {}",tr("Spotify accepted the volume request but readback failed:"),error)),
                         other=>VolumeError::Other(format!("{} {}",tr("Spotify accepted the volume request but readback failed:"),other.message())),
                     })?;
-                let observed_volume = verified_volume(&observed["device"], expected_device)?;
-                self.player["device"] = observed["device"].clone();
-                actual = Some((observed_volume,seen));
-                if observed_volume == percent {
-                    break;
-                }
+                let observed_volume=verified_volume(&observed["device"],expected_device).map_err(VolumeError::Authority)?;
+                if superseded(){return Ok(VolumeOutcome::Superseded);}
+                self.player["device"]=observed["device"].clone();
+                let confirmed=plan.confirmed(observed_volume);
+                actual=Some(report(self,&observed,seen,observed_volume,confirmed));
+                if confirmed{break;}
             }
             actual.ok_or_else(|| tr("Spotify accepted the volume request but did not confirm a value.").into())
         })()
@@ -964,6 +988,9 @@ impl Library {
     /// queue, history or native-window accessibility reads. Share the same
     /// provider proof and the one auth-scoped server deadline, not another account.
     pub fn automatic_full_read(&self) -> bool { self.reads.automatic_full() }
+    pub fn library_bootstrap_needed(&self)->bool{
+        self.lists.get(self.selected).is_none_or(|row|!self.collection_freshness.is_loaded(&row.uri))
+    }
     pub fn player_only(&mut self,ticket:Ticket,allowed:impl Fn()->bool)->Snapshot{
         if let Some(denied)=self.reads.player {
             let mut q=self.player_snapshot(None,true,true);

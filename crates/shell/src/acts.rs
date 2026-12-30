@@ -291,7 +291,7 @@ impl App {
         // live native window, not whichever Discord client the next probe sees.
         let menu = self.shown.menu.as_ref().map(|p|(&p.what,p.monitor));
         let current_voice=|id:&str,proof:wins::WindowBirth|
-            !self.run.trial && !self.run.hands_off && self.display_focus_current()
+            self.discord_fresh() && self.display_focus_current()
             && self.st.discord_on_task(id,at.monitor).is_some_and(|v|v.instance==Some(proof))
             && proof.live();
         if let Act::Open(What::Menu(Menu::DiscordVoice(id,proof)))=&a {
@@ -1059,7 +1059,9 @@ impl App {
             Act::ShowDesktop=>self.show_desktop(wins::foreground()),
             Act::Discord(v,ears)=>{
                 let b=&self.st.cfg.bar;
-                if !self.run.trial && !self.run.hands_off && b.discord_enabled && self.st.discord==Some(v) && v.value(ears).is_some(){
+                if !self.run.trial && !self.run.hands_off && b.discord_enabled && (if ears{b.discord_ears}else{b.discord_mic})
+                    && self.discord_fresh() && self.display_focus_current() && self.st.discord==Some(v) && v.value(ears).is_some()
+                    && v.instance.is_some_and(|p|p.live()){
                     if crate::discord::probe(&self.link,Some((v,ears))){self.after(Tick::Discord,260);}
                     else {self.say(tr("Try again"),"Discord");}
                 }

@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub enum Msg {
     AppRecent(smooth_core::recent_labels::Request,smooth_core::recent_labels::Read),
     DiscordLevel(u32,u64,bool),
-    Discord(Option<crate::discord::Voice>,bool),
+    Discord(u64,Instant,Option<crate::discord::Voice>,bool),
     BookScan(u64,Result<crate::notebook::Index,()>),
     ProjectPicked(Result<Option<String>, ()>),
     PortableSettingsPicked(u64,crate::settings_file::Outcome),
@@ -37,7 +37,7 @@ pub enum Msg {
     SpotifyActionDone(crate::spotify::ActionTicket,Option<String>),
     SpotifyEarly(u64,crate::spotify::Snapshot),
     SpotifyPlayer(u64,crate::spotify::Snapshot),
-    SpotifyVolume(u64,u64, crate::spotify_volume::Source, u8, Result<u8, String>, std::time::Instant),
+    SpotifyVolume(u64,u64, crate::spotify_volume::Source, u8, Option<crate::spotify_web::Ticket>,crate::spotify_volume::ProviderKey,Result<crate::spotify_web::VolumeOutcome, String>),
     Key(os::keys::Key),
     DesktopIndex((os::desktop_index::Lease,Option<os::desktop_index::Reading>)),
     ElevatedInput(u64, os::elevated_input::Event),

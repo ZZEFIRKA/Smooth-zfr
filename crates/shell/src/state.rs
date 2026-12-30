@@ -1999,13 +1999,18 @@ impl State {
         if self.external_media()||q.control_view!=crate::spotify::view_epoch()
             ||!q.provider.is_some_and(|p|p.web==q.web&&p.view==q.control_view){return None;}
         if q.web {
-            if q.auth.is_none()||q.connect_selected(self.track.is_some()).is_none(){return None;}
+            // The header can still name an exact previously measured Connect
+            // device while the track footer uses native GSMTC metadata. Its
+            // scalar remains read-only, scoped to the same worker-bound auth,
+            // view/provider and original age. Do not borrow the native track's
+            // volume or create a writable Connect lease from cached data.
+            if q.auth.is_none()||!q.connect.as_ref().is_some_and(|d|!d.id.trim().is_empty()&&!d.name.trim().is_empty()){return None;}
         }else if q.native_target.is_none(){return None;}
         let value=q.read_only_volume?;
         let seen=q.read_only_volume_at?;
         let now=Instant::now();
         crate::spotify::fresh_observation(seen,now,std::time::Duration::from_secs(20))
-            .then_some((value,q.volume_report_stale||q.transient_player||q.web&&!q.fresh_player(now)
+            .then_some((value,q.volume_report_stale||q.transient_player||q.web&&(!q.fresh_player(now)||!q.web_action_ready(now))
                 ||now.saturating_duration_since(seen)>std::time::Duration::from_secs(13)))
     }
     fn seek_receipt(source:u64,t:&os::media::Track)->crate::seek_preview::Receipt<'_>{

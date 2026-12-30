@@ -146,6 +146,8 @@ pub fn action_available(st: &State, act: &Act) -> bool {
             crate::views::settings::theme_share_action_current(st,act),
         Act::StatusSelect(..)|Act::StatusMove(..)=>crate::views::settings::status_order_action_current(st,act),
         Act::SoundControl(edit) => st.sound_control_current(edit),
+        Act::Discord(v,ears)=>st.cfg.bar.discord_enabled&&(if *ears{st.cfg.bar.discord_ears}else{st.cfg.bar.discord_mic})
+            &&st.discord==Some(*v)&&v.instance.is_some()&&v.value(*ears).is_some(),
         Act::DiskActivitySelect(edit)=>st.disk_activity_edit_current(*edit),
         Act::Slide(Slide::BrightnessGroup(target))=>st.brightness_group.feedback()!=Some(crate::brightness_group::Feedback::Pending)
             &&st.group_brightness_target(target.monitor).as_ref()==Some(target),
@@ -247,11 +249,37 @@ pub struct CalendarWheelArea {
 }
 
 /// Everything a view declares besides what it paints.
+/// One actual composed Spotify collection/filter scope. Scrolling changes
+/// its offset, not this lease; another collection, provider or filter cannot
+/// inherit a held scrollbar merely because it has the same row count.
+#[derive(Clone,PartialEq,Eq)]
+pub struct MusicScrollScope{
+    provider:Option<crate::spotify_volume::ProviderKey>,view:u64,control_view:u64,
+    filter:String,heading:String,collection:Option<String>,history:bool,
+}
+impl std::fmt::Debug for MusicScrollScope{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("MusicScrollScope(<local list>)")}
+}
+impl MusicScrollScope{
+    pub(crate) fn current(st:&State)->Self{
+        Self{provider:st.spotify.provider,view:crate::spotify::view_epoch(),control_view:st.spotify.control_view,
+            filter:st.draft(Field::MusicFilter).to_string(),heading:st.spotify.heading.clone(),
+            collection:st.spotify.collection.clone(),history:st.spotify.history}
+    }
+    pub(crate) fn matches(&self,st:&State)->bool{
+        self.provider==st.spotify.provider&&self.view==crate::spotify::view_epoch()&&self.control_view==st.spotify.control_view
+            &&self.filter==st.draft(Field::MusicFilter)&&self.heading==st.spotify.heading
+            &&self.collection==st.spotify.collection&&self.history==st.spotify.history
+    }
+}
 #[derive(Default, Clone)]
 pub struct Out {
     pub spots: Vec<Spot>,
     /// Where the scrolled part goes and how tall it is.
     pub body: Option<(Rect, f32)>,
+    pub music_rails:[Option<crate::scrollbar::MusicRail>;3],
+    pub music_rail_offsets:[usize;3],
+    pub music_scroll_scope:Option<MusicScrollScope>,
     /// Explicit visible Stash list, even when empty; other controls do not accept drops.
     pub stash_drop: Option<Rect>,
     pub calendar_wheel: Option<CalendarWheelArea>,

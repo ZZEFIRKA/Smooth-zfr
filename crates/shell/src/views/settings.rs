@@ -821,7 +821,8 @@ fn page_rows(l: &mut List, p: Page) {
             l.section("Discord");
             l.toggle("Discord","",cfg.bar.discord_enabled,|c|c.bar.discord_enabled^=true);
             if cfg.bar.discord_enabled || !st.draft(Field::SettingsSearch).trim().is_empty(){
-                l.pick(tr("Voice controls"),"",picks!(cfg.bar.discord_mode,bar.discord_mode;tr("Widget")=>0,tr("On hover")=>1,tr("In calls")=>2));
+                l.pick(tr("Voice controls"),"",picks!(cfg.bar.discord_mode,bar.discord_mode;tr("Discord Voice")=>0,tr("On hover")=>1,tr("In calls")=>2));
+                l.toggle(tr("Combine voice controls"),tr("Move microphone and headphones together; each has its own switch"),cfg.bar.discord_voice_grouped,|c|c.bar.discord_voice_grouped^=true);
                 l.toggle(tr("Discord microphone"),"",cfg.bar.discord_mic,|c|c.bar.discord_mic^=true);
                 l.toggle(tr("Headphones button"),"",cfg.bar.discord_ears,|c|c.bar.discord_ears^=true);
             }
@@ -830,7 +831,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.note(tr("Drag status controls to reorder them. Drag an ordinary control to another panel to group it."));
             status_order(l);
             for (key,title) in [
-                ("control:discord",tr("Discord status dot")),("control:voice",tr("Discord widget")),
+                ("control:discord",tr("Discord status dot")),("control:voice",tr("Discord Voice")),
                 ("control:clock",tr("Date and time")),("control:layout",tr("Keyboard layout")),("control:weather",tr("Weather")),
                 ("control:sound",tr("Sound")),("control:tray",tr("Tray")),
                 ("control:network",tr("Network")),("control:power",tr("Power")),
@@ -1372,8 +1373,9 @@ pub(crate) fn status_order_items(st:&State,monitor:isize)->Vec<smooth_core::stat
         match item {
             Desktop=>b.desktop_button,
             Discord=>b.discord_enabled,
-            DiscordMic=>b.discord_enabled&&b.discord_mode==0&&b.discord_mic,
-            DiscordEars=>b.discord_enabled&&b.discord_mode==0&&b.discord_ears,
+            DiscordMic=>!b.discord_voice_grouped&&b.discord_enabled&&b.discord_mode==0&&b.discord_mic,
+            DiscordEars=>!b.discord_voice_grouped&&b.discord_enabled&&b.discord_mode==0&&b.discord_ears,
+            DiscordVoice=>b.discord_voice_grouped&&b.discord_enabled&&b.discord_mode==0&&(b.discord_mic||b.discord_ears),
             Battery(_)|LegacyBattery(_)=>!b.battery_pins.is_empty(),
             MoreBatteries=>b.battery_pins.len()>1,
             HeadsetFallback=>b.battery_pins.is_empty()&&super::quick::wireless_headset(st).is_some(),
@@ -1396,7 +1398,7 @@ fn status_order_name(st:&State,key:&smooth_core::status_order::Item)->String {
         },
         _=>match key {
             Weather=>tr("Weather"),Desktop=>tr("Show desktop"),VirtualDesktop=>tr("Virtual desktop indicator"),DiscordMic=>tr("Discord microphone"),
-            DiscordEars=>tr("Headphones button"),Discord=>tr("Discord status dot"),Layout=>tr("Keyboard layout"),
+            DiscordEars=>tr("Headphones button"),DiscordVoice=>tr("Discord Voice"),Discord=>tr("Discord status dot"),Layout=>tr("Keyboard layout"),
             Tray=>tr("Tray"),Power=>tr("Power"),MoreBatteries=>tr("More device batteries"),HeadsetFallback=>tr("Headset battery"),
             Network=>if st.cfg.bar.split_controls {tr("Network")}else{tr("Quick settings")},Sound=>tr("Sound"),Clock=>tr("Date and time"),
             _=>unreachable!(),
@@ -1700,7 +1702,7 @@ fn panel_merge_item_label(st:&State,id:u16,saved:&str)->String{
     if saved.starts_with("control:"){
         if st.cfg.bar.hidden_controls.iter().any(|key|key==saved){return tr("Hidden item").into();}
         return match saved {
-            "control:discord"=>tr("Discord status dot"),"control:voice"=>tr("Discord widget"),"control:clock"=>tr("Date and time"),
+            "control:discord"=>tr("Discord status dot"),"control:voice"=>tr("Discord Voice"),"control:clock"=>tr("Date and time"),
             "control:layout"=>tr("Keyboard layout"),"control:weather"=>tr("Weather"),"control:sound"=>tr("Sound"),
             "control:tray"=>tr("Tray"),"control:network"=>tr("Network"),"control:power"=>tr("Power"),
             "control:headset"=>tr("Device battery"),"control:desktop"=>tr("Show desktop"),_=>tr("Control"),
