@@ -130,7 +130,8 @@ fn state_pattern(p:&IUIAutomationTogglePattern)->Option<bool>{
 }
 impl Controls{
     fn recognized(&self)->bool{self.mic.is_some()||self.ears.is_some()}
-    fn sample(&self,allowed:&impl Fn()->bool)->Option<Voice>{
+    fn sample(&self,allowed:&impl Fn()->bool)->Option<Voice>{self.sample_except(allowed,None)}
+    fn sample_except(&self,allowed:&impl Fn()->bool,except:Option<bool>)->Option<Voice>{
         let start=Instant::now();let current=||allowed()&&start.elapsed()<=PROOF_BUDGET&&self.bound.root_current(&self.root);
         if !current(){return None;}
         let sample=|toggle:&Option<Toggle>,ears:bool|{
@@ -140,7 +141,13 @@ impl Controls{
             let phase=state_pattern(&t.pattern)?;
             (self.bound.descendant(&t.element)&&current()).then_some(phase)
         };
-        let mut v=self.voice;v.muted=sample(&self.mic,false);v.deaf=sample(&self.ears,true);
+        // An older retained automation object is not proof of the phase of
+        // a control that may have been replaced by the renderer on click.
+        // Observe the unrelated control, but leave the pending one to a
+        // fresh exact root/target lookup.
+        let mut v=self.voice;
+        v.muted=if except==Some(false){None}else{sample(&self.mic,false)};
+        v.deaf=if except==Some(true){None}else{sample(&self.ears,true)};
         // A slow/unreadable second control does not erase the other already
         // current exact read; a disappeared native root still retires both.
         self.bound.current().then_some(v)
@@ -176,11 +183,11 @@ fn trace_command(stage:i64,began:Instant,code:i64){
     smooth_platform::shell_trace::note("discord.command",[stage,began.elapsed().as_millis().min(i64::MAX as u128)as i64,code,0,0]);
 }
 impl ActionTarget{
-    fn locate(bound:&TrustedRoot,ears:bool,allowed:&impl Fn()->bool)->Result<Self,BeforeNative>{
+    fn locate(bound:&TrustedRoot,ears:bool,for_action:bool,allowed:&impl Fn()->bool)->Result<Self,BeforeNative>{
         let current=||allowed()&&bound.current();
         if !current(){return Err(BeforeNative::Root);}
         unsafe{
-            let(u,timed)=automation(true).map_err(|_|BeforeNative::Automation)?;
+            let(u,timed)=automation(for_action).map_err(|_|BeforeNative::Automation)?;
             let root=u.ElementFromHandle(util::hwnd(bound.voice.hwnd)).map_err(|_|BeforeNative::Root)?;
             if !bound.root_current(&root)||!current(){return Err(BeforeNative::Root);}
             let element=find_exact(&u,&root,bound,voice_id(ears),&current).map_err(|_|BeforeNative::Target)?.ok_or(BeforeNative::Target)?;
@@ -192,10 +199,10 @@ impl ActionTarget{
     fn current(&self,allowed:&impl Fn()->bool)->bool{
         allowed()&&self.bound.root_current(&self.root)&&self.bound.descendant(&self.control.element)&&allowed()
     }
-    fn read_phase(&self,allowed:&impl Fn()->bool)->Option<bool>{
+    fn read_phase(&self,allowed:&impl Fn()->bool)->Option<(bool,Instant)>{
         if !self.current(allowed)||unsafe{self.control.element.CurrentAutomationId().ok()?.to_string()}!=voice_id(self.ears){return None;}
-        let value=state_pattern(&self.control.pattern)?;
-        self.current(allowed).then_some(value)
+        let value=state_pattern(&self.control.pattern)?;let measured=Instant::now();
+        self.current(allowed).then_some((value,measured))
     }
     /// A native return value (even an HRESULT error) means the effect may
     /// have been attempted. Never fall back to another pattern or retry it.
@@ -325,7 +332,10 @@ fn discord_queue_deadline_and_targeted_native_proof_are_independent_bounded_leas
 }
 #[derive(Clone,Copy,Debug)]
 pub enum CommandNotice{BeforeNative,Unconfirmed}
-const CONFIRM_AGE:Duration=Duration::from_millis(1800);
+// This is an observation deadline, not another action lease. A hidden
+// renderer may acknowledge an accessibility invocation before publishing
+// its new accessible tree. Never reactivate it to obtain a faster answer.
+const CONFIRM_AGE:Duration=Duration::from_secs(5);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Confirmation{Pending,Confirmed,Retired}
 fn confirmation(same_root:bool,before:bool,read:Option<bool>,within:bool)->Confirmation{
@@ -356,13 +366,73 @@ fn clear_phase(p:UncertainPhase){
     let mut store=UNCERTAIN.lock().unwrap_or_else(|e|e.into_inner());let slot=&mut store[usize::from(p.ears)];
     if *slot==Some(p){*slot=None;}
 }
-struct PendingToggle{request:Request,phase:UncertainPhase,until:Instant,target:ActionTarget}
+struct PendingToggle{request:Request,phase:UncertainPhase,until:Instant,bound:TrustedRoot}
 impl PendingToggle{
-    fn outcome(&self,value:Option<Voice>,now:Instant)->Confirmation{
-        // Missing observations are not proof that the actual root changed.
-        let same=value.is_none_or(|v|self.phase.same_root(v));
-        confirmation(same,self.phase.before,value.and_then(|v|v.value(self.phase.ears)),now<=self.until)
+    fn observe(&self,allowed:&impl Fn()->bool)->Option<(bool,Instant)>{
+        // Do not keep the pre-action element or pattern. React/Electron can
+        // replace it, and its old same-phase CurrentToggleState may still
+        // succeed. Each bounded check freshly binds the exact same trusted
+        // native root, unique automation id and process. Read only.
+        read_fresh_target(||ActionTarget::locate(&self.bound,self.phase.ears,false,allowed).ok(),|fresh|fresh.read_phase(allowed))
     }
+    fn outcome(&self,phase:Option<bool>,now:Instant)->Confirmation{
+        confirmation(self.bound.current(),self.phase.before,phase,now<=self.until)
+    }
+}
+// The binding is owned by that one observation; callers cannot carry a
+// provider proxy between checks or accidentally sample the old action target.
+fn read_fresh_target<T,R>(bind:impl FnOnce()->Option<T>,read:impl FnOnce(&T)->Option<R>)->Option<R>{
+    read(&bind()?)
+}
+#[test]
+fn each_confirmation_observation_rebinds_even_if_the_old_object_remains_readable(){
+    use std::cell::Cell;
+    struct Element{phase:bool}
+    let original=Element{phase:false};let published=Cell::new(Some(false));let bindings=Cell::new(0);
+    let observe=||read_fresh_target(||{
+        bindings.set(bindings.get()+1);published.get().map(|phase|Element{phase})
+    },|element|Some(element.phase));
+    assert_eq!(observe(),Some(false)); // accepted native call not yet reflected
+    published.set(Some(true)); // renderer has replaced the accessible element
+    assert!(!original.phase);assert_eq!(observe(),Some(true));
+    published.set(None);assert_eq!(observe(),None); // no unique fresh target
+    assert_eq!(bindings.get(),3);
+}
+// Do not begin more unrelated native work when time is needed for the
+// required fresh target. UIA calls themselves are synchronous, so the
+// short allowance is checked at each native boundary, not a cancellation
+// guarantee for a provider already inside a COM call.
+fn other_read_room(elapsed:Duration,remaining:Duration)->bool{
+    elapsed<=Duration::from_millis(450)&&remaining>PROOF_BUDGET+Duration::from_millis(100)
+}
+#[test]
+fn optional_confirmation_read_yields_to_the_fresh_target_deadline(){
+    assert!(other_read_room(Duration::from_millis(0),Duration::from_secs(5)));
+    assert!(!other_read_room(Duration::from_millis(451),Duration::from_secs(5)));
+    assert!(!other_read_room(Duration::ZERO,Duration::from_millis(2100)));
+    assert!(!other_read_room(Duration::ZERO,Duration::ZERO));
+}
+// Only a unique fresh target can supply the pending field, not a
+// retained control's pre-action state or another icon's observation.
+fn confirmation_field(ears:bool,matched:bool,read:Option<(bool,bool)>)->Option<bool>{
+    read.filter(|(observed,_)|matched&&*observed==ears).map(|(_,actual)|actual)
+}
+#[test]
+fn pending_confirmation_requires_a_fresh_matching_control_and_never_uses_old_samples(){
+    assert_eq!(confirmation_field(false,true,Some((false,true))),Some(true));
+    assert_eq!(confirmation_field(false,true,Some((false,false))),Some(false));
+    assert_eq!(confirmation_field(false,true,Some((true,true))),None);
+    assert_eq!(confirmation_field(false,false,Some((false,true))),None);
+    assert_eq!(confirmation_field(true,true,None),None);
+    assert_eq!(confirmation_field(true,true,Some((true,false))),Some(false));
+    assert_eq!(confirmation(true,false,confirmation_field(false,true,Some((false,true))),true),Confirmation::Confirmed);
+    assert_eq!(confirmation(true,false,confirmation_field(false,true,None),true),Confirmation::Pending);
+    assert_eq!(confirmation(true,false,confirmation_field(false,true,None),false),Confirmation::Retired);
+    // A native read had to finish its entire exact proof within the
+    // observation deadline to produce Some. Delivery after that deadline
+    // is not a second timeout; a missing/late native proof cannot confirm.
+    assert_eq!(confirmation(true,false,confirmation_field(false,true,Some((false,true))),false),Confirmation::Confirmed);
+    assert_eq!(confirmation(true,false,confirmation_field(false,false,Some((false,true))),false),Confirmation::Retired);
 }
 #[test]
 fn async_toggle_requires_read_only_inverse_phase_and_never_replays(){
@@ -427,12 +497,13 @@ fn run(link:&Link,epoch:u64,flags:&Flags,rx:mpsc::Receiver<Request>,initial:Requ
     let mut request=Some(initial);let mut controls=None::<Controls>;let mut preferred=None;let mut observed=None;
     let mut last=None;let mut meter=None;let mut lease=Instant::now()+LEASE;let mut refresh_at=Instant::now();let mut call_at=Instant::now();
     let mut pending=None::<PendingToggle>;let mut quarantine=remembered_phases();
-    while current(epoch)&&Instant::now()<lease{
+    while current(epoch)&&(Instant::now()<lease||pending.is_some()){
         let began=Instant::now();let requested=request.take();let refresh=matches!(requested,Some(Request::Refresh));
         let command=matches!(requested,Some(Request::Toggle{..}));
         if requested.is_some(){lease=began+LEASE;}
         if refresh{flags.done(Request::Refresh);}
         let mut notice=None;
+        let mut rebound=false;
         // A queued explicit action has priority over costly optional or
         // unrelated observations. Its native write still requires a newly
         // resolved unique exact control on the already trusted same root.
@@ -445,6 +516,7 @@ fn run(link:&Link,epoch:u64,flags:&Flags,rx:mpsc::Receiver<Request>,initial:Requ
             // the next native read boundary and keep its last real receipt.
             if !flags.command.load(Ordering::Acquire){
                 (observed,controls,preferred)=next;
+                rebound=controls.is_some();
                 if let Some(c)=controls.as_mut(){c.voice.call=old_call.is_some_and(|v|same_root(v,c.voice));}
                 refresh_at=Instant::now()+Duration::from_millis(if preferred.is_some(){1200}else{2500});
             }
@@ -458,7 +530,7 @@ fn run(link:&Link,epoch:u64,flags:&Flags,rx:mpsc::Receiver<Request>,initial:Requ
                 let phase=phase.ok_or(BeforeNative::Phase)?;
                 if pending.is_some()||quarantine[usize::from(ears)].is_some(){return Err(BeforeNative::Retired);}
                 let root=preferred.as_ref().filter(|v|same_root(v.voice,before)&&v.current()).ok_or(BeforeNative::Root)?;
-                let target=ActionTarget::locate(root,ears,&allowed)?;
+                let target=ActionTarget::locate(root,ears,true,&allowed)?;
                 let hr=target.submit(before,&allowed)?;
                 Ok((phase,target,hr))
             })();
@@ -467,7 +539,12 @@ fn run(link:&Link,epoch:u64,flags:&Flags,rx:mpsc::Receiver<Request>,initial:Requ
                     // Capture the uncertainty even if revoked while the
                     // sole native call returned. Never replay a second method.
                     trace_command(10,began,hr);remember_phase(phase);
-                    pending=Some(PendingToggle{request:r,phase,target,until:Instant::now()+CONFIRM_AGE});
+                    let until=Instant::now()+CONFIRM_AGE;
+                    // The single bounded read-only transaction must be able
+                    // to finish/retire even when native preflight consumed
+                    // part of the ordinary observation lease.
+                    lease=lease.max(until+SAMPLE);
+                    pending=Some(PendingToggle{request:r,phase,bound:target.bound,until});
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 Err(stage)=>{trace_command(stage as i64,began,0);flags.done(r);notice=Some(CommandNotice::BeforeNative);}
@@ -477,47 +554,56 @@ fn run(link:&Link,epoch:u64,flags:&Flags,rx:mpsc::Receiver<Request>,initial:Requ
             match rx.recv_timeout(SAMPLE){Ok(next)=>request=Some(next),Err(mpsc::RecvTimeoutError::Timeout)=>{},Err(_)=>break}
             continue;
         }
-        // A pending target's independent read-back has priority. It is not
-        // required to survive some unrelated full UIA read or provider delay.
-        let read_at=Instant::now();let read_allowed=||current(epoch)&&read_at.elapsed()<=PROOF_BUDGET;
-        let mut readback=None;
-        if let Some(p)=pending.as_mut(){
-            if let Some(value)=p.target.read_phase(&read_allowed){readback=Some((p.target.bound.voice,p.phase.ears,value));}
-            else if read_allowed()&&Instant::now()<=p.until&&p.target.bound.current(){
-                // Only a read-only rebind of the original trusted root, never
-                // another native activation after an uncertain return.
-                if let Ok(target)=ActionTarget::locate(&p.target.bound,p.phase.ears,&read_allowed){
-                    readback=target.read_phase(&read_allowed).map(|v|(target.bound.voice,p.phase.ears,v));p.target=target;
-                }
-            }
-        }
+        // Observe an unrelated icon first, only when there is enough room
+        // for the pending target's own bounded proof. The actual newly
+        // bound target is then the final UIA read, so an optional later
+        // provider stall cannot make its measured receipt expire in transit.
         let sample_at=Instant::now();let confirming=pending.is_some();
-        let sample_allowed=||current(epoch)&&sample_at.elapsed()<=PROOF_BUDGET&&!defer_background(command,confirming,flags.command.load(Ordering::Acquire));
-        let mut value=controls.as_ref().and_then(|c|c.sample(&sample_allowed)).or_else(||observed.filter(|v|live(*v)).map(unknown));
+        let sample_allowed=||current(epoch)&&sample_at.elapsed()<=PROOF_BUDGET
+            &&pending.as_ref().is_none_or(|p|other_read_room(sample_at.elapsed(),p.until.saturating_duration_since(Instant::now())))
+            &&!defer_background(command,confirming,flags.command.load(Ordering::Acquire));
+        let mut value=controls.as_ref().and_then(|c|match pending.as_ref(){
+            Some(p)=>c.sample_except(&sample_allowed,Some(p.phase.ears)),None=>c.sample(&sample_allowed),
+        }).or_else(||observed.filter(|v|live(*v)).map(unknown));
         if defer_background(command,confirming,flags.command.load(Ordering::Acquire)){
             // Do not publish a cooperatively cancelled read as an
             // unavailable control. The targeted user command wins next.
             match rx.recv_timeout(SAMPLE){Ok(next)=>request=Some(next),Err(mpsc::RecvTimeoutError::Timeout)=>{},Err(_)=>break}
             continue;
         }
-        if let Some((root,ears,actual))=readback{
-            // Merge only actual same-root fields; if the other reader is
-            // unavailable keep that other field unknown, not invented.
-            let mut next=value.filter(|v|same_root(*v,root)).unwrap_or_else(||unknown(root));
-            // These are two real but non-atomic observations of the same
-            // control. A conflicting later phase is not authority for the
-            // earlier value; leave only that control unavailable this turn.
-            let phase=match next.value(ears){Some(later) if later!=actual=>None,_=>Some(actual)};
-            if ears{next.deaf=phase;}else{next.muted=phase;}value=Some(next);
+        let read_at=Instant::now();
+        let readback=pending.as_ref().and_then(|p|{
+            let read_allowed=||current(epoch)&&read_at.elapsed()<=PROOF_BUDGET&&Instant::now()<=p.until;
+            p.observe(&read_allowed).map(|(v,at)|(p.bound.voice,p.phase.ears,v,at))
+        });
+        // If a slow optional read aged out during the final target proof,
+        // keep only current measurements. Do not age the fresh target with
+        // the older icon's timestamp or drop its notification with that icon.
+        let sample_fresh=!confirming||sample_at.elapsed()<=Duration::from_secs(2);
+        if !sample_fresh{value=value.map(unknown);}
+        let measured=pending.as_ref().and_then(|p|confirmation_field(p.phase.ears,
+            readback.is_some_and(|(root,_,_,_)|p.phase.same_root(root)&&p.bound.current()),readback.map(|(_,ears,actual,_)|(ears,actual))));
+        if let Some(p)=pending.as_ref(){
+            // Never veto a freshly rebound phase with an old same-field
+            // automation object, and never let a missing targeted read
+            // inherit a stale phase. The unrelated icon stays independent.
+            let root=p.bound.voice;
+            if p.bound.current(){
+                let mut next=value.filter(|v|same_root(*v,root)).unwrap_or_else(||unknown(root));
+                if p.phase.ears{next.deaf=measured;}else{next.muted=measured;}value=Some(next);
+            }else{value=None;}
         }
         for slot in &mut quarantine{
             if let Some(q)=*slot{
-                if q.resolved(value,controls.is_some()||readback.is_some()){clear_phase(q);*slot=None;}
+                // A proof for the other icon cannot retire this guard. A
+                // normal sample may do so only following a fresh rebind.
+                let fresh=rebound||readback.is_some_and(|(root,ears,_,_)|ears==q.ears&&q.same_root(root)&&measured.is_some());
+                if q.resolved(value,fresh){clear_phase(q);*slot=None;}
                 else{value=q.mask(value);}
             }
         }
         if let Some(p)=pending.as_ref(){
-            match p.outcome(value,Instant::now()){
+            match p.outcome(measured,Instant::now()){
                 Confirmation::Confirmed=>{let p=pending.take().unwrap();trace_command(11,began,0);clear_phase(p.phase);flags.done(p.request);refresh_at=Instant::now();},
                 Confirmation::Pending=>{value=p.phase.mask(value);},
                 Confirmation::Retired=>{
@@ -528,7 +614,10 @@ fn run(link:&Link,epoch:u64,flags:&Flags,rx:mpsc::Receiver<Request>,initial:Requ
             }
         }
         if !current(epoch){break;}
-        let seen=if readback.is_some(){read_at}else{sample_at};
+        // The confirmation's observation time is when CurrentToggleState
+        // actually returned, not when a fresh provider lookup began.
+        let seen=readback.map_or_else(||if sample_fresh{sample_at}else{Instant::now()},
+            |(_,_,_,at)|if sample_fresh{at.min(sample_at)}else{at});
         if value!=last||requested.is_some()||notice.is_some(){link.send(Msg::Discord(epoch,seen,value,notice));last=value;}
         let reading=value.and_then(|v|v.instance.map(|b|(b,v.muted)));
         if refresh||meter!=reading{
