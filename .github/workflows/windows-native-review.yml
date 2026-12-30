@@ -1,10 +1,8 @@
-name: Windows native review gate
-
-# One isolated review-branch creation; no PR, schedule, dispatch, or main trigger.
+name: 1.9.1 Discord diagnostic x64 native review
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9.1-discord-diagnostic-1801-x64
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -12,40 +10,65 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-review
-  cancel-in-progress: true
+  group: zfr-191-discord-diagnostic-1801-x64
+  cancel-in-progress: false
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9.1-discord-diagnostic-1801-x64' && github.event.created }}
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
     steps:
-      - name: Checkout exact review commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Checkout only the exact reviewed source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          ref: 5f696e42f861091f4ce98e5fac5036e5cffdd4b0
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Install pinned Rust MSVC toolchain
-        shell: pwsh
+      - name: Verify source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "5f696e42f861091f4ce98e5fac5036e5cffdd4b0"
+          test "$(git rev-parse 'HEAD^{tree}')" = "76e58eab86c6409e8845662d4c1380ea89ef75c4"
+          git log -1 --format='%H %T %s'
+      - name: Prepare pinned Windows MSVC toolchain
         run: |
           rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc +1.90.0-x86_64-pc-windows-msvc --version
-
-      - name: Check all Windows-native targets
-        shell: pwsh
-        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --jobs 2
-
-      # Default tests only. The opt-in native desktop, account, hardware and
-      # live Spotify probes stay ignored. Fixtures use memory, loopback HTTP,
-      # uniquely named private kernel objects, and disposable child/files.
-      - name: Run default Windows-native tests
-        shell: pwsh
+      - name: Check Windows-native targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --no-default-features --jobs 2
+      - name: Run default tests only
+        run: SMOOTH_HOME="$RUNNER_TEMP/smooth191-discord-tests" cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --no-default-features --jobs 2 -- --test-threads=1
+      - name: Verify exact Discord diagnostic and action authorities
         run: |
-          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
-          cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth191-discord-focused"
+          checked() {
+            cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features --jobs 2 "$@" | tee "$RUNNER_TEMP/exact-discord-fixture.log"
+            grep -Fq 'test result: ok. 1 passed; 0 failed' "$RUNNER_TEMP/exact-discord-fixture.log"
+          }
+          for test in \
+            discord::unconfirmed_trace_distinguishes_same_phase_from_missing_proof_without_logging_phase \
+            discord::each_confirmation_observation_rebinds_even_if_the_old_object_remains_readable \
+            discord::async_toggle_requires_read_only_inverse_phase_and_never_replays \
+            discord::pending_confirmation_requires_a_fresh_matching_control_and_never_uses_old_samples \
+            discord::a_queued_voice_click_interrupts_only_ordinary_background_reads \
+            discord::discord_queue_deadline_and_targeted_native_proof_are_independent_bounded_leases \
+            discord::optional_confirmation_read_yields_to_the_fresh_target_deadline \
+            discord::background_choice_requires_a_unique_complete_exact_candidate \
+            discord::task_menu_is_gated_and_never_uses_another_window_or_client \
+            discord::background_refresh_and_exact_commands_have_separate_coalesced_slots \
+            app::discord_origin_retirement_covers_voice_hide_mode_and_group_without_other_control_toggles \
+            app::discord_first_recognized_voice_never_overrides_custom_or_grouped_layout; do
+            checked -p smooth-shell --bin smooth "$test" -- --exact --test-threads=1
+          done
+          checked -p smooth-platform --lib discord_owner::exact_discord_app_and_phoenix_locations_only -- --exact --test-threads=1
+          checked -p smooth-core --lib status_order::tests::discord_voice_opt_in_keeps_old_slots_and_learns_one_group_position -- --exact --test-threads=1
+          # Run only this synthetic offscreen fixture, never the live Discord smoke.
+          checked -p smooth-shell --bin smooth discord_voice_is_one_ordered_item_with_two_distinct_icons_and_no_unavailable_action -- --ignored --test-threads=1
+
