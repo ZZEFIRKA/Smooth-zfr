@@ -6,6 +6,7 @@ use smooth_compose::Align;
 use smooth_core::date::{clock, countdown, minutes};
 use smooth_core::i18n::{capital, long_date, month_year, tr, weekday_short};
 use smooth_core::stash::StashKind;
+use smooth_core::secondary_calendar::MonthGrid;
 use smooth_core::{rect, Rect};
 
 const W: f32 = 456.0;
@@ -535,30 +536,42 @@ pub(super) fn secondary_calendar_name(mode:smooth_core::config::SecondaryCalenda
 fn secondary_grid_fits(day:smooth_core::date::Date,month:bool,weeks:usize,available:Rect,pane:Rect)->bool{
     available.w>=7.0*36.0+6.0*4.0&&calendar_wheel_area(day,month,weeks,available,pane).is_some()
 }
-fn calendar(ui: &mut Ui, mut a: Rect) {
+fn calendar(ui:&mut Ui,a:Rect){calendar_grid(ui,a,None);}
+fn calendar_grid(ui: &mut Ui, mut a: Rect, month:Option<&MonthGrid>) {
     let (st, c) = (ui.st, ui.c);
     let monday = st.cfg.general.week_starts_monday;
     let today = st.today();
-    let first = if st.month { smooth_core::date::Date::new(st.day.y, st.day.m, 1) } else { st.day }.week_start(monday);
-    let rows=weeks(st);
+    let projection=month.and_then(|grid|Some((grid,grid.adjacent(st.day,false)?,grid.adjacent(st.day,true)?)));
+    let first=projection.map_or_else(||{
+        if st.month {smooth_core::date::Date::new(st.day.y,st.day.m,1)}else{st.day}.week_start(monday)
+    },|(grid,_,_)|grid.first());
+    let rows=projection.map_or_else(||weeks(st),|(grid,_,_)|grid.rows());
     let alternate=st.cfg.general.secondary_calendar;
-    let secondary=if !alternate.is_default()&&secondary_grid_fits(st.day,st.month,rows,a,ui.p.area()){
+    let secondary=if projection.is_none()&&!alternate.is_default()&&secondary_grid_fits(st.day,st.month,rows,a,ui.p.area()){
         smooth_platform::secondary_calendar::labels(alternate,smooth_core::i18n::tag(),first,rows*7)
             .filter(|labels|labels.len()==rows*7&&labels.iter().all(|d|ui.p.measure(&d.number,9.0,400)<=32.0))
     }else{None};
     let mut head = a.cut_top(34.0);
-    let step = |n: i64| Act::Day(if st.month { st.day.add_months(n as i32) } else { st.day.add(n * 7) });
+    let step = |n: i64| Act::Day(projection.map_or_else(||{
+        if st.month {st.day.add_months(n as i32)}else{st.day.add(n*7)}
+    },|(_,prev,next)|if n>0{next}else{prev}));
     ui.icon_button(head.cut_right(30.0).center(28.0, 28.0), g::RIGHT, tr("Later"), step(1));
     ui.icon_button(head.cut_right(30.0).center(28.0, 28.0), g::LEFT, tr("Earlier"), step(-1));
     if st.day != today {
         ui.button(head.cut_right(68.0).inset(2.0, 3.0), None, tr("Today"), Kind::Normal, Act::Day(today));
     }
-    let title = month_year(st.day);
-    let w = ui.p.measure(&title, 14.0, 600) + 34.0;
+    let title=projection.map_or_else(||month_year(st.day),|(grid,_,_)|grid.title().to_owned());
+    let natural=ui.p.measure(&title,14.0,600)+34.0;
+    let w=if projection.is_some(){natural.min(head.w.max(0.0))}else{natural};
     let mut t = head.cut_left(w);
-    ui.spot(t.inset(-4.0, 3.0), if st.month{tr("Week view")}else{tr("Whole month")}, 9.0, Act::Month).role = Role::Toggle(st.month);
+    let heading=ui.spot(t.inset(-4.0,3.0),if st.month{tr("Week view")}else{tr("Whole month")},9.0,Act::Month);
+    heading.role=Role::Toggle(st.month);
+    if projection.is_some(){heading.detail=title.clone();heading.tip=Some(title.clone());}
     ui.p.icon(if st.month{'\u{E70E}'}else{g::DOWN}, t.cut_right(20.0), 10.0, c.dim);
-    ui.text(&title, t, 14.0, 600, c.text);
+    let title_size=if projection.is_some() {
+        (14.0*t.w.max(1.0)/(natural-34.0).max(1.0)).clamp(10.0,14.0)
+    }else{14.0};
+    ui.text(&title,t,title_size,600,c.text);
     // Use surplus header width only. Navigation and the original month
     // title retain their exact rectangles; every cell has its full detail.
     if let Some(selected)=secondary.as_ref().and_then(|labels|usize::try_from(st.day.days()-first.days()).ok().and_then(|i|labels.get(i))){
@@ -572,8 +585,10 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
     }
     for week in 0..rows {
         for (i, r) in a.cut_top(40.0).inset(0.0, 1.0).columns(7, 4.0).into_iter().enumerate() {
-            let d = first.add((week * 7 + i) as i64);
-            let second=secondary.as_ref().and_then(|labels|labels.get(week*7+i));
+            let index=week*7+i;
+            let cell=projection.and_then(|(grid,_,_)|grid.cells().get(index));
+            let d=cell.map_or_else(||first.add(index as i64),|cell|cell.date);
+            let second=cell.map(|cell|&cell.label).or_else(||secondary.as_ref().and_then(|labels|labels.get(index)));
             let on = d == st.day;
             let q = r.center(36.0, 36.0);
             if on {
@@ -583,16 +598,18 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
             }
             let col = if on {
                 c.on_accent
-            } else if st.month && d.m != st.day.m {
+            } else if st.month && cell.map_or(d.m!=st.day.m,|cell|!cell.in_month) {
                 c.faint
             } else {
                 c.text
             };
             let primary=rect(q.x,q.y-1.0-if second.is_some(){4.5}else{0.0},q.w,q.h-4.0);
-            ui.center(&d.d.to_string(),primary,13.5,600,col);
+            let gregorian_day=d.d.to_string();
+            ui.center(cell.map_or(gregorian_day.as_str(),|cell|cell.label.number.as_str()),primary,13.5,600,col);
             if let Some(s)=second{
                 let color=if on||col==c.faint{col}else if s.number=="1"{c.accent}else{c.dim};
-                ui.center(&s.number,rect(q.x,q.y+18.0,q.w,12.0),9.0,400,color);
+                let sub=if cell.is_some(){&gregorian_day}else{&s.number};
+                ui.center(sub,rect(q.x,q.y+18.0,q.w,12.0),9.0,400,color);
             }
             for k in 0..st.agenda(d).len().min(3) {
                 let n = st.agenda(d).len().min(3) as f32;
@@ -658,14 +675,20 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
     let hint = if st.day == today { tr("Add to today: lunch 13:00") } else { tr("Add to this day: lunch 13:00") };
     ui.field(a.cut_top(40.0), Field::Agenda, hint, Some(g::ADD), 13.0);
 }
-fn calendar_height(st:&State)->f32{
-    56.+weeks(st) as f32*40.+16.+agenda_height(st)+40.
+fn calendar_height(st:&State)->f32{calendar_height_for(st,weeks(st))}
+fn calendar_height_for(st:&State,rows:usize)->f32{
+    56.+rows as f32*40.+16.+agenda_height(st)+40.
+}
+fn standalone_month(st:&State,width:f32)->Option<std::rc::Rc<MonthGrid>>{
+    if !st.month||!st.cfg.general.secondary_calendar_month||!(width>=7.0*36.0+6.0*4.0){return None;}
+    smooth_platform::secondary_calendar::month(st.cfg.general.secondary_calendar,
+        smooth_core::i18n::tag(),st.day,st.cfg.general.week_starts_monday)
 }
 fn calendar_notice_count(st:&State)->usize{
     if st.cfg.alerts.calendar_reminders.enabled && st.cfg.home.center_rows>0 {st.calendar_notices.len()}else{0}
 }
-fn center_rows(st:&State,height:f32)->(f32,usize,usize,usize){
-    let base=PAD*2.+62.+calendar_height(st);
+fn center_rows(st:&State,height:f32,calendar:f32)->(f32,usize,usize,usize){
+    let base=PAD*2.+62.+calendar;
     let calendar=calendar_notice_count(st);
     let notes=if st.cfg.home.notifications{st.notes.len()+st.reminders.len()}else{0};
     let todos=if st.cfg.home.todo{st.todos.iter().filter(|t|t.day==st.day).count()}else{0};
@@ -676,8 +699,11 @@ fn center_rows(st:&State,height:f32)->(f32,usize,usize,usize){
 fn center_height(cap:usize)->f32{if cap==0{0.}else{CENTER_HEAD+CENTER_ROW*cap as f32}}
 
 pub fn date_size(st:&State,ctx:Ctx)->(f32,f32){
-    let (base,cap,_,_)=center_rows(st,ctx.h-24.);
-    (396f32.min(ctx.w-24.),(base+center_height(cap)).min(ctx.h-24.))
+    let width=396f32.min(ctx.w-24.);
+    let month=standalone_month(st,width-PAD*2.);
+    let body=calendar_height_for(st,month.as_ref().map_or_else(||weeks(st),|grid|grid.rows()));
+    let (base,cap,_,_)=center_rows(st,ctx.h-24.,body);
+    (width,(base+center_height(cap)).min(ctx.h-24.))
 }
 fn calendar_notice(ui:&mut Ui, mut r:Rect, index:usize){
     let n=&ui.st.calendar_notices[index];
@@ -751,22 +777,27 @@ pub fn date(ui: &mut Ui) {
     ui.text(&capital(&long_date(st.today())), head, 16.0, 600, c.text);
     ui.spot(head, tr("Date and time settings"), 10.0, Act::Url("ms-settings:dateandtime".into()));
     a.cut_top(12.0);
-    let (_,cap,notes,todos)=center_rows(st,full.h+0.5);
-    let body=calendar_height(st)+center_height(cap);
+    let month=standalone_month(st,a.w);
+    let height=calendar_height_for(st,month.as_ref().map_or_else(||weeks(st),|grid|grid.rows()));
+    let (_,cap,notes,todos)=center_rows(st,full.h+0.5,height);
+    let body=height+center_height(cap);
     if body>a.h+0.75 && a.h>0. {
         // Keep both the notice center and the existing grid/add-event
         // controls reachable on short or scaled displays.
         ui.out.body=Some((a,body));
     }else{
         center(ui,&mut a,cap,notes,todos);
-        calendar(ui,a);
+        calendar_grid(ui,a,month.as_deref());
     }
 }
 pub fn date_body(ui:&mut Ui){
     let mut a=ui.p.area();
-    let (_,cap,notes,todos)=center_rows(ui.st,a.h+PAD*2.+62.+0.5);
+    let st=ui.st;
+    let month=standalone_month(st,a.w);
+    let height=calendar_height_for(st,month.as_ref().map_or_else(||weeks(st),|grid|grid.rows()));
+    let (_,cap,notes,todos)=center_rows(st,a.h+PAD*2.+62.+0.5,height);
     center(ui,&mut a,cap,notes,todos);
-    calendar(ui,a);
+    calendar_grid(ui,a,month.as_deref());
 }
 
 fn music_raw_rows(st:&State,col:usize)->&[(String,String)]{
@@ -1386,13 +1417,13 @@ fn spotify_internal_volume_is_read_only_without_live_device_authority()->windows
 fn calendar_center_only_counts_selected_day_and_stays_bounded(){
     let mut st=State::new(Default::default(),smooth_platform::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
     let day=st.today();st.day=day;
-    assert_eq!(center_rows(&st,1200.).1,0);
+    assert_eq!(center_rows(&st,1200.,calendar_height(&st)).1,0);
     for _ in 0..6{st.todos.push(smooth_core::store::Todo{text:"test".into(),done:false,day});}
-    let (base,cap,_,n)=center_rows(&st,1200.);
+    let (base,cap,_,n)=center_rows(&st,1200.,calendar_height(&st));
     assert_eq!((cap,n),(6,6));
-    assert_eq!(center_rows(&st,base+94.).1,1);
+    assert_eq!(center_rows(&st,base+94.,calendar_height(&st)).1,1);
     st.day=day.add(1);
-    assert_eq!(center_rows(&st,1200.).1,0);
+    assert_eq!(center_rows(&st,1200.,calendar_height(&st)).1,0);
 }
 
 #[test]
@@ -1456,5 +1487,52 @@ fn secondary_calendar_labels_keep_exact_gregorian_actions_and_fallback_layout()-
         }
     }
     smooth_core::i18n::set_language(Lang::En);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Windows native offscreen rendering; run alone"]
+fn standalone_alternate_month_keeps_gregorian_actions_and_scrolled_agenda()->windows::core::Result<()> {
+    if crate::isolated_graphics_test(concat!(module_path!(), "::standalone_alternate_month_keeps_gregorian_actions_and_scrolled_agenda")){return Ok(());}
+    use crate::search_identity::activation_key;
+    use smooth_core::{config::{Config,Lang,SecondaryCalendar},date::Date,store::OwnEvent};
+    use smooth_platform::util::SystemLook;
+    use windows::Win32::System::WinRT::*;
+    unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+    let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,
+        threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+    let gfx=smooth_compose::Gfx::new()?;
+    let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+    let day=Date::new(2025,3,21);
+    st.day=day;st.now=day.at(12*60);st.month=true;
+    st.cfg.general.secondary_calendar=SecondaryCalendar::Persian;
+    st.own=vec![OwnEvent::on_day("Fixture appointment".into(),day,Some(12*60))];
+    let ctx=Ctx{apps:1,monitor:9,w:420.0,h:260.0};
+    assert!(standalone_month(&st,360.0).is_none());
+    st.cfg.general.secondary_calendar_month=true;
+    assert!(standalone_month(&st,275.99).is_none());
+    let grid=standalone_month(&st,360.0).expect("native alternate projection");
+    st.month=false;assert!(standalone_month(&st,360.0).is_none());st.month=true;
+    let mut area=None;
+    gfx.offscreen(396,236,1.0,|p|{
+        let mut ui=Ui::new(p,&st,ctx);date(&mut ui);
+        area=ui.out.body;
+    })?;
+    let (a,total)=area.expect("short calendar must retain a scroll body");
+    assert!(total>a.h);
+    gfx.offscreen(a.w as u32,total as u32,1.0,|p|{
+        let mut ui=Ui::new(p,&st,ctx);date_body(&mut ui);
+        let actual=ui.out.spots.iter().filter_map(|s|match (&s.act,s.role){
+            (Act::Day(date),Role::Radio(_))=>Some(*date),_=>None,
+        }).collect::<Vec<_>>();
+        assert_eq!(actual,grid.cells().iter().map(|c|c.date).collect::<Vec<_>>());
+        let next=grid.adjacent(day,true).unwrap();
+        let nav=ui.out.spots.iter().find(|s|matches!(s.act,Act::Day(date) if date==next)&&!matches!(s.role,Role::Radio(_))).unwrap();
+        assert_ne!(activation_key(&nav.act,None),activation_key(&Act::Day(day),None));
+        let edit=ui.out.spots.iter().find_map(|s|if let Act::AgendaEdit(edit)=&s.act{Some(edit)}else{None}).unwrap();
+        assert!(matches!(st.agenda_effect(edit),Some(AgendaEffect::DeleteOwn(0))));
+    })?;
+    assert_eq!(st.day,day);assert_eq!(st.own.len(),1);
     Ok(())
 }

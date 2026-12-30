@@ -679,6 +679,7 @@ pub struct App {
     bubble:(isize,smooth_core::bubble::Bubble),
     pub(crate) visible: bool,
     stats_scope: crate::stats_scope::Visibility,
+    pub(crate) metric_dispatch:crate::metric_location::Dispatch,
     gpu_lease: std::sync::Arc<std::sync::atomic::AtomicU64>,
     power_scope: crate::power_scope::Visibility,
     desktop_index_scope: os::desktop_index::Demand,
@@ -1093,6 +1094,7 @@ impl App {
             bubble:Default::default(),
             visible: true,
             stats_scope: crate::stats_scope::Visibility::default(),
+            metric_dispatch:Default::default(),
             gpu_lease,
             power_scope: Default::default(),
             desktop_index_scope: Default::default(),
@@ -1445,6 +1447,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     fn sync_stats_scope(&mut self, grant: bool) {
         use smooth_core::config::DiskShows;
+        if self.game||!self.local_anchor_inputs_current(){self.metric_dispatch.retire();}
         let visible = self.visible && !self.run.hands_off;
         let disk_bar = visible && self.st.cfg.bar.order.contains(&Island::Disk) && self.screens.iter().any(|s|
             s.profile_inputs_ready() && self.st.bar_shows(s.m.id,Island::Disk) && s.side.shows(Island::Disk) &&
@@ -1490,7 +1493,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.st.disk_choice.retire();
             if self.st.disk_activity_enabled(){self.dirty|=topic::DISK_TARGETS;}
         }
-        if old.top != scope.top { self.st.top.clear(); }
+        if old.top != scope.top {
+            self.metric_dispatch.retire();
+            self.st.top.clear();self.st.top_location_scope=scope.top;
+        }
         if old.gpu != scope.gpu {
             self.gpu_lease.store(scope.gpu.map_or(0, |(lease,_)| lease), std::sync::atomic::Ordering::Release);
             self.st.gpu_select_lease=scope.gpu.map(|(lease,_)|lease);
@@ -3557,7 +3563,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     }
                 }
                 if current.top_accepts(scope) {
-                    if let Some(t) = top { st.top = t; }
+                    if let Some(t) = top {
+                        if self.shown.menu.as_ref().is_some_and(|p|matches!(&p.what,What::Menu(Menu::MetricLocation(row)) if !row.matches(st.top_location_scope,&t))){self.metric_dispatch.retire();}
+                        st.top = t;
+                    }
                 }
                 self.dirty |= topic::STATS;
             }
@@ -4388,6 +4397,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// Revoke before any path sets the quit flag; the remaining event drain
     /// and final save must never let a still-pending automatic request launch.
     fn mark_quitting(&mut self) {
+        self.metric_dispatch.retire();
         self.cancel_unsubmitted_auto_elevation();
         self.quit = true;
     }
@@ -5666,7 +5676,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.screen_time();
             }
             What::Widget(Island::Memory | Island::Cpu | Island::Gpu | Island::Disk | Island::Network) => {
-                self.st.top.clear();
+                self.metric_dispatch.retire();self.st.top.clear();
                 self.later(Tick::Stats, 0);
             }
             What::Settings(page) => {
@@ -5798,6 +5808,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.st.hibernate_offers.retire(smooth_core::hibernate::Scope::Menu);
         self.search_menu_guard = None;
         if let Some(menu)=self.shown.menu.take(){
+            if matches!(menu.what,What::Menu(Menu::MetricLocation(_))){self.metric_dispatch.retire();}
             if matches!(menu.what,What::Menu(Menu::TimerPresets(_))){self.st.retire_timer_actions();self.dirty|=topic::TIMER;}
             self.retire_battery_edits();
             self.focus = None;
@@ -5820,6 +5831,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.open_menu_with_keyboard(what, monitor, x, y, false);
     }
     pub fn open_menu_with_keyboard(&mut self, what: What, monitor: isize, x: f32, y: f32, keyboard: bool) {
+        self.metric_dispatch.retire();
         if let What::Menu(Menu::AppRecent(serial))=&what{
             if self.st.recent_label_view.active(*serial,monitor).is_none(){return;}
         }else{crate::recent_labels::cancel_worker();self.st.recent_label_view.retire();}
@@ -6956,7 +6968,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.st.theme_share_changed(&was);
         if was.home.calendar!=self.st.cfg.home.calendar
             ||was.general.week_starts_monday!=self.st.cfg.general.week_starts_monday
-            ||was.general.secondary_calendar!=self.st.cfg.general.secondary_calendar {
+            ||was.general.secondary_calendar!=self.st.cfg.general.secondary_calendar
+            ||was.general.secondary_calendar_month!=self.st.cfg.general.secondary_calendar_month {
             self.st.retire_agenda_edits();
             self.dirty|=topic::AGENDA;
         }
@@ -7359,6 +7372,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     pub fn quit(&mut self) {
         self.cancel_unsubmitted_auto_elevation();
+        self.metric_dispatch.retire();
         self.stop_discord();
         audio::configure_volume_feedback(false);
         self.retire_brightness_group_view();
@@ -7373,6 +7387,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
     fn leave(&mut self) {
         self.cancel_unsubmitted_auto_elevation();
+        self.metric_dispatch.retire();
         self.stop_discord();
         audio::configure_volume_feedback(false);
         self.retire_brightness_group_view();

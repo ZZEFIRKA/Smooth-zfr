@@ -115,6 +115,7 @@ pub fn topics(w: &What) -> u32 {
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
         What::Carried(_) => APPS | ICONS,
         What::Menu(Menu::TimerPresets(_))=>VIEW|TIMER,
+        What::Menu(Menu::MetricLocation(_))=>VIEW|STATS,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
         What::Settings(Page::Bar) => VIEW | EDIT | ICONS | UPDATE | GPU_CARDS,

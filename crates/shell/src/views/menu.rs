@@ -205,6 +205,10 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
         // A compact grid is rendered separately below, not sixteen
         // unscrollable menu rows.
         Menu::TimerPresets(_)=>vec![],
+        Menu::MetricLocation(row)=>{
+            if row.current(st){vec![i(g::FOLDER,tr("Show in folder"),Act::MetricFileLocation(row.clone()))]}
+            else{vec![i(QUESTION,tr("Unavailable"),Act::None)]}
+        },
         Menu::SystemTools => {
             use smooth_platform::system_tools::{self,Tool};
             if !st.cfg.general.system_tools_key {return vec![];}

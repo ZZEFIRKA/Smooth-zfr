@@ -364,6 +364,9 @@ pub struct General {
     pub week_starts_monday: bool,
     #[serde(skip_serializing_if="SecondaryCalendar::is_default")]
     pub secondary_calendar: SecondaryCalendar,
+    /// Optional real month projection in standalone Calendar only.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub secondary_calendar_month: bool,
     pub welcomed: bool,
     /// Ask GitHub for new versions.
     pub resume_apps:bool,
@@ -458,6 +461,9 @@ pub struct Bar {
 
     pub magnify: bool,
     pub middle_click_closes: bool,
+    /// A trailing open-only shortcut, never an app or a drop target.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub recycle_bin: bool,
     /// Existing exact launch route, optional Shift+physical mouse click only.
     #[serde(skip_serializing_if="switch_screen_off")]
     pub shift_click_new_window:bool,
@@ -728,6 +734,7 @@ impl Default for General {
             quick_tile_order: Default::default(),
             week_starts_monday: true,
             secondary_calendar:SecondaryCalendar::Off,
+            secondary_calendar_month:false,
             welcomed: false,
             resume_apps:true,
             update_tips:true,
@@ -909,6 +916,7 @@ impl Default for Bar {
 
             magnify: true,
             middle_click_closes: false,
+            recycle_bin: false,
             shift_click_new_window:false,
             experimental_touch:false,
             labels: true,
@@ -1447,7 +1455,7 @@ impl Config {
             if let Some(calendar)=general.remove("secondary_calendar"){
                 if !matches!(calendar.as_str(),Some("off"|"persian"|"islamic"|"hebrew")){return false;}
             }
-            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key", "lock_key_hint", "regional_clock_digits", "layout_language_hint", "pause_wave_on_saver", "volume_feedback", "group_brightness", "hibernate_menu"] {
+            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key", "lock_key_hint", "regional_clock_digits", "layout_language_hint", "pause_wave_on_saver", "volume_feedback", "group_brightness", "hibernate_menu", "secondary_calendar_month"] {
                 if let Some(extra) = general.remove(reviewed) {
                     if extra.as_bool().is_none() { return false; }
                 }
@@ -1485,6 +1493,7 @@ impl Config {
                 if !matches!(previews.as_str(),Some("always"|"several"|"never")){return false;}
             }
             if let Some(shift)=bar.remove("shift_click_new_window"){if shift.as_bool().is_none(){return false;}}
+            if let Some(recycle_bin)=bar.remove("recycle_bin"){if recycle_bin.as_bool().is_none(){return false;}}
             if let Some(meters)=bar.remove("meters"){
                 if !matches!(meters.as_str(),Some("full"|"compact"|"number")){return false;}
             }
@@ -2517,6 +2526,17 @@ start_at="button"
         assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nhover_previews=\"never\"\n".to_vec()));
     }
     #[test]
+    fn recycle_bin_is_optional_and_backward_compatible(){
+        let old:Config=toml::from_str("[bar]\nmiddle_click_closes=true\n").unwrap();
+        assert!(!old.bar.recycle_bin&&old.bar.middle_click_closes);
+        assert!(!toml::to_string(&old).unwrap().contains("recycle_bin"));
+        let mut next=old.clone();next.bar.recycle_bin=true;
+        let text=toml::to_string(&next).unwrap();
+        assert!(Config::downgrade_profile(text.into_bytes()));
+        assert!(!Config::downgrade_profile(b"[bar]\nrecycle_bin=1\n".to_vec()));
+        next.bar.recycle_bin=false;assert_eq!(next,old);
+    }
+    #[test]
     fn shift_click_new_window_opt_in_is_omitted_and_pin_layout_is_unchanged(){
         let old=Config::parse("[bar]\nmiddle_click_closes=true\npins=[\"a\",\"b\"]\n");
         assert!(!old.bar.shift_click_new_window&&old.bar.middle_click_closes);
@@ -2648,4 +2668,24 @@ fn secondary_calendar_is_omitted_and_never_changes_existing_gregorian_settings()
         next.general.secondary_calendar=SecondaryCalendar::Off;assert_eq!(next,old);
     }
     for raw in ["[general]\nsecondary_calendar=5\n","[general]\nsecondary_calendar=\"chinese\"\n","[home]\nsecondary_calendar=\"persian\"\n"]{assert!(!Config::downgrade_profile(raw.as_bytes().to_vec()));}
+}
+
+#[cfg(test)]
+#[test]
+fn secondary_month_is_opt_in_and_old_profile_check_accepts_only_a_boolean(){
+    let old=Config::parse(r#"[general]
+secondary_calendar="hebrew"
+week_starts_monday=false
+[alerts.calendar_reminders]
+enabled=true
+"#);
+    assert!(!old.general.secondary_calendar_month);
+    assert!(!toml::to_string(&old).unwrap().contains("secondary_calendar_month"));
+    let mut next=old.clone();next.general.secondary_calendar_month=true;
+    let text=toml::to_string(&next).unwrap();
+    assert_eq!(Config::parse(&text),next);
+    assert!(Config::downgrade_profile(text.into_bytes()));
+    next.general.secondary_calendar_month=false;
+    assert_eq!(next,old);
+    assert!(!Config::downgrade_profile(b"[general]\nsecondary_calendar_month=1".to_vec()));
 }

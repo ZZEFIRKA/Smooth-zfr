@@ -646,6 +646,10 @@ pub const WAKE: u32 = WM_APP + 1;
 pub const STRIP: u32 = WM_APP + 2;
 
 pub fn push(e: Ev) {
+    if matches!(&e,Ev::OverlayVisibility(..)|Ev::OverlayRetired(..)|Ev::Keyboard(..)
+        |Ev::Visible(..)|Ev::Display|Ev::Resumed|Ev::Ending|Ev::Call(Call::Quit)){
+        crate::metric_location::retire_native();
+    }
     // UI events can be consumed after a slow brightness worker's next
     // member SET. Retire only the exact affected batch before enqueueing.
     match &e{
@@ -698,6 +702,10 @@ fn hibernate_revocation_waiting(q:&VecDeque<Ev>,input:isize,show:isize,
 pub(crate) fn hibernate_invalidation_pending(input:isize,show:isize,
     geometry:impl Fn(u64,Option<(i32,i32,i32,i32)>)->bool)->bool{
     QUEUE.with_borrow(|q|hibernate_revocation_waiting(q,input,show,geometry))
+}
+pub(crate) fn metric_invalidation_pending(input:isize,show:isize)->bool{
+    QUEUE.with_borrow(|q|hibernate_revocation_waiting(q,input,show,|_,_|true)
+        || q.iter().any(|e|matches!(e,Ev::Call(Call::Quit))))
 }
 #[test]
 fn queued_hide_cannot_rearm_an_old_hibernate_action_on_reshow(){

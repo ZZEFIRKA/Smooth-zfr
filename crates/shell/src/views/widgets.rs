@@ -335,13 +335,19 @@ fn top(ui: &mut Ui, mut a: Rect, memory: bool) {
     let (st, c) = (ui.st, ui.c);
     ui.text(if memory { tr("Takes the most memory") } else { tr("Works the hardest") }, a.cut_top(28.0), 12.5, 600, c.dim);
     a.cut_top(6.0);
-    for p in st.top.iter().take(TOP) {
-        let mut r = a.cut_top(38.0);
+    for (index,p) in st.top.iter().take(TOP).enumerate() {
+        let row=a.cut_top(38.0);
+        let mut r=row;
         ui.picture(&IconRef::App(p.exe.clone()), r.cut_left(26.0).center(24.0, 24.0));
         r.cut_left(10.0);
         let reading = if memory { p.memory.map(bytes) } else { p.cpu.map(share) };
         ui.right(&reading.unwrap_or_else(|| "—".into()), r.cut_right(74.0), 12.5, 600, c.text);
-        ui.text(&st.app_name(&p.exe), r, 13.0, 400, c.text);
+        let label=st.app_name(&p.exe);
+        ui.text(&label, r, 13.0, 400, c.text);
+        if let Some(receipt)=crate::metric_location::Row::at(st,memory,index){
+            let spot=ui.spot(row,&label,6.,Act::None);spot.role=Role::Context;
+            spot.alt=Act::Open(What::Menu(Menu::MetricLocation(receipt)));
+        }
     }
 }
 

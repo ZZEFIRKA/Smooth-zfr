@@ -1180,6 +1180,20 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             ui.spot(r.center(36.0, 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
         });
     }
+    // Measurement deliberately never includes this optional append. The
+    // overlay allocated one whole extra slot without changing the base row.
+    if st.cfg.bar.recycle_bin && f.ui.as_ref().is_some_and(|ui| {
+        let area=ui.p.area();
+        let along=if f.down{area.h}else{area.w};
+        along>=f.x+5.0+SLOT
+    }) {
+        f.add(SLOT,|ui,r|{
+            let label=tr("Recycle Bin");
+            let spot=ui.spot(r.center(36.0,32.0),label,11.0,Act::OpenRecycleBin);
+            spot.tip=Some(label.into());
+            ui.p.icon(g::DELETE,r,17.0,c.text);
+        });
+    }
     f.gap(5.0);
 }
 

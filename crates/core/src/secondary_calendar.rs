@@ -63,6 +63,93 @@ pub fn convert_grid(mode:SecondaryCalendar,first:Date,count:usize,mut format:imp
     grid_days(mode,first,count)?.into_iter().map(|d|format(d)).collect()
 }
 
+/// A displayed civil month, with all cells still identified by Gregorian Date.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct MonthCell {
+    pub date:Date,
+    pub label:DayLabel,
+    pub in_month:bool,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct MonthGrid {
+    title:String,
+    cells:Vec<MonthCell>,
+    prev:Month,
+    current:Month,
+    next:Month,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct Month {start:Date,len:i64,title:String}
+impl Month {
+    fn offset(&self,day:Date)->Option<i64>{
+        let offset=day.days()-self.start.days();
+        (0..self.len).contains(&offset).then_some(offset)
+    }
+}
+impl MonthGrid {
+    pub fn contains(&self,day:Date)->bool{self.current.offset(day).is_some()}
+    pub fn title(&self)->&str{&self.title}
+    pub fn cells(&self)->&[MonthCell]{&self.cells}
+    pub fn first(&self)->Date{self.cells[0].date}
+    pub fn rows(&self)->usize{self.cells.len()/7}
+    /// Maintain the selected alternate day where possible, clamping to the
+    /// adjacent month's actual observed length. The action gets a civil Date.
+    pub fn adjacent(&self,day:Date,next:bool)->Option<Date>{
+        let offset=self.current.offset(day)?;
+        let month=if next{&self.next}else{&self.prev};
+        Some(month.start.add(offset.min(month.len-1)))
+    }
+}
+fn number_title(label:&DayLabel)->Option<(i64,&str)> {
+    let n=label.number.parse::<i64>().ok().filter(|n|(1..=31).contains(n))?;
+    let title=label.full.strip_prefix(&label.number)?.strip_prefix(' ')?;
+    (!title.is_empty()).then_some((n,title))
+}
+fn month_of(day:Date,read:&mut impl FnMut(Date)->Option<DayLabel>)->Option<Month>{
+    let anchor=read(day)?;
+    let (selected,title)=number_title(&anchor)?;
+    let start=day.add(1-selected);
+    // Verify every consecutive alternate day and the next month boundary,
+    // not merely that the provider once returned a day formatted as "1".
+    for i in 0..=31 {
+        let label=read(start.add(i))?;
+        let (n,name)=number_title(&label)?;
+        if i>=29&&n==1&&name!=title&&(1..=i).contains(&selected) {
+            return Some(Month{start,len:i,title:title.to_owned()});
+        }
+        if n!=i+1||name!=title{return None;}
+    }
+    None
+}
+/// Complete the actual current/adjacent months and a full 7-column grid.
+/// At most three 31-day months plus the following day are queried, with one
+/// proof per Gregorian date. Invalid or unavailable data yields no projection.
+pub fn project_month(mode:SecondaryCalendar,day:Date,monday:bool,mut format:impl FnMut(Date)->Option<DayLabel>)->Option<MonthGrid>{
+    use std::collections::BTreeMap;
+    mode.keyword()?;
+    if !valid(day){return None;}
+    let mut labels=BTreeMap::<Date,DayLabel>::new();
+    let mut read=|d:Date|{
+        if let Some(label)=labels.get(&d){return Some(label.clone());}
+        if labels.len()>=94||!valid(d){return None;}
+        let label=format(d)?;
+        labels.insert(d,label.clone());
+        Some(label)
+    };
+    let current=month_of(day,&mut read)?;
+    let prev=month_of(current.start.add(-1),&mut read)?;
+    let next=month_of(current.start.add(current.len),&mut read)?;
+    if prev.start.add(prev.len)!=current.start||next.start!=current.start.add(current.len){return None;}
+    let first=current.start.week_start(monday);
+    let count=usize::try_from(current.start.days()-first.days()+current.len).ok()?.div_ceil(7)*7;
+    if !(28..=42).contains(&count){return None;}
+    let cells=(0..count).map(|i|{
+        let date=first.add(i as i64);
+        Some(MonthCell{date,label:read(date)?,in_month:current.offset(date).is_some()})
+    }).collect::<Option<Vec<_>>>()?;
+    Some(MonthGrid{title:current.title.clone(),cells,prev,current,next})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +177,53 @@ mod tests {
         let out=convert_grid(of,first,2,|d|{asked.push(d);DayLabel::read(if d==first{"30|30 Esfand 1403"}else{"1|1 Farvardin 1404"})}).unwrap();
         assert_eq!(asked,[first,first.add(1)]);assert_eq!(out[1].number,"1");
         assert!(convert_grid(of,first,2,|d|if d==first{DayLabel::read("30|30 Esfand 1403")}else{None}).is_none());
+    }
+    fn test_label(first:Date,day:Date)->Option<DayLabel> {
+        let d=day.days()-first.days();
+        let (n,name,year)=match d {
+            0..=29=>(d+1,"Prev",1404),
+            30..=60=>(d-29,"Current Month",1405),
+            61..=89=>(d-60,"Next",1405),
+            90..=119=>(d-89,"Following",1405),
+            _=>return None,
+        };
+        DayLabel::read(&format!("{n}|{n} {name} {year}"))
+    }
+    #[test]
+    fn alternate_month_requires_contiguous_proven_days_and_clamps_navigation(){
+        use std::collections::BTreeSet;
+        let first=Date::new(2026,1,1);
+        let selected=first.add(60);
+        let mut asked=BTreeSet::new();
+        let grid=project_month(SecondaryCalendar::Persian,selected,true,|d|{
+            assert!(asked.insert(d),"a date must be sampled only once");
+            test_label(first,d)
+        }).unwrap();
+        assert_eq!(asked.len(),91);
+        assert_eq!(grid.title(),"Current Month 1405");
+        assert_eq!(grid.first().weekday(),0);
+        assert!((4..=6).contains(&grid.rows()));
+        assert_eq!(grid.cells().iter().filter(|c|c.in_month).count(),31);
+        assert_eq!(grid.cells().iter().find(|c|c.date==selected).unwrap().label.number,"31");
+        assert_eq!(grid.adjacent(selected,false),Some(first.add(29)));
+        assert_eq!(grid.adjacent(selected,true),Some(first.add(89)));
+        assert_eq!(grid.adjacent(first,false),None);
+        assert!(grid.cells().windows(2).all(|pair|pair[0].date.add(1)==pair[1].date));
+        let sunday=project_month(SecondaryCalendar::Persian,selected,false,|d|test_label(first,d)).unwrap();
+        assert_eq!(sunday.first().weekday(),6);
+        assert_eq!(sunday.adjacent(selected,true),grid.adjacent(selected,true));
+    }
+    #[test]
+    fn missing_or_inconsistent_alternate_boundaries_use_no_partial_month(){
+        let first=Date::new(2026,1,1);let day=first.add(58);
+        assert!(project_month(SecondaryCalendar::Off,day,true,|_|panic!("off must not query")).is_none());
+        assert!(project_month(SecondaryCalendar::Persian,Date::new(2051,1,1),true,|_|panic!("unsupported date")).is_none());
+        for broken in [first.add(3),first.add(41),first.add(61),first.add(85),first.add(90)] {
+            assert!(project_month(SecondaryCalendar::Persian,day,true,|d|(d!=broken).then(||test_label(first,d)).flatten()).is_none());
+        }
+        assert!(project_month(SecondaryCalendar::Persian,day,true,|d|if d==first.add(61){
+            DayLabel::read("1|1 Current Month 1405")
+        }else{test_label(first,d)}).is_none());
     }
     #[test]
     fn native_label_parser_rejects_malformed_or_bidi_output(){

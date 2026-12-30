@@ -86,9 +86,55 @@ pub fn labels(mode:SecondaryCalendar,tag:&'static str,first:Date,count:usize)->O
     result
 }
 
+/// Bounded actual month projection; use the existing exact System32 ICU
+/// formatter, never the system default or a hard-coded calendar conversion.
+struct CachedMonth{
+    mode:SecondaryCalendar,tag:&'static str,day:Date,monday:bool,
+    grid:Option<Rc<secondary_calendar::MonthGrid>>,
+}
+pub fn month(mode:SecondaryCalendar,tag:&'static str,day:Date,monday:bool)->Option<Rc<secondary_calendar::MonthGrid>>{
+    if mode.is_default(){return None;}
+    thread_local!(static LAST:RefCell<Option<CachedMonth>>=const{RefCell::new(None)});
+    if let Some(found)=LAST.with_borrow(|slot|slot.as_ref().filter(|c|
+        c.mode==mode&&c.tag==tag&&c.monday==monday
+        &&c.grid.as_ref().map_or(c.day==day,|g|g.contains(day))).map(|c|c.grid.clone())) {return found;}
+    let mut formatter=None;
+    let grid=secondary_calendar::project_month(mode,day,monday,|d|{
+        if formatter.is_none(){formatter=Some(Formatter::new(mode,tag)?);}
+        formatter.as_ref()?.day(d)
+    }).map(Rc::new);
+    LAST.with_borrow_mut(|slot|*slot=Some(CachedMonth{mode,tag,day,monday,grid:grid.clone()}));
+    grid
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn system_icu_projects_actual_persian_hebrew_leap_and_umm_al_qura_months() {
+        use SecondaryCalendar::*;
+        for tag in ["en-US","ru-RU","pl-PL"] {
+            for (mode,day,first,next) in [
+                (Persian,Date::new(2025,3,21),Date::new(2025,3,21),Some(Date::new(2025,4,21))),
+                (Hebrew,Date::new(2024,3,24),Date::new(2024,3,11),None),
+                (Islamic,Date::new(2025,3,1),Date::new(2025,3,1),Some(Date::new(2025,3,30))),
+            ] {
+                let grid=month(mode,tag,day,true).expect("exact System32 ICU alternate month");
+                assert!(grid.contains(day));
+                assert_eq!(grid.cells().iter().find(|c|c.in_month).map(|c|c.date),Some(first));
+                assert_eq!(grid.first().weekday(),0);
+                assert!(grid.cells().windows(2).all(|p|p[0].date.add(1)==p[1].date));
+                assert!(Rc::ptr_eq(&month(mode,tag,day.add(1),true).unwrap(),&grid));
+                if let Some(next)=next{
+                    assert_eq!(grid.adjacent(day,true),Some(next));
+                }
+                if mode==Hebrew&&tag=="en-US"{assert!(grid.title().contains("Adar II"));}
+            }
+        }
+        assert!(month(Off,"en-US",Date::new(2025,3,21),true).is_none());
+        assert!(month(Islamic,"en-US",Date::new(2050,12,31),true).is_none());
+    }
+
     #[test]
     fn system_icu_exact_calendar_types_and_known_civil_dates(){
         use SecondaryCalendar::*;

@@ -581,8 +581,10 @@ enum Activation {
     StartFolder(smooth_platform::apps::StartFolder),
     StartListVisibility(smooth_core::start_visibility::Edit),
     MetricTaskManager(smooth_core::config::Island),
+    MetricFileLocation(crate::metric_location::Row,bool),
     Calendar(smooth_core::calendar_sync::CalendarTarget),
     AgendaEdit(crate::state::AgendaEdit),
+    CalendarDay(smooth_core::date::Date),
     CalendarEventLink(smooth_core::calendar_links::Target),
     CalendarNotice(smooth_core::calendar_reminders::NoticeKey,bool),
     TrayGroup(TrayAccess),
@@ -594,6 +596,7 @@ enum Activation {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum TaskbarCommand {
+    RecycleBin,
     Activate(String), Menu(String), DiscordMenu(String,smooth_platform::wins::WindowBirth), Recent(smooth_core::recent_labels::Target),
     Close(String), End(String), Window(isize), CloseWindow(isize),
     Hibernate(smooth_core::hibernate::Target),
@@ -601,6 +604,7 @@ enum TaskbarCommand {
 impl TaskbarCommand {
     fn of(act: &Act) -> Option<Self> {
         Some(match act {
+            Act::OpenRecycleBin => Self::RecycleBin,
             Act::App(id) => Self::Activate(id.clone()),
             Act::Open(What::Menu(Menu::App(id))) => Self::Menu(id.clone()),
             Act::Open(What::Menu(Menu::DiscordVoice(id,window))) => Self::DiscordMenu(id.clone(),*window),
@@ -633,6 +637,8 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::StartListVisibility(edit.clone())))
     } else if let Act::OpenStartFolder(folder)=act {
         Some(ActivationKey(Activation::StartFolder(*folder)))
+    } else if let Act::Open(What::Menu(Menu::MetricLocation(row)))|Act::MetricFileLocation(row)=act {
+        Some(ActivationKey(Activation::MetricFileLocation(row.clone(),matches!(act,Act::MetricFileLocation(_)))))
     } else if let Act::MetricTaskManager(i)=act {
         Some(ActivationKey(Activation::MetricTaskManager(*i)))
     } else if let Act::Discord(voice,ears)=act {
@@ -670,6 +676,8 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::CalendarNotice(key.clone(),true)))
     } else if let Act::OpenCalendarEventLink(target)=act {
         Some(ActivationKey(Activation::CalendarEventLink(target.clone())))
+    } else if let Act::Day(day)=act {
+        Some(ActivationKey(Activation::CalendarDay(*day)))
     } else if let Act::AgendaEdit(edit)=act {
         Some(ActivationKey(Activation::AgendaEdit(edit.clone())))
     } else if let Act::CalendarRemove(target)=act {

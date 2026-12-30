@@ -644,6 +644,11 @@ impl Overlay {
                 else{p.1.x = (x - p.1.w / 2.0).clamp(layout::MARGIN, (self.ctx.w - p.1.w - layout::MARGIN).max(layout::MARGIN));}
             }
         }
+        // Optional append is performed after ordinary placement. It neither
+        // feeds the fit loop nor rearranges an existing island or app.
+        if st.cfg.bar.recycle_bin && !blocked && held_island.is_none() && grown.is_none() {
+            crate::recycle_bin::append_space(&mut places,self.ctx.w,self.ctx.h,vertical,f32::from(st.cfg.bar.panel_gap));
+        }
         let bottom = st.cfg.bar.edge == Edge::Bottom;
         let edge = layout::side(st,self.m.id).pivot();
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens };

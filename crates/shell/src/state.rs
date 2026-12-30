@@ -77,6 +77,7 @@ pub enum Menu {
     Power,
     SystemTools,
     TimerPresets(u64),
+    MetricLocation(crate::metric_location::Row),
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(u32),
@@ -416,9 +417,11 @@ pub(crate) enum AgendaEffect {DeleteOwn(usize), HideFeed(HiddenEvent)}
 #[derive(Clone)]
 pub enum Act {
     ShowDesktop,
+    OpenRecycleBin,
     SystemTool(os::system_tools::Tool),
     /// A fixed Task Manager affordance in one exact metrics popup.
     MetricTaskManager(Island),
+    MetricFileLocation(crate::metric_location::Row),
     Discord(crate::discord::Voice,bool),
     SwitchLayout,
     None,
@@ -1023,6 +1026,7 @@ pub struct State {
     pub cpu: VecDeque<f32>,
     pub traffic: VecDeque<(f32, f32)>,
     pub top: Vec<os::stats::Process>,
+    pub(crate) top_location_scope:Option<(u64,bool)>,
 
     pub reminders:Vec<(i64,String)>,
     pub notes: Vec<os::notify::Note>,
@@ -1310,6 +1314,7 @@ impl State {
             cpu: Default::default(),
             traffic: Default::default(),
             top: vec![],
+            top_location_scope:None,
             reminders:vec![],
             notes: vec![],
             notes_denied: false,

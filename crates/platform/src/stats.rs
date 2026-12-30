@@ -8,6 +8,8 @@ use windows::Win32::NetworkManagement::Ndis::{IfOperStatusUp,NET_LUID_LH};
 #[path="stats_disk_activity.rs"] mod disk_model;
 pub use disk_model::ActivityVolume;
 #[path="stats_process.rs"] mod process_model;
+#[path="stats_location.rs"] mod location;
+pub use location::{open_location, ProcessLocation};
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::ProcessStatus::*;
@@ -50,6 +52,7 @@ pub struct Process {
     /// A complete measured group total; missing is not 0% or 0 bytes.
     pub cpu: Option<f32>,
     pub memory: Option<u64>,
+    pub location: Option<ProcessLocation>,
 }
 
 #[derive(Default)]
@@ -145,7 +148,7 @@ impl Sampler {
         let at = Instant::now();
         let total = measured_cpu_times().map(|(_, total)| total);
         let elapsed = self.processes.elapsed(at, total);
-        let mut by_exe = HashMap::<String, process_model::Totals>::new();
+        let mut by_exe = HashMap::<String,(process_model::Totals,Option<(u32,u64)>)>::new();
         let mut seen = HashMap::new();
         let mut buf = [0u16; 1024];
         unsafe {
@@ -161,8 +164,11 @@ impl Sampler {
                     let times = GetProcessTimes(p, &mut created, &mut exit, &mut kernel, &mut user).ok()
                         .and_then(|_| process_model::Times::new(ft(created), ft(kernel), ft(user)));
                     let mut len = buf.len() as u32;
-                    let exe = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()
-                        .and_then(|_| buf.get(..len as usize)).map(String::from_utf16_lossy).unwrap_or_default();
+                    let raw = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).ok()
+                        .and_then(|_| buf.get(..len as usize)).unwrap_or_default();
+                    let exact = String::from_utf16(raw);let valid=exact.is_ok();
+                    let exe=exact.unwrap_or_else(|_|String::from_utf16_lossy(raw));
+                    let member=times.filter(|_|valid).map(|_|(pid,ft(created)));
                     let _ = CloseHandle(p);
                     let cpu = times.and_then(|times| {
                         seen.insert(pid, times);
@@ -171,7 +177,12 @@ impl Sampler {
                     if !exe.is_empty() {
                         // Every identified contributor counts: a failed member
                         // measurement cannot silently lower a reported total.
-                        by_exe.entry(exe).or_default().add(cpu, memory);
+                        use std::collections::hash_map::Entry;
+                        let group=match by_exe.entry(exe){
+                            Entry::Vacant(e)=>e.insert((Default::default(),member)),
+                            Entry::Occupied(e)=>{let g=e.into_mut();g.1=None;g},
+                        };
+                        group.0.add(cpu, memory);
                     }
                 }
                 more = Process32NextW(snapshot, &mut e);
@@ -183,15 +194,20 @@ impl Sampler {
             }
         }
         self.processes.finish(at, total, seen);
-        let mut out: Vec<_> = by_exe.into_iter().map(|(exe, totals)| Process { exe, cpu: totals.cpu, memory: totals.memory }).collect();
-        // Deterministic order even for identical samples, across hash seeds.
-        if by_memory {
-            out.sort_by(|a, b| b.memory.cmp(&a.memory).then(a.exe.cmp(&b.exe)));
-        } else {
-            out.sort_by(|a, b| process_model::compare_cpu(b.cpu, a.cpu).then(b.memory.cmp(&a.memory)).then(a.exe.cmp(&b.exe)));
-        }
+        let mut out:Vec<_>=by_exe.into_iter().collect();
+        // Keep existing metric sorting. Only the displayed rows acquire a
+        // small path receipt; no new process queries in the sampler.
+        out.sort_by(|(a,(left,_)),(b,(right,_))|{
+            let memory=right.memory.cmp(&left.memory);
+            if by_memory{memory.then(a.cmp(b))}
+            else{process_model::compare_cpu(right.cpu,left.cpu).then(memory).then(a.cmp(b))}
+        });
         out.truncate(n);
-        out
+        out.into_iter().map(|(exe,(totals,member))|{
+            let measured=if by_memory{totals.memory.is_some()}else{totals.cpu.is_some()};
+            let location=member.filter(|_|measured).and_then(|(pid,birth)|ProcessLocation::observed(pid,birth,&exe));
+            Process{exe,cpu:totals.cpu,memory:totals.memory,location}
+        }).collect()
     }
 }
 

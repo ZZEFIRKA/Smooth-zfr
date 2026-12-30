@@ -12,7 +12,7 @@ use windows::Win32::Storage::Packaging::Appx::{GetStagedPackageOrigin, PackageOr
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RegGetValueW, RRF_RT_REG_SZ, RRF_RT_REG_EXPAND_SZ};
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, SW_SHOWNORMAL};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct App {
@@ -416,6 +416,29 @@ pub fn preview(path: &str, px: i32) -> Option<Pixels> {
 pub fn pictures() -> Result<PathBuf> {
     let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None)? };
     Ok(PathBuf::from(take(path)))
+}
+
+/// Open only the native virtual Recycle Bin known folder. No parsing name,
+/// file path, handler selection, deletion, enumeration or elevated verb.
+/// Called on the existing UI STA after a real explicit action. Resolving a
+/// PIDL can take time, so recheck the caller's exact source before dispatch.
+pub fn open_recycle_bin(current: impl FnOnce()->bool)->bool {
+    if !crate::elevated_input::medium_process(){return false;}
+    unsafe {
+        let Ok(pidl)=SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder,0,None)else{return false;};
+        if pidl.is_null(){return false;}
+        let opened=crate::elevated_input::medium_process()&&current()&&{
+            let mut request=SHELLEXECUTEINFOW{
+                cbSize:size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask:SEE_MASK_IDLIST|SEE_MASK_FLAG_NO_UI,
+                lpVerb:w!("open"),lpIDList:pidl.cast(),nShow:SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            ShellExecuteExW(&mut request).is_ok()
+        };
+        CoTaskMemFree(Some(pidl.cast()));
+        opened
+    }
 }
 
 fn open_with(path: &str, part: &str) -> bool {

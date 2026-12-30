@@ -305,6 +305,8 @@ impl App {
     }
 
     pub fn act(&mut self, a: Act, at: At) {
+        // Never flow through generic app activation, panel close or focus forwarding.
+        if matches!(&a,Act::OpenRecycleBin){self.open_recycle_bin(at);return;}
         // A retiring island or the hidden Start control is not a target,
         // even before the next composition rebuilds pointer/UIA maps.
         if let Slot::Bar(i)=at.slot {
@@ -314,6 +316,8 @@ impl App {
         }
         if !matches!(&a,Act::Tray(_)){self.cancel_pending_tray_toggle();}
         if let Act::AgendaEdit(edit)=&a{self.edit_agenda_event(edit.clone(),at);return;}
+        if let Act::Open(What::Menu(Menu::MetricLocation(row)))=&a {self.open_metric_location_menu(row.clone(),at);return;}
+        if let Act::MetricFileLocation(row)=&a {self.open_metric_location(row.clone(),at);return;}
         if let Act::ReadAppRecent(target)=&a{self.open_app_recent(target.clone(),at);return;}
         if let Act::Session(Session::Hibernate(target))=&a{self.hibernate_from_menu(*target,at);return;}
         if matches!(&a,Act::OpenTimerPresets(_)|Act::TimerPreset(_)|Act::TimerPresetEdit(_)){
@@ -404,7 +408,7 @@ impl App {
         }
         match a {
             // Menu cancellation already closed the menu at the dispatch boundary.
-            Act::None | Act::CancelMenu | Act::Slide(_) | Act::SettingsGrip | Act::ReadAppRecent(_) | Act::AgendaEdit(_) => {}
+            Act::None | Act::CancelMenu | Act::Slide(_) | Act::SettingsGrip | Act::ReadAppRecent(_) | Act::AgendaEdit(_) | Act::MetricFileLocation(_) => {}
             Act::SettingsChoice(k) => {
                 if k==SettingsChoice::PortableSettings||self.st.settings_choice==Some(SettingsChoice::PortableSettings){
                     self.st.settings_file.retire_view();
@@ -727,6 +731,7 @@ impl App {
             }
 
             Act::Tab(t) => {
+                if self.st.tab!=t&&self.panel()==Some(&What::Home){self.st.retire_agenda_edits();}
                 self.set_field(None);
                 self.st.tab = t;
                 self.dirty |= topic::VIEW;
@@ -1075,6 +1080,7 @@ impl App {
                 if sent!=TrayDispatch::Fallback{self.finish_tray_toggle(toggle,sent!=TrayDispatch::Failed);}
             }
             Act::TrayMenu(i) => { self.clear_tray_toggle();self.tray_icon(i, at, tray::Click::Right, None,false); }
+            Act::OpenRecycleBin=>{}, // exclusively dispatched through its exact source above
             Act::ShowDesktop=>self.show_desktop(wins::foreground()),
             Act::Discord(v,ears)=>{
                 let b=&self.st.cfg.bar;

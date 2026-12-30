@@ -792,6 +792,7 @@ fn page_rows(l: &mut List, p: Page) {
             }
             l.toggle(tr("Start folders"), tr("Group pinned apps by dragging"), cfg.bar.folders_enabled, |c| c.bar.folders_enabled ^= true);
             l.slider(tr("App icon size"), "", SettingSlider::IconSize);
+            l.toggle(tr("Recycle Bin"),tr("Open the Recycle Bin when the apps strip has room"),cfg.bar.recycle_bin,|c|c.bar.recycle_bin^=true);
             l.pick(tr("Marks under open apps"),tr("Window attention stays visible"),picks!(cfg.bar.app_marks,bar.app_marks;
                 tr("Dots")=>AppMarks::Dots,tr("Lines")=>AppMarks::Lines,tr("Off")=>AppMarks::None));
             l.slider(tr("Player width"), tr("Also applies to screenshot previews"), SettingSlider::PlayerWidth);
@@ -2112,6 +2113,10 @@ fn secondary_calendar(l:&mut List){
                 s.role=Role::Radio(selected);s.detail=title.into();
             }
         }
+    }
+    if !mode.is_default(){
+        l.toggle(tr("Show secondary months"),tr("Standalone Calendar only. Event dates and week view stay Gregorian."),
+            l.ui.st.cfg.general.secondary_calendar_month,|c|c.general.secondary_calendar_month^=true);
     }
 }
 
