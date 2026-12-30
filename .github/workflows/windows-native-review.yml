@@ -1,10 +1,8 @@
-name: Windows native review gate
-
-# One isolated review-branch creation; no PR, schedule, dispatch, or main trigger.
+name: 1.9 next exact Start pin persistence and stable battery width x64 gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9-next-start-battery-dec30-x64
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -12,40 +10,180 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-review
-  cancel-in-progress: true
+  group: zfr-19-next-start-battery-dec30-x64
+  cancel-in-progress: false
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9-next-start-battery-dec30-x64' && github.event.created }}
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: never
     steps:
-      - name: Checkout exact review commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Checkout only the exact reviewed source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          ref: f8ab77c65903776a97c0b944c5eddf9ec5704656
           fetch-depth: 1
           persist-credentials: false
-
-      - name: Install pinned Rust MSVC toolchain
-        shell: pwsh
+      - name: Verify source and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "f8ab77c65903776a97c0b944c5eddf9ec5704656"
+          test "$(git rev-parse 'HEAD^{tree}')" = "1790efc9cdfd40b70ec82b0fef819ed39f277d5a"
+          git log -1 --format='%H %T %s'
+      - name: Prepare pinned Windows MSVC toolchain
         run: |
           rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc +1.90.0-x86_64-pc-windows-msvc --version
-
-      - name: Check all Windows-native targets
-        shell: pwsh
-        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --jobs 2
-
-      # Default tests only. The opt-in native desktop, account, hardware and
-      # live Spotify probes stay ignored. Fixtures use memory, loopback HTTP,
-      # uniquely named private kernel objects, and disposable child/files.
-      - name: Run default Windows-native tests
-        shell: pwsh
+      - name: Check Windows-native targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --workspace --all-targets --locked --no-default-features --jobs 2
+      - name: Run default tests only
+        run: SMOOTH_HOME="$RUNNER_TEMP/smooth190-tests" cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --no-default-features --jobs 2 -- --test-threads=1
+      - name: Verify the exact cumulative input, power and view authorities
         run: |
-          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
-          cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-cumulative-isolated"
+          if git grep -n -E 'SpotifySessionMixer|SpotifySessionError|SpotifyLocalVolumeChoice|Msg::SpotifyLocalVolume|Source::Windows|Mode::Windows|ISimpleAudioVolume|SetMasterVolume' -- crates/shell/src/spotify.rs crates/shell/src/spotify_volume.rs crates/shell/src/spotify_web.rs crates/shell/src/views/home.rs; then
+            echo "Spotify must never expose or route Windows mixer volume."
+            exit 1
+          fi
+          checked() {
+            local expected="$1"
+            shift
+            cargo +1.90.0-x86_64-pc-windows-msvc test --locked --no-default-features --jobs 2 "$@" | tee "$RUNNER_TEMP/exact-fixture.log"
+            grep -Fq "test result: ok. $expected passed; 0 failed" "$RUNNER_TEMP/exact-fixture.log"
+          }
+          checked 2 -p smooth-core --test profile_1_8_3 -- --test-threads=1
+          checked 1 -p smooth-core --lib f13_and_experiments_preserve_rich_saved_profiles_without_widening_rollback -- --test-threads=1
+          checked 1 -p smooth-core --lib malformed_mount_never_removes_unrelated_display_or_workspace_settings -- --test-threads=1
+          checked 1 -p smooth-platform --lib disabled_or_revoked_lease_never_initializes_native_gpu_queries -- --test-threads=1
+          checked 1 -p smooth-platform --lib elevated_zero_async_repeated_tab_and_second_real_chord_keep_exact_capture -- --test-threads=1
+          checked 1 -p smooth-platform --lib modified_media_keys_are_native_and_pair_across_policy_or_modifier_changes -- --test-threads=1
+          checked 1 -p smooth-platform --lib only_a_consumed_noninjected_local_volume_down_or_repeat_can_cue -- --test-threads=1
+          checked 1 -p smooth-platform --lib revocation_and_reenable_never_adopt_an_old_cue -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth tray_wheel_ignores_only_current_resting_master_slot_and_preserves_delta_receipt -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth combined_start_anchors_follow_the_admitted_side_and_fit_a_shorter_viewport -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth side_geometry_retirement_clears_only_pending_native_and_scale_previews -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth obscured_keyboard_suspends_raw_editor_input_but_keeps_native_lifecycle -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth native_hidden_recent_windows_cannot_start_or_resume_a_read -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth gpu_adapter_same_label_rows_cannot_inherit_pointer_keyboard_or_uia_choice -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth everything_has_a_translation -- --test-threads=1
+          checked 1 -p smooth-platform --lib same_owner_hide_show_between_worker_samples_cannot_rearm_or_touch_later_member -- --test-threads=1
+          checked 1 -p smooth-platform --lib group_view_native_hidden_fixture_cannot_authorize_any_write -- --test-threads=1
+          checked 1 -p smooth-platform --lib only_unique_already_measured_mounts_expose_selection_identity -- --test-threads=1
+          checked 3 -p smooth-core --lib hibernate::tests -- --test-threads=1
+          checked 1 -p smooth-core --lib hibernate_is_opt_in_and_old_profile_preserves_power_and_shortcuts -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth activity_selector_is_session_only_and_missing_or_reused_volume_never_falls_back -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth hibernate_menu_only_adds_current_opted_in_typed_command -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth hibernate_search_requires_current_opt_in_and_does_not_change_other_power_commands -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth queued_hide_cannot_rearm_an_old_hibernate_action_on_reshow -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth only_changed_geometry_of_accepted_owner_keyboard_retires_queued_hibernate -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth experimental_viewport_retires_only_the_affected_disk_or_hibernate_view -- --test-threads=1
+          checked 1 -p smooth-platform --lib native_media_complete_stream_and_revocation -- --ignored --test-threads=1
+          checked 1 -p smooth-core --lib discord_voice_opt_in_keeps_old_slots_and_learns_one_group_position -- --test-threads=1
+          checked 1 -p smooth-platform --lib exact_discord_app_and_phoenix_locations_only -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth native_volume_must_be_the_unique_internal_slider_and_a_valid_measured_scalar -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth new_same_level_absolute_intent_is_not_skipped_while_previous_write_can_lag -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth accepted_volume_confirmation_waits_for_a_real_match_without_repeating_the_write -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth exact_post_volume_player_receipt_can_refresh_age_without_borrowing_another_phase -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth exact_connect_readback_does_not_disappear_or_grant_mutation_when_native_metadata_is_shown -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth full_library_is_not_a_second_poll_on_every_player_tick -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth cold_collection_gets_one_bounded_progress_opportunity_despite_recurring_player_ticks -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth exact_scheduled_player_yields_only_automatic_same_scope_library_work -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth passive_scroll_rail_uses_actual_top_layer_and_fractional_dpi_without_foreground_or_drop -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth scrollbar_requires_the_exact_native_capture_not_a_foreign_or_missing_owner -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth scrolling_does_not_revoke_its_own_surface_epoch -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth spotify_three_safe_rails_keep_legacy_rows_and_distinct_exact_endpoints -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth grouped_voice_only_joins_its_two_adjacent_nonoverlapping_icons -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth discord_first_recognized_voice_never_overrides_custom_or_grouped_layout -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth background_choice_requires_a_unique_complete_exact_candidate -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth background_refresh_and_exact_commands_have_separate_coalesced_slots -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth async_toggle_requires_read_only_inverse_phase_and_never_replays -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth four_hundred_tracks_switch_loads_one_page_then_needs_explicit_more -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth empty_terminal_and_raw_cap_never_fabricate_more_or_complete -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth reject_changed_total_misaligned_offset_nonprogress_and_wrong_next -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth final_player_proof_happens_after_slow_collection_reads_and_rechecks_lease -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth intentional_play_keeps_one_hundred_uris_across_display_boundary_and_duplicate_positions -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth missing_or_nontrack_rows_advance_raw_cursor_and_no_silent_short_prefix -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth failed_cursor_has_transient_retry_fence_and_terminal_retirement -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth cache_revisit_remints_and_duplicate_scroll_coalesces_new_selection_retires_old -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth collection_only_append_preserves_player_queue_and_auth_and_exact_selection -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth slow_paged_play_refuses_preparation_time_device_and_rebinds_no_mutation -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth lazy_page_keeps_raw_offset_through_unavailable_rows_and_exact_next_endpoint -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth switching_back_to_a_cached_prefix_remints_without_fetch_and_preload_cannot_shrink_it -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth explicit_paging_demand_accepts_downward_tail_not_stationary_or_upward_list_motion -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth discord_origin_retirement_covers_voice_hide_mode_and_group_without_other_control_toggles -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth a_queued_voice_click_interrupts_only_ordinary_background_reads -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth discord_queue_deadline_and_targeted_native_proof_are_independent_bounded_leases -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth later_exact_progress_receipt_survives_slow_library_without_volume_or_other_device_authority -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth current_normal_song_advances_monotonically_at_real_display_second_boundaries -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth delayed_publication_does_not_move_anchor_or_extend_original_proof_age -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth pause_unknown_rate_episode_pending_or_retired_source_never_projects -- --test-threads=1
+          checked 1 -p smooth-platform --lib native_projection_requires_actual_rate_and_expires_after_the_live_read -- --test-threads=1
+          checked 1 -p smooth-platform --lib unknown_rate_and_remote_readback_never_advance_themselves -- --test-threads=1
+          checked 1 -p smooth-platform --lib missing_invalid_or_conflicting_timeline_is_not_a_zero_fraction -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth each_confirmation_observation_rebinds_even_if_the_old_object_remains_readable -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth optional_confirmation_read_yields_to_the_fresh_target_deadline -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth pending_confirmation_requires_a_fresh_matching_control_and_never_uses_old_samples -- --test-threads=1
+          checked 1 -p smooth-core --lib regional_number_marks_have_explicit_unambiguous_roles -- --test-threads=1
+          checked 1 -p smooth-core --lib regional_time_and_duration_fields_are_exact -- --test-threads=1
+          checked 1 -p smooth-platform --lib unknown_own_token_is_never_cached_as_negative -- --test-threads=1
+          checked 1 -p smooth-platform --lib unknown_foreground_retries_boundedly_and_identity_invalidates_a_negative -- --test-threads=1
+          checked 1 -p smooth-platform --lib permit_cannot_be_submitted_after_revoke_or_rearmed_after_possible_uac -- --test-threads=1
+          checked 1 -p smooth-platform --lib future_and_expired_receipts_cannot_authorize_launch -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth agenda_delete_rejects_replaced_shifted_and_identical_aba_rows -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth agenda_page_and_gregorian_view_reject_old_ui_automation_and_pointer_receipts -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth agenda_hide_requires_a_unique_current_subscribed_occurrence -- --test-threads=1
+          checked 1 -p smooth-core --lib recycle_bin_is_optional_and_backward_compatible -- --test-threads=1
+          checked 1 -p smooth-core --lib secondary_month_is_opt_in_and_old_profile_check_accepts_only_a_boolean -- --test-threads=1
+          checked 1 -p smooth-core --lib alternate_month_requires_contiguous_proven_days_and_clamps_navigation -- --test-threads=1
+          checked 1 -p smooth-core --lib missing_or_inconsistent_alternate_boundaries_use_no_partial_month -- --test-threads=1
+          checked 1 -p smooth-platform --lib rejects_namespace_aliases_and_non_literal_windows_paths -- --test-threads=1
+          checked 1 -p smooth-platform --lib stale_pid_birth_or_path_cannot_substitute_an_image -- --test-threads=1
+          checked 1 -p smooth-platform --lib system_icu_projects_actual_persian_hebrew_leap_and_umm_al_qura_months -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth metric_context_is_not_an_authority_for_an_out_of_bounds_row -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth metric_generation_revoked_during_the_native_read_cannot_dispatch -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth recycle_bin_uses_only_spare_trailing_room_without_displacing_a_widget -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth recycle_bin_rejects_clipped_covered_and_wrong_slot_rows -- --test-threads=1
+          checked 1 -p smooth-core --lib native_pill_hover_is_opt_in_and_does_not_change_old_bar_settings -- --test-threads=1
+          checked 1 -p smooth-core --lib retention_preview_is_count_only_and_ignores_pins_login_codes_and_bad_times -- --test-threads=1
+          checked 1 -p smooth-core --lib retention_preview_refuses_ambiguous_or_unavailable_metadata -- --test-threads=1
+          checked 1 -p smooth-platform --lib old_hover_and_session_cannot_redirect_a_delayed_button -- --test-threads=1
+          checked 1 -p smooth-platform --lib pause_and_play_never_invert_an_old_rendered_phase -- --test-threads=1
+          checked 1 -p smooth-platform --lib exact_selection_never_lends_the_observers_first_row_fallback -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth hover_controls_keep_exact_title_allocation_and_existing_pill_width -- --test-threads=1
+          checked 1 -p smooth-core --lib win10_or_unknown_layout_does_not_schedule_start_export_or_stamp_even_on_force -- --test-threads=1
+          checked 1 -p smooth-core --lib quick_power_saver_status_is_default_off_and_strictly_additive -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth hsl_edits_are_independent_across_colour_pickers -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth hsl_edit_intent_retires_on_rgb_aba_and_context_replacement -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth hsl_edits_keep_other_axes_even_at_black_and_grey -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth appearance_activation_cannot_retarget_a_different_theme_at_the_same_position -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth saver_status_needs_room_for_the_complete_title_and_readout -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth explicit_refresh_is_not_discarded_by_a_queued_automatic_read -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth explicit_refresh_reloads_the_catalogue_without_background_refetch_or_losing_exact_selection -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth failed_or_revoked_explicit_catalogue_refresh_keeps_the_old_display -- --test-threads=1
+          checked 1 -p smooth-core --lib saved_raw_local_pin_never_duplicates_or_returns_after_exact_unpin -- --test-threads=1
+          checked 1 -p smooth-core --lib exact_raw_addition_keeps_its_own_canonical_slot_not_a_distinct_pins_new_alias -- --test-threads=1
+          checked 1 -p smooth-core --lib native_only_raw_folder_slot_stays_its_own_saved_membership_without_local_pin_seed -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth exact_raw_start_pin_edits_preserve_unrelated_folders_across_cold_and_live_reads -- --test-threads=1
+          checked 1 -p smooth-shell --bin smooth native_only_raw_folder_membership_does_not_move_a_distinct_pin_or_create_local_addition -- --test-threads=1
+          checked 1 -p smooth-compose --lib percentage_span_measures_every_label_including_proportional_digits -- --test-threads=1
+          checked 1 -p smooth-compose --lib percentage_width_uses_current_font_locale_and_one_cache_entry -- --test-threads=1
+      - name: Run isolated upright, constrained, brightness, Spotify and battery fixtures
+        run: |
+          set -o pipefail
+          export SMOOTH_HOME="$RUNNER_TEMP/smooth190-cumulative-offscreen"
+          failed=0
+          for test in admitted_side_keeps_exact_status_detached_hits_and_failed_fit_keeps_old_horizontal combined_upright_metrics_retain_full_width_and_gpu_ignores_compact_mode restricted_start_renders_the_measured_compact_body_and_exact_more_actions_after_scroll restricted_viewport_windows_preview_keeps_measured_columns_exact_local_hits_and_thumbnails restricted_viewport_timer_presets_keep_all_sixteen_exact_receipts_inside_actual_menu restricted_viewport_switcher_keeps_all_exact_windows_and_selected_tile extreme_restricted_grids_keep_exact_scroll_rows_and_selected_switch_target group_brightness_keeps_individual_control_and_explicit_current_apply spotify_internal_volume_is_read_only_without_live_device_authority start_scrollbar_drags_real_page_without_overlapping_tile_actions spotify_three_rendered_scrollbars_accept_exact_native_map_and_keep_independent_offsets discord_voice_is_one_ordered_item_with_two_distinct_icons_and_no_unavailable_action spotify_captured_filtered_rail_keeps_accepted_prefix_through_page_append adaptive_player_real_spots_preserve_exact_volume_and_transport_sources recycle_bin_offscreen_keeps_exact_existing_hits standalone_alternate_month_keeps_gregorian_actions_and_scrolled_agenda one_native_hover_keeps_pill_width_and_other_displays_and_never_renders_spotify private_settings_controls_render_in_both_themes quick_power_saver_status_is_passive_and_preserves_every_control battery_percentage_changes_preserve_status_order_overflow_and_geometry; do
+            echo "Exact fixture: $test"
+            if ! cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --bin smooth --locked --no-default-features --jobs 2 "$test" -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/exact-offscreen.log" || ! grep -Fq "test result: ok. 1 passed; 0 failed" "$RUNNER_TEMP/exact-offscreen.log"; then
+              echo "Exact fixture did not pass: $test"
+              failed=$((failed+1))
+            fi
+          done
+          test "$failed" = 0
