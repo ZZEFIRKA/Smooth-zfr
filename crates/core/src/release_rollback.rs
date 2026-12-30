@@ -5,7 +5,7 @@ use super::{ArtifactIdentity, RELEASE_METADATA_LIMIT, REPO, Release, Version};
 use serde_json::Value;
 
 const TARGET: Version = Version(1, 8, 3);
-const SOURCE: Version = Version(1, 9, 0);
+const SOURCE: Version = Version(1, 9, 1);
 const ID: u64 = 500361276;
 const ASSET: u64 = 956248478;
 const SIZE: u64 = 9_717_248;
@@ -141,7 +141,13 @@ mod tests {
         let src = fixture(SOURCE, 900, 901, 4_000_000, &"1".repeat(64));
         assert!(published_source(&src.to_string(), SOURCE).is_some());
         assert!(published_source(&src.to_string(), TARGET).is_none());
-        assert!(published_source(r#"{"ref":"refs/tags/v1.9.0"}"#, SOURCE).is_none());
+        assert!(published_source(r#"{"ref":"refs/tags/v1.9.1"}"#, SOURCE).is_none());
+        for excluded in [Version(1, 9, 0), Version(1, 9, 2)] {
+            let other = fixture(excluded, 900, 901, 4_000_000, &"1".repeat(64));
+            assert!(!supported_source(excluded));
+            assert!(published_source(&other.to_string(), excluded).is_none());
+            assert!(target(&fixture(TARGET, ID, ASSET, SIZE, SUM).to_string(), excluded).is_none());
+        }
         let mut draft = src.clone(); draft["draft"] = json!(true);
         assert!(published_source(&draft.to_string(), SOURCE).is_none());
     }

@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.1](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.9.1)
+
+- Rebuild from Smooth-zfr 1.8.3 with selected upstream additions, preserving existing bars, saved panel layouts and app integrations.
+- Spotify progress and library browsing are more responsive. The volume control continues to target Spotify itself, not the Windows mixer.
+- Discord reads the current control again after a voice action; Smooth does not show success when it cannot verify the change.
+- Eligible Windows x64 installs can return to the verified 1.8.3 build from Settings → About. If the withdrawn 1.9.0 already rewrote your layout, missing settings cannot be recovered automatically. Keep any [pre-1.9.0 backup](docs/STABLE-ROLLBACK.md) intact.
+
 ## [1.8.3](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.8.3) - 2026-12-28
 
 - Open Notes from the status bar. Search notebooks, tick off tasks and set reminders. Right-click a word or selection to format it.
