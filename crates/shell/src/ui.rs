@@ -112,6 +112,7 @@ pub fn action_available(st: &State, act: &Act) -> bool {
         Act::SystemTool(t)=>st.cfg.general.system_tools_key && smooth_platform::system_tools::available(*t),
         Act::MetricTaskManager(i)=>crate::views::widgets::metric_task_manager_available(*i),
         Act::MetricFileLocation(row)|Act::Open(What::Menu(Menu::MetricLocation(row)))=>row.current(st),
+        Act::PillTransport(target)=>crate::pill_hover::available(st,*target),
         Act::Open(What::Menu(Menu::SystemTools))=>st.cfg.general.system_tools_key,
         Act::Field(_) | Act::WifiPasswordField(_) => st.field_for_action(act).is_some(),
         Act::StashColourCopy(target)=>st.cfg.feeds.clipboard&&target.current(&st.stash,std::time::Instant::now()),

@@ -574,6 +574,7 @@ enum Activation {
     SpotifyCommand(SpotifyCommandKey),
     MediaPreview(u64, smooth_platform::media::Button),
     MediaTrack(u64, smooth_platform::media::TransportAction),
+    PillTransport(crate::pill_hover::Target),
     MediaSeek(u64),
     Taskbar(TaskbarCommand),
     Discord(crate::discord::Voice,bool),
@@ -647,6 +648,8 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::Notification(command)))
     } else if let Some(command)=WifiCommand::of(act) {
         Some(ActivationKey(Activation::Wifi(command)))
+    } else if let Act::PillTransport(target)=act {
+        Some(ActivationKey(Activation::PillTransport(*target)))
     } else if let Act::Media(smooth_platform::media::Cmd::Preview(session, button))=act {
         Some(ActivationKey(Activation::MediaPreview(*session, *button)))
     } else if let Act::Media(smooth_platform::media::Cmd::Bound(source,action))=act {

@@ -371,6 +371,35 @@ impl List<'_, '_, '_> {
     }
 }
 
+/// Small informational block on Privacy, never a setting or command. No
+/// counts in global Settings search or when clipboard history is disabled.
+fn clipboard_retention_preview(l:&mut List){
+    let st=l.ui.st;
+    if !st.cfg.feeds.clipboard || !l.query.is_empty(){return;}
+    // The same captured UTC value is used during dry measure and body paint.
+    let Some(preview)=st.stash.retention_preview(st.now_utc)else{
+        l.note(tr("History preview unavailable. Nothing was changed."));return;
+    };
+    use smooth_core::stash::{RETENTION_PREVIEW_LIMITS,RETENTION_PREVIEW_AGE_DAYS};
+    // Empty history has nothing to preview; do not make a new empty card.
+    if preview.other_items==0&&preview.image_items==0{return;}
+    // Avoid adding multiple rows/cards or additional controls to Privacy.
+    // These estimates consider only entries, independently of byte limits.
+    let current=tr("History preview only: {} text/file-list entries, {} copied pictures (unpinned). Login codes excluded; nothing is deleted.")
+        .replacen("{}",&preview.other_items.to_string(),1).replacen("{}",&preview.image_items.to_string(),1);
+    // The existing 150/60 cap normally makes the two larger comparisons
+    // zero; avoid clutter unless a loaded legacy history exceeds one.
+    let counts=RETENTION_PREVIEW_LIMITS.iter().zip(preview.excess_count).enumerate().filter_map(|(i,((other,picture),n))|
+        (i==0||n>0).then(||format!("{other}/{picture}: {n}"))).collect::<Vec<_>>().join(" · ");
+    let ages=RETENTION_PREVIEW_AGE_DAYS.iter().zip(preview.older_than).map(|(days,n)|
+        format!("{}: {n}",tr("{} days").replace("{}",&days.to_string()))).collect::<Vec<_>>().join(" · ");
+    let unknown=if preview.unknown_age==0{String::new()}else{format!(" · {}",
+        tr("Age unknown for {} entries").replace("{}",&preview.unknown_age.to_string()))};
+    l.note(&format!("{current}\n{} {counts}\n{} {ages}{unknown}\n{}",
+        tr("Above hypothetical text/file-list and picture count limits:"),tr("Older than:"),
+        tr("Current entry and byte limits stay unchanged.")));
+}
+
 /// Separate, read-only Windows sources. Keep custom pin/folder data available as fallback.
 fn native_pin_review(l: &mut List) {
     use smooth_core::pins::ReadStatus;
@@ -797,6 +826,7 @@ fn page_rows(l: &mut List, p: Page) {
                 tr("Dots")=>AppMarks::Dots,tr("Lines")=>AppMarks::Lines,tr("Off")=>AppMarks::None));
             l.slider(tr("Player width"), tr("Also applies to screenshot previews"), SettingSlider::PlayerWidth);
             l.toggle(tr("Song progress"),tr("A thin line on the music pill"),cfg.bar.song_progress,|c|c.bar.song_progress^=true);
+            l.toggle(tr("Native media on hover"),tr("Previous, play/pause and next on the music pill (except Spotify)"),cfg.bar.native_media_hover,|c|c.bar.native_media_hover^=true);
             idle_pill(l);
             l.toggle(tr("Lock key indicator"),tr("Briefly show Caps Lock or Num Lock on the visible pill"),cfg.general.lock_key_hint,|c|c.general.lock_key_hint^=true);
             l.toggle(tr("Keyboard language hint"),tr("Show a measured language change only on the visible pill"),cfg.general.layout_language_hint,|c|c.general.layout_language_hint^=true);
@@ -1294,6 +1324,7 @@ fn page_rows(l: &mut List, p: Page) {
             l.section(tr("What stays here"));
             l.note(tr("There is no account and no tracking. Notes, codes, clipboard and screen time live in one folder on this PC and are never sent anywhere."));
             l.toggle(tr("Remember what I copy"), tr("Passwords from password managers are always skipped"), cfg.feeds.clipboard, |c| c.feeds.clipboard ^= true);
+            clipboard_retention_preview(l);
             l.section(tr("What goes online"));
             l.note(tr("GitHub is asked for new versions, unless you switch that off. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser."));
             l.button(tr("Your data"), "", tr("Open folder"), Act::Url(smooth_platform::util::data_dir().to_string_lossy().into_owned()));

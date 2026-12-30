@@ -29,6 +29,7 @@ mod guard;
 mod icons;
 mod input;
 mod input_policy;
+mod pill_hover;
 mod install;
 mod notebook;
 mod jobs;

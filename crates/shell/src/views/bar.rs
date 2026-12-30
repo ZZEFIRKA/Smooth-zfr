@@ -573,7 +573,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island, side:bool) {
             });
             return;
         }
-        Island::Pill => return pill(f, st),
+        Island::Pill => return pill(f, st, ctx),
         Island::Apps => return apps(f, st, ctx),
         Island::TrayGroup(id) => return background_apps(f, st, id,ctx),
         Island::Status => {
@@ -1278,7 +1278,25 @@ fn idle_alternative(ui:&mut Ui,r:Rect,mode:smooth_core::config::IdlePill){
     }
 }
 
-fn pill(f: &mut Flow, st: &State) {
+// Only the title allocation changes while pointed at. Keeping the wave
+// and progress line avoids changing any existing native observation demand.
+fn pill_hover_layout(shown:f32)->(f32,f32,f32){
+    let title=shown-96.;
+    if title>=72.{(title,6.,0.)}
+    else{let gap=(shown-90.)/2.;(0.,gap,gap)}
+}
+#[test]
+fn hover_controls_keep_exact_title_allocation_and_existing_pill_width(){
+    for width in 224..=320{
+        let shown=width as f32-104.;
+        let (title,left,right)=pill_hover_layout(shown);
+        assert!(title>=0.&&left>=0.&&right>=0.);
+        assert_eq!(title+left+90.+right,shown);
+        assert!(title==0.||title>=72.);
+        assert_eq!(48.+shown+14.+26.+16.,width as f32);
+    }
+}
+fn pill(f: &mut Flow, st: &State, ctx:Ctx) {
     let c = f.c;
     match st.pill() {
         Pill::Resume=>{
@@ -1378,12 +1396,33 @@ fn pill(f: &mut Flow, st: &State) {
             });
             f.gap(10.0);
             let shown = st.cfg.bar.player_width.clamp(224, 320) as f32 - 104.0;
-            f.add(shown, |ui, r| {
+            let title_draw=|ui:&mut Ui,r:Rect| {
                 let (title_rect, artist_rect) = if artist.is_empty() { (r, None) } else { (rect(r.x, r.cy() - 17.0, r.w, 18.0), Some(rect(r.x, r.cy(), r.w, 16.0))) };
                 let style = Ui::style(13.0, 600, c.text, Align::Left);
                 ui.p.text(title,title_rect,style);
                 if let Some(a)=artist_rect{ui.text(artist,a,11.5,400,c.dim);}
-            });
+            };
+            if let Some(hover)=crate::pill_hover::rendered(st,ctx.monitor){
+                use smooth_platform::media::PillButton;
+                let (text,left,right)=pill_hover_layout(shown);
+                if text>0.{f.add(text,title_draw);}
+                f.gap(left);
+                let playing=native.is_some_and(|t|t.playing);
+                let middle=if playing{(PillButton::Pause,g::PAUSE,tr("Pause"))}else{(PillButton::Play,g::PLAY,tr("Play"))};
+                for (button,glyph,label) in [(PillButton::Prev,g::PREV,tr("Previous")),middle,(PillButton::Next,g::NEXT,tr("Next"))]{
+                    f.add(30.,|ui,r|{
+                        let r=r.center(28.,28.);
+                        let act=crate::pill_hover::action(st,hover,button);
+                        let spot=if matches!(&act,Act::None){
+                            ui.p.icon(glyph,r,15.,c.faint);
+                            let s=ui.spot(r,label,0.,Act::None);s.glow=None;s
+                        }else{ui.icon_button(r,glyph,label,act)};
+                        spot.alt=Act::Open(What::Menu(Menu::Bar));
+                        spot.tip=Some(label.into());
+                    });
+                }
+                f.gap(right);
+            }else{f.add(shown,title_draw);}
             f.gap(14.0);
             f.add(26.0,|ui,r|if native.is_some()&&!st.pause_wave_for_saver(){
                 ui.out.wave=Some((r.center(26.0,20.0),music_color(st)));
@@ -2673,7 +2712,7 @@ mod tests {
         let mut st = State::new(Default::default(), SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
         let sh = smooth_compose::Gfx::fonts().unwrap();
         let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
-        st.track = Some(Track { app: "Example".into(), title: "An intentionally long title".into(), artist: "Artist".into(), cover: None, playing: true, position: 0.0, duration: 100.0, at: Instant::now(), pill_progress:None, can_next: true, can_prev: true,can_toggle:true, can_seek: true, sources: 1 });
+        st.track = Some(Track { app: "Example".into(), title: "An intentionally long title".into(), artist: "Artist".into(), cover: None, playing: true, position: 0.0, duration: 100.0, at: Instant::now(), pill_progress:None, can_next: true, can_prev: true,can_toggle:true,pill_explicit_play:None, can_seek: true, sources: 1 });
         st.stash.push(StashKind::Image("synthetic.png".into()), 10, Some(Picture { w: 3440, h: 1440, shot: true, ..Default::default() }));
         let id = st.stash.items[0].id;
         for compact in [true, false] {
@@ -2707,7 +2746,7 @@ mod tests {
         st.cfg.bar.player_width=224;st.media_source=1;
         let now=Instant::now();
         st.track=Some(Track{app:"Synthetic".into(),title:"Synthetic track".into(),artist:"Artist".into(),cover:None,
-            playing:false,position:30.,duration:100.,at:now,can_next:true,can_prev:true,can_toggle:true,can_seek:true,sources:1,
+            playing:false,position:30.,duration:100.,at:now,can_next:true,can_prev:true,can_toggle:true,pill_explicit_play:None,can_seek:true,sources:1,
             pill_progress:smooth_platform::media::ProgressObservation::native(30.,100.,0.,false,None,now,now)});
         st
     }
@@ -2801,7 +2840,7 @@ mod tests {
         st.cfg.bar.player_width=224;st.media_source=1;
         let now=Instant::now();
         st.track=Some(Track{app:"Synthetic".into(),title:"Synthetic track".into(),artist:"Artist".into(),cover:None,
-            playing:false,position:30.,duration:100.,at:now,can_next:false,can_prev:false,can_toggle:false,can_seek:false,sources:1,
+            playing:false,position:30.,duration:100.,at:now,can_next:false,can_prev:false,can_toggle:false,pill_explicit_play:None,can_seek:false,sources:1,
             pill_progress:smooth_platform::media::ProgressObservation::native(30.,100.,0.,false,None,now,now)});
         let ctx=Ctx{apps:0,monitor:0,w:800.,h:600.};
         let (w,h)=size(&st,&gfx.shared,ctx,Island::Pill);

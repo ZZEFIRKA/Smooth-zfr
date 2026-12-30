@@ -19,6 +19,9 @@ mod refresh;
 mod progress;
 #[path = "media_deadline.rs"]
 mod deadline;
+#[path="media_pill.rs"]
+mod pill;
+pub use pill::{PillButton,PillTicket,retire as retire_pill_hover,current as pill_hover_current};
 use deadline::{ART_RESERVE, COMMAND_BUDGET, COVER_LIMIT, Chunks, Phase, SampleProof, WaitError};
 pub use progress::ProgressObservation;
 pub use refresh::{Consumer, RefreshGate, RefreshLease, RefreshTarget, transient_previous, transport_source, visible_consumer};
@@ -62,6 +65,9 @@ pub struct Track {
     pub can_next: bool,
     pub can_prev: bool,
     pub can_toggle:bool,
+    /// Explicit Play (true) or Pause (false) from the already-read native
+    /// capability and known phase. A toggle-only player lends no receipt.
+    pub pill_explicit_play:Option<bool>,
     pub can_seek: bool,
     /// How many apps offer something to play.
     pub sources: usize,
@@ -83,8 +89,8 @@ impl PartialEq for Track {
             (a, b) => a.is_none() && b.is_none(),
         };
         same_cover
-            && (&self.app, &self.title, &self.artist, self.playing, self.duration, self.can_next, self.can_prev, self.can_toggle,self.can_seek, self.sources)
-                == (&o.app, &o.title, &o.artist, o.playing, o.duration, o.can_next, o.can_prev,o.can_toggle,o.can_seek, o.sources)
+            && (&self.app, &self.title, &self.artist, self.playing, self.duration, self.can_next, self.can_prev, self.can_toggle,self.pill_explicit_play,self.can_seek, self.sources)
+                == (&o.app, &o.title, &o.artist, o.playing, o.duration, o.can_next, o.can_prev,o.can_toggle,o.pill_explicit_play,o.can_seek, o.sources)
             && (self.now() - o.now()).abs() < 1.5
     }
 }
@@ -109,6 +115,8 @@ pub enum Cmd {
     Refresh(RefreshLease),
     /// Existing transport, bound at render time to one selected session.
     Bound(u64, TransportAction),
+    /// The explicitly clicked, currently rendered non-Spotify hover only.
+    Pill(PillTicket),
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TransportAction { Toggle, Next, Prev, Seek(f64) }
@@ -317,6 +325,10 @@ impl Drop for Watch {
 fn name(s: &Session) -> String {
     s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default()
 }
+fn pill_session(s:&Session)->bool{
+    let id=name(s);
+    !id.trim().is_empty()&&!spotify_source(&id)
+}
 fn eligible(live: Vec<Session>, spotify_only: bool) -> Vec<Session> {
     live.into_iter().filter(|s| !spotify_only || spotify_source(&name(s))).collect()
 }
@@ -476,6 +488,16 @@ fn read(s: &Session, song: &Song, sources: usize, live:impl Fn()->bool) -> Resul
     })().ok();
     let (position,duration,pill_progress)=timeline.unwrap_or((0.0,0.0,None));
     require()?;
+    // These are the same three native capability getters the existing
+    // can_toggle expression used. Retain the explicit receipt separately.
+    let (toggle,play,pause)=c.as_ref().map_or((false,false,false),|c|(
+        c.IsPlayPauseToggleEnabled().unwrap_or(false),c.IsPlayEnabled().unwrap_or(false),c.IsPauseEnabled().unwrap_or(false)));
+    let pill_explicit_play=match phase{
+        Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) if pause=>Some(false),
+        Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused
+            |GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped) if play=>Some(true),
+        _=>None,
+    };
     let track=Track {
         app,
         title: song.key.title.clone(),
@@ -487,7 +509,8 @@ fn read(s: &Session, song: &Song, sources: usize, live:impl Fn()->bool) -> Resul
         pill_progress,
         can_next: c.as_ref().is_some_and(|c|c.IsNextEnabled().unwrap_or(false)),
         can_prev: c.as_ref().is_some_and(|c|c.IsPreviousEnabled().unwrap_or(false)),
-        can_toggle:c.as_ref().is_some_and(|c|toggle_mode(playing,c.IsPlayPauseToggleEnabled().unwrap_or(false),c.IsPlayEnabled().unwrap_or(false),c.IsPauseEnabled().unwrap_or(false)).is_some()),
+        can_toggle:toggle_mode(playing,toggle,play,pause).is_some(),
+        pill_explicit_play,
         can_seek: timeline.is_some() && duration > 0.0 && c.as_ref().is_some_and(|c|c.IsPlaybackPositionEnabled().unwrap_or(false)),
         sources,
     };
@@ -542,6 +565,9 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
             }
             let until=Instant::now()+COMMAND_BUDGET;
             let spotify_only=SPOTIFY_ONLY.load(Ordering::Relaxed);
+            if let Cmd::Pill(ticket)=cmd {
+                if spotify_only||!ticket.matches(source)||watch.is_none()||manager.is_none(){continue;}
+            }
             let valid=|l:RefreshLease| gate.current(l) && SPOTIFY_ONLY.load(Ordering::Relaxed)==l.spotify_only();
             if song.retire(&valid) { last=None; }
             let lease=match cmd {Cmd::Refresh(l)=>Some(l),_=>None};
@@ -756,6 +782,7 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                 // Bound controls may have waited behind a native refresh.
                 // Recheck the exact selected object is still eligible now.
                 let expected=if let Cmd::Bound(expected,_)=cmd{Some(expected)}else{None};
+                let hover=if let Cmd::Pill(ticket)=cmd{Some(ticket)}else{None};
                 let cmd=match cmd {
                     Cmd::Bound(expected,action) if transport_source(expected,source,all.iter().any(|a|a==s))
                         && SPOTIFY_ONLY.load(Ordering::Relaxed)==spotify_only =>
@@ -769,21 +796,72 @@ pub fn start_with_refresh(post: Post<MediaEvent>, post_players: Post<Vec<Player>
                 // OS key or route to a different player on refusal.
                 let unproved=std::cell::Cell::new(None);
                 let _=(||->Result<()> {
-                    if !work()||!matches!(cmd,Cmd::Toggle|Cmd::Next|Cmd::Prev|Cmd::Seek(_)){return Ok(());}
-                    let info=s.GetPlaybackInfo()?;let c=info.Controls()?;
-                    let phase=info.PlaybackStatus()?;
-                    let playing=phase==GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+                    if !work()||!matches!(cmd,Cmd::Toggle|Cmd::Next|Cmd::Prev|Cmd::Seek(_)|Cmd::Pill(_)){return Ok(());}
+                    if hover.is_some_and(|ticket|!ticket.matches(source)||spotify_only||!pill_session(s)){
+                        return Ok(());
+                    }
                     let action_current=||{
                         if !work(){return false;}
+                        // For hover, verify the retained non-Spotify source
+                        // before the final (potentially blocking) selection
+                        // proof, so the cheap receipt is all that follows it.
+                        if hover.is_some_and(|ticket|!ticket.matches(source)||spotify_only||!pill_session(s))||!work(){return false;}
                         let Ok(sessions)=m.GetSessions()else{unproved.set(Some(false));return false;};
                         if !work(){return false;}
                         let all=eligible(sessions.into_iter().collect(),spotify_only);
                         if !work(){return false;}
-                        let exact=selected(m,&all,picked.as_deref(),spotify_only).as_ref()==Some(s);
-                        let proof=deadline::sample_proof(work(),Some(exact));
+                        let exact=if hover.is_some(){
+                            if let Some(picked)=picked.as_deref(){
+                                let chosen=pill::unique_pick(&all,picked,|v|v.SourceAppUserModelId().ok().map(|id|id.to_string()));
+                                pill::strict_selection(s,&all,chosen)
+                            }else{
+                                let chosen=m.GetCurrentSession().ok();
+                                pill::strict_selection(s,&all,chosen.as_ref())
+                            }
+                        }else{
+                            // Retain the pre-existing observer and ordinary
+                            // bound-control selection (including fallbacks).
+                            Some(selected(m,&all,picked.as_deref(),spotify_only).as_ref()==Some(s))
+                        };
+                        let proof=deadline::sample_proof(work(),exact);
                         if proof!=SampleProof::Exact{unproved.set(Some(proof==SampleProof::Replaced));return false;}
                         expected.is_none_or(|id|transport_source(id,source,true))
+                            &&hover.is_none_or(|ticket|ticket.matches(source)&&!spotify_only&&work())
                     };
+                    if let Some(ticket)=hover{
+                        if !action_current(){return Ok(());}
+                        // Fresh native capabilities, not visible metadata
+                        // or an arbitrary global media key.
+                        let now=s.GetPlaybackInfo()?;
+                        let c=now.Controls()?;
+                        let (prev,next,play,pause)=(c.IsPreviousEnabled()?,c.IsNextEnabled()?,c.IsPlayEnabled()?,c.IsPauseEnabled()?);
+                        // The actual provider phase is the final playback
+                        // read after its capabilities, never the older snapshot.
+                        let phase=match s.GetPlaybackInfo()?.PlaybackStatus()?{
+                            GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing=>Some(true),
+                            GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused
+                            |GlobalSystemMediaTransportControlsSessionPlaybackStatus::Stopped=>Some(false),
+                            _=>None,
+                        };
+                        let action=pill::mode(ticket.button(),phase,prev,next,play,pause);
+                        // The selected object may change during those reads.
+                        // Reprove it immediately before the single idempotent
+                        // explicit Play/Pause or exact Prev/Next operation.
+                        if action.is_none()||!action_current(){return Ok(());}
+                        let still=||current()&&ticket.matches(source)&&!SPOTIFY_ONLY.load(Ordering::Relaxed);
+                        // Same native object, one explicit operation, never
+                        // retry or hand this click to Spotify.
+                        return match action{
+                            Some(pill::Mode::Prev)=>answer(||s.TrySkipPreviousAsync(),until,&still).map(|_|()),
+                            Some(pill::Mode::Next)=>answer(||s.TrySkipNextAsync(),until,&still).map(|_|()),
+                            Some(pill::Mode::Play)=>answer(||s.TryPlayAsync(),until,&still).map(|_|()),
+                            Some(pill::Mode::Pause)=>answer(||s.TryPauseAsync(),until,&still).map(|_|()),
+                            None=>Ok(()),
+                        };
+                    }
+                    let info=s.GetPlaybackInfo()?;let c=info.Controls()?;
+                    let phase=info.PlaybackStatus()?;
+                    let playing=phase==GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
                     match cmd{
                         Cmd::Toggle=>match toggle_mode(playing,c.IsPlayPauseToggleEnabled().unwrap_or(false),c.IsPlayEnabled().unwrap_or(false),c.IsPauseEnabled().unwrap_or(false)){
                             Some(ToggleMode::Toggle) if action_current()=>{

@@ -384,6 +384,13 @@ macro_rules! supplemental_texts {
 }
 
 supplemental_texts! {
+    "History preview only: {} text/file-list entries, {} copied pictures (unpinned). Login codes excluded; nothing is deleted." => ("Только предварительная оценка: {} записей текста/списков файлов и {} скопированных изображений (незакреплённых). Коды входа исключены; ничего не удаляется.", "Tylko podgląd: {} wpisów tekstu/list plików i {} skopiowanych obrazów (nieprzypiętych). Bez kodów logowania; nic nie jest usuwane."),
+    "Above hypothetical text/file-list and picture count limits:" => ("Сверх гипотетического лимита числа записей текста/списков файлов и изображений:", "Powyżej hipotetycznych limitów liczby wpisów tekstu/list plików i obrazów:"),
+    "Older than:" => ("Старше:", "Starsze niż:"),
+    "{} days" => ("{} дн.", "{} dni"),
+    "Age unknown for {} entries" => ("Возраст {} записей неизвестен", "Nieznany wiek {} wpisów"),
+    "Current entry and byte limits stay unchanged." => ("Текущие лимиты по числу записей и размеру не меняются.", "Bieżące limity liczby wpisów i rozmiaru pozostają bez zmian."),
+    "History preview unavailable. Nothing was changed." => ("Предварительная оценка истории недоступна. Ничего не изменено.", "Podgląd historii niedostępny. Nic nie zmieniono."),
     "Discord control unavailable. Try again." => ("Управление Discord недоступно. Повторите попытку.", "Sterowanie Discord niedostępne. Spróbuj ponownie."),
     "Discord did not confirm the change. Check in Discord." => ("Discord не подтвердил изменение. Проверьте в Discord.", "Discord nie potwierdził zmiany. Sprawdź w Discordzie."),
     "Discord Voice" => ("Голос Discord", "Głos Discord"),
@@ -800,6 +807,8 @@ supplemental_texts! {
         "Weather unavailable"=>("Погода недоступна","Pogoda niedostępna"),
         "Song progress"=>("Прогресс трека","Postęp utworu"),
         "A thin line on the music pill"=>("Тонкая полоска в музыкальной панели","Cienki pasek w panelu muzyki"),
+        "Native media on hover"=>("Управление медиа при наведении","Sterowanie multimediami po najechaniu"),
+        "Previous, play/pause and next on the music pill (except Spotify)"=>("Назад, воспроизведение/пауза и вперёд в музыкальной панели (кроме Spotify)","Poprzedni, odtwórz/wstrzymaj i następny na panelu muzyki (z wyjątkiem Spotify)"),
         "Up for {}"=>("В работе {}","Uruchomiony od {}"),
         "Show upcoming hours"=>("Показать ближайшие часы","Pokaż najbliższe godziny"),
         "Show hourly forecast"=>("Показать почасовой прогноз","Pokaż prognozę godzinową"),

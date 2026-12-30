@@ -467,6 +467,7 @@ pub enum Act {
     Window(isize),
     CloseWindow(isize),
     Media(os::media::Cmd),
+    PillTransport(crate::pill_hover::Target),
     Timer(i64),
     OpenTimerPresets(u64),
     TimerPreset(smooth_core::timer_presets::Start),
@@ -985,6 +986,7 @@ pub struct State {
     pub(crate) seek_preview: Option<crate::seek_preview::Preview>,
     /// Ephemeral exact selected native media session, never saved.
     pub media_source: u64,
+    pub(crate) pill_media_hover:Option<crate::pill_hover::Hover>,
     pub players: Vec<os::media::Player>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
@@ -1282,6 +1284,7 @@ impl State {
             track: None,
             seek_preview: None,
             media_source: 0,
+            pill_media_hover:None,
             players: vec![],
             cover: None,
             levels: Default::default(),

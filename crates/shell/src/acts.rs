@@ -315,6 +315,7 @@ impl App {
                 matches!(&a,Act::Toggle(What::Start)|Act::Open(What::Start)|Act::Open(What::Menu(Menu::Power))) {return;}
         }
         if !matches!(&a,Act::Tray(_)){self.cancel_pending_tray_toggle();}
+        if let Act::PillTransport(target)=&a{self.press_pill_transport(*target,at);return;}
         if let Act::AgendaEdit(edit)=&a{self.edit_agenda_event(edit.clone(),at);return;}
         if let Act::Open(What::Menu(Menu::MetricLocation(row)))=&a {self.open_metric_location_menu(row.clone(),at);return;}
         if let Act::MetricFileLocation(row)=&a {self.open_metric_location(row.clone(),at);return;}
@@ -408,7 +409,7 @@ impl App {
         }
         match a {
             // Menu cancellation already closed the menu at the dispatch boundary.
-            Act::None | Act::CancelMenu | Act::Slide(_) | Act::SettingsGrip | Act::ReadAppRecent(_) | Act::AgendaEdit(_) | Act::MetricFileLocation(_) => {}
+            Act::None | Act::PillTransport(_) | Act::CancelMenu | Act::Slide(_) | Act::SettingsGrip | Act::ReadAppRecent(_) | Act::AgendaEdit(_) | Act::MetricFileLocation(_) => {}
             Act::SettingsChoice(k) => {
                 if k==SettingsChoice::PortableSettings||self.st.settings_choice==Some(SettingsChoice::PortableSettings){
                     self.st.settings_file.retire_view();

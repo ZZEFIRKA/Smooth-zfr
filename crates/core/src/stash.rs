@@ -499,6 +499,22 @@ fn persistent_items<S: serde::Serializer>(items: &[StashItem], serializer: S) ->
     seq.end()
 }
 
+/// Hypothetical entry-count limits only. The existing byte limits and
+/// retention decisions do not participate in this read-only display.
+pub const RETENTION_PREVIEW_LIMITS: [(usize,usize); 3] = [(50,20),(150,60),(500,200)];
+pub const RETENTION_PREVIEW_AGE_DAYS: [i64;2] = [7,30];
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct RetentionPreview {
+    pub other_items:usize,
+    pub image_items:usize,
+    /// Number of ordinary, unpinned entries beyond each hypothetical pair.
+    pub excess_count:[usize;3],
+    /// Independent age estimates, not combined with the count estimates.
+    pub older_than:[usize;2],
+    pub unknown_age:usize,
+}
+
 impl Stash {
     /// How many are kept, not counting pinned ones: pictures, and everything else.
     pub const PICTURES: usize = 60;
@@ -508,6 +524,32 @@ impl Stash {
     const TEXT_BYTES: u64 = 1_500_000;
     pub const CODE_TTL: Duration = Duration::from_secs(600);
     pub const CODES: usize = 8;
+
+    /// Aggregate already-loaded metadata only, without touching or returning
+    /// contents, paths, identifiers, files or ephemeral codes. Do not model
+    /// cleanup, scan the directory, or call the mutating trim/remove helpers.
+    pub fn retention_preview(&self,now:i64)->Option<RetentionPreview>{
+        const MAX_PREVIEW_ROWS:usize=4096;
+        if now<=0 || self.items.len()>MAX_PREVIEW_ROWS{return None;}
+        let mut ids=std::collections::HashSet::with_capacity(self.items.len());
+        let mut out=RetentionPreview::default();
+        for item in &self.items{
+            if item.id==0||!ids.insert(item.id){return None;}
+            if item.pinned||!item.can_keep(){continue;}
+            // A copied file-list is one ordinary history entry, even if its
+            // paths happen to be pictures. Count only actual Image variants
+            // as copied-picture entries; no inspecting path or payload.
+            if item.is_image(){out.image_items+=1;}else{out.other_items+=1;}
+            // Missing/legacy or future clocks are not evidence of old age.
+            if item.at<=0||item.at>now{out.unknown_age+=1;continue;}
+            for (n,days) in out.older_than.iter_mut().zip(RETENTION_PREVIEW_AGE_DAYS){
+                *n+=usize::from(item.at<now-days*86_400);
+            }
+        }
+        out.excess_count=RETENTION_PREVIEW_LIMITS.map(|(other,image)|
+            out.other_items.saturating_sub(other)+out.image_items.saturating_sub(image));
+        Some(out)
+    }
 
     /// A code exists only during the running session, on a monotonic clock.
     /// A legacy item never receives a deadline merely by being deserialized.
@@ -809,6 +851,45 @@ fn images(v: &[StashItem]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retention_preview_is_count_only_and_ignores_pins_login_codes_and_bad_times(){
+        let day=86_400i64;let now=40*day;
+        let mut s=Stash::default();
+        let other=|id,at|StashItem{id,at,pinned:false,kind:StashKind::Files(vec!["fixture-picture.png".into(),"fixture-file.txt".into()]),picture:None};
+        for id in 1..=55{
+            let at=match id{1=>now-7*day,2=>now-7*day-1,3=>now-30*day,4=>now-30*day-1,5=>0,6=>now+1,_=>now};
+            s.items.push(other(id,at));
+        }
+        // Loaded entries, not a filesystem scan; unknown/huge byte weights
+        // must not change the estimate of hypothetical entry-count limits.
+        for id in 56..=78{s.items.push(StashItem{id,at:now,pinned:false,kind:StashKind::Image("fixture.png".into()),
+            picture:Some(Picture{bytes:u64::MAX,..Default::default()})});}
+        let mut pin=other(79,1);pin.pinned=true;s.items.push(pin);
+        s.items.push(StashItem{id:80,at:1,pinned:false,kind:StashKind::Code{code:"fixture".into(),from:"fixture".into()},picture:None});
+        s.items.push(StashItem{id:81,at:1,pinned:true,kind:StashKind::Code{code:"fixture".into(),from:"fixture".into()},picture:None});
+        let before=s.items.clone();let serialized=serde_json::to_string(&s).unwrap();
+        assert_eq!(s.retention_preview(now),Some(RetentionPreview{other_items:55,image_items:23,
+            excess_count:[8,0,0],older_than:[3,1],unknown_age:2}));
+        assert_eq!(s.items,before);assert_eq!(serde_json::to_string(&s).unwrap(),serialized);
+        // Hypothetical estimates don't apply retention or trim at any age.
+        assert_eq!(s.retention_preview(now+31*day).unwrap().older_than,[77,77]);
+        assert_eq!(s.items,before);
+    }
+
+    #[test]
+    fn retention_preview_refuses_ambiguous_or_unavailable_metadata(){
+        let mut s=Stash::default();
+        assert_eq!(s.retention_preview(0),None);
+        assert_eq!(s.retention_preview(1),Some(RetentionPreview::default()));
+        let item=StashItem{id:1,at:1,pinned:false,kind:StashKind::Text("fixture".into()),picture:None};
+        s.items.push(item.clone());s.items.push(item.clone());
+        assert_eq!(s.retention_preview(1),None);
+        s.items.pop();s.items[0].id=0;
+        assert_eq!(s.retention_preview(1),None);
+        s.items=(1..=4097).map(|id|StashItem{id,..item.clone()}).collect();
+        assert_eq!(s.retention_preview(1),None);
+    }
+
     #[test]
     fn file_batches_keep_500_to_2000_exact_paths_or_none() {
         let read = |b: &[u8]| decode_file_batch(b, &|| true, |_,_| panic!("wide input must not use ANSI"));

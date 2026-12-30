@@ -650,6 +650,11 @@ pub fn push(e: Ev) {
         |Ev::Visible(..)|Ev::Display|Ev::Resumed|Ev::Ending|Ev::Call(Call::Quit)){
         crate::metric_location::retire_native();
     }
+    // The WndProc can retire a hover before its queued App event is drained.
+    if matches!(&e,Ev::OverlayVisibility(..)|Ev::OverlayRetired(..)|Ev::Keyboard(..)|Ev::Leave(..)
+        |Ev::Visible(..)|Ev::Display|Ev::Resumed|Ev::Ending|Ev::Call(Call::Quit)){
+        smooth_platform::media::retire_pill_hover();
+    }
     // UI events can be consumed after a slow brightness worker's next
     // member SET. Retire only the exact affected batch before enqueueing.
     match &e{
@@ -706,6 +711,10 @@ pub(crate) fn hibernate_invalidation_pending(input:isize,show:isize,
 pub(crate) fn metric_invalidation_pending(input:isize,show:isize)->bool{
     QUEUE.with_borrow(|q|hibernate_revocation_waiting(q,input,show,|_,_|true)
         || q.iter().any(|e|matches!(e,Ev::Call(Call::Quit))))
+}
+pub(crate) fn media_pill_invalidation_pending(input:isize,show:isize)->bool{
+    QUEUE.with_borrow(|q|hibernate_revocation_waiting(q,input,show,|_,_|true)
+        ||q.iter().any(|e|matches!(e,Ev::Call(Call::Quit))||matches!(e,Ev::Leave(h) if *h==input)))
 }
 #[test]
 fn queued_hide_cannot_rearm_an_old_hibernate_action_on_reshow(){

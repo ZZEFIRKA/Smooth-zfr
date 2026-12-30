@@ -110,6 +110,7 @@ pub enum Tick {BookSave, DragRestore, TouchHold, TouchFling,
     MediaRefresh,
     /// Visual-only progress repaint or expiry; never requests media.
     PillProgress,
+    PillMediaHover,
     MusicProgress,
     LostTrack,
     Inbox,
@@ -626,6 +627,7 @@ pub struct App {
     spotify_library:crate::spotify::Cadence,
     // The pointer and the keyboard.
     pub hover: Option<(isize, Slot, Option<Place>)>,
+    pub(crate) pill_hover_candidate:Option<crate::pill_hover::Candidate>,
     /// Where it is, on which input window.
     pub pointer: Option<(isize, f32, f32)>,
     /// Where the last event had it, on the desktop.
@@ -1051,6 +1053,7 @@ impl App {
             agents_at: None,
             discord_at:None,spotify_visible:false,spotify_transition:None,spotify_initial_queue:None,spotify_library:Default::default(),
             hover: None,
+            pill_hover_candidate:None,
             pointer: None,
             last: (0, 0),
             turned: 0,
@@ -1265,6 +1268,7 @@ impl App {
         if self.st.discord.take().is_some(){self.st.discord_hover=None;self.st.discord_speaking=false;self.dirty|=topic::ALL;}
     }
     fn settle(&mut self) -> Option<Instant> {
+        self.sync_pill_hover(false);
         self.retire_stale_app_recent();
         self.sync_media_refresh(false);
         self.sync_power_scope(false);
@@ -2017,6 +2021,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             }
             Tick::StripCheck => self.recheck_strips(),
             Tick::Tip => self.show_tip(),
+            Tick::PillMediaHover=>self.sync_pill_hover(true),
             Tick::Unhover => {
                 if self.soft {
                     self.close(false);
@@ -4295,6 +4300,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     }
 
     pub fn start_over(&mut self) {
+        self.retire_pill_hover();
         self.local_calendar_refresh.invalidate();
         self.retire_clip_ocr();
         self.clear_tray_toggle();
@@ -4398,6 +4404,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
     /// and final save must never let a still-pending automatic request launch.
     fn mark_quitting(&mut self) {
         self.metric_dispatch.retire();
+        self.retire_pill_hover();
         self.cancel_unsubmitted_auto_elevation();
         self.quit = true;
     }
@@ -7371,6 +7378,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.st.cfg.ai.claude && !self.run.hands_off && !self.quit && self.claude_access.enabled()
     }
     pub fn quit(&mut self) {
+        self.retire_pill_hover();
         self.cancel_unsubmitted_auto_elevation();
         self.metric_dispatch.retire();
         self.stop_discord();

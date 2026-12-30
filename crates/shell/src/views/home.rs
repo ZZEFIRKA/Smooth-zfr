@@ -1202,7 +1202,7 @@ fn adaptive_player_real_spots_preserve_exact_volume_and_transport_sources() -> w
         let track=Track{
             app:"synthetic Spotify".into(),title:"A longer song".into(),artist:"Artist".into(),
             cover:None,playing:true,position:60.0,duration:300.0,at:Instant::now(),pill_progress:None,
-            can_next:true,can_prev:true,can_toggle:true,can_seek:true,sources:2,
+            can_next:true,can_prev:true,can_toggle:true,pill_explicit_play:None,can_seek:true,sources:2,
         };
         st.spotify.ready=true;
         st.spotify.playing=true;
@@ -1354,7 +1354,7 @@ fn exact_connect_readback_does_not_disappear_or_grant_mutation_when_native_metad
     let view=spotify::view_epoch();let now=Instant::now();let auth=crate::spotify_web::fixture_ticket();
     st.cfg.bar.spotify_only=true;st.spotify.web=true;st.spotify.provider=Some(ProviderKey{web:true,view,revision:1});st.spotify.control_view=view;st.spotify.auth=Some(auth);
     st.spotify.connect=Some(ConnectPlayer{id:"remote".into(),name:"Remote Spotify device".into(),computer:false,title:"".into(),artist:"".into(),uri:None,artwork:None,playing:false,liked:None,progress:None});
-    st.track=Some(Track{app:"Spotify.exe".into(),title:"Local metadata".into(),artist:"A".into(),cover:None,playing:true,position:0.,duration:10.,at:now,pill_progress:None,can_next:true,can_prev:true,can_toggle:true,can_seek:true,sources:1});
+    st.track=Some(Track{app:"Spotify.exe".into(),title:"Local metadata".into(),artist:"A".into(),cover:None,playing:true,position:0.,duration:10.,at:now,pill_progress:None,can_next:true,can_prev:true,can_toggle:true,pill_explicit_play:None,can_seek:true,sources:1});
     st.spotify.player_observed_at=Some(now);st.spotify.read_only_volume=Some(20);st.spotify.read_only_volume_at=Some(now);
     assert!(st.spotify.connect_selected(true).is_none());assert!(st.spotify_control().is_none());assert_eq!(st.spotify_reported_volume().map(|(value,_)|value),Some(20));
     st.spotify.transient_player=true;assert_eq!(st.spotify_reported_volume(),Some((20,true)));assert!(st.spotify_control().is_none());

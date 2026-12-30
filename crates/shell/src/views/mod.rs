@@ -128,6 +128,9 @@ pub fn topics(w: &What) -> u32 {
 /// one of their siblings contains the actual clock.
 pub fn live_topics(st: &State, what: &What, monitor:isize) -> u32 {
     let mut all = topics(what);
+    // Refresh only the visible Privacy estimate with existing list/clock
+    // changes; no new wake, polling, filesystem read or search exposure.
+    if matches!(what,What::Settings(Page::Privacy))&&st.cfg.feeds.clipboard&&st.draft(Field::SettingsSearch).trim().is_empty(){all|=topic::LISTS|topic::CLOCK;}
     if matches!(what,What::Settings(Page::Bar))||matches!(what,What::Settings(_))&&!st.draft(Field::SettingsSearch).trim().is_empty(){all|=topic::DISK_TARGETS;}
     // Settings search can present the Bar card selector on any settings page.
     // Only catalog receipts (not every GPU metric tick) invalidate those rows.

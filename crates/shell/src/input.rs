@@ -3390,7 +3390,7 @@ mod tests {
         let look=smooth_platform::util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En};
         let mut st=State::new(Default::default(),look);
         let at=Instant::now();let track=Track{app:"fixture".into(),title:"Synthetic track".into(),artist:"Fixture".into(),cover:None,
-            playing:false,position:23.,duration:200.,at,pill_progress:None,can_next:true,can_prev:true,can_toggle:true,can_seek:true,sources:1};
+            playing:false,position:23.,duration:200.,at,pill_progress:None,can_next:true,can_prev:true,can_toggle:true,pill_explicit_play:None,can_seek:true,sources:1};
         st.media_source=7;st.track=Some(track.clone());st.settings_scale=Some(137);
         let saved=st.cfg.clone();
         st.preview_native_seek(7,0.5);

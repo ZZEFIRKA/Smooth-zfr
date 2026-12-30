@@ -524,6 +524,9 @@ pub struct Bar {
     pub spotify_only: bool,
     #[serde(skip_serializing_if="switch_screen_off")]
     pub song_progress: bool,
+    /// Optional buttons only over a composed native, non-Spotify music pill.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub native_media_hover: bool,
     #[serde(skip_serializing_if="IdlePill::is_default")]
     pub idle_pill: IdlePill,
     #[serde(skip_serializing_if="String::is_empty")]
@@ -949,6 +952,7 @@ impl Default for Bar {
             app_marks: AppMarks::Dots,
             spotify_only: false,
             song_progress:false,
+            native_media_hover:false,
             idle_pill:IdlePill::Legacy,
             idle_pill_text:String::new(),
             battery_pins: vec![],
@@ -1465,7 +1469,7 @@ impl Config {
         // Accept only their exact known booleans; never extend the frozen old shape or
         // drop an unknown nested layout field. The raw backup keeps the key.
         if let Some(Table(bar))=original.get_mut("bar"){
-            for reviewed in ["locked","song_progress","bits","discord_voice_grouped"]{
+            for reviewed in ["locked","song_progress","bits","discord_voice_grouped","native_media_hover"]{
                 if let Some(extra)=bar.remove(reviewed){if extra.as_bool().is_none(){return false;}}
             }
             // Idle appearance is strictly global and additive. Preserve the
@@ -1697,6 +1701,20 @@ fn master_volume_feedback_is_default_off_and_strictly_additive(){
     assert!(Config::downgrade_profile(raw.into_bytes()));
     assert!(!Config::downgrade_profile(b"[general]\nvolume_feedback=1\n".to_vec()));
     assert!(!Config::downgrade_profile(b"[bar]\nvolume_feedback=true\n".to_vec()));
+}
+
+#[test]
+fn native_pill_hover_is_opt_in_and_does_not_change_old_bar_settings(){
+    let old=Config::parse("[bar]\nplayer_width=254\nspotify_only=true\n");
+    assert!(!old.bar.native_media_hover);
+    assert!(!toml::to_string(&old).unwrap().contains("native_media_hover ="));
+    let mut enabled=old.clone();enabled.bar.native_media_hover=true;
+    let encoded=toml::to_string(&enabled).unwrap();
+    let next=Config::parse(&encoded);assert!(next.bar.native_media_hover&&next.bar.spotify_only);
+    assert_eq!(next.bar.player_width,254);
+    assert!(Config::downgrade_profile(encoded.into_bytes()));
+    assert!(!Config::downgrade_profile(b"[bar]\nnative_media_hover=1\n".to_vec()));
+    assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nnative_media_hover=true\n".to_vec()));
 }
 
 #[cfg(test)]
