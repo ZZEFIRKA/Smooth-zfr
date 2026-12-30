@@ -987,6 +987,11 @@ impl App {
         let gfx = Gfx::new()?;
         gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
+        if !os::apps::start_pin_json_supported(){
+            // The local fallback/last complete cache and user's preferences
+            // remain exactly as loaded. This is not a native empty export.
+            st.native_start_status=smooth_core::pins::ReadStatus::Unavailable;
+        }
         // Runtime starts before the first authoritative catalogue arrived.
         st.catalog_partial=true;
         st.catalog_native_partial=true;
@@ -1423,6 +1428,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let bar = &self.st.cfg.bar;
         PinDemand {
             native_start: bar.native_start_pins,
+            start_export_unavailable: !os::apps::start_pin_json_supported(),
             native_taskbar: bar.native_taskbar_pins,
             comparison: self.pin_comparison_visible(),
             // One initial alias read for fully custom layouts. It is not a
@@ -4650,7 +4656,11 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let opened = keys::open_native_start();
         self.later(Tick::NativeStartEditor, 250);
         if !opened {
-            self.say(tr("Edit Windows Start"), tr("Press Ctrl+Esc to open Windows Start, then return to Smooth to refresh."));
+            self.say(tr("Edit Windows Start"), if os::apps::start_pin_json_supported() {
+                tr("Press Ctrl+Esc to open Windows Start, then return to Smooth to refresh.")
+            } else {
+                tr("Press Ctrl+Esc to open Windows Start, then return to Smooth.")
+            });
         }
     }
 
@@ -4694,7 +4704,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             && self.start_read_at.is_none_or(|t| t.elapsed().as_secs() >= 15);
         let due = demand.start() && (
             self.start_read_at.is_none_or(|t| t.elapsed().as_secs() >= 45) || changed || retry);
-        if let Some(forced) = pin_refresh_request(self.start_pending, &mut self.start_force_queued, force_start, due) {
+        if let Some(forced) = demand.start_refresh(self.start_pending, &mut self.start_force_queued, force_start, due) {
             self.start_stamp = stamp.unwrap_or_else(os::apps::start_pin_stamp);
             self.start_read_at = Some(Instant::now());
             if forced || self.st.native_start_status == ReadStatus::Unread {

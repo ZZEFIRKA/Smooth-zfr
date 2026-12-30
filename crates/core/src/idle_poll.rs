@@ -1,8 +1,18 @@
 //! Pure demand policy for the background shell's periodic observations.
 use std::time::{Duration, Instant};
+/// The supported source format in this build is the Windows 11 pinnedList.
+/// This is merely source-format admission; a successful parse is still
+/// required and it is not an operating-system compatibility claim.
+pub fn start_json_candidate(build:Option<u32>)->bool {
+    build.is_some_and(|n|n>=22000)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PinDemand {
     pub native_start: bool,
+    /// This reader proves a Windows 11 pinnedList, not a Windows 10 tile layout.
+    /// Keep the user's preference but do not schedule unsupported reads.
+    pub start_export_unavailable: bool,
     pub native_taskbar: bool,
     pub comparison: bool,
     pub initial_alias: bool,
@@ -10,13 +20,20 @@ pub struct PinDemand {
 
 impl PinDemand {
     pub fn start(self) -> bool {
-        self.native_start || self.comparison
+        !self.start_export_unavailable && (self.native_start || self.comparison)
     }
     pub fn taskband(self) -> bool {
         self.native_taskbar || self.comparison
     }
     pub fn start_stamp(self, pending: bool, force: bool, queued: bool) -> bool {
-        !pending && (self.start() || force || queued)
+        !self.start_export_unavailable && !pending && (self.start() || force || queued)
+    }
+    pub fn start_refresh(self,pending:bool,queued:&mut bool,force:bool,due:bool)->Option<bool>{
+        if self.start_export_unavailable {
+            *queued=false;
+            return None;
+        }
+        pin_refresh_request(pending,queued,force,due)
     }
     pub fn interval(self, start_open: bool) -> Option<u64> {
         (self.start() || self.taskband()).then_some(if start_open { 5_000 } else { 10_000 })
@@ -182,6 +199,40 @@ mod tests {
         assert_eq!(d.interval(true), None);
         assert!(!d.taskband_due(None));
         assert!(!d.taskband_due(Some(1_000_000)));
+    }
+
+    #[test]
+    fn win10_or_unknown_layout_does_not_schedule_start_export_or_stamp_even_on_force() {
+        for build in [None,Some(19045),Some(21999)] {
+            assert!(!start_json_candidate(build));
+            let unavailable=PinDemand {
+                native_start:true,start_export_unavailable:!start_json_candidate(build),..Default::default()
+            };
+            assert!(!unavailable.start());
+            assert_eq!(unavailable.interval(false),None);
+            assert_eq!(unavailable.interval(true),None);
+            for (pending,force,mut queued) in [(false,false,false),(false,true,false),(true,true,true),(false,false,true)] {
+                assert!(!unavailable.start_stamp(pending,force,queued));
+                assert_eq!(unavailable.start_refresh(pending,&mut queued,force,true),None);
+                assert!(!queued);
+            }
+            // An unsupported Start reader has no authority over the separate
+            // native taskbar source or explicit comparison request.
+            let compare=PinDemand {comparison:true,..unavailable};
+            assert!(!compare.start());assert!(compare.taskband_due(None));
+            assert_eq!(compare.interval(false),Some(10_000));
+            let taskbar=PinDemand {native_taskbar:true,..unavailable};
+            assert!(taskbar.taskband_due(Some(15_000)));
+        }
+        for build in [Some(22000),Some(26100)] {
+            let demand=PinDemand {native_start:true,start_export_unavailable:!start_json_candidate(build),..Default::default()};
+            assert!(demand.start());
+            let mut queued=false;
+            assert!(demand.start_stamp(false,false,false));
+            assert_eq!(demand.start_refresh(true,&mut queued,true,false),None);
+            assert!(queued);
+            assert_eq!(demand.start_refresh(false,&mut queued,false,false),Some(true));
+        }
     }
 
     #[test]

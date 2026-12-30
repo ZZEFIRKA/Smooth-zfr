@@ -94,15 +94,18 @@ pub fn local_now() -> i64 {
     to_local(now())
 }
 
+/// Shared read-only build receipt. An unreadable or malformed value is not
+/// evidence for an optional Windows 11 feature.
+pub(crate) fn windows_build()->Option<u32>{
+    static BUILD:std::sync::OnceLock<Option<u32>>=std::sync::OnceLock::new();
+    *BUILD.get_or_init(||reg_text(HKEY_LOCAL_MACHINE,r"SOFTWARE\Microsoft\Windows NT\CurrentVersion","CurrentBuildNumber")
+        .and_then(|v|v.parse::<u32>().ok()))
+}
+
 /// Live host blur is supported on Windows 11 (build 22000+).
 /// Unavailable build metadata chooses the wallpaper/solid fallback.
 pub fn live_glass_supported() -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber")
-            .and_then(|v| v.parse::<u32>().ok())
-            .is_some_and(|build| build >= 22000)
-    })
+    windows_build().is_some_and(|build|build>=22000)
 }
 
 pub fn reg_u32(root: HKEY, path: &str, name: &str) -> Option<u32> {

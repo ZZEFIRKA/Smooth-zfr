@@ -606,9 +606,17 @@ fn read_start_link(link: &str) -> Option<NativePin> {
     Some(pin)
 }
 
+/// Only the Windows 11 pinnedList reader is implemented. Windows 10's
+/// documented tile layout is not this source format. Do not equate lack of a
+/// supported reader with a complete empty native Start.
+pub fn start_pin_json_supported()->bool{
+    smooth_core::idle_poll::start_json_candidate(crate::util::windows_build())
+}
+
 /// Timestamp/size only used as a cheap invalidation signal; never read or decode the private
 /// Start store, whose undocumented encrypted format varies by Windows release.
 pub fn start_pin_stamp() -> Vec<(u64, Option<std::time::SystemTime>)> {
+    if !start_pin_json_supported(){return vec![];}
     let Some(root) = std::env::var_os("LOCALAPPDATA") else { return vec![]; };
     let dir = PathBuf::from(root).join(r"Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState");
     ["start.bin", "start2.bin"].iter().filter_map(|n| std::fs::metadata(dir.join(n)).ok()).map(|m| (m.len(), m.modified().ok())).collect()
@@ -655,6 +663,7 @@ fn export_start() -> Option<String> {
 }
 
 pub fn start_pin_snapshot() -> (Option<NativeStart>, ReadStatus) {
+    if !start_pin_json_supported(){return (None,ReadStatus::Unavailable);}
     let before = start_pin_stamp();
     let Some(json) = export_start() else { return (None, ReadStatus::Unavailable); };
     let Some(entries) = smooth_core::pins::parse_start_export(&json) else { return (None, ReadStatus::Partial); };
