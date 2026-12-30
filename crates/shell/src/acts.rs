@@ -159,6 +159,37 @@ impl App {
         }
         self.dirty|=topic::SOUND;
     }
+    fn edit_agenda_event(&mut self,edit:AgendaEdit,at:At) {
+        if !self.local_anchor_inputs_current()||self.shown.menu.is_some(){return;}
+        let Some(panel)=self.shown.panel.as_ref().filter(|p|p.monitor==at.monitor
+            &&matches!(p.what,What::Calendar|What::Home)
+            &&(p.what!=What::Home||self.st.cfg.home.calendar))else{return;};
+        let Some(screen)=self.screen(at.monitor).filter(|s|s.profile_inputs_ready()&&s.side!=crate::overlay::Side::Gone
+            &&!s.touch_workspace_blocked()&&s.input!=s.show
+            &&crate::hibernate::native_visible(s.input)&&crate::hibernate::native_visible(s.show))else{return;};
+        let Some(surface)=screen.surface(at.slot).filter(|s|s.what==panel.what)else{return;};
+        // The same positional UIA ID or "Delete" label can be recycled.
+        // Match the exact current typed receipt on an unobstructed row, not
+        // merely an old action with a still-valid vector index.
+        let rows=surface.page.order().into_iter().filter(|place|screen.spot(at.slot,*place).is_some_and(|(spot,r)|
+            r==at.from&&matches!(&spot.act,Act::AgendaEdit(current) if current==&edit)
+            &&surface.page.whole_row_visible(*place,surface.rect)
+            &&screen.hit(&self.st,r.cx(),r.cy())==Some((at.slot,Some(*place))))).count();
+        if rows!=1||crate::win::hibernate_invalidation_pending(screen.input,screen.show,|_,_|true)
+            ||!self.display_focus_current(){return;}
+        match self.st.agenda_effect(&edit) {
+            Some(AgendaEffect::DeleteOwn(index))=>{
+                self.st.own.remove(index);
+                self.events_changed();
+            }
+            Some(AgendaEffect::HideFeed(row))=>{
+                let mut hidden=self.st.hidden_events.clone();
+                hidden.push(row);
+                self.save_calendar_visibility(hidden);
+            }
+            None=>{},
+        }
+    }
     fn open_calendar_event_link(&mut self,target:smooth_core::calendar_links::Target,at:At){
         if self.run.hands_off||self.run.trial||self.shown.menu.is_some()
             || !self.display_focus_current() || self.st.display_profiles.pending() {return;}
@@ -282,6 +313,7 @@ impl App {
                 matches!(&a,Act::Toggle(What::Start)|Act::Open(What::Start)|Act::Open(What::Menu(Menu::Power))) {return;}
         }
         if !matches!(&a,Act::Tray(_)){self.cancel_pending_tray_toggle();}
+        if let Act::AgendaEdit(edit)=&a{self.edit_agenda_event(edit.clone(),at);return;}
         if let Act::ReadAppRecent(target)=&a{self.open_app_recent(target.clone(),at);return;}
         if let Act::Session(Session::Hibernate(target))=&a{self.hibernate_from_menu(*target,at);return;}
         if matches!(&a,Act::OpenTimerPresets(_)|Act::TimerPreset(_)|Act::TimerPresetEdit(_)){
@@ -372,7 +404,7 @@ impl App {
         }
         match a {
             // Menu cancellation already closed the menu at the dispatch boundary.
-            Act::None | Act::CancelMenu | Act::Slide(_) | Act::SettingsGrip | Act::ReadAppRecent(_) => {}
+            Act::None | Act::CancelMenu | Act::Slide(_) | Act::SettingsGrip | Act::ReadAppRecent(_) | Act::AgendaEdit(_) => {}
             Act::SettingsChoice(k) => {
                 if k==SettingsChoice::PortableSettings||self.st.settings_choice==Some(SettingsChoice::PortableSettings){
                     self.st.settings_file.retire_view();
@@ -458,7 +490,7 @@ impl App {
                 self.st.drafts.insert(Field::CustomShortcut(action),TextBox::default());
                 self.dirty|=topic::VIEW|topic::EDIT;
             },
-            Act::EnableElevatedInput => self.request_elevated_input(true),
+            Act::EnableElevatedInput => self.request_elevated_input(),
             Act::Pin(id) => self.dock_pin_action(&id, true),
             Act::Unpin(id) => self.dock_pin_action(&id, false),
             Act::Rank(rank) => {
@@ -836,6 +868,7 @@ impl App {
                     self.st.toast=None;self.dirty|=topic::NOTES;
                 }
                 if self.panel()!=Some(&What::Calendar) {self.open(What::Calendar,Some(at.monitor),None);}
+                self.st.retire_agenda_edits();
                 self.st.day=day;self.st.agenda_page=0;
                 self.dirty|=topic::AGENDA|topic::VIEW;
             }
@@ -860,29 +893,22 @@ impl App {
             Act::Day(d) => {
                 self.calendar_wheel.reset();
                 self.st.center_page=0;
+                self.st.retire_agenda_edits();
                 self.st.day = d;
                 self.st.agenda_page = 0;
                 self.dirty |= topic::VIEW;
             }
             Act::Month => {
                 self.calendar_wheel.reset();
+                self.st.retire_agenda_edits();
                 self.st.month ^= true;
                 self.dirty |= topic::VIEW;
             }
             Act::CenterPage(p) => {self.st.center_page=p;self.dirty|=topic::VIEW;}
             Act::AgendaPage(p) => {
+                self.st.retire_agenda_edits();
                 self.st.agenda_page = p;
                 self.dirty |= topic::VIEW;
-            }
-            Act::EventHide(key) => {
-                if !self.st.hidden_events.iter().any(|h| h.key == key) {
-                    if let Some(e) = self.st.events.iter().find(|e| e.key.as_ref() == Some(&key)) {
-                        let mut hidden = self.st.hidden_events.clone();
-                        let when = smooth_core::date::Date::of(e.start).key();
-                        hidden.push(smooth_core::ics::HiddenEvent { key, label: format!("{} ({when})", e.title) });
-                        self.save_calendar_visibility(hidden);
-                    }
-                }
             }
             Act::EventRestore(key) => {
                 let hidden = self.st.hidden_events.iter().filter(|h| h.key != key).cloned().collect();
@@ -898,12 +924,6 @@ impl App {
             Act::CalendarRemove(target)=>{
                 let mut current=self.st.cfg.feeds.calendars.clone();
                 if target.remove_from(&mut current,util::sha256){self.set(move|c|c.feeds.calendars=current);}
-            }
-            Act::EventDelete(i) => {
-                if i < self.st.own.len() {
-                    self.st.own.remove(i);
-                }
-                self.events_changed();
             }
             Act::Field(f) => {if f!=Field::WifiPassword{self.set_field(Some(f));}},
             Act::WifiPasswordField(prompt)=>{if self.st.wifi_prompt_current(&prompt){self.set_field(Some(Field::WifiPassword));}},
@@ -1512,6 +1532,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
     }
     fn save_calendar_visibility(&mut self, hidden: Vec<smooth_core::ics::HiddenEvent>) {
         if smooth_core::store::save(&crate::app::file("hidden-calendar-events.json"), &hidden).is_ok() {
+            if self.st.hidden_events!=hidden {self.st.retire_agenda_edits();}
             self.st.hidden_events = hidden;
             self.calendar_inventory_changed();
             self.dirty |= topic::AGENDA | topic::VIEW;
@@ -1520,6 +1541,7 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         }
     }
     pub(crate) fn events_changed(&mut self) {
+        self.st.retire_agenda_edits();
         self.calendar_inventory_changed();
         self.unsaved.own = true;
         self.after(Tick::Save, 500);

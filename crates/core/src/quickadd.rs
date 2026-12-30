@@ -57,7 +57,8 @@ impl Time {
     fn read(say: Say, tok: &str) -> Option<Time> {
         // Turkish places a known grammatical suffix after a clock. Do not
         // accept arbitrary words/punctuation as part of a numeric time.
-        let tok = tok.split_once(['\'', '’']).filter(|t| ["da", "de", "ta", "te"].contains(&t.1)).map_or(tok, |t| t.0);
+        let digits = numeric_digits(tok)?;
+        let tok = digits.split_once(['\'', '’']).filter(|t| ["da", "de", "ta", "te"].contains(&t.1)).map_or(digits.as_str(), |t| t.0);
         let tok = say.iter().flat_map(|w| &w.particles).filter_map(|p| tok.strip_suffix(p)).min_by_key(|t| t.len()).unwrap_or(tok);
         let cut = |of: Of| say.iter().flat_map(|w| of(w)).filter_map(|p| tok.strip_suffix(p).or_else(|| tok.strip_prefix(p))).min_by_key(|t|t.len());
         let (body, pm) = match (cut(|w| &w.pm), cut(|w| &w.am)) {
@@ -95,6 +96,8 @@ impl Time {
 }
 /// The part after the hour: `30`, `30分`, or half of it.
 fn minutes(say: Say, m: &str) -> Option<i64> {
+    let m = numeric_digits(m)?;
+    let m = m.as_str();
     if ["半", "반"].contains(&m) {
         return Some(30);
     }
@@ -112,7 +115,8 @@ fn time_at(say: Say, low: &[String], at: usize) -> Option<(i64, usize, bool)> {
     let mut i = at;
     let before = half(at);
     i += before.map_or(0, |h| h.1);
-    let mut t = Time::read(say, low.get(i)?)?;
+    let hour = low.get(i)?;
+    let mut t = Time::read(say, hour)?;
     i += 1;
     if low.get(i).is_some_and(|w| say.iter().flat_map(|s| &s.clock).any(|c| means(say, w, c))) {
         // "15 Uhr", or "15.30 Uhr"
@@ -120,9 +124,15 @@ fn time_at(say: Say, low: &[String], at: usize) -> Option<(i64, usize, bool)> {
         i += 1;
     }
     if t.open {
-        if let Some(m) = low.get(i).and_then(|m| minutes(say, m)) {
-            t.m = Some(m);
-            i += 1;
+        if let Some(next) = low.get(i) {
+            if let Some(m) = minutes(say, next) {
+                t.m = Some(m);
+                i += 1;
+            } else if regional_minute_candidate(hour, next) {
+                // A malformed regional minute field is not invisible.
+                // Keep the entire hour/minute phrase as text, not 15:00.
+                return None;
+            }
         }
     }
     if before.is_some() && t.pm.is_some() { return None; }
@@ -132,6 +142,19 @@ fn time_at(say: Say, low: &[String], at: usize) -> Option<(i64, usize, bool)> {
     t.dotted &= t.pm.is_none();
     (t.sure || t.pm.is_some()).then_some(())?;
     Some((t.minutes()?, i - at, t.dotted))
+}
+
+fn regional_mark(c: char) -> bool {
+    digit(c).is_some_and(|(_, set)| set != 0) || matches!(c, '٫' | '٬' | '،' | '؛')
+}
+fn bidi_format(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+fn regional_minute_candidate(hour: &str, minute: &str) -> bool {
+    (hour.chars().any(regional_mark) || minute.chars().any(regional_mark))
+        && minute.chars().any(|c| digit(c).is_some())
+        && minute.chars().all(|c| digit(c).is_some() || bidi_format(c)
+            || matches!(c, '.' | ',' | ':' | '/' | '٫' | '٬' | '،' | '؛' | '+' | '-' | '−'))
 }
 
 /// A short form is a day after a joiner ("on sat", "w pt"), or when it is not the first word and nothing but a time follows
@@ -178,7 +201,7 @@ fn day_at(say: Say, low: &[String], at: usize, today: Date) -> Option<(Date, usi
 /// the user's appointment text. Each narrow character corresponds to one
 /// original Unicode scalar.
 fn packed_parts<'a>(w: &'static Words, part: &'a str) -> Vec<&'a str> {
-    let normalized=narrow(part);
+    let normalized=wide(part);
     let mut rest=normalized.as_str();
     let mut original=part;
     let mut out=Vec::new();
@@ -195,13 +218,13 @@ fn packed_parts<'a>(w: &'static Words, part: &'a str) -> Vec<&'a str> {
                 // Reject an apparently valid prefix of an invalid longer
                 // numeric clock, e.g. 12:300 or 12:30.5.
                 let tail=&rest[*end..];
-                !tail.starts_with(|c:char|c.is_ascii_digit()||matches!(c,':'|'.'|','))
+                !tail.starts_with(|c:char|digit(c).is_some()||bidi_format(c)||matches!(c,':'|'.'|','|'٫'|'٬'))
                     && Time::read(&[w],&rest[..*end]).is_some_and(|t|
                         t.sure && t.minutes().is_some() && (!t.dotted || tail.is_empty()))
             }).last()
         };
         let Some(end)=day.or_else(time) else { break };
-        let goes_on=|t:&str|t.starts_with(|c:char|c.is_ascii_digit())||half(t).is_some();
+        let goes_on=|t:&str|t.starts_with(|c:char|digit(c).is_some())||half(t).is_some();
         let mut tail=&rest[end..];
         if let Some(t)=w.particles.iter().filter_map(|p|tail.strip_prefix(p).filter(|t|*p!="の"||goes_on(t))).min_by_key(|t|t.len()) { tail=t; }
         // `明日の会議の資料` is a title, not a date. Nor does an arbitrary
@@ -226,7 +249,7 @@ fn read(say: Say, text: &str, today: Date) -> Option<Entry> {
         say.iter().filter(|w|w.no_spaces).map(|w|packed_parts(w,part))
             .max_by_key(|p|p.len()).unwrap_or_else(||vec![part])
     }).collect();
-    let low: Vec<String> = toks.iter().map(|t| narrow(t).trim_matches([',', ';']).to_lowercase()).collect();
+    let low: Vec<String> = toks.iter().map(|t| wide(t).trim_matches([',', ';', '،', '؛']).to_lowercase()).collect();
     let mut day = None;
     let mut minutes = None;
     // The places of the words that make the title.
@@ -285,7 +308,7 @@ pub fn day_sum(text: &str, today: Date) -> Option<DaySum> {
 
 fn day_sum_with(say: Say, text: &str, today: Date) -> Option<DaySum> {
     if text.len() > 160 || !good_day(today) { return None; }
-    let text = narrow(text).to_lowercase().replace('+', " + ");
+    let text = numeric_digits(&wide(text))?.to_lowercase().replace('+', " + ");
     let low: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
     let mut ops = low.iter().enumerate().filter(|(_, s)| matches!(s.as_str(), "+" | "-" | "−" | "–"));
     let (at, op) = ops.next()?;
@@ -344,21 +367,55 @@ fn date_operand(say: Say, low: &[String], today: Date) -> Option<Date> {
 }
 
 /// The wide letters and signs of a Chinese or Japanese keyboard as ordinary ones.
-pub(crate) fn narrow(text: &str) -> String {
-    let one = |c: char| match c {
+pub(crate) fn wide(text: &str) -> String {
+    text.chars().map(|c| match c {
         '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
         '\u{3000}' => ' ',
-        '\u{0660}'..='\u{0669}' | '\u{06f0}'..='\u{06f9}' => (b'0' + (c as u32 & 15) as u8) as char,
-        '\u{066b}' => '.',
         c => c,
+    }).collect()
+}
+
+/// Digit value and its keyboard spelling; unrelated Unicode text stays intact.
+pub(crate) fn digit(c: char) -> Option<(char, u8)> {
+    let (base, set) = match c {
+        '0'..='9' => ('0', 0),
+        '٠'..='٩' => ('٠', 1),
+        '۰'..='۹' => ('۰', 2),
+        _ => return None,
     };
-    text.chars().map(one).collect()
+    Some(((b'0' + (c as u32 - base as u32) as u8) as char, set))
+}
+
+/// Parser-only spelling. Distinct fields (e.g. hour and minute, or timer
+/// units) may use different keyboards; a single numeric field may not mix
+/// digit sets. Regional punctuation retains its actual meaning for callers.
+fn numeric_digits(text: &str) -> Option<String> {
+    let mut set = None;
+    let mut out = String::new();
+    for c in text.chars() {
+        if let Some((ascii, next)) = digit(c) {
+            if set.is_some_and(|old| old != next) { return None; }
+            set = Some(next);
+            out.push(ascii);
+        } else {
+            if !matches!(c, '.' | ',' | '٫' | '٬') { set = None; }
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// Legacy OCR search spelling, not a calendar/time/quantity parser.
+pub(crate) fn narrow(text: &str) -> String {
+    wide(text).chars().map(|c| {
+        if c == '٫' { '.' } else { digit(c).map_or(c, |(ascii, _)| ascii) }
+    }).collect()
 }
 /// Explicit localized timer search command. Prefix matching requires a
 /// word boundary in spaced languages; compact CJK timer forms may also use
 /// a suffix. The remaining text must satisfy the strict duration grammar.
 pub fn timer(text: &str) -> Option<i64> {
-    let text=narrow(text.trim()).to_lowercase();
+    let text=wide(text.trim()).to_lowercase();
     let active=words();
     for w in locales().iter().map(Locale::words) {
         for label in &w.timer {
@@ -375,7 +432,10 @@ pub fn timer(text: &str) -> Option<i64> {
 /// `25`, `10m`, `.5h`, `1h 30`, `90s`, `1:30`, `1:30:00` → seconds.
 pub fn duration(text: &str) -> Option<i64> { length(&words(), text) }
 fn length(say: Say, text: &str) -> Option<i64> {
-    let t = narrow(text.trim()).to_lowercase();
+    let t = numeric_digits(&wide(text.trim()))?.to_lowercase();
+    // U+066B is an explicit decimal; U+066C grouping is not a duration.
+    if t.contains('٬') { return None; }
+    let t = t.replace('٫', ".");
     if let Ok(m) = t.parse::<i64>() {
         return (1..=1440).contains(&m).then(|| m * 60);
     }
@@ -606,6 +666,26 @@ mod tests {
         // the title, and one language's shorter prefix cannot win by order.
         let e=read(&say(&["en","zh-cn","ja"]),"明日の15時に歯医者",t).unwrap();
         assert_eq!((e.title,e.day,e.minutes),("歯医者".into(),t.add(1),Some(900)));
+    }
+    #[test]
+    fn regional_time_and_duration_fields_are_exact() {
+        let t=Date::new(2026,12,24);
+        let say=say(&["en","de"]);
+        let e=read(&say,"موعد tomorrow ١٥:30؛",t).unwrap();
+        assert_eq!((e.title.as_str(),e.day,e.minutes),("موعد",t.add(1),Some(930)));
+        for text in ["Meet at ١٥٫٣٠", "Meet ١5:٣٠", "Meet ١٥ Uhr ٩٩٩",
+            "Meet ١٥ Uhr ٣۰", "Meet ١٥ Uhr ٣٠٫٥", "Meet 15 Uhr +٣٠",
+            "Meet ١٥ Uhr +30", "Meet ١٥ Uhr −٣٠", "Meet ١٥ Uhr \u{200f}٣٠",
+            "Meet ١٥ Uhr ٣\u{200f}٠", "Meet ١٥ Uhr ٣٠،٣١"] {
+            let e=read(&say,text,t).unwrap();
+            assert_eq!((e.title.as_str(),e.minutes),(text,None),"{text}");
+        }
+        assert_eq!(length(&say,"١h ۳۰m"),Some(5400));
+        assert_eq!(length(&say,"١٫٥h"),Some(5400));
+        assert_eq!(length(&say,"١5m"),None);
+        assert_eq!(length(&say,"١٬٠٠٠s"),None);
+        assert_eq!(day_sum_with(&say,"２０２６-۱۲-۲۴ + ٣",t),Some(DaySum::Date(t.add(3))));
+        assert_eq!(day_sum_with(&say,"۲۰۲6-۱۲-۲۴ + ٣",t),None);
     }
     #[test]
     fn date_arithmetic_does_not_consume_prices_bare_dates_or_partial_entries() {

@@ -19,6 +19,9 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOASYNC};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+#[path = "elevated_launch_gate.rs"]
+mod launch_gate;
+
 pub const HELPER: &str = "--elevated-input-helper";
 const STEP: Duration = Duration::from_millis(12);
 const CONNECT: Duration = Duration::from_secs(20);
@@ -125,7 +128,7 @@ impl KeyReceipt {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Event { Ready, Denied, Closing, Closed, Key(KeyReceipt) }
+pub enum Event { Ready, Denied, Closing, Closed, AutoUnsent, Key(KeyReceipt) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Frame { Authorize, Ready, Policy(Policy), Heartbeat, Stop, Focus(isize), Key(keys::Key, Foreground, isize, u64) }
@@ -317,6 +320,67 @@ fn session(pid: u32) -> Option<u32> {
     unsafe { ProcessIdToSessionId(pid, &mut s).ok()?; }
     Some(s)
 }
+/// An unknown read is a transient permission/availability result, not a
+/// permanent answer. The worker independently requires medium integrity.
+fn own_medium_status() -> Option<bool> {
+    let own = unsafe { GetCurrentProcess() };
+    if elevated(own)? { return Some(false); }
+    integrity(own).map(|rid| (0x2000..0x3000).contains(&rid))
+}
+pub fn ui_may_request() -> bool {
+    static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    launch_gate::authoritative(&OWN, own_medium_status) == Some(true)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LaunchOrigin { hwnd: isize, birth: crate::wins::WindowBirth }
+impl LaunchOrigin {
+    fn capture(hwnd: isize) -> Option<Self> {
+        if hwnd == 0 || crate::wins::foreground() != hwnd { return None; }
+        let birth = crate::wins::WindowBirth::capture(hwnd)?;
+        (crate::wins::foreground() == hwnd).then_some(Self { hwnd, birth })
+    }
+    fn current(self) -> bool {
+        crate::wins::foreground() == self.hwnd && self.birth.live() && crate::wins::foreground() == self.hwnd
+    }
+    fn elevation(self) -> Option<bool> {
+        if !self.current() { return None; }
+        let pid = self.birth.pid();
+        let own = unsafe { GetCurrentProcessId() };
+        if session(pid).zip(session(own)).is_none_or(|(a, b)| a != b) { return None; }
+        let p = process(pid)?;
+        if !p.alive() || unsafe { GetProcessId(p.0) } != pid { return None; }
+        let value = elevated(p.0)?;
+        (p.alive() && self.current()).then_some(value)
+    }
+}
+
+/// A blocked key is only a wake; its PID may narrow the current candidate
+/// but never supplies identity, integrity, or a fresh foreground grant.
+#[derive(Default)]
+pub struct ForegroundProbe(launch_gate::Probe<LaunchOrigin>);
+impl ForegroundProbe {
+    pub fn observe(&mut self, hwnd: isize, blocked_pid: Option<u32>) -> Option<AutoLaunch> {
+        let observed = Instant::now();
+        if !self.0.due(observed) { return None; }
+        let origin = LaunchOrigin::capture(hwnd)?;
+        if blocked_pid.is_some_and(|pid| pid != origin.birth.pid()) || self.0.known_non_elevated(&origin) { return None; }
+        let elevated = origin.elevation();
+        self.0.observe(origin, elevated);
+        (elevated == Some(true) && launch_gate::fresh(observed, Instant::now())).then_some(AutoLaunch { origin, observed })
+    }
+}
+
+/// Private fields prevent constructing a receipt from a supplied PID or
+/// extending its lease after enqueuing the existing Windows consent request.
+pub struct AutoLaunch { origin: LaunchOrigin, observed: Instant }
+impl AutoLaunch {
+    fn current(&self) -> bool {
+        launch_gate::fresh(self.observed, Instant::now()) && self.origin.elevation() == Some(true)
+            && launch_gate::fresh(self.observed, Instant::now())
+    }
+}
+
 fn peer_matches(peer: &Handle, pid: u32, high: bool) -> bool {
     // Use process HANDLE, not a caller-selected executable path or a process-name heuristic.
     let own = unsafe { GetCurrentProcess() };
@@ -447,6 +511,7 @@ struct Shared {
     ready: AtomicBool,
     policy: AtomicU8,
     focus: SyncSender<PendingFocus>,
+    auto_launch: launch_gate::Launch,
 }
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Remains true until the verified elevated helper process has actually exited.
@@ -458,25 +523,28 @@ pub struct Broker { shared: Arc<Shared> }
 impl Broker {
     /// Request elevation only when the medium UI explicitly chooses to. The one worker
     /// may wait on the normal UAC dialog, but the UI never waits and never prompts in a loop.
-    pub fn request(post: Post<Event>) -> Option<Self> {
+    pub fn request(auto: Option<AutoLaunch>, post: Post<Event>) -> Option<Self> {
         if ACTIVE.swap(true, SeqCst) { return None; }
         let active = Active;
         let (focus, rx) = sync_channel(8);
         let shared = Arc::new(Shared { stopped: AtomicBool::new(false), ready: AtomicBool::new(false),
-            policy: AtomicU8::new(0), focus });
+            policy: AtomicU8::new(0), focus, auto_launch: launch_gate::Launch::default() });
         let s = shared.clone();
         let worker = std::thread::Builder::new().name("elevated input broker".into()).spawn(move || {
             let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-            let terminal = parent_worker(&s, &rx, &post);
+            let terminal = parent_worker(&s, auto, &rx, &post);
             s.ready.store(false, SeqCst);
             if com { unsafe { CoUninitialize(); } }
             drop(active);
             // Even an explicit opt-out must tell the UI when it can resume its medium hook.
-            post(if s.stopped.load(SeqCst) { Event::Closed } else { terminal });
+            post(if terminal != Event::AutoUnsent && s.stopped.load(SeqCst) { Event::Closed } else { terminal });
         });
         worker.ok()?;
         Some(Self { shared })
     }
+    /// Revoke an automatic prompt which has not crossed the native-call boundary.
+    /// Manual Settings requests and already running helpers are not changed.
+    pub fn cancel_unsubmitted_auto(&self) { self.shared.auto_launch.revoke(); }
     pub fn policy(&self, policy: Policy) { self.shared.policy.store(policy.bits(), SeqCst); }
     /// No external HWND is ever focused by the helper. This is merely a request; the
     /// elevated endpoint requires recent physical menu-key evidence and verifies the HWND.
@@ -489,9 +557,14 @@ impl Broker {
         }
     }
 }
-impl Drop for Broker { fn drop(&mut self) { self.shared.stopped.store(true, SeqCst); } }
+impl Drop for Broker {
+    fn drop(&mut self) {
+        self.cancel_unsubmitted_auto();
+        self.shared.stopped.store(true, SeqCst);
+    }
+}
 
-fn runas(parent_pid: u32, parent_created: u64, nonce: &str) -> Result<(Handle, Handle), Event> {
+fn runas(parent_pid: u32, parent_created: u64, nonce: &str, s: &Shared, auto: Option<&AutoLaunch>) -> Result<(Handle, Handle), Event> {
     let Some(mut exe) = image(unsafe { GetCurrentProcess() }) else { return Err(Event::Closed) };
     exe.push(0);
     // Keep the actual executable open without share-write or share-delete during the
@@ -505,18 +578,29 @@ fn runas(parent_pid: u32, parent_created: u64, nonce: &str) -> Result<(Handle, H
         lpVerb: w!("runas"), lpFile: PCWSTR(exe.as_ptr()), lpParameters: PCWSTR(args.as_ptr()),
         nShow: SW_HIDE.0, ..Default::default()
     };
+    if let Some(receipt) = auto {
+        // The image/arguments are ready. Check the original foreground and
+        // live token after that work, not only when the UI queued the request.
+        if !s.auto_launch.pending() || !receipt.current() || !s.auto_launch.submit() {
+            return Err(Event::AutoUnsent);
+        }
+    }
     if let Err(e) = unsafe { ShellExecuteExW(&mut i) } {
         return Err(if winerr(&e, ERROR_CANCELLED) { Event::Denied } else { Event::Closed });
     }
     Handle::new(i.hProcess).map(|child| (child, image_lock)).ok_or(Event::Closed)
 }
-fn parent_worker(s: &Shared, rx: &std::sync::mpsc::Receiver<PendingFocus>, post: &Post<Event>) -> Event {
+fn parent_worker(s: &Shared, auto: Option<AutoLaunch>, rx: &std::sync::mpsc::Receiver<PendingFocus>, post: &Post<Event>) -> Event {
     let pid = unsafe { GetCurrentProcessId() };
-    if !level_matches(unsafe { GetCurrentProcess() }, false) || s.stopped.load(SeqCst) { return Event::Closed; }
+    let medium = own_medium_status();
+    if auto.is_some() && (!s.auto_launch.pending() || medium.is_none() || s.stopped.load(SeqCst)) {
+        return Event::AutoUnsent;
+    }
+    if medium != Some(true) || s.stopped.load(SeqCst) { return Event::Closed; }
     let Some(nonce) = nonce() else { return Event::Closed };
     let Some(pipe) = server(&pipe_name(pid, &nonce)) else { return Event::Closed };
     let Some(parent_created) = created(unsafe { GetCurrentProcess() }) else { return Event::Closed };
-    let (child, image_lock) = match runas(pid, parent_created, &nonce) { Ok(p) => p, Err(e) => return e };
+    let (child, image_lock) = match runas(pid, parent_created, &nonce, s, auto.as_ref()) { Ok(p) => p, Err(e) => return e };
     let outcome = parent_session(&pipe, &child, image_lock, s, rx, post);
     // Close the channel first, then confirm the actual elevated process has exited (its
     // keyboard hook is uninstalled by Windows at process termination). Never tell the

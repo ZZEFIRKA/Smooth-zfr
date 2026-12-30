@@ -664,7 +664,7 @@ pub struct App {
     elevated_broker: Option<elevated_input::Broker>,
     elevated_serial: u64,
     elevated_attempted: bool,
-    elevated_checked_pid: u32,
+    elevated_probe: elevated_input::ForegroundProbe,
     elevated_owns_win: bool,
     elevated_dispatch: Option<(keys::Key,isize)>,
     // The world outside.
@@ -1074,7 +1074,7 @@ impl App {
             elevated_broker: None,
             elevated_serial: 0,
             elevated_attempted: false,
-            elevated_checked_pid: 0,
+            elevated_probe: elevated_input::ForegroundProbe::default(),
             elevated_owns_win: false,
             elevated_dispatch: None,
             explorer_bar: None,
@@ -1210,7 +1210,7 @@ impl App {
                     let ms = next.map_or(60_000, |t| t.saturating_duration_since(Instant::now()).as_millis().min(60_000) as u32 + 1);
                     SetTimer(Some(util::hwnd(self.host)), 1, ms, None);
                     if !GetMessageW(&mut m, None, 0, 0).as_bool() {
-                        self.quit = true;
+                        self.mark_quitting();
                     }
                     // Without this the key that wakes us up types nothing.
                     let _ = TranslateMessage(&m);
@@ -1220,7 +1220,7 @@ impl App {
                 for _ in 0..128 {
                     if !PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool(){break;}
                     if m.message == WM_QUIT {
-                        self.quit = true;
+                        self.mark_quitting();
                     }
                     let _ = TranslateMessage(&m);
                     DispatchMessageW(&m);
@@ -1784,6 +1784,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Tick::CalendarReminders => self.tick_calendar_reminders(),
             Tick::Inbox => {
                 if import_calendar(&file("calendar-inbox"), &file("events.json"), &mut self.st.own) {
+                    self.st.retire_agenda_edits();
                     self.calendar_inventory_changed();
                     self.dirty |= topic::AGENDA;
                 }
@@ -2287,6 +2288,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let _ = self.to.net.send(net::Cmd::Refresh);
             }
             Ev::Visible(on) => {
+                if !on { self.cancel_unsubmitted_auto_elevation(); }
+                if self.visible!=on {self.st.retire_agenda_edits();self.dirty|=topic::AGENDA;}
                 if !on {self.st.disk_choice.retire();}
                 if !on&&self.st.cfg.general.hibernate_menu{self.retire_hibernate_offers();}
                 if !on {self.retire_brightness_group_view();self.st.retire_gpu_select();}
@@ -3780,6 +3783,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 let result=if accepted {result} else {Result::Canceled};
                 let invalid=matches!(&result,Result::Invalid);
                 let events=if let Result::Loaded(rows)=result {Some(rows)} else {None};
+                if events.as_ref().is_some_and(|rows|st.local_calendar.events.as_ref()!=Some(rows)){st.retire_agenda_edits();}
                 st.local_calendar.finished(events);
                 self.dirty|=topic::AGENDA|topic::VIEW;
                 if invalid {self.say(tr("Could not preview the local calendar"),tr("Choose a complete .ics file on a local disk."));}
@@ -3795,8 +3799,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                             st.diagnostics.calendar = Some(Instant::now());
                         }
                         self.calendar_snapshot.reconcile(&st.cfg.feeds.calendars, results.into_iter().map(|(u,events,_)|(u,events)).collect());
-                        st.events = self.calendar_snapshot.events().cloned().collect();
-                        st.events.sort_by(|a,b| (a.start,&a.title).cmp(&(b.start,&b.title)));
+                        st.replace_calendar_events(self.calendar_snapshot.events().cloned().collect());
                         self.calendar_inventory_changed();
                         self.dirty |= topic::AGENDA;
                     }
@@ -4339,30 +4342,54 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
 
     fn elevated_input_allowed(&self) -> bool {
         let g = &self.st.cfg.general;
-        static MEDIUM_UI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let medium = *MEDIUM_UI.get_or_init(|| wins::confirmed_elevated(std::process::id()) == Some(false));
-        medium && !self.st.update.installing() && !self.run.trial && !self.run.hands_off && self.failed < GIVE_BACK && g.elevated_input
-            && (g.win_key || g.clips_key && self.st.cfg.feeds.clipboard)
+        !self.st.update.installing() && !self.run.trial && !self.run.hands_off && self.failed < GIVE_BACK
+            && g.elevated_input && (g.win_key || g.clips_key && self.st.cfg.feeds.clipboard)
+            && elevated_input::ui_may_request()
     }
 
-    /// Explicit settings retry or the first detected elevated fullscreen/blocked Win gesture.
-    /// No elevation at login just because Smooth started, and no UAC retry loop after a refusal.
-    pub fn request_elevated_input(&mut self, explicit: bool) {
-        if !self.visible || !self.elevated_input_allowed() || self.elevated_broker.is_some() || self.elevated_owns_win
-            || matches!(self.st.elevated_input_status, ElevatedInputStatus::Asking | ElevatedInputStatus::Stopping)
-            || !explicit && self.elevated_attempted { return; }
+    fn may_start_elevated_input(&self, auto: bool) -> bool {
+        self.visible && !self.quit && self.elevated_input_allowed()
+            && self.elevated_broker.is_none() && !self.elevated_owns_win
+            && !matches!(self.st.elevated_input_status, ElevatedInputStatus::Asking | ElevatedInputStatus::Stopping)
+            && (!auto || !self.elevated_attempted)
+    }
+
+    /// The Settings retry remains explicit and does not depend on which
+    /// eligible app happens to be foreground when Windows shows consent.
+    pub fn request_elevated_input(&mut self) { self.begin_elevated_input(None); }
+
+    fn begin_elevated_input(&mut self, auto: Option<elevated_input::AutoLaunch>) {
+        if !self.may_start_elevated_input(auto.is_some()) { return; }
         self.elevated_attempted = true;
         self.elevated_serial = self.elevated_serial.wrapping_add(1);
         let serial = self.elevated_serial;
         let link = self.link.clone();
         self.st.elevated_input_status = ElevatedInputStatus::Asking;
-        self.elevated_broker = elevated_input::Broker::request(std::sync::Arc::new(move |event| link.send(Msg::ElevatedInput(serial, event))));
+        self.elevated_broker = elevated_input::Broker::request(auto, std::sync::Arc::new(move |event| link.send(Msg::ElevatedInput(serial, event))));
         if self.elevated_broker.is_none() { self.st.elevated_input_status = ElevatedInputStatus::Declined; }
         self.dirty |= topic::VIEW;
     }
 
+    fn observe_elevated_foreground(&mut self, hwnd: isize, blocked_pid: Option<u32>) {
+        if hwnd == 0 || !self.may_start_elevated_input(true) { return; }
+        if let Some(receipt) = self.elevated_probe.observe(hwnd, blocked_pid) {
+            self.begin_elevated_input(Some(receipt));
+        }
+    }
+
     pub fn elevated_win_blocked(&mut self, pid: u32) {
-        if wins::confirmed_elevated(pid) == Some(true) { self.request_elevated_input(false); }
+        if pid != 0 { self.observe_elevated_foreground(wins::foreground(), Some(pid)); }
+    }
+
+    fn cancel_unsubmitted_auto_elevation(&self) {
+        if let Some(broker) = &self.elevated_broker { broker.cancel_unsubmitted_auto(); }
+    }
+
+    /// Revoke before any path sets the quit flag; the remaining event drain
+    /// and final save must never let a still-pending automatic request launch.
+    fn mark_quitting(&mut self) {
+        self.cancel_unsubmitted_auto_elevation();
+        self.quit = true;
     }
 
     fn stop_elevated_input(&mut self) {
@@ -4393,6 +4420,15 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.elevated_owns_win = false;
                 self.elevated_broker = None;
                 self.st.elevated_input_status = ElevatedInputStatus::Declined;
+                self.take_keys();
+            }
+            elevated_input::Event::AutoUnsent => {
+                // The worker returned before ShellExecuteExW, not from a
+                // timeout/refusal or another possibly submitted UAC request.
+                self.elevated_attempted = false;
+                self.elevated_owns_win = false;
+                self.elevated_broker = None;
+                self.st.elevated_input_status = ElevatedInputStatus::Idle;
                 self.take_keys();
             }
             elevated_input::Event::Closing => {
@@ -4826,13 +4862,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // A medium hook can receive no events at all in a high-integrity app. Do not wait for
         // a failed SendInput that never happens. Ask once, only while an actually elevated app
         // is in front, never on ordinary login; consent still belongs to UAC.
-        if self.visible && front != 0 && self.elevated_input_allowed() && !self.elevated_attempted {
-            let pid = wins::pid(util::hwnd(front));
-            if pid != 0 && pid != self.elevated_checked_pid {
-                self.elevated_checked_pid = pid;
-                if wins::confirmed_elevated(pid) == Some(true) { self.request_elevated_input(false); }
-            }
-        }
+        self.observe_elevated_foreground(front, None);
         let stack = wins::desktop_stack();
         let mut covered: Vec<isize> = vec![];
         self.reached.clear();
@@ -5334,6 +5364,10 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.st.settings_choice = None;
         }
         let was = std::mem::take(&mut self.soft);
+        if (fresh||was||self.shown.panel.as_ref().is_some_and(|p|p.monitor!=monitor))
+            &&(matches!(what,What::Home|What::Calendar)||matches!(self.panel(),Some(What::Home|What::Calendar))) {
+            self.st.retire_agenda_edits();
+        }
         if matches!(what,What::Home|What::Music) || matches!(self.panel(),Some(What::Home|What::Music)){
             self.clear_media_refresh();
         }
@@ -5399,6 +5433,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let volume=matches!(what,What::AppVolume(..));
         if volume || matches!(self.panel(),Some(What::AppVolume(..))){
             let _=self.to.audio.send(audio::Cmd::Watch(volume));
+        }
+        if matches!(what,What::Home|What::Calendar)||matches!(self.panel(),Some(What::Home|What::Calendar)) {
+            self.st.retire_agenda_edits();
         }
         self.shown.panel = Some(Panel { what, monitor, from });
         self.sync_power_scope(false);
@@ -5709,6 +5746,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.watch_outside();
             return;
         };
+        if matches!(p.what,What::Home|What::Calendar){self.st.retire_agenda_edits();}
         if p.what == What::Settings(Page::About) { self.retire_rollback_preview(); }
         if matches!(p.what,What::Settings(_)){self.st.disk_choice.retire();self.st.retire_gpu_select();self.st.display_profiles.retire_edits();self.st.retire_panel_merge();self.st.retire_workspace_suggestion_edits();}
         if p.what==What::Quick(Quick::Sound){self.st.retire_sound_controls();}
@@ -5938,6 +5976,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if !rendered{return;}
         if action.clear {
             self.st.local_calendar.clear();
+            self.st.retire_agenda_edits();
             self.dirty|=topic::AGENDA|topic::VIEW;
             return;
         }
@@ -6915,6 +6954,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.cancel_switch_for_action();
         }
         self.st.theme_share_changed(&was);
+        if was.home.calendar!=self.st.cfg.home.calendar
+            ||was.general.week_starts_monday!=self.st.cfg.general.week_starts_monday
+            ||was.general.secondary_calendar!=self.st.cfg.general.secondary_calendar {
+            self.st.retire_agenda_edits();
+            self.dirty|=topic::AGENDA;
+        }
         let date_changed = was.general.status_date != self.st.cfg.general.status_date
             || was.general.regional_clock_digits != self.st.cfg.general.regional_clock_digits;
         let desktop_index_changed=was.bar.virtual_desktop_indicator!=self.st.cfg.bar.virtual_desktop_indicator;
@@ -7161,7 +7206,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         };
         let strip = |c: &Config| (c.bar.edge_offset, c.look.compact, c.bar.reserve_space, c.bar.hide);
         if was.general.elevated_input != now.general.elevated_input {
-            self.elevated_checked_pid = 0;
+            self.elevated_probe = elevated_input::ForegroundProbe::default();
             // An explicit off/on cycle is a new request. Never re-prompt on
             // mere focus changes after the user declined Windows consent.
             if now.general.elevated_input { self.elevated_attempted=false; }
@@ -7195,9 +7240,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.st.calendar_sources.clear();self.st.calendar_busy=false;
             self.calendar_refresh.invalidate();
             self.calendar_snapshot.retain(&now.feeds.calendars);
-            self.st.events = self.calendar_snapshot.events().cloned().collect();
-            self.st.events.sort_by(|a,b| (a.start,&a.title).cmp(&(b.start,&b.title)));
+            self.st.replace_calendar_events(self.calendar_snapshot.events().cloned().collect());
             self.calendar_inventory_changed();
+            self.dirty|=topic::AGENDA;
             self.later(Tick::Calendars, 0);
         }
         if was.alerts.agents != now.alerts.agents {
@@ -7259,7 +7304,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 _=>{
                     // Preserve the fifth checkpoint's fail-closed first-write
                     // lease; never retry stale fresh/recovered settings.
-                    self.config_save_blocked=true;self.config_first_write=None;self.unsaved.config=false;self.quit=true;
+                    self.mark_quitting();
+                    self.config_save_blocked=true;self.config_first_write=None;self.unsaved.config=false;
                     return false;
                 }
             }
@@ -7312,6 +7358,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.st.cfg.ai.claude && !self.run.hands_off && !self.quit && self.claude_access.enabled()
     }
     pub fn quit(&mut self) {
+        self.cancel_unsubmitted_auto_elevation();
         self.stop_discord();
         audio::configure_volume_feedback(false);
         self.retire_brightness_group_view();
@@ -7320,11 +7367,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.revoke_desktop_index();
         self.claude_access.set_enabled(false);
         self.codex_access.set_enabled(false);
-        self.quit = true;
+        self.mark_quitting();
         self.clear_media_refresh();self.revoke_spotify_demand();
         self.clear_power_scope();
     }
     fn leave(&mut self) {
+        self.cancel_unsubmitted_auto_elevation();
         self.stop_discord();
         audio::configure_volume_feedback(false);
         self.retire_brightness_group_view();

@@ -19,6 +19,22 @@ fn grouped(s: &str, separator: char) -> Option<String> {
 }
 
 fn number(s: &str, style: DecimalStyle) -> Option<String> {
+    // These are explicit numeric punctuation, not locale-dependent aliases
+    // for a Latin dot/comma. Do not repair mixed grouping.
+    if s.contains(['٫','٬']) {
+        if s.contains(['.',',']) { return None; }
+        let (whole, fraction) = s.split_once('٫').map_or((s,None), |(a,b)|(a,Some(b)));
+        let whole = if whole.contains('٬') { grouped(whole,'٬')? } else {
+            if !whole.bytes().all(|b|b.is_ascii_digit()) { return None; }
+            whole.to_owned()
+        };
+        return match fraction {
+            Some(f) if !f.is_empty() && f.bytes().all(|b|b.is_ascii_digit()) =>
+                Some(format!("{whole}.{f}")),
+            Some(_) => None,
+            None => Some(whole),
+        };
+    }
     let (decimal, thousand) = match style { DecimalStyle::Dot => ('.',','), DecimalStyle::Comma => (',','.'), DecimalStyle::Unknown => ('\0','\0') };
     let dots = s.matches('.').count(); let commas = s.matches(',').count();
     if dots == 0 && commas == 0 { return Some(s.into()); }
@@ -52,8 +68,11 @@ fn spaced_number(parts: &[String], style: DecimalStyle) -> Option<String> {
     if first.len() > 3 || first.starts_with('0') || !digits(first) { return None; }
     let mut out = first.clone();
     for (i, part) in parts.iter().enumerate().skip(1) {
-        let (whole, fraction) = match part.find(['.', ',']) {
-            Some(n) if i + 1 == parts.len() => (&part[..n], Some((part.as_bytes()[n], &part[n+1..]))),
+        let (whole, fraction) = match part.find(['.', ',', '٫']) {
+            Some(n) if i + 1 == parts.len() => {
+                let separator=part[n..].chars().next()?;
+                (&part[..n], Some((separator, &part[n+separator.len_utf8()..])))
+            },
             Some(_) => return None,
             None => (part.as_str(), None),
         };
@@ -64,7 +83,7 @@ fn spaced_number(parts: &[String], style: DecimalStyle) -> Option<String> {
             // With a known regional preference an alternate three-place
             // separator could be an attempted mixed grouping. Do not guess.
             if fraction.len() == 3 && matches!((style, separator),
-                (DecimalStyle::Dot, b',') | (DecimalStyle::Comma, b'.')) { return None; }
+                (DecimalStyle::Dot, ',') | (DecimalStyle::Comma, '.')) { return None; }
             out.push('.'); out.push_str(fraction);
         }
     }
@@ -72,17 +91,29 @@ fn spaced_number(parts: &[String], style: DecimalStyle) -> Option<String> {
 }
 
 fn normalize(src: &str, style: DecimalStyle) -> Option<String> {
-    let numeric = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',');
+    let digit = crate::quickadd::digit;
+    let numeric = |c: char| digit(c).is_some() || matches!(c, '.' | ',' | '٫' | '٬');
     let chars: Vec<char> = src.chars().collect();
     let mut out = String::new();
     let mut i = 0;
     while i < chars.len() {
         if !numeric(chars[i]) { out.push(chars[i]); i += 1; continue; }
         let mut parts: Vec<String> = Vec::new();
+        let mut set = None;
         loop {
-            let start = i;
-            while i < chars.len() && numeric(chars[i]) { i += 1; }
-            parts.push(chars[start..i].iter().collect());
+            let mut part = String::new();
+            while i < chars.len() && numeric(chars[i]) {
+                let c = chars[i];
+                if let Some((ascii, next)) = digit(c) {
+                    if set.is_some_and(|old| old != next) { return None; }
+                    set = Some(next);
+                    part.push(ascii);
+                } else {
+                    part.push(c);
+                }
+                i += 1;
+            }
+            parts.push(part);
             let gap = i;
             while i < chars.len() && chars[i].is_whitespace() { i += 1; }
             if gap == i || i == chars.len() || !numeric(chars[i]) { i = gap; break; }
@@ -94,8 +125,8 @@ fn normalize(src: &str, style: DecimalStyle) -> Option<String> {
         // must remain reusable in either decimal locale, not become 1234e-7.
         if chars.get(i) == Some(&'e') {
             let [mantissa] = parts.as_slice() else { return None };
-            if mantissa.matches(['.', ',']).count() > 1 { return None; }
-            out.push_str(&mantissa.replace(',', "."));
+            if mantissa.contains('٬') || mantissa.matches(['.', ',', '٫']).count() > 1 { return None; }
+            out.push_str(&mantissa.replace([',','٫'], "."));
         } else {
             out.push_str(&spaced_number(&parts, style)?);
         }
@@ -105,7 +136,7 @@ fn normalize(src: &str, style: DecimalStyle) -> Option<String> {
 
 pub fn eval(src: &str) -> Option<f64> { eval_locale(src, DecimalStyle::Unknown) }
 pub fn eval_locale(src: &str, style: DecimalStyle) -> Option<f64> {
-    let src = crate::quickadd::narrow(src).to_ascii_lowercase();
+    let src = crate::quickadd::wide(src).to_ascii_lowercase();
     let s = normalize(src.trim().trim_end_matches('='), style)?.replace('×', "*").replace('÷', "/").replace(" of ", "*").replace(" z ", "*");
     if !s.chars().any(|c| c.is_ascii_digit() || c == 'e') && !s.contains("pi") {
         return None;
@@ -305,6 +336,19 @@ mod tests {
         check("1,500*2",DecimalStyle::Unknown,None);
         check("1.500*2",DecimalStyle::Unknown,None);
         check("1,5*2",DecimalStyle::Unknown,Some("3"));
+    }
+    #[test]
+    fn regional_number_marks_have_explicit_unambiguous_roles() {
+        for style in [DecimalStyle::Dot,DecimalStyle::Comma,DecimalStyle::Unknown] {
+            for (expr,value) in [("٢٫٥٠٠*٢",5.),("١٬٢٣٤٫٥+١",1235.5),
+                ("۱۲٬۳۴۵+۶",12351.),("2+٣",5.),("١ ٢٣٤٫٥+١",1235.5)] {
+                assert_eq!(eval_locale(expr,style),Some(value),"{expr} {style:?}");
+            }
+            for bad in ["١٬٢+٣","١٢٣٤٬٥٦٧+١","١٬٢٣٤.٥+١","١٫٢٫٣+٤",
+                "١2+٣","٣.۵+١","١ 234٫٥+١","١٬٠٠٠e2+1"] {
+                assert_eq!(eval_locale(bad,style),None,"{bad} {style:?}");
+            }
+        }
     }
     #[test]
     fn spaces_only_join_complete_thousands_groups() {

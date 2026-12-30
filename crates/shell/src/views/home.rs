@@ -621,10 +621,10 @@ fn calendar(ui: &mut Ui, mut a: Rect) {
         r.cut_left(18.0);
         let when = if e.all_day { tr("All day").to_string() } else { clock(minutes(e.start), st.h24()) };
         ui.text(&when, r.cut_left(62.0), 12.5, 600, c.dim);
-        if let Some(k) = e.own {
-            ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::EventDelete(k));
-        } else if let Some(key) = e.key {
-            ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::HIDE, tr("Hide event from Smooth"), Act::EventHide(key.clone()));
+        if let Some(edit)=st.agenda_edit(page,e) {
+            let (icon,label)=if edit.deletes_own(){(g::CLOSE,tr("Delete"))}
+                else{(g::HIDE,tr("Hide event from Smooth"))};
+            ui.icon_button(r.cut_right(32.0).center(26.0,26.0),icon,label,Act::AgendaEdit(edit));
         }
         if r.w>=56.0 {
             if let Some(event)=e.source_event {
@@ -1437,7 +1437,7 @@ fn secondary_calendar_labels_keep_exact_gregorian_actions_and_fallback_layout()-
                 let area=ui.p.area().inset(PAD,PAD);calendar(&mut ui,area);
                 let mut signature=Vec::new();let mut n_days=0;
                 for spot in &ui.out.spots{
-                    let key=match &spot.act{Act::Day(d)=>format!("day:{}",d.key()),Act::Month=>"month".into(),Act::EventDelete(k)=>format!("delete:{k}"),
+                    let key=match &spot.act{Act::Day(d)=>format!("day:{}",d.key()),Act::Month=>"month".into(),Act::AgendaEdit(edit) if edit.deletes_own()=>"delete".into(),
                         Act::Field(Field::Agenda)=>"agenda".into(),_=>spot.label.clone()};
                     if matches!((&spot.act,spot.role),(Act::Day(_),Role::Radio(_))){
                         n_days+=1;

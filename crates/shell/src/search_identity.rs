@@ -582,6 +582,7 @@ enum Activation {
     StartListVisibility(smooth_core::start_visibility::Edit),
     MetricTaskManager(smooth_core::config::Island),
     Calendar(smooth_core::calendar_sync::CalendarTarget),
+    AgendaEdit(crate::state::AgendaEdit),
     CalendarEventLink(smooth_core::calendar_links::Target),
     CalendarNotice(smooth_core::calendar_reminders::NoticeKey,bool),
     TrayGroup(TrayAccess),
@@ -669,6 +670,8 @@ pub fn activation_key(act: &Act, guard: Option<&MenuGuard>) -> Option<Activation
         Some(ActivationKey(Activation::CalendarNotice(key.clone(),true)))
     } else if let Act::OpenCalendarEventLink(target)=act {
         Some(ActivationKey(Activation::CalendarEventLink(target.clone())))
+    } else if let Act::AgendaEdit(edit)=act {
+        Some(ActivationKey(Activation::AgendaEdit(edit.clone())))
     } else if let Act::CalendarRemove(target)=act {
         Some(ActivationKey(Activation::Calendar(target.clone())))
     } else if let Act::Slide(Slide::Brightness(target))=act {

@@ -1974,6 +1974,7 @@ impl App {
             if let Some(day)=self.calendar_wheel.step(scope,delta,Instant::now()){
                 // Match the existing Earlier/Later date-selection actions.
                 // No config, reminders, events, subscription or file writes.
+                self.st.retire_agenda_edits();
                 self.st.day=day;self.st.agenda_page=0;self.st.center_page=0;
                 self.dirty|=topic::VIEW;
             }

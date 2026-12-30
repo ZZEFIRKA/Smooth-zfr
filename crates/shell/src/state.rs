@@ -385,6 +385,33 @@ impl std::fmt::Debug for SoundEdit {
     }
 }
 
+// The old event store has no persistent row ID. An ephemeral inventory/view
+// generation plus the exact stored record makes even identical replacements
+// distinct, without changing the profile format.
+#[derive(Clone, PartialEq)]
+pub struct AgendaEdit {
+    generation: u64,
+    day: Date,
+    month: bool,
+    page: usize,
+    target: AgendaTarget,
+}
+#[derive(Clone, PartialEq)]
+enum AgendaTarget {
+    Own(usize, OwnEvent),
+    Feed(EventKey, (i64, i64, Option<i64>, bool)),
+}
+impl std::fmt::Debug for AgendaEdit {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.debug_struct("AgendaEdit")
+            .field("kind",&if self.deletes_own() {"delete own"}else{"hide feed"}).finish_non_exhaustive()
+    }
+}
+impl AgendaEdit {
+    pub fn deletes_own(&self)->bool {matches!(self.target,AgendaTarget::Own(..))}
+}
+pub(crate) enum AgendaEffect {DeleteOwn(usize), HideFeed(HiddenEvent)}
+
 /// What happens when something is clicked.
 #[derive(Clone)]
 pub enum Act {
@@ -476,8 +503,7 @@ pub enum Act {
     CopyCode(u64),
     Day(Date),
     Month,
-    EventDelete(usize),
-    EventHide(EventKey),
+    AgendaEdit(AgendaEdit),
     EventRestore(EventKey),
     CalendarRefresh,
     LocalCalendar(crate::calendar_file::Action),
@@ -1018,6 +1044,7 @@ pub struct State {
     pub weather_detail: smooth_core::feeds::ForecastDetail,
     pub towns: Vec<Town>,
     pub calendar_busy:bool,
+    agenda_edit_generation:u64,
     pub cleared_calendar:Vec<smooth_core::calendar_reminders::NoticeKey>,
     pub calendar_notices: Vec<smooth_core::calendar_reminders::Notice>,
     pub calendar_sources:Vec<Option<smooth_core::calendar_sync::CopyKind>>,
@@ -1302,6 +1329,7 @@ impl State {
             events: vec![],
             local_calendar: Default::default(),
             calendar_busy:false,calendar_sources:vec![],cleared_calendar:vec![],calendar_notices:vec![],
+            agenda_edit_generation:1,
             hidden_events: vec![],
             own: vec![],
             todos: vec![],
@@ -2217,6 +2245,51 @@ impl State {
         v.sort_by(|a, b| (a.start, a.title).cmp(&(b.start, b.title)));
         v
     }
+    pub(crate) fn replace_calendar_events(&mut self,mut events:Vec<Event>) {
+        events.sort_by(|a,b|(a.start,&a.title).cmp(&(b.start,&b.title)));
+        // A periodic refresh of identical data must not discard keyboard
+        // focus or a gesture on the same row.
+        if self.events!=events {
+            self.events=events;
+            self.retire_agenda_edits();
+        }
+    }
+    pub(crate) fn retire_agenda_edits(&mut self) {
+        self.agenda_edit_generation=self.agenda_edit_generation.wrapping_add(1);
+    }
+    pub(crate) fn agenda_edit(&self, page:usize, row:&AgendaEvent<'_>)->Option<AgendaEdit> {
+        let target=if let Some(index)=row.own {
+            AgendaTarget::Own(index,self.own.get(index)?.clone())
+        }else{
+            let event=row.source_event?;
+            AgendaTarget::Feed(row.key?.clone(),agenda_event_time(event))
+        };
+        Some(AgendaEdit{generation:self.agenda_edit_generation,day:self.day,month:self.month,page,target})
+    }
+    pub(crate) fn agenda_effect(&self,edit:&AgendaEdit)->Option<AgendaEffect> {
+        if edit.generation!=self.agenda_edit_generation || edit.day!=self.day || edit.month!=self.month {return None;}
+        use crate::views::home::AGENDA_PAGE;
+        let rows=self.agenda(self.day);
+        let page=self.agenda_page.min(rows.len().div_ceil(AGENDA_PAGE).saturating_sub(1));
+        if edit.page!=page {return None;}
+        let current=rows.iter().skip(page*AGENDA_PAGE).take(AGENDA_PAGE);
+        match &edit.target {
+            AgendaTarget::Own(index,expected)=>{
+                if self.own.get(*index)!=Some(expected)||!current.into_iter().any(|row|row.own==Some(*index)){return None;}
+                Some(AgendaEffect::DeleteOwn(*index))
+            }
+            AgendaTarget::Feed(key,timing)=>{
+                if !current.into_iter().any(|row|row.key==Some(key)&&row.source_event.is_some_and(|e|agenda_event_time(e)==*timing)){return None;}
+                // Only an unambiguous currently subscribed occurrence may
+                // be hidden. A local preview is never a mutation target.
+                let mut matching=self.events.iter().filter(|e|e.key.as_ref()==Some(key));
+                let event=matching.next()?;
+                if agenda_event_time(event)!=*timing||matching.next().is_some(){return None;}
+                let when=Date::of(event.start).key();
+                Some(AgendaEffect::HideFeed(HiddenEvent{key:key.clone(),label:format!("{} ({when})",event.title)}))
+            }
+        }
+    }
     pub(crate) fn face_authorized(&self, key: &str) -> bool {
         let Some(path) = key.strip_prefix(crate::icons::FACE) else { return true; };
         self.notes_lease.is_some() && !self.notes_denied
@@ -2242,6 +2315,10 @@ impl State {
     }
 }
 
+fn agenda_event_time(event:&Event)->(i64,i64,Option<i64>,bool) {
+    (event.start,event.end,event.start_utc,event.all_day)
+}
+
 pub struct AgendaEvent<'a> {
     pub start: i64,
     pub end: i64,
@@ -2256,6 +2333,96 @@ pub struct AgendaEvent<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn agenda_fixture()->State {
+        let mut st=State::new(Config::default(),os::util::SystemLook{
+            dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En,
+        });
+        st.day=Date::new(2026,12,30);
+        st.month=true;
+        st
+    }
+    #[test]
+    fn agenda_delete_rejects_replaced_shifted_and_identical_aba_rows() {
+        let mut st=agenda_fixture();
+        let same=OwnEvent::on_day("Private appointment".into(),st.day,Some(540));
+        let other=OwnEvent::on_day("Replacement".into(),st.day,Some(540));
+        st.own=vec![same.clone(),same.clone(),other.clone()];
+        let action=|st:&State,row:usize|st.agenda_edit(0,&st.agenda(st.day)[row]).unwrap();
+        let first=action(&st,0);
+        let second=action(&st,1);
+        assert!(matches!(st.agenda_effect(&first),Some(AgendaEffect::DeleteOwn(0))));
+        assert!(matches!(st.agenda_effect(&second),Some(AgendaEffect::DeleteOwn(1))));
+        assert_ne!(first,second);
+        assert!(!format!("{first:?}").contains("Private appointment"));
+        st.own[0]=other;
+        assert!(st.agenda_effect(&first).is_none());
+        st.own.remove(0);
+        assert!(st.agenda_effect(&second).is_none());
+        // Its old index now again contains an exactly equal record, but this
+        // new inventory is not the one that authorized the original press.
+        st.own.insert(0,same);
+        st.retire_agenda_edits();
+        assert!(st.agenda_effect(&first).is_none());
+        assert!(st.agenda_effect(&second).is_none());
+        assert!(matches!(st.agenda_effect(&action(&st,0)),Some(AgendaEffect::DeleteOwn(0))));
+    }
+
+    #[test]
+    fn agenda_page_and_gregorian_view_reject_old_ui_automation_and_pointer_receipts() {
+        use crate::search_identity::{activation_key,press_key};
+        use crate::ui::Role;
+        use crate::uia::Ask;
+        let mut st=agenda_fixture();
+        let day=st.day;
+        st.own=(0..5).map(|i|OwnEvent::on_day("Same title".into(),day,Some(i))).collect();
+        let target=st.agenda_edit(0,&st.agenda(day)[0]).unwrap();
+        let before=Act::AgendaEdit(target.clone());
+        let ask=Ask::Press(activation_key(&before,None),Role::Button);
+        assert!(ask.matches(&activation_key(&before,None),Role::Button));
+        st.agenda_page=1;
+        assert!(st.agenda_effect(&target).is_none());
+        let next=Act::AgendaEdit(st.agenda_edit(1,&st.agenda(day)[4]).unwrap());
+        assert!(!ask.matches(&activation_key(&next,None),Role::Button));
+        assert_ne!(press_key(&before,&Act::None,None),press_key(&next,&Act::None,None));
+        st.agenda_page=0;
+        st.day=day.add(1);
+        assert!(st.agenda_effect(&target).is_none());
+        st.day=day;
+        st.month=false;
+        assert!(st.agenda_effect(&target).is_none());
+        st.month=true;
+        st.retire_agenda_edits();
+        let new=Act::AgendaEdit(st.agenda_edit(0,&st.agenda(day)[0]).unwrap());
+        assert!(!ask.matches(&activation_key(&new,None),Role::Button));
+        assert!(st.agenda_effect(&target).is_none());
+    }
+
+    #[test]
+    fn agenda_hide_requires_a_unique_current_subscribed_occurrence() {
+        let mut st=agenda_fixture();
+        let day=st.day;
+        let key=EventKey{source:7,uid:"Private series".into(),occurrence:Some(day.at(660))};
+        let event=Event{title:"Private series title".into(),place:String::new(),link:None,
+            start:day.at(660),end:day.at(690),start_utc:None,all_day:false,key:Some(key.clone())};
+        st.replace_calendar_events(vec![event.clone()]);
+        let edit=st.agenda_edit(0,&st.agenda(day)[0]).unwrap();
+        assert!(matches!(st.agenda_effect(&edit),Some(AgendaEffect::HideFeed(row)) if row.key==key));
+        assert!(!format!("{edit:?}").contains("Private"));
+        st.replace_calendar_events(vec![event.clone()]);
+        assert!(matches!(st.agenda_effect(&edit),Some(AgendaEffect::HideFeed(_))));
+        st.events.push(event.clone());
+        assert!(st.agenda_effect(&edit).is_none());
+        st.events.truncate(1);
+        st.events[0].end+=60;
+        assert!(st.agenda_effect(&edit).is_none());
+        st.events[0]=event;
+        st.hidden_events.push(HiddenEvent{key:key.clone(),label:"already hidden".into()});
+        assert!(st.agenda_effect(&edit).is_none());
+        st.hidden_events.clear();
+        st.events[0].key.as_mut().unwrap().occurrence=Some(day.at(661));
+        assert!(st.agenda_effect(&edit).is_none());
+    }
+
     #[test]
     fn recent_item_read_requires_exact_current_catalog_task_identity(){
         let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
