@@ -944,6 +944,8 @@ pub struct State {
     pub wanted: RefCell<HashSet<String>>,
 
     pub music_offset: [usize; 3],
+    /// In-memory presentation lease for an actually captured Web track rail.
+    pub(crate) music_scroll_extent:Option<crate::ui::MusicScrollExtent>,
     pub spotify: crate::spotify::Snapshot,
     pub spotify_pending: Option<crate::spotify::ActionTicket>,
     /// A mutation's result belongs to the shown view, not a periodic read.
@@ -1242,7 +1244,7 @@ impl State {
             browser_profiles: os::apps::BrowserProfiles::default(),
             icons: Default::default(),
             wanted: Default::default(),
-            music_offset: [0; 3],
+            music_offset: [0; 3],music_scroll_extent:None,
             spotify: Default::default(),
             spotify_pending:None,spotify_action_note:None,
             spotify_volume: Default::default(),

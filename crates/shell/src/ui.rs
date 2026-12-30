@@ -254,23 +254,54 @@ pub struct CalendarWheelArea {
 /// inherit a held scrollbar merely because it has the same row count.
 #[derive(Clone,PartialEq,Eq)]
 pub struct MusicScrollScope{
-    provider:Option<crate::spotify_volume::ProviderKey>,view:u64,control_view:u64,
-    filter:String,heading:String,collection:Option<String>,history:bool,
+    provider:Option<crate::spotify_volume::ProviderKey>,auth:Option<crate::spotify_web::Ticket>,view:u64,control_view:u64,
+    filter:String,heading:String,collection:Option<String>,selection:Option<u64>,history:bool,
 }
 impl std::fmt::Debug for MusicScrollScope{
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("MusicScrollScope(<local list>)")}
 }
 impl MusicScrollScope{
     pub(crate) fn current(st:&State)->Self{
-        Self{provider:st.spotify.provider,view:crate::spotify::view_epoch(),control_view:st.spotify.control_view,
+        Self{provider:st.spotify.provider,auth:st.spotify.auth,view:crate::spotify::view_epoch(),control_view:st.spotify.control_view,
             filter:st.draft(Field::MusicFilter).to_string(),heading:st.spotify.heading.clone(),
-            collection:st.spotify.collection.clone(),history:st.spotify.history}
+            collection:st.spotify.collection.clone(),selection:st.spotify.collection_paging.as_ref().map(|p|p.selection),
+            history:st.spotify.history}
     }
     pub(crate) fn matches(&self,st:&State)->bool{
-        self.provider==st.spotify.provider&&self.view==crate::spotify::view_epoch()&&self.control_view==st.spotify.control_view
+        self.provider==st.spotify.provider&&self.auth==st.spotify.auth&&self.view==crate::spotify::view_epoch()&&self.control_view==st.spotify.control_view
             &&self.filter==st.draft(Field::MusicFilter)&&self.heading==st.spotify.heading
-            &&self.collection==st.spotify.collection&&self.history==st.spotify.history
+            &&self.collection==st.spotify.collection&&self.selection==st.spotify.collection_paging.as_ref().map(|p|p.selection)
+            &&self.history==st.spotify.history
     }
+}
+/// Only the selected Web collection's displayed prefix is frozen while an
+/// actual scrollbar is captured. Accepted append-only pages may enter the
+/// full snapshot; the filtered view/rail geometry stays unchanged until
+/// release. The selection generation (not the changing page revision) is
+/// the backend's proof of an append-only continuation.
+#[derive(Clone,PartialEq,Eq)]
+pub struct MusicScrollExtent{
+    scope:MusicScrollScope,
+    prefix_len:usize, // accepted display rows, NEVER the provider raw cursor
+    more:Option<crate::spotify::paging::Receipt>,
+}
+impl std::fmt::Debug for MusicScrollExtent{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("MusicScrollExtent(<local prefix>)")}
+}
+impl MusicScrollExtent{
+    pub(crate) fn for_paint(st:&State)->Option<Self>{
+        if !st.spotify.web||st.spotify.collection_paging.is_none(){return None;}
+        if let Some(held)=st.music_scroll_extent.as_ref().filter(|held|held.still_current(st)){return Some(held.clone());}
+        Some(Self{scope:MusicScrollScope::current(st),prefix_len:st.spotify.tracks.len(),more:st.spotify.more_collection()})
+    }
+    pub(crate) fn initial_current(&self,st:&State)->bool{
+        self.still_current(st)&&self.prefix_len==st.spotify.tracks.len()&&self.more==st.spotify.more_collection()
+    }
+    pub(crate) fn still_current(&self,st:&State)->bool{
+        st.spotify.web&&self.scope.selection.is_some()&&self.scope.matches(st)&&self.prefix_len<=st.spotify.tracks.len()
+    }
+    pub(crate) fn presented_len(&self,st:&State)->Option<usize>{self.still_current(st).then_some(self.prefix_len)}
+    pub(crate) fn original_more(&self)->Option<&crate::spotify::paging::Receipt>{self.more.as_ref()}
 }
 #[derive(Default, Clone)]
 pub struct Out {
@@ -280,6 +311,7 @@ pub struct Out {
     pub music_rails:[Option<crate::scrollbar::MusicRail>;3],
     pub music_rail_offsets:[usize;3],
     pub music_scroll_scope:Option<MusicScrollScope>,
+    pub music_collection_extent:Option<MusicScrollExtent>,
     /// Explicit visible Stash list, even when empty; other controls do not accept drops.
     pub stash_drop: Option<Rect>,
     pub calendar_wheel: Option<CalendarWheelArea>,

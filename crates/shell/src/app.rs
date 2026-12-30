@@ -3018,7 +3018,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         // A display epoch can already be invalid in WndProc before its
         // queued Display event reaches App. Never let a delayed Spotify
         // callback rearm a retired composed consumer.
-        if matches!(&m,Msg::SpotifyLogin(..)|Msg::SpotifyReady(..)|Msg::Spotify(..)|Msg::SpotifyActionDone(..)|Msg::SpotifyEarly(..)|Msg::SpotifyPlayer(..)|Msg::SpotifyVolume(..)){
+        if matches!(&m,Msg::SpotifyLogin(..)|Msg::SpotifyReady(..)|Msg::Spotify(..)|Msg::SpotifyCollection(..)|Msg::SpotifyActionDone(..)|Msg::SpotifyEarly(..)|Msg::SpotifyPlayer(..)|Msg::SpotifyVolume(..)){
             self.sync_media_refresh(false);
         }
         let search_open = self.panel() == Some(&What::Start);
@@ -3137,7 +3137,12 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             Msg::SpotifyReady(key,ticket,cached)=>{
                 if music_open && self.spotify_visible && self.spotify_transition.is_none() && !st.external_media() && key.view==crate::spotify::view_epoch()
                     && st.spotify.web && st.spotify.auth==Some(ticket) && crate::spotify_web::connection()==Some(ticket) {
-                    if let Some(mut rows)=cached {st.spotify.take_library(&mut rows);st.spotify.status.clear();}
+                    if let Some(mut rows)=cached {
+                        if rows.web&&rows.auth==Some(ticket)&&st.spotify.collection_replaced(&rows){
+                            st.music_offset[1]=0;st.music_scroll_extent=None;
+                        }
+                        st.spotify.take_library(&mut rows);st.spotify.status.clear();
+                    }
                     st.spotify.provider=Some(key);
                     self.dirty|=topic::MEDIA;
                 }
@@ -3166,13 +3171,22 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     self.sync_spotify_control();self.dirty|=topic::MEDIA;
                 }
             }
+            Msg::SpotifyCollection(nav,rows)=>{
+                if music_open&&self.spotify_visible&&self.spotify_transition.is_none()&&!st.external_media()
+                    &&nav.view==crate::spotify::view_epoch()&&crate::spotify::navigation_latest(&nav)
+                    &&rows.auth==Some(nav.auth)&&rows.auth==crate::spotify_web::connection()&&rows.auth==st.spotify.auth
+                    &&rows.provider==st.spotify.provider{
+                    if st.spotify.collection_replaced(&rows){st.music_offset[1]=0;st.music_scroll_extent=None;}
+                    st.spotify.apply_collection(rows);self.dirty|=topic::MEDIA;
+                }
+            }
             Msg::Spotify(epoch,mut snapshot)=>{
                 if music_open && self.spotify_visible && self.spotify_transition.is_none() && !st.external_media() && epoch==crate::spotify::view_epoch() && snapshot.auth==crate::spotify_web::connection(){
                     if !crate::spotify::current_volume_proof(&snapshot){
                         snapshot.volume=None;snapshot.volume_observed_at=None;snapshot.read_only_volume=None;snapshot.read_only_volume_at=None;
                     }
                     snapshot.preserve_measured_volume(&st.spotify);
-                    if st.spotify.heading!=snapshot.heading{st.music_offset[1]=0;}
+                    if st.spotify.collection_replaced(&snapshot){st.music_offset[1]=0;st.music_scroll_extent=None;}
                     let changed=st.spotify!=snapshot;
                     st.diagnostics.spotify = Some(Instant::now());
                     st.spotify=snapshot;
@@ -5512,6 +5526,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             What::Music => {
                 if !self.st.spotify.ready {self.st.spotify.status=tr("Working…").into();}
                 self.st.drafts.remove(&Field::MusicFilter);
+                self.st.music_scroll_extent=None;
                 self.st.music_offset = [0; 3];
                 if !self.st.external_media() && !self.run.hands_off && !self.run.trial {
                     // The initial actual player/session proof was already

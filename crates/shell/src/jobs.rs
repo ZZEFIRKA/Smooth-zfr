@@ -34,6 +34,7 @@ pub enum Msg {
     SpotifyLogin(crate::spotify_web::Ticket,std::result::Result<(),String>),
     SpotifyReady(crate::spotify_volume::ProviderKey,crate::spotify_web::Ticket,Option<crate::spotify::Snapshot>),
     Spotify(u64,crate::spotify::Snapshot),
+    SpotifyCollection(crate::spotify::Navigation,crate::spotify::Snapshot),
     SpotifyActionDone(crate::spotify::ActionTicket,Option<String>),
     SpotifyEarly(u64,crate::spotify::Snapshot),
     SpotifyPlayer(u64,crate::spotify::Snapshot),

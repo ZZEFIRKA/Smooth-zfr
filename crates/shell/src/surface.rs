@@ -1014,7 +1014,8 @@ impl Page {
         use crate::win::RenderedRail;
         self.body_rail().and_then(|rail|Some(RenderedRail::Body{rail,offset:self.body.as_ref()?.scroll})).into_iter()
             .chain((0..3).filter_map(|col|Some(RenderedRail::Music{rail:self.music_rail(col)?,
-                offset:self.out.music_rail_offsets[col],scope:self.out.music_scroll_scope.clone()?}))).collect()
+                offset:self.out.music_rail_offsets[col],scope:self.out.music_scroll_scope.clone()?,
+                extent:if col==1{self.out.music_collection_extent.clone()}else{None}}))).collect()
     }
     pub(crate) fn rendered_scroll_rail_at(&self,x:f32,y:f32)->Option<crate::win::RenderedRail>{
         self.rendered_scroll_rails().into_iter().find(|r|r.track().contains(x,y))
@@ -1833,6 +1834,102 @@ mod hover_tests {
             st.spotify.history=!st.spotify.history;
             crate::win::forget_click_map(input);
         }
+        Ok(())
+    }
+    #[test]
+    #[ignore="Windows offscreen compositor; synthetic accepted Spotify pages, no provider calls"]
+    fn spotify_captured_filtered_rail_keeps_accepted_prefix_through_page_append()->Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::spotify_captured_filtered_rail_keeps_accepted_prefix_through_page_append")){return Ok(());}
+        use crate::spotify::paging::{Paging,Span,LIMIT};
+        use smooth_core::config::{Config,Lang};
+        use smooth_platform::util::SystemLook;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;let lens=Lens::new(&gfx)?;
+        let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.cfg.bar.spotify_only=true;st.spotify.web=true;st.spotify.ready=true;
+        st.spotify.auth=Some(crate::spotify_web::fixture_ticket());
+        st.spotify.provider=Some(crate::spotify_volume::ProviderKey{web:true,view:crate::spotify::view_epoch(),revision:77});
+        st.spotify.control_view=crate::spotify::view_epoch();
+        st.spotify.heading="Same name".into();st.spotify.collection=Some("spotify:playlist:fixture".into());
+        st.spotify.collection_paging=Some(Paging::first(Span::checked(0,LIMIT,0,50,120,Some(50)).unwrap()).unwrap());
+        // Raw API cursor 50, but only 20 displayable rows, 10 filtered.
+        // Another raw page may skip null/local rows, so do not equate any
+        // displayed-prefix or filtered count with the API's actual offset.
+        st.spotify.tracks=(0..20).map(|i|(format!("{} {i}",if i%2==0{"Keep"}else{"Other"}),"Artist".into())).collect();
+        st.spotify.collection_positions=(0..20).map(|i|i*2).collect();
+        for i in 0..20{st.spotify.ids.insert((1,i),format!("spotify:track:fixture-{i}"));}
+        st.drafts.insert(Field::MusicFilter,smooth_core::edit::TextBox::new("keep"));
+        let original=crate::views::home::music_rows(&st,1).iter().map(|(i,_)|*i).collect::<Vec<_>>();
+        assert_eq!(original,(0..20).step_by(2).collect::<Vec<_>>());
+        let what=What::Music;let scale=1.5;let ctx=Ctx{apps:0,monitor:6,w:920.,h:760.};
+        let style=GlassStyle::new(&gfx,smooth_compose::Backdrop::Solid,scale,1.0)?;
+        let r=rect(17.,21.,728.,460.);
+        let mut surface={
+            let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx,scale,lens:&lens};
+            Surface::new(&cx,&style,(ctx.w*scale,ctx.h*scale),&what,r,(0.5,0.5))?
+        };
+        let initial_epoch=surface.scroll_epoch;
+        let rail=surface.page.music_rail(1).expect("filtered track rail");assert_eq!(rail.total,10);
+        let mark=rail.rail.mark(0.,2.).unwrap();let(x,y)=(mark.cx(),mark.cy());
+        assert!(crate::win::prove_display_epoch(crate::win::display_epoch()));
+        let input=-9281;
+        let publish=|s:&Surface|crate::win::publish_click_map(input,crate::win::ClickMap{scale,
+            layers:vec![crate::win::ClickLayer{rect:s.rect,edge:None,page:s.page.click_page(s.scroll_epoch,
+                |_|crate::win::ClickPolicy::Left,|_|crate::drop_policy::Policy::Reject,None)}],desktop:None});
+        let native=|s:&Surface|crate::win::scrollbar_down(input,((s.rect.x+x)*scale).round()as i32,((s.rect.y+y)*scale).round()as i32);
+        publish(&surface);
+        let down=native(&surface).expect("native rendered receipt");
+        let drag=crate::input::ScrollDrag::at(&surface.page,&st,x,y,&down.rail).expect("exact drag");
+        let crate::input::ScrollDrag::Music{rail:original_rail,grip,extent:Some(held),..}=&drag else{panic!("missing selected extent")};
+        assert_eq!(*original_rail,rail);assert_eq!(held.original_more().unwrap().offset,50);
+        st.music_scroll_extent=Some(held.clone()); // same as accepted App capture
+        st.music_offset[1]=rail.offset(rail.rail.track.bottom()+50.,*grip).unwrap();
+        let held_offset=st.music_offset[1];assert_eq!(held_offset,rail.total-rail.cap);
+
+        // A wheel/explicit page was already in flight before capture. It
+        // may append while held, but must not move this rail or automatically
+        // ask for the next new raw cursor from an old gesture.
+        let prior=st.spotify.collection_paging.clone().unwrap();
+        let more=prior.append(Span::checked(50,LIMIT,50,50,120,Some(100)).unwrap()).unwrap();
+        st.spotify.collection_paging=Some(more);
+        st.spotify.tracks.extend((20..45).map(|i|(format!("{} {i}",if i%2==0{"Keep"}else{"Other"}),"Artist".into())));
+        st.spotify.collection_positions.extend((50..75).map(|i|i as usize));
+        for i in 20..45{st.spotify.ids.insert((1,i),format!("spotify:track:fixture-{i}"));}
+        assert_eq!(st.spotify.more_collection().unwrap().offset,100);
+        assert_ne!(held.original_more(),st.spotify.more_collection().as_ref());
+        assert_eq!(crate::views::home::music_row_count(&st,1),10);
+        assert_eq!(crate::views::home::music_rows(&st,1).iter().map(|(i,_)|*i).collect::<Vec<_>>(),original);
+        {
+            let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx,scale,lens:&lens};
+            surface.update(&cx,&what,r,crate::views::topic::MEDIA,None)?;
+        }
+        assert_eq!(surface.scroll_epoch,initial_epoch);
+        assert_eq!(surface.page.music_rail(1),Some(rail));
+        assert!(drag.matches_paint(&surface.page,&st),"accepted append must not retire captured rail");
+        assert_eq!(st.music_offset[1],held_offset);
+        publish(&surface);
+        // Old down receipt after the user's offset moved is not a new grab.
+        let current=native(&surface).unwrap();
+        assert!(matches!(crate::win::scroll_press(Some(&down),Some(&current)),crate::win::ScrollPress::Stale));
+
+        st.music_scroll_extent=None; // release/cancel retires only presentation
+        assert!(crate::views::home::music_row_count(&st,1)>10);
+        {
+            let cx=Cx{gfx:&gfx,st:&st,motion:Motion{reduced:true,..Default::default()},ctx,scale,lens:&lens};
+            surface.update(&cx,&what,r,crate::views::topic::MEDIA,None)?;
+        }
+        assert!(surface.page.music_rail(1).unwrap().total>rail.total);
+        assert_eq!(st.music_offset[1],held_offset,"new page preserves first visible filtered index");
+        assert!(!drag.matches_paint(&surface.page,&st));
+        // A real same-name reselection changes selection generation; old
+        // held-prefix receipt cannot constrain the replacement collection.
+        st.music_scroll_extent=Some(held.clone());
+        st.spotify.collection_paging.as_mut().unwrap().remint().unwrap();
+        assert!(!held.still_current(&st));assert!(crate::views::home::music_row_count(&st,1)>10);
+        crate::win::forget_click_map(input);
         Ok(())
     }
     #[test]

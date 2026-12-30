@@ -87,7 +87,8 @@ impl ScrollFrame{
 #[derive(Clone,Debug)]
 pub enum ScrollDrag{
     Body{rail:crate::scrollbar::Rail,grip:f32},
-    Music{rail:crate::scrollbar::MusicRail,grip:f32,scope:crate::ui::MusicScrollScope},
+    Music{rail:crate::scrollbar::MusicRail,grip:f32,scope:crate::ui::MusicScrollScope,
+        initial:usize,extent:Option<crate::ui::MusicScrollExtent>},
 }
 impl ScrollDrag{
     /// This is the exact App press-route construction also exercised by
@@ -98,9 +99,10 @@ impl ScrollDrag{
         if &rendered!=native_rail{return None;}
         let drag=match rendered{
             win::RenderedRail::Body{rail,offset}=>Self::Body{rail,grip:rail.grip(x,y,offset)?},
-            win::RenderedRail::Music{rail,offset,scope}=>{
-                if st.music_offset[rail.col].min(rail.total-rail.cap)!=offset{return None;}
-                Self::Music{rail,grip:rail.rail.grip(x,y,offset as f32)?,scope}
+            win::RenderedRail::Music{rail,offset,scope,extent}=>{
+                if st.music_offset[rail.col].min(rail.total-rail.cap)!=offset
+                    ||extent.as_ref().is_some_and(|p|!p.initial_current(st)){return None;}
+                Self::Music{rail,grip:rail.rail.grip(x,y,offset as f32)?,scope,initial:offset,extent}
             }
         };
         drag.matches_paint(page,st).then_some(drag)
@@ -108,11 +110,31 @@ impl ScrollDrag{
     pub(crate) fn matches_paint(&self,page:&crate::surface::Page,st:&State)->bool{
         match self{
             Self::Body{rail,..}=>page.body_rail()==Some(*rail),
-            Self::Music{rail,scope,..}=>!st.external_media()&&page.music_rail(rail.col)==Some(*rail)
+            Self::Music{rail,scope,extent,..}=>!st.external_media()&&page.music_rail(rail.col)==Some(*rail)
                 &&page.out.music_scroll_scope.as_ref()==Some(scope)&&scope.matches(st)
+                &&(rail.col!=1||page.out.music_collection_extent.as_ref()==extent.as_ref())
+                &&extent.as_ref().is_none_or(|p|p.still_current(st))
                 &&crate::views::home::music_row_count(st,rail.col)==rail.total,
         }
     }
+}
+fn music_near_tail(offset:usize,total:usize,cap:usize)->bool{
+    cap>0&&total.saturating_sub(offset.saturating_add(cap))<=2
+}
+fn music_rail_demands_page(offset:usize,initial:usize,total:usize,cap:usize,y:f32,bottom:f32)->bool{
+    music_near_tail(offset,total,cap)&&
+        (offset>initial||offset==total.saturating_sub(cap)&&y.is_finite()&&bottom.is_finite()&&y>=bottom-1.)
+}
+#[test]
+fn explicit_paging_demand_accepts_downward_tail_not_stationary_or_upward_list_motion(){
+    assert!(music_near_tail(0,0,6));assert!(music_near_tail(0,2,6));
+    assert!(!music_near_tail(5,50,6));assert!(music_near_tail(42,50,6));
+    assert!(!music_near_tail(99,50,0));
+    assert!(music_rail_demands_page(42,20,50,6,40.,100.));
+    assert!(!music_rail_demands_page(42,43,50,6,70.,100.));
+    assert!(!music_rail_demands_page(42,42,50,6,95.,100.));
+    assert!(music_rail_demands_page(44,44,50,6,104.,100.));
+    assert!(!music_rail_demands_page(44,44,50,6,90.,100.));
 }
 fn scroll_capture_current(owner:isize,event_input:isize,native_capture:isize)->bool{
     owner!=0&&event_input==owner&&native_capture==owner
@@ -875,6 +897,9 @@ impl App {
                         if capture==0{win::capture(Some(h));}
                         if scroll_capture_current(h,h,util::id(unsafe{GetCapture()})){
                             let key=crate::views::key(&self.st,&what);
+                            if let ScrollDrag::Music{extent,..}=&drag{
+                                self.st.music_scroll_extent=extent.clone();
+                            }
                             self.grab=Grab::Scrollbar{win:h,slot,what:what.clone(),key:key.clone(),frame,drag:drag.clone()};
                             if !self.drag_scrollbar(n,slot,&what,&key,frame,&drag,y){self.cancel_scrollbar_drag();}
                             self.watch_outside();
@@ -1058,6 +1083,11 @@ impl App {
         }
     }
     fn end_scrollbar(&mut self,win:isize,slot:Slot,what:&What,key:&crate::views::Key,frame:ScrollFrame,drag:&ScrollDrag){
+        if let ScrollDrag::Music{extent:Some(held),..}=drag{
+            if self.st.music_scroll_extent.as_ref()==Some(held){
+                self.st.music_scroll_extent=None;self.dirty|=topic::MEDIA;
+            }
+        }
         let ScrollDrag::Body{rail,..}=drag else{return;};
         if let Some(screen)=self.index(win).and_then(|n|self.screens.get(n)){
             // Reset only the same composed thumb's visual feedback, even if
@@ -1066,6 +1096,20 @@ impl App {
                 &&ScrollFrame::new(screen,s)==frame&&s.page.body_rail()==Some(*rail)){
                 let _=s.page.release_scrollbar();
             }
+        }
+    }
+    fn request_collection_page(&mut self,receipt:&crate::spotify::paging::Receipt){
+        if self.st.spotify.more_collection().as_ref()!=Some(receipt)||!self.spotify_controls_current(){return;}
+        if self.st.spotify.more_collection().as_ref()==Some(receipt){
+            crate::spotify::request_bound(&self.link,crate::spotify::Command::MoreCollection(receipt.clone()),self.st.spotify.provider);
+        }
+    }
+    fn finish_collection_rail(&mut self,drag:&ScrollDrag,local_y:f32){
+        let ScrollDrag::Music{rail,scope,initial,extent:Some(held),..}=drag else{return;};
+        if rail.col!=1||!scope.matches(&self.st)||self.st.music_scroll_extent.as_ref()!=Some(held){return;}
+        let current=self.st.music_offset[rail.col].min(rail.total-rail.cap);
+        if music_rail_demands_page(current,*initial,rail.total,rail.cap,local_y,rail.rail.track.bottom()){
+            if let Some(receipt)=held.original_more(){self.request_collection_page(receipt);}
         }
     }
     pub(crate) fn cancel_scrollbar_drag(&mut self){
@@ -1200,7 +1244,12 @@ impl App {
             }
             Grab::BookGrip(..)=>{self.book_save();}
             Grab::Scrollbar{win,slot,what,key,frame,drag} => {
-                if scrollbar_captured{self.drag_scrollbar(n,slot,&what,&key,frame,&drag,y);}
+                if scrollbar_captured&&self.drag_scrollbar(n,slot,&what,&key,frame,&drag,y){
+                    // Exactly one explicit release may demand the original
+                    // next page; a cursor changed by an in-flight append
+                    // cannot chain another unseen request here.
+                    self.finish_collection_rail(&drag,y-frame.rect.y);
+                }
                 self.end_scrollbar(win,slot,&what,&key,frame,&drag);
             }
             Grab::SpotifyVolume { win, slot, rect, pace } => {
@@ -1989,15 +2038,20 @@ impl App {
             let r=s.rect;
             let layout=smooth_core::player_layout::Player::new(smooth_core::rect(0.0,0.0,r.w,r.h));
             let Some(col)=layout.column_at(x-r.x,y-r.y) else {return;};
-            let total=crate::views::home::music_rows(&self.st,col).len();
+            let total=crate::views::home::music_row_count(&self.st,col);
             let cap=layout.columns[col].capacity();
-            let off = &mut self.st.music_offset[col];
+            let off = self.st.music_offset[col];
             let next = off.saturating_add_signed(-2 * delta.signum() as isize).min(total.saturating_sub(cap));
-            if next == *off && col < 2 && total >= cap && self.st.draft(Field::MusicFilter).is_empty() {
+            self.st.music_offset[col]=next;self.dirty|=topic::MEDIA;
+            if self.st.spotify.web{
+                if col==1&&delta<0&&music_near_tail(next,total,cap){
+                    // Even a zero-match filtered loaded prefix admits one
+                    // explicit downward wheel demand for its raw next page.
+                    if let Some(receipt)=self.st.spotify.more_collection(){self.request_collection_page(&receipt);}
+                }
+            }else if next == off && col < 2 && total >= cap && self.st.draft(Field::MusicFilter).is_empty() {
                 crate::spotify::request_bound(&self.link,crate::spotify::Command::Page(col,delta < 0),self.st.spotify.provider);
             }
-            self.st.music_offset[col] = next;
-            self.dirty |= topic::MEDIA;
             return;
         }
         // Use the *same currently hit* spot/slot above, not cached hover,
@@ -2270,6 +2324,7 @@ impl App {
             Field::PaletteCode => self.dirty |= topic::VIEW,
             Field::Town => self.later(Tick::Towns, 350),
             Field::MusicFilter => {
+                self.st.music_scroll_extent=None;
                 self.st.music_offset = [0; 3];
                 self.dirty |= topic::MEDIA;
             }

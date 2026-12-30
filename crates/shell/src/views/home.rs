@@ -769,11 +769,18 @@ pub fn date_body(ui:&mut Ui){
     calendar(ui,a);
 }
 
+fn music_raw_rows(st:&State,col:usize)->&[(String,String)]{
+    let q=&st.spotify;
+    let rows=[&q.library,&q.tracks,&q.items][col];
+    // Freeze the accepted display prefix BEFORE filtering, preserving the
+    // old raw display indices in every visible row throughout an append.
+    let len=if col==1{st.music_scroll_extent.as_ref().and_then(|held|held.presented_len(st)).unwrap_or(rows.len())}else{rows.len()};
+    &rows[..len]
+}
 pub fn music_rows(st: &State, col: usize) -> Vec<(usize, &(String, String))> {
-    let q = &st.spotify;
     let text = st.draft(Field::MusicFilter).trim().to_lowercase();
     let words:Vec<_>=text.split_whitespace().collect();
-    [&q.library, &q.tracks, &q.items][col].iter().enumerate().filter(|(_,v)|{
+    music_raw_rows(st,col).iter().enumerate().filter(|(_,v)|{
         if words.is_empty(){return true;}
         let (name,artist)=(v.0.to_lowercase(),v.1.to_lowercase());
         words.iter().all(|w|name.contains(w)||artist.contains(w))
@@ -783,7 +790,7 @@ pub fn music_rows(st: &State, col: usize) -> Vec<(usize, &(String, String))> {
 /// collection does not need to allocate a row vector for each mouse move.
 pub(crate) fn music_row_count(st:&State,col:usize)->usize{
     if st.draft(Field::MusicFilter).trim().is_empty(){
-        [&st.spotify.library,&st.spotify.tracks,&st.spotify.items][col].len()
+        music_raw_rows(st,col).len()
     }else{music_rows(st,col).len()}
 }
 fn player_line(ui: &mut Ui, r: Rect, v: f32, slide: Slide, label: &str) {
@@ -859,8 +866,10 @@ pub fn music(ui: &mut Ui) {
     if let Some(connect)=connect {open.tip=Some(format!("Spotify Connect · {}",connect.name));}
     ui.icon_button(top.cut_right(34.0), g::RESTART, tr("Refresh"), command(Read));
     top.cut_right(8.0);
-    ui.field(top, Field::MusicFilter, tr("Filter here or press Enter to search Spotify"), Some(g::SEARCH), 13.0);
+    let incomplete=q.collection_paging.as_ref().is_some_and(|p|!p.complete);
+    ui.field(top, Field::MusicFilter, tr(if incomplete{"Filter loaded tracks or press Enter to search Spotify"}else{"Filter here or press Enter to search Spotify"}), Some(g::SEARCH), 13.0);
     ui.out.music_scroll_scope=Some(crate::ui::MusicScrollScope::current(st));
+    ui.out.music_collection_extent=crate::ui::MusicScrollExtent::for_paint(st);
     for (col, column) in layout.columns.into_iter().enumerate() {
         let area=column.area;
         ui.p.fill(area, 12.0, if c.dark { rgb(0x111113).alpha(0.92) } else { c.card });
@@ -868,7 +877,27 @@ pub fn music(ui: &mut Ui) {
             ui.p.fill_gradient(area, 12.0, &[(0.0, rgb(0x7052cb).alpha(0.52)), (0.70, rgb(0x38205a).alpha(0.0))], false);
         }
         let mut list=column.rows;
-        let head=column.head;
+        let mut head=column.head;
+        if col==1&&head.w>=26.&&head.h>0. {
+            if let Some(paging)=&q.collection_paging{
+                let progress=tr("Loaded {loaded} of {total} items").replace("{loaded}",&paging.raw.to_string()).replace("{total}",&paging.total.to_string());
+                if let Some(receipt)=q.more_collection(){
+                    let button=head.cut_right(26.);let label=tr("Load more tracks");
+                    ui.p.icon(g::DOWN,button,13.0,c.text);
+                    let s=ui.spot(button,label,8.0,command(MoreCollection(receipt)));s.tip=Some(format!("{label} · {progress}"));
+                }else if !paging.complete{
+                    let spot=ui.spot(head,tr("Collection display limit reached"),0.,Act::None);spot.role=Role::Label;spot.glow=None;spot.tip=Some(progress.clone());
+                }
+                if !paging.complete{
+                    let counter=format!("{}/{}",paging.raw,paging.total);
+                    let title=if q.heading.is_empty(){tr("Tracks")}else{&q.heading};
+                    let width=ui.p.measure(&counter,10.5,500)+10.0;
+                    if ui.p.measure(title,13.,700)+width<=head.w{
+                        let r=head.cut_right(width);ui.right(&counter,r.inset(3.,0.),10.5,500,c.dim);
+                    }
+                }
+            }
+        }
         if col == 2 {
             for ((label, cmd, on),tab) in [(tr("Queue"), Queue, !q.history), (tr("Recently played"), History, q.history)].into_iter().zip(column.tabs) {
                 if tab.w<=0.0||tab.h<=0.0{continue;}
@@ -923,7 +952,7 @@ pub fn music(ui: &mut Ui) {
             } else if let Some(notice)=q.visible_status().filter(|_|col==2) {
                 ui.para(notice, list.inset(6.0, 3.0), 12.0, c.dim);
             } else {
-                ui.center(tr("No matches"), list.cut_top(40.0), 12.0, 400, c.dim);
+                ui.center(tr(if col==1&&incomplete{"No matches in loaded tracks"}else{"No matches"}), list.cut_top(40.0), 12.0, 400, c.dim);
             }
         }
         for (i, (name, artist)) in rows.into_iter().skip(off).take(cap) {

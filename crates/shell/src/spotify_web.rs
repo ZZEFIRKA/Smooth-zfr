@@ -21,6 +21,7 @@ pub use lifecycle::Ticket;
 pub(crate) fn fixture_ticket()->Ticket{lifecycle::State::new().ready().unwrap()}
 #[path="spotify_collection_cache.rs"] mod collection_cache;
 use collection_cache::CollectionFreshness;
+use crate::spotify::paging::{self,Paging,Span};
 use std::sync::{Mutex,MutexGuard};
 static AUTH:Mutex<lifecycle::State>=Mutex::new(lifecycle::State::new());
 use crate::spotify_rate::{Permit,RateHold};
@@ -368,6 +369,11 @@ impl Api {
         let started=Instant::now();
         self.get_scoped("me/player",allowed).map(|p|(p,started))
     }
+    fn collection_page(&self,uri:&str,offset:usize,limit:usize,allowed:&impl Fn()->bool)->Result<TrackPage>{
+        let path=collection_path(uri).ok_or(tr("Library changed. Try again."))?;
+        let p=self.get_scoped(&format!("{path}?limit={limit}&offset={offset}"),allowed)?;
+        decode_track_page(&p,&path,offset,limit)
+    }
     fn pages(&self, path: &str, kind: &str,allowed:&impl Fn()->bool) -> Result<Vec<Row>> {
         let mut rows = vec![];
         for offset in (0..10000).step_by(50) {
@@ -392,6 +398,7 @@ struct Row {
     artist: String,
     uri: String,
     image: String,
+    position:Option<usize>,
 }
 impl Row {
     fn from(v: &Value, kind: &str) -> Option<Self> {
@@ -399,9 +406,43 @@ impl Row {
         let label = v["name"].as_str()?.to_owned();
         let artist = v["artists"].as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_else(|| kind.into());
         let image = v["album"]["images"].as_array().or_else(|| v["images"].as_array()).and_then(|images| images.last()).and_then(|x| x["url"].as_str()).unwrap_or_default().to_owned();
-        Some(Self { uri, label, artist, image })
+        Some(Self { uri, label, artist, image,position:None })
     }
 }
+// Never follow a returned arbitrary URL. Accept only the documented exact
+// selected endpoint and validated numeric next offset, then reconstruct it.
+fn collection_path(uri:&str)->Option<String>{
+    if uri.is_empty(){return Some("me/tracks".into());}
+    let (kind,id)=uri.strip_prefix("spotify:")?.split_once(':')?;
+    if id.is_empty()||id.len()>64||!id.bytes().all(|b|b.is_ascii_alphanumeric()){return None;}
+    match kind{"playlist"=>Some(format!("playlists/{id}/items")),"album"=>Some(format!("albums/{id}/tracks")),_=>None}
+}
+struct TrackPage{span:Span,rows:Vec<Row>}
+fn decode_track_page(p:&Value,path:&str,expected:usize,limit:usize)->Result<TrackPage>{
+    let invalid=||tr("Spotify collection changed. Refresh and retry.").to_owned();
+    let number=|k:&str|p[k].as_u64().and_then(|n|usize::try_from(n).ok());
+    let items=p["items"].as_array().ok_or_else(invalid)?;
+    let next=match p.get("next"){
+        Some(Value::Null)=>None,
+        Some(Value::String(url))=>{
+            let prefix=format!("https://api.spotify.com/v1/{path}?");
+            let query=url.strip_prefix(&prefix).ok_or_else(invalid)?;
+            if query.len()>1024{return Err(invalid());}
+            let mut offsets=query.split('&').filter_map(|s|s.strip_prefix("offset="));
+            let n=offsets.next().and_then(|s|s.parse::<usize>().ok()).ok_or_else(invalid)?;
+            if offsets.next().is_some(){return Err(invalid());}Some(n)
+        }
+        _=>return Err(invalid()),
+    };
+    let span=Span::checked(expected,limit,number("offset").ok_or_else(invalid)?,items.len(),number("total").ok_or_else(invalid)?,next).ok_or_else(invalid)?;
+    let rows=items.iter().enumerate().filter_map(|(i,item)|{
+        let v=item.get("item").or_else(||item.get("track")).unwrap_or(item);
+        let mut row=Row::from(v,tr("Track"))?;row.position=expected.checked_add(i);Some(row)
+    }).collect();
+    Ok(TrackPage{span,rows})
+}
+#[derive(Clone)]
+struct CachedCollection{uri:String,tracks:Vec<Row>,paging:Paging,freshness:CollectionFreshness}
 #[derive(Clone, Default)]
 pub struct Library {
     lists: Vec<Row>,
@@ -410,6 +451,8 @@ pub struct Library {
     selected: usize,
     history: bool,
     collection_freshness: CollectionFreshness,
+    collection_paging:Option<Paging>,
+    collection_cache:Vec<CachedCollection>,
     player: Value,
     player_seen:Option<Instant>,
     liked_read: LikedRead,
@@ -565,6 +608,18 @@ fn device_endpoint(path:&str,player:&Value,expected:&str,allowed:bool)->Result<S
     Ok(format!("{path}{}device_id={}",if path.contains('?'){'&'}else{'?'},encode(expected)))
 }
 #[test]
+fn slow_paged_play_refuses_preparation_time_device_and_rebinds_no_mutation(){
+    use std::cell::Cell;
+    let device=Cell::new("old");let live=Cell::new(true);let writes=Cell::new(0);
+    let (body,proof)=paging::prepare_then_player(&||live.get(),changed,||{
+        device.set("new");Ok(json!({"uris":["spotify:track:one"]}))
+    },||Ok(json!({"device":{"name":"PC","id":device.get(),"is_active":true,"is_restricted":false}}))).unwrap();
+    assert!(body["uris"].is_array());
+    if device_endpoint("me/player/play",&proof,"old",live.get()).is_ok(){writes.set(writes.get()+1);}
+    assert_eq!(writes.get(),0);assert!(device_endpoint("me/player/play",&proof,"new",false).is_err());
+}
+
+#[test]
 fn transport_binding_requires_exact_live_device_and_view(){
     let pc=json!({"name":"Studio","type":"Computer","is_active":true,"is_restricted":false,"id":"test"});
     let player=json!({"device":pc,"is_playing":true,"item":{"name":"Web title","uri":"spotify:track:one","artists":[{"name":"Web artist"}]}});
@@ -658,7 +713,7 @@ fn accepted_then_refresh<T: Clone>(
 impl Library {
     fn selected_playback(&self,scope:&ConnectRows,index:usize,uri:&str)->Result<Value>{
         let (rows,context)=match scope{
-            ConnectRows::Collection(expected)=>{
+            ConnectRows::Collection(expected) if self.collection_paging.is_none()=>{
                 let current=self.lists.get(self.selected).filter(|r|&r.uri==expected).ok_or(tr("Library changed. Try again."))?;
                 (&self.tracks,current.uri.as_str())
             }
@@ -666,6 +721,34 @@ impl Library {
             _=>return Err(tr("Queue changed. Select the track again.").into()),
         };
         playback(rows,index,uri,context)
+    }
+    fn prepared_playback(&self,api:&Api,scope:&ConnectRows,index:usize,uri:&str,allowed:&impl Fn()->bool)->Result<Value>{
+        let ConnectRows::PagedCollection{uri:context,position,revision}=scope else{return self.selected_playback(scope,index,uri);};
+        let unchanged=self.lists.get(self.selected).is_some_and(|r|r.uri==*context)
+            &&self.collection_paging.as_ref().is_some_and(|p|p.revision==*revision)
+            &&self.tracks.get(index).is_some_and(|r|r.uri==uri&&r.position==Some(*position));
+        if !unchanged||!uri.starts_with("spotify:track:"){return Err(tr("List changed. Select the track again.").into());}
+        // Reprove the exact raw position immediately on a deliberate play.
+        // The provider may have reordered or inserted items while scrolling.
+        if !context.is_empty(){
+            let page=api.collection_page(context,*position,1,allowed)?;
+            if !page.rows.first().is_some_and(|r|r.position==Some(*position)&&r.uri==uri){return Err(tr("List changed. Select the track again.").into());}
+            return Ok(json!({"context_uri":context,"offset":{"position":position}}));
+        }
+        // Liked Songs has no playback context URI. Preserve the existing
+        // up-to-100 actual track continuation, independent of displayed pages.
+        // Read only on the explicit play; never queue a silently truncated
+        // prefix solely because the view hasn't loaded its next display page.
+        let mut offset=*position;let mut plan=paging::Continuation::new(offset,uri);
+        loop{
+            let page=api.collection_page(context,offset,paging::LIMIT,allowed)?;
+            match plan.push(page.span,page.rows.iter().filter_map(|r|Some((r.position?,r.uri.as_str())))){
+                Some(paging::ContinuationStep::Ready(uris))=>return Ok(json!({"uris":uris})),
+                Some(paging::ContinuationStep::More(next))=>offset=next,
+                None=>break,
+            }
+        }
+        Err(tr("Spotify continuation unavailable. Refresh and retry.").into())
     }
     pub fn set_volume(&mut self,ticket:Ticket,expected_device:&str,percent:u8,allowed:impl Fn()->bool,superseded:impl Fn()->bool)->std::result::Result<VolumeOutcome,VolumeError> {
         if superseded(){return Ok(VolumeOutcome::Superseded);}
@@ -743,15 +826,23 @@ impl Library {
             return accepted_then_refresh(
                 self,
                 |lib| {
-                    let (player,seen)=api.player(&allowed)?;
+                    // Pagination (especially Liked Songs continuation) may
+                    // take several GETs. Do that read-only work FIRST, then
+                    // acquire the actual final active-device proof. Never
+                    // dispatch to the device from before those pages.
+                    let (prepared,(player,seen))=paging::prepare_then_player(&allowed,changed,||{
+                        if let ConnectAction::Select(rows,index,uri)=action{
+                            Ok(Some(lib.prepared_playback(&api,rows,*index,uri,&allowed)?.to_string()))
+                        }else{Ok(None)}
+                    },||api.player(&allowed))?;
                     *player_proof=Some((player.clone(),seen));
                     let (verb,path,body,device_write)=match action {
                         ConnectAction::Transport(control,uri,playing)=>{
                             let (verb,path)=bound_transport(control,&player,uri,*playing)?;
                             (verb,format!("me/player/{path}"),String::new(),true)
                         }
-                        ConnectAction::Select(rows,index,uri)=>{
-                            ("PUT","me/player/play".into(),lib.selected_playback(rows,*index,uri)?.to_string(),true)
+                        ConnectAction::Select(..)=>{
+                            ("PUT","me/player/play".into(),prepared.ok_or(tr("List changed. Select the track again."))?,true)
                         }
                         ConnectAction::Shuffle(uri,expected)=>{
                             let on=player["shuffle_state"].as_bool().ok_or(tr("This control is unavailable for this track"))?;
@@ -783,6 +874,8 @@ impl Library {
                         // after this write, even if its HTTP reply arrives later.
                         // A transport error may also hide an accepted write.
                         lib.collection_freshness.retire_liked(Instant::now());
+                        lib.collection_cache.retain(|c|!c.uri.is_empty());
+                        if lib.lists.get(lib.selected).is_some_and(|r|r.uri.is_empty()){lib.tracks.clear();lib.collection_paging=None;}
                     }
                     written?;
                     match action{
@@ -815,6 +908,7 @@ impl Library {
         // sequence just like a periodic Read. Do not retain partial rows or
         // a new collection selection from that retired view.
         let mut copy=self.clone();
+        if manual_refresh&&matches!(cmd,Command::Read){copy.collection_freshness.clear_selection();copy.collection_paging=None;copy.tracks.clear();}
         copy.load_collection(&api,cmd,&allowed)?;
         let queue_denial=match copy.load_queue(&api,prefetched,manual_refresh,&allowed,&mut self.liked_read) {
             Ok(())=>None,
@@ -844,10 +938,16 @@ impl Library {
     fn adopt_collection(&mut self, fresh:&Self, now:Instant) {
         let old=self.lists.get(self.selected).map(|row| row.uri.as_str()).unwrap_or("");
         let Some(index)=fresh.lists.iter().position(|row|row.uri==old) else {return};
+        // A preloader has only the first page. It must not replace a
+        // currently selected expanded collection with a shorter fresh prefix.
+        if self.collection_paging.is_some()&&self.collection_freshness.is_loaded(old){return;}
         if index!=fresh.selected || !self.collection_freshness.adopt(old,&fresh.collection_freshness,now) {return;}
+        let mut paging=fresh.collection_paging.clone();
+        if let Some(p)=&mut paging{if p.remint().is_none(){return;}}
         self.selected=index;
         self.lists.clone_from(&fresh.lists);
         self.tracks.clone_from(&fresh.tracks);
+        self.collection_paging=paging;
     }
     fn load_lists(&mut self, api: &Api, allowed: &impl Fn()->bool) -> Result<()> {
             let mut lists = vec![Row { label: "Liked Songs".into(), artist: "Library".into(), ..Row::default() }];
@@ -856,42 +956,76 @@ impl Library {
             self.selected = self.lists.get(self.selected).and_then(|old| lists.iter().position(|l| l.uri == old.uri)).unwrap_or_default();
             self.lists = lists;
             self.collection_freshness.clear_selection();
-            self.tracks.clear();
+            self.tracks.clear();self.collection_paging=None;
             Ok(())
     }
-    fn load_collection(&mut self, api: &Api, cmd: &Command, allowed: &impl Fn()->bool) -> Result<()> {
-        if self.lists.is_empty(){self.load_lists(api,allowed)?;}
+    fn remember_collection(&mut self){
+        let Some(row)=self.lists.get(self.selected)else{return;};
+        let Some(paging)=self.collection_paging.clone().filter(|_|self.collection_freshness.is_loaded(&row.uri)&&self.tracks.len()<=paging::CACHE_ROWS)else{return;};
+        self.collection_cache.retain(|c|c.uri!=row.uri);
+        self.collection_cache.push(CachedCollection{uri:row.uri.clone(),tracks:self.tracks.clone(),paging,freshness:self.collection_freshness.clone()});
+        if self.collection_cache.len()>paging::CACHE_COLLECTIONS{self.collection_cache.remove(0);}
+    }
+    fn select_collection(&mut self,index:usize){
+        if index==self.selected{return;}
+        self.remember_collection();self.selected=index;self.collection_freshness.clear_selection();self.tracks.clear();self.collection_paging=None;
+        let Some(uri)=self.lists.get(index).map(|r|r.uri.clone())else{return;};
+        if let Some(at)=self.collection_cache.iter().position(|c|c.uri==uri){
+            let mut cached=self.collection_cache.remove(at);
+            if cached.paging.remint().is_some()&&self.collection_freshness.adopt(&uri,&cached.freshness,Instant::now()){
+                self.tracks=cached.tracks;self.collection_paging=Some(cached.paging);
+            }
+        }
+    }
+    fn choose_collection(&mut self,cmd:&Command)->Result<()>{
         match cmd {
             Command::Select(0,index,id)=>{
                 self.lists.get(*index).filter(|r|r.uri==*id).ok_or(tr("Library changed. Try again."))?;
-                if self.selected!=*index {self.collection_freshness.clear_selection();self.tracks.clear();}
-                self.selected=*index;
+                self.select_collection(*index);
             }
-            Command::Browse(name)=>{self.selected=self.lists.iter().position(|x|x.label==*name).ok_or(tr("Playlist changed"))?;self.collection_freshness.clear_selection();self.tracks.clear();}
+            Command::Browse(name)=>{let mut choices=self.lists.iter().enumerate().filter(|(_,r)|r.label==*name);
+                let (index,_)=choices.next().ok_or(tr("Playlist changed"))?;if choices.next().is_some(){return Err(tr("Playlist changed").into());}self.select_collection(index);}
             Command::Queue => self.history = false,
             Command::History => self.history = true,
             _ => {}
         }
+        Ok(())
+    }
+    fn load_collection(&mut self, api: &Api, cmd: &Command, allowed: &impl Fn()->bool) -> Result<()> {
+        if self.lists.is_empty(){self.load_lists(api,allowed)?;}
+        self.choose_collection(cmd)?;
         let list = &self.lists[self.selected];
-        if !self.collection_freshness.is_loaded(&list.uri) {
-            let id = list.uri.rsplit(':').next().unwrap_or_default();
-            let path = if list.uri.starts_with("spotify:playlist:") {
-                format!("playlists/{id}/items")
-            } else if id.is_empty() {
-                "me/tracks".into()
-            } else {
-                format!("albums/{id}/tracks")
-            };
-            let started=Instant::now();
-            self.tracks = api.pages(&path,tr("Track"),allowed)?;
+        let more=if let Command::MoreCollection(r)=cmd{Some(r)}else{None};
+        if let Some(r)=more{
+            if !self.collection_freshness.is_loaded(&list.uri)||!self.collection_paging.as_ref().is_some_and(|p|p.matches(&list.uri,r)){return Err(tr("Playlist changed").into());}
+            let mut page=api.collection_page(&list.uri,r.offset,paging::LIMIT,allowed)?;
+            let next=self.collection_paging.as_ref().and_then(|p|p.append(page.span)).ok_or(tr("Spotify collection changed. Refresh and retry."))?;
+            for r in &mut page.rows{if r.image.is_empty(){r.image.clone_from(&list.image);}}
+            self.tracks.extend(page.rows);self.collection_paging=Some(next);
+        }else if !self.collection_freshness.is_loaded(&list.uri) {
+            let started=Instant::now();let mut page=api.collection_page(&list.uri,0,paging::LIMIT,allowed)?;
+            let paging=Paging::first(page.span).ok_or(tr("Spotify collection changed. Refresh and retry."))?;
+            for r in &mut page.rows{if r.image.is_empty(){r.image.clone_from(&list.image);}}
+            self.tracks=page.rows;self.collection_paging=Some(paging);
             self.collection_freshness.finish(&list.uri,started);
-            for r in &mut self.tracks {
-                if r.image.is_empty() {
-                    r.image.clone_from(&list.image);
-                }
-            }
         }
         Ok(())
+    }
+    /// A collection switch or next page is independent of queue/player
+    /// traffic. Retain the old complete display if this exact read fails.
+    pub fn navigate(&mut self,ticket:Ticket,cmd:&Command,allowed:impl Fn()->bool)->(Snapshot,bool){
+        let mut copy=self.clone();
+        let result=if !allowed(){Err(changed())}else{
+            let cached=if !copy.lists.is_empty()&&!matches!(cmd,Command::MoreCollection(_)){
+                copy.choose_collection(cmd).map(|_|copy.lists.get(copy.selected).is_some_and(|r|copy.collection_freshness.is_loaded(&r.uri)&&copy.collection_paging.is_some()))
+            }else{Ok(false)};
+            cached.and_then(|hit|if hit{Ok(())}else{scoped_read(&allowed,||Api::new(ticket)).and_then(|api|copy.load_collection(&api,cmd,&allowed))})
+        };
+        if result.is_ok()&&allowed(){*self=copy;if let Some(row)=self.lists.get(self.selected){preload().selected=Some((ticket,row.uri.clone()));}}
+        let mut q=Snapshot{web:true,auth:Some(ticket),..Default::default()};self.rows(&mut q,false);
+        let terminal=result.as_ref().err().is_some_and(|error|Denial::from_error(error).is_some()||error==tr("Spotify collection changed. Refresh and retry.")||error==tr("Playlist changed"));
+        if let Err(error)=result{q.status=error;}
+        (q,terminal)
     }
     fn load_queue(&mut self, api: &Api, prefetched: Option<(Value,Instant)>,manual_refresh:bool, allowed: &impl Fn()->bool, liked:&mut LikedRead) -> Result<()> {
         let (player,seen)=match prefetched{Some(proof)=>proof,None=>api.player(allowed)?};
@@ -1067,7 +1201,10 @@ impl Library {
     fn rows(&self,q:&mut Snapshot,include_queue:bool) {
         q.heading=self.lists.get(self.selected).map(|l|if self.selected==0&&l.uri.is_empty(){tr("Liked Songs").into()}else{l.label.clone()}).unwrap_or_default();
         q.collection=self.lists.get(self.selected).map(|l|l.uri.clone());
-        q.ready=true;q.history=include_queue && self.history;
+        q.collection_paging=self.collection_paging.clone();
+        q.collection_positions=self.tracks.iter().filter_map(|r|r.position).collect();
+        if q.collection_positions.len()!=self.tracks.len(){q.collection_paging=None;q.collection_positions.clear();}
+        q.ready=!self.lists.is_empty();q.history=include_queue && self.history;
         for (col, (rows, out)) in [(&self.lists, &mut q.library), (&self.tracks, &mut q.tracks), (&self.queue, &mut q.items)].into_iter().enumerate() {
             if col==2 && !include_queue { break; }
             for (i, r) in rows.iter().enumerate() {
@@ -1079,6 +1216,30 @@ impl Library {
             }
         }
     }
+}
+#[test]
+fn lazy_page_keeps_raw_offset_through_unavailable_rows_and_exact_next_endpoint(){
+    let track=json!({"uri":"spotify:track:duplicate","name":"Same"});
+    let p=json!({"offset":50,"total":53,"next":null,"items":[{"track":track.clone()},null,{"item":track}]});
+    let parsed=decode_track_page(&p,"me/tracks",50,50).unwrap();assert_eq!(parsed.span.raw,3);
+    assert_eq!(parsed.rows.iter().map(|r|r.position).collect::<Vec<_>>(),[Some(50),Some(52)]);
+    let mut next=json!({"offset":0,"total":100,"items":vec![Value::Null;50],"next":"https://api.spotify.com/v1/me/tracks?offset=50&limit=50"});
+    let first=decode_track_page(&next,"me/tracks",0,50).unwrap();assert!(first.rows.is_empty());assert_eq!(first.span.next,Some(50));
+    for url in ["https://example.test/v1/me/tracks?offset=50","https://api.spotify.com/v1/me/playlists?offset=50","https://api.spotify.com/v1/me/tracks?offset=49","https://api.spotify.com/v1/me/tracks?offset=50&offset=0"]{
+        next["next"]=json!(url);assert!(decode_track_page(&next,"me/tracks",0,50).is_err());
+    }
+    assert!(collection_path("spotify:playlist:A/../../me").is_none());
+}
+#[test]
+fn switching_back_to_a_cached_prefix_remints_without_fetch_and_preload_cannot_shrink_it(){
+    let now=Instant::now();let a="spotify:playlist:A";let b="spotify:playlist:B";
+    let mut lib=Library{lists:vec![Row{uri:a.into(),..Default::default()},Row{uri:b.into(),..Default::default()}],..Default::default()};
+    let first=Paging::first(Span::checked(0,50,0,50,400,Some(50)).unwrap()).unwrap();let extended=first.append(Span::checked(50,50,50,50,400,Some(100)).unwrap()).unwrap();
+    let old=extended.receipt(a).unwrap();lib.collection_freshness.finish(a,now);lib.collection_paging=Some(extended);lib.tracks=(0..100).map(|i|Row{position:Some(i),uri:format!("spotify:track:{i}"),..Default::default()}).collect();
+    lib.select_collection(1);assert!(lib.tracks.is_empty());lib.select_collection(0);assert_eq!(lib.tracks.len(),100);
+    assert_eq!(lib.collection_paging.as_ref().unwrap().next,Some(100));assert!(!lib.collection_paging.as_ref().unwrap().matches(a,&old));
+    let mut preload=Library{lists:lib.lists.clone(),collection_paging:Some(first),tracks:lib.tracks[..50].to_vec(),..Default::default()};preload.collection_freshness.finish(a,now+Duration::from_secs(1));
+    lib.adopt_collection(&preload,now+Duration::from_secs(2));assert_eq!(lib.tracks.len(),100);
 }
 #[test]
 fn cached_rows_are_account_bound_and_exclude_queue_and_device() {

@@ -15,6 +15,7 @@ use windows::{
 };
 #[path = "spotify_art.rs"]
 mod art;
+#[path="spotify_paging.rs"] pub(crate) mod paging;
 #[path = "spotify_native_actions.rs"]
 mod native_actions;
 pub use native_actions::DesktopActions;
@@ -30,6 +31,7 @@ pub enum Command {
     Transport(smooth_platform::media::Cmd),
     Device(ConnectAction, String),
     Select(usize,usize,String),
+    MoreCollection(paging::Receipt),
     Queue,
     Shuffle,
     Repeat,
@@ -43,7 +45,8 @@ pub enum Command {
 /// Only actions supported by the already configured Spotify playback API.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectRows {
-    Collection(String), // the empty URI is the explicit Liked Songs collection
+    Collection(String), // legacy synthetic/unpaged rows
+    PagedCollection { uri:String, position:usize, revision:u64 },
     Queue { history:bool },
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -83,6 +86,8 @@ pub web:bool,pub playing:bool,pub ids:std::collections::HashMap<(usize,usize),St
     pub tracks: Vec<(String, String)>,
     pub heading: String,
     pub collection:Option<String>,
+    pub collection_paging:Option<paging::Paging>,
+    pub collection_positions:Vec<usize>,
     pub history: bool,
     pub items: Vec<(String, String)>,
     pub status: String,
@@ -126,11 +131,35 @@ impl Snapshot {
         self.tracks = std::mem::take(&mut old.tracks);
         self.heading = std::mem::take(&mut old.heading);
         self.collection = old.collection.take();
+        self.collection_paging=old.collection_paging.take();
+        self.collection_positions=std::mem::take(&mut old.collection_positions);
         self.ids = std::mem::take(&mut old.ids);
         self.art = std::mem::take(&mut old.art);
         self.ids.retain(|(col,_),_| *col < 2);
         self.art.retain(|(col,_),_| *col < 2);
         self.ready = !self.library.is_empty();
+    }
+    // Collection-only navigation cannot erase/rebind the independent actual
+    // player, queue, transport or volume evidence.
+    pub fn apply_collection(&mut self,mut rows:Self){
+        if !self.web||!rows.web||self.auth.is_none()||self.auth!=rows.auth{return;}
+        let saved_queue=std::mem::take(&mut self.ids);let saved_art=std::mem::take(&mut self.art);
+        self.take_library(&mut rows);
+        self.ids.extend(saved_queue.into_iter().filter(|(k,_)|k.0==2));
+        self.art.extend(saved_art.into_iter().filter(|(k,_)|k.0==2));
+        self.status=rows.status;
+    }
+    pub fn more_collection(&self)->Option<paging::Receipt>{
+        self.collection_paging.as_ref()?.receipt(self.collection.as_deref()?)
+    }
+    pub fn collection_replaced(&self,next:&Self)->bool{
+        self.collection!=next.collection||self.collection_paging.as_ref().map(|p|p.selection)!=next.collection_paging.as_ref().map(|p|p.selection)
+            ||self.collection.is_none()&&self.heading!=next.heading
+    }
+    fn collection_receipt(&self,row:usize)->Option<ConnectRows>{
+        let uri=self.collection.clone()?;
+        if let Some(p)=&self.collection_paging{Some(ConnectRows::PagedCollection{uri,position:*self.collection_positions.get(row)?,revision:p.revision})}
+        else{Some(ConnectRows::Collection(uri))}
     }
 
     pub fn fresh_player(&self,now:std::time::Instant)->bool{
@@ -253,7 +282,7 @@ impl Snapshot {
         match cmd {
             Command::Pick(label)=>self.native_actions.pick(label).is_some(),
             Command::Play(index,title)=>self.native_actions.play(*index,title).is_some(),
-            Command::Device(..)|Command::Transport(..)|Command::Player(..)|Command::Select(..)=>false,
+            Command::Device(..)|Command::Transport(..)|Command::Player(..)|Command::Select(..)|Command::MoreCollection(_)=>false,
             _=>true,
         }
     }
@@ -267,8 +296,9 @@ impl Snapshot {
     /// an unbound Web mutation. Native-over-remote footer controls stay native.
     pub fn rendered_command(&self,cmd:Command,native:bool)->Option<Command>{
         if !self.web {
-            return self.native_command_ready(&cmd).then_some(cmd);
+            return (!matches!(cmd,Command::MoreCollection(_))&&self.native_command_ready(&cmd)).then_some(cmd);
         }
+        if let Command::MoreCollection(r)=&cmd{return (self.more_collection().as_ref()==Some(r)).then_some(cmd);}
         if matches!(cmd,Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..)) {
             return Some(cmd);
         }
@@ -277,7 +307,7 @@ impl Snapshot {
         if !self.web_action_ready(std::time::Instant::now()){return None;}
         let d=self.connect.as_ref().filter(|_|self.provider.is_some_and(|p|p.web))?;
         let action=match cmd {
-            Command::Select(1,row,id)=>ConnectAction::Select(ConnectRows::Collection(self.collection.clone()?),row,id),
+            Command::Select(1,row,id)=>ConnectAction::Select(self.collection_receipt(row)?,row,id),
             Command::Select(2,row,id)=>ConnectAction::Select(ConnectRows::Queue{history:self.history},row,id),
             Command::Transport(c) if self.connect_selected(native).is_some()=>ConnectAction::Transport(c,d.uri.as_ref().filter(|uri|!uri.is_empty())?.clone(),d.playing),
             Command::Shuffle if self.connect_selected(native).is_some()=>ConnectAction::Shuffle(d.uri.as_ref().filter(|uri|!uri.is_empty())?.clone(),self.shuffle),
@@ -294,7 +324,8 @@ impl Snapshot {
         match cmd {
             Command::Device(action,id)=>self.web_action_ready(std::time::Instant::now())&&self.connect.as_ref().is_some_and(|d|d.id==*id && self.provider.is_some_and(|p|p.web) && match action {
                 ConnectAction::Select(rows,row,id)=>match rows{
-                    ConnectRows::Collection(uri)=>self.collection.as_ref()==Some(uri)&&self.ids.get(&(1,*row))==Some(id),
+                    ConnectRows::Collection(uri)=>self.collection_paging.is_none()&&self.collection.as_ref()==Some(uri)&&self.ids.get(&(1,*row))==Some(id),
+                    ConnectRows::PagedCollection{..}=>self.collection_receipt(*row).as_ref()==Some(rows)&&self.ids.get(&(1,*row))==Some(id),
                     ConnectRows::Queue{history}=>self.history==*history&&self.ids.get(&(2,*row))==Some(id),
                 },
                 ConnectAction::Like(uri,liked)=>self.connect_selected(native).is_some() && d.uri.as_ref()==Some(uri) && d.liked==Some(*liked),
@@ -303,6 +334,7 @@ impl Snapshot {
                 ConnectAction::Shuffle(uri,on)=>self.connect_selected(native).is_some()&&!uri.is_empty()&&d.uri.as_ref()==Some(uri)&&self.shuffle==*on,
                 ConnectAction::Repeat(uri,mode)=>self.connect_selected(native).is_some()&&!uri.is_empty()&&d.uri.as_ref()==Some(uri)&&self.repeat_mode==Some(*mode),
             }),
+            Command::MoreCollection(r)=>self.more_collection().as_ref()==Some(r),
             Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..)=>true,
             _=>false,
         }
@@ -1156,7 +1188,14 @@ fn bind_player(snap:&mut Snapshot,epoch:u64,connection:Option<crate::spotify_web
     snap.auth=connection;
     if (snap.volume.is_none()||snap.transient_player)&&CONTROL.current()&3==Mode::Web as u64{CONTROL.set(Mode::Off,true);}
 }
-type CommandJob=(u64,Option<ProviderKey>,Command,Option<ActionTicket>,bool); // true: explicit Refresh
+pub(crate) type Navigation=paging::Navigation<crate::spotify_web::Ticket>;
+static NAVIGATION:Mutex<paging::NavSlot<crate::spotify_web::Ticket>>=Mutex::new(paging::NavSlot::new());
+struct NavGuard(Navigation);
+impl Drop for NavGuard{fn drop(&mut self){NAVIGATION.lock().unwrap().finish(&self.0);}}
+fn navigation_current(n:&Navigation)->bool{NAVIGATION.lock().unwrap().current(n)}
+pub(crate) fn navigation_latest(n:&Navigation)->bool{NAVIGATION.lock().unwrap().latest(n)}
+fn navigation_waiting(view:u64,auth:Option<crate::spotify_web::Ticket>)->bool{auth.is_some_and(|a|NAVIGATION.lock().unwrap().waiting(view,a))}
+type CommandJob=(u64,Option<ProviderKey>,Command,Option<ActionTicket>,bool,Option<Navigation>); // true: explicit Refresh
 fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
     static TX:OnceLock<Sender<CommandJob>>=OnceLock::new();
     TX.get_or_init(||{
@@ -1169,7 +1208,9 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
             let mut desktop_actions=DesktopActions::default();
             let mut recent:Option<RecentPlayer>=None;
             let mut bootstrap=refresh_policy::Bootstrap::new();
-            for (epoch,expected,cmd,action,manual_refresh) in rx {
+            for (epoch,expected,cmd,action,manual_refresh,nav) in rx {
+                let _nav_guard=nav.clone().map(NavGuard);
+                if nav.as_ref().is_some_and(|n|!navigation_current(n)){continue;}
                 if matches!(cmd,Command::Read){READING.store(false,SeqCst);}
                 let player_only=matches!(cmd,Command::Player(_));
                 // Hold the single slot for the entire actual call, even when
@@ -1180,6 +1221,9 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                 if automatic&&action_waiting(epoch){continue;}
                 if let Some(t)=action{if !action_current(t){action_done(&link,t,Some(tr("Spotify command expired. Try again.").into()));continue;}}
                 let connection=crate::spotify_web::connection();
+                let nav_waits=||automatic&&!player_only&&navigation_waiting(epoch,connection);
+                if nav_waits(){continue;}
+                if nav.as_ref().is_some_and(|n|Some(n.auth)!=connection){continue;}
                 if let Command::Player(ticket)=&cmd{if connection!=Some(*ticket)||crate::spotify_web::login_pending(){continue;}}
                 if last_connection!=Some(connection){
                     let changed=last_connection.is_some();
@@ -1214,14 +1258,27 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                 // A queued command belongs to the provider actually rendered at
                 // the user's click, never a provider selected later by a file.
                 let moved=crate::spotify_volume::provider_moved(expected,provider);
+                if let Some(n)=&nav{
+                    let Some(ticket)=connection.filter(|t|*t==n.auth&&!moved)else{continue;};
+                    if crate::spotify_web::login_pending(){continue;}
+                    let nav_live=||view_epoch()==epoch&&crate::spotify_web::connection()==Some(ticket)&&navigation_current(n);
+                    if !nav_live(){continue;}
+                    let (mut rows,terminal)=web.navigate(ticket,&cmd,nav_live);rows.provider=Some(provider);
+                    if nav_live(){
+                        if rows.status.is_empty(){NAVIGATION.lock().unwrap().complete(n);}
+                        else{NAVIGATION.lock().unwrap().failed(n,terminal,std::time::Instant::now());}
+                        link.send(crate::jobs::Msg::SpotifyCollection(n.clone(),rows));
+                    }
+                    continue;
+                }
                 if let Some(t)=action{if moved||connection.is_none(){action_done(&link,t,Some(tr("Playback moved to another device. Try again.").into()));continue;}}
                 let cmd=if moved{Command::Read}else{cmd};
                 let allowed=||view_epoch()==epoch&&crate::spotify_web::connection()==connection
-                    &&(!automatic||!action_waiting(epoch))&&!boot_expired()&&!priority_waits()&&action.is_none_or(action_current);
+                    &&(!automatic||!action_waiting(epoch))&&!boot_expired()&&!priority_waits()&&!nav_waits()&&action.is_none_or(action_current);
                 let failure=volume_failure();
                 let read_only=matches!(cmd,Command::Player(_)|Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..));
                 let mut snap=if let Some(ticket)=connection{
-                    if matches!(cmd,Command::Page(..)){continue;}
+                    if matches!(cmd,Command::Page(..)|Command::MoreCollection(_)){continue;}
                     if player_read{web.player_only(ticket,allowed)}
                     else{web.snapshot(ticket,&cmd,manual_refresh&&!moved,allowed,|mut proof|{
                         if !allowed()||volume_failure()!=failure{return;}
@@ -1268,7 +1325,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                 }
                 // A cancelled automatic pagination cannot wipe a newer visible
                 // player's proof or cached rows just when the user presses Next.
-                if automatic&&(action_waiting(epoch)||boot_expired()||priority_waits()){
+                if automatic&&(action_waiting(epoch)||boot_expired()||priority_waits()||nav_waits()){
                     // A very large/slow first collection can finish via the
                     // existing exact-account collection preloader. It never
                     // binds a player or grants write authority. It is already
@@ -1322,21 +1379,27 @@ pub fn request_player(link:&crate::jobs::Link){
     if crate::spotify_web::login_pending()||action_waiting(view){return;}
     let lease=PlayerDemand{view,auth:ticket};
     {let mut pending=PLAYER_READING.lock().unwrap();if pending.is_some(){return;}*pending=Some(lease);}
-    if worker(link).send((view,None,Command::Player(ticket),None,false)).is_err(){drop(PlayerSlot(lease));}
+    if worker(link).send((view,None,Command::Player(ticket),None,false,None)).is_err(){drop(PlayerSlot(lease));}
 }
 fn request_from(link:&crate::jobs::Link,cmd:Command,expected:Option<ProviderKey>,manual_refresh:bool){
     // All Device writes must pass through the exact, bounded action slot.
     if matches!(cmd,Command::Device(..)){return;}
-    if expected.is_none()&&action_waiting(view_epoch()){return;}
+    let view=view_epoch();
+    if expected.is_none()&&action_waiting(view){return;}
+    let nav=if expected.is_some_and(|p|p.web&&p.view==view)&&matches!(&cmd,Command::Select(0,..)|Command::Browse(_)|Command::MoreCollection(_)){
+        let Some(auth)=crate::spotify_web::connection().filter(|_|!crate::spotify_web::login_pending())else{return;};
+        let more=if let Command::MoreCollection(r)=&cmd{Some(r.clone())}else{None};
+        let Some(nav)=NAVIGATION.lock().unwrap().begin(view,auth,more)else{return;};Some(nav)
+    }else{if matches!(cmd,Command::MoreCollection(_)){return;}None};
     if matches!(cmd,Command::Read) && READING.swap(true,SeqCst){return;}
-    if worker(link).send((view_epoch(),expected,cmd,None,manual_refresh)).is_err(){READING.store(false,SeqCst);}
+    if worker(link).send((view,expected,cmd,None,manual_refresh,nav.clone())).is_err(){READING.store(false,SeqCst);if let Some(n)=nav{drop(NavGuard(n));}}
 }
 pub fn request_action(link:&crate::jobs::Link,cmd:Command,provider:ProviderKey)->Option<ActionTicket>{
     let view=view_epoch();
     if !matches!(cmd,Command::Device(..))||!provider.web||provider.view!=view||crate::spotify_web::login_pending(){return None;}
     let auth=crate::spotify_web::connection()?;
     let action=ACTION_SLOT.lock().unwrap().start(view,Some(auth),std::time::Instant::now())?;
-    if worker(link).send((view,Some(provider),cmd,Some(action),false)).is_err(){
+    if worker(link).send((view,Some(provider),cmd,Some(action),false,None)).is_err(){
         ACTION_SLOT.lock().unwrap().finish(action);return None;
     }
     Some(action)
@@ -1443,6 +1506,20 @@ fn native_transport_state_takes_priority_and_web_is_a_fallback() {
 }
 
 
+#[test]
+fn collection_only_append_preserves_player_queue_and_auth_and_exact_selection(){
+    let auth=crate::spotify_web::fixture_ticket();let provider=ProviderKey{web:true,view:5,revision:7};let now=std::time::Instant::now();
+    let first=paging::Paging::first(paging::Span::checked(0,50,0,50,100,Some(50)).unwrap()).unwrap();
+    let mut q=Snapshot{web:true,auth:Some(auth),provider:Some(provider),collection:Some("playlist:A".into()),heading:"Same label".into(),collection_paging:Some(first.clone()),
+        library:vec![("A".into(),"".into())],items:vec![("Queue item".into(),"".into())],player_observed_at:Some(now),volume:Some((Source::Web("pc".into(),9),23)),..Default::default()};
+    q.ids.insert((2,0),"queue:exact".into());q.art.insert((2,0),"cover:exact".into());
+    let next=first.append(paging::Span::checked(50,50,50,50,100,None).unwrap()).unwrap();
+    let mut rows=Snapshot{web:true,auth:Some(auth),provider:Some(provider),collection:Some("playlist:A".into()),heading:"Same label".into(),collection_paging:Some(next),library:q.library.clone(),tracks:vec![("Track".into(),"".into())],collection_positions:vec![52],..Default::default()};
+    rows.ids.insert((1,0),"track:exact".into());assert!(!q.collection_replaced(&rows));q.apply_collection(rows);
+    assert_eq!(q.items[0].0,"Queue item");assert_eq!(q.ids.get(&(2,0)).map(String::as_str),Some("queue:exact"));assert_eq!(q.art.get(&(2,0)).map(String::as_str),Some("cover:exact"));assert_eq!(q.volume.as_ref().unwrap().1,23);assert_eq!(q.player_observed_at,Some(now));
+    let row=q.collection_receipt(0).unwrap();assert!(matches!(row,ConnectRows::PagedCollection{position:52,..}));
+    let mut same_name=q.clone();same_name.collection=Some("playlist:B".into());assert!(q.collection_replaced(&same_name));
+}
 #[test]
 fn exact_post_volume_player_receipt_can_refresh_age_without_borrowing_another_phase(){
     let t=std::time::Instant::now();let newer=t+Duration::from_secs(2);

@@ -144,7 +144,7 @@ pub(crate) struct ClickBody {
 #[derive(Clone,Debug,PartialEq)]
 pub(crate) enum RenderedRail{
     Body{rail:crate::scrollbar::Rail,offset:f32},
-    Music{rail:crate::scrollbar::MusicRail,offset:usize,scope:crate::ui::MusicScrollScope},
+    Music{rail:crate::scrollbar::MusicRail,offset:usize,scope:crate::ui::MusicScrollScope,extent:Option<crate::ui::MusicScrollExtent>},
 }
 impl RenderedRail{
     pub(crate) fn track(&self)->Rect{match self{Self::Body{rail,..}=>rail.track,Self::Music{rail,..}=>rail.rail.track}}
