@@ -405,8 +405,9 @@ fn native_pin_review(l: &mut List) {
     use smooth_core::pins::ReadStatus;
     let st = l.ui.st;
     l.section(tr("Start and Windows taskbar pins"));
+    let start_supported = smooth_platform::apps::start_pin_json_supported();
     let start_copy = st.start_layout().pins;
-    l.switch(tr("Follow Windows Start pins"), tr("Use the native Start app order"), st.cfg.bar.native_start_pins, Act::Set(Rc::new(move |c| {
+    l.switch(tr("Follow Windows Start pins"), if start_supported { tr("Use the native Start app order") } else { tr("Windows 11 Start pin reader unavailable; cached or local Smooth pins are kept.") }, st.cfg.bar.native_start_pins, Act::Set(Rc::new(move |c| {
         c.bar.native_start_pins ^= true;
         if !c.bar.native_start_pins {
             if c.bar.start_pins.is_none() { c.bar.start_pins = Some(start_copy.clone()); }
@@ -432,19 +433,25 @@ fn native_pin_review(l: &mut List) {
         ReadStatus::Partial => tr("Windows snapshot is incomplete"),
         ReadStatus::Unavailable => tr("Unavailable; may show earlier entries"),
     };
-    let start = st.native_start_view.as_ref().map_or(0, |layout| layout.pins.len());
-    let native_start = format!("{} · {}", status(st.native_start_status), tr("{count} pinned apps").replace("{count}", &start.to_string()));
-    l.button(tr("Windows Start"), &native_start, tr("Refresh"), Act::RefreshPinSnapshot);
-    l.button(tr("Edit Windows Start"), tr("Edit native pins in Windows; Smooth follows their order when enabled."), tr("Open"), Act::EditWindowsStart);
-    if st.native_start.as_ref().is_none_or(|layout| layout.folders.is_none()) {
-        l.note(tr("Windows exports the app order but not folder names or membership. Smooth keeps your known local folders; new pins stay separate until you group them. Native folder edits cannot be detected."));
+    if start_supported {
+        let start = st.native_start_view.as_ref().map_or(0, |layout| layout.pins.len());
+        let native_start = format!("{} · {}", status(st.native_start_status), tr("{count} pinned apps").replace("{count}", &start.to_string()));
+        l.button(tr("Windows Start"), &native_start, tr("Refresh"), Act::RefreshPinSnapshot);
     }
-    if st.cfg.bar.native_start_pins && st.native_start_status != ReadStatus::Read {
-        l.note(tr("A failed or incomplete read keeps the last complete list, or your saved local layout."));
+    l.button(tr("Edit Windows Start"), if start_supported { tr("Edit native pins in Windows; Smooth follows their order when enabled.") } else { "" }, tr("Open"), Act::EditWindowsStart);
+    if start_supported {
+        if st.native_start.as_ref().is_none_or(|layout| layout.folders.is_none()) {
+            l.note(tr("Windows exports the app order but not folder names or membership. Smooth keeps your known local folders; new pins stay separate until you group them. Native folder edits cannot be detected."));
+        }
+        if st.cfg.bar.native_start_pins && st.native_start_status != ReadStatus::Read {
+            l.note(tr("A failed or incomplete read keeps the last complete list, or your saved local layout."));
+        }
     }
     let native_bar = format!("{} · {}", status(st.native_pin_status), tr("{count} pinned apps").replace("{count}", &st.taskbar_pins.len().to_string()));
     l.button(tr("Windows taskbar comparison"), &native_bar, tr("Refresh"), Act::RefreshPinSnapshot);
-    l.note(tr("Windows pins are read-only. Changes made in Windows appear here automatically; Pin to Smooth Start edits only this menu. Refresh checks for new native pins."));
+    if start_supported {
+        l.note(tr("Windows pins are read-only. Changes made in Windows appear here automatically; Pin to Smooth Start edits only this menu. Refresh checks for new native pins."));
+    }
     if !l.query.is_empty() && st.settings_choice != Some(SettingsChoice::PinReview) { return; }
     for (name, apps) in st.start_layout().folders {
         let _ = l.row(&name, &tr("Start folder · {count} pinned apps").replace("{count}", &apps.len().to_string()), 0.0);
@@ -1001,28 +1008,33 @@ fn page_rows(l: &mut List, p: Page) {
                     })));
                 }
             }
+            let start_supported = smooth_platform::apps::start_pin_json_supported();
             let fallback = st.start_layout().pins;
-            l.switch(tr("Follow Windows Start pins"), tr("Use the native Start app order"), st.cfg.bar.native_start_pins, Act::Set(Rc::new(move |c| {
+            l.switch(tr("Follow Windows Start pins"), if start_supported { tr("Use the native Start app order") } else { tr("Windows 11 Start pin reader unavailable; cached or local Smooth pins are kept.") }, st.cfg.bar.native_start_pins, Act::Set(Rc::new(move |c| {
                 c.bar.native_start_pins ^= true;
                 if !c.bar.native_start_pins {
                     if c.bar.start_pins.is_none() { c.bar.start_pins = Some(fallback.clone()); }
                     c.bar.follow_start_pins = false;
                 }
             })));
-            l.button(tr("Windows Start pins"), tr("Refresh native pins without changing your folders"), tr("Refresh"), Act::RefreshPinSnapshot);
-            l.button(tr("Edit Windows Start"), tr("Edit native pins in Windows; Smooth follows their order when enabled."), tr("Open"), Act::EditWindowsStart);
-            if cfg.bar.start_restore_v2_once.is_some() {
-                l.note(tr("Previously hidden Windows pins will be imported once after a complete refresh."));
-            } else {
-                l.note(tr("Previous Smooth removals stay hidden. New Windows pins appear after the initial sync; reset overrides to show the full native list."));
+            if start_supported {
+                l.button(tr("Windows Start pins"), tr("Refresh native pins without changing your folders"), tr("Refresh"), Act::RefreshPinSnapshot);
             }
-            l.button(tr("Reset Smooth Start pin overrides"), tr("Keep only native Windows pins and known folders"), tr("Reset"), Act::Set(Rc::new(|c| {
-                c.bar.start_local_added.clear();
-                c.bar.start_local_hidden.clear();
-                c.bar.start_restore_v2_once = None;
-                c.bar.start_restore_v2_edits.clear();
-                c.bar.start_protect_legacy = false;
-            })));
+            l.button(tr("Edit Windows Start"), if start_supported { tr("Edit native pins in Windows; Smooth follows their order when enabled.") } else { "" }, tr("Open"), Act::EditWindowsStart);
+            if start_supported {
+                if cfg.bar.start_restore_v2_once.is_some() {
+                    l.note(tr("Previously hidden Windows pins will be imported once after a complete refresh."));
+                } else {
+                    l.note(tr("Previous Smooth removals stay hidden. New Windows pins appear after the initial sync; reset overrides to show the full native list."));
+                }
+                l.button(tr("Reset Smooth Start pin overrides"), tr("Keep only native Windows pins and known folders"), tr("Reset"), Act::Set(Rc::new(|c| {
+                    c.bar.start_local_added.clear();
+                    c.bar.start_local_hidden.clear();
+                    c.bar.start_restore_v2_once = None;
+                    c.bar.start_restore_v2_edits.clear();
+                    c.bar.start_protect_legacy = false;
+                })));
+            }
             l.section(tr("Search"));
             l.pick(
                 tr("Search the web with"),
@@ -1126,7 +1138,11 @@ fn page_rows(l: &mut List, p: Page) {
             ]);
             l.toggle("Ctrl+Esc",tr("Start and search"),cfg.general.ctrl_esc_key,|c|c.general.ctrl_esc_key^=true);
             if cfg.general.ctrl_esc_key&&st.ctrl_esc_gate.paused(){
-                l.note(tr("Press Ctrl+Esc to open Windows Start, then return to Smooth to refresh."));
+                l.note(if smooth_platform::apps::start_pin_json_supported() {
+                    tr("Press Ctrl+Esc to open Windows Start, then return to Smooth to refresh.")
+                } else {
+                    tr("Press Ctrl+Esc to open Windows Start, then return to Smooth.")
+                });
             }
             l.section(tr("Administrator app shortcuts"));
             l.toggle(tr("Administrator app shortcuts"), tr("Ask for Windows permission only when needed; ordinary apps still launch normally"), cfg.general.elevated_input, |c| c.general.elevated_input ^= true);

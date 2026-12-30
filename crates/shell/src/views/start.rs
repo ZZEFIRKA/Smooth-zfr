@@ -1064,14 +1064,15 @@ fn aliased_local_addition_keeps_saved_slot_and_folder_without_stale_manual_dupli
     assert!(st.cfg.bar.start_local_added.is_empty());
 }
 
-/// Optional on-host software test. Reads Windows' actual supported Start export and taskbar
-/// metadata; never activates a window or changes native pins/config. A caller can supply a
-/// sanitized pin-only profile path; only aggregate counts are printed, no app IDs or settings.
+/// Optional on-host software test. Reads Windows 11's actual supported pinnedList export
+/// and taskbar metadata; never activates a window or changes native pins/config. A caller can
+/// supply a sanitized pin-only profile path; only aggregates are printed, no app IDs or settings.
 #[test]
-#[ignore = "requires an interactive Windows user's native pin metadata; read-only"]
+#[ignore = "requires an interactive Windows 11 (22000+) user's native pin metadata; read-only"]
 fn windows_native_pin_snapshot_read_only() {
     use smooth_core::pins::{ReadStatus, resolve_native};
     use smooth_platform::apps;
+    assert!(apps::start_pin_json_supported(), "this fixture explicitly requires the Windows 11 Start JSON reader");
     unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
     let path = std::env::var_os("SMOOTH_QA_PIN_PROFILE");
     let original = path.as_ref().map(|p| std::fs::read(p).expect("read explicitly supplied QA profile"));

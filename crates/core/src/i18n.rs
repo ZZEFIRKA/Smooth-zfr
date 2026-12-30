@@ -468,6 +468,8 @@ supplemental_texts! {
         "Each account has a ring of its own, the session around the week" => ("Для каждого аккаунта свое кольцо: сессия снаружи, неделя внутри", "Każde konto ma własne pierścienie: sesja na zewnątrz, tydzień wewnątrz"),
         "Not reported" => ("Нет данных", "Brak danych"),
         "Classic" => ("Классический", "Klasyczny"),
+        "Press Ctrl+Esc to open Windows Start, then return to Smooth." => ("Нажмите Ctrl+Esc, чтобы открыть меню «Пуск» Windows, затем вернитесь в Smooth.", "Naciśnij Ctrl+Esc, aby otworzyć menu Start systemu Windows, a następnie wróć do Smooth."),
+        "Windows 11 Start pin reader unavailable; cached or local Smooth pins are kept." => ("Чтение закреплений Windows 11 недоступно; сохранённые закрепления Smooth остаются.", "Odczyt przypięć Start systemu Windows 11 jest niedostępny; zachowano lokalne lub zapisane przypięcia Smooth."),
         "Secondary calendar" => ("Дополнительный календарь", "Kalendarz dodatkowy"),
         "Show secondary months" => ("Показывать месяцы дополнительного календаря", "Pokaż miesiące kalendarza dodatkowego"),
         "Standalone Calendar only. Event dates and week view stay Gregorian." => ("Только отдельное окно календаря. Даты событий и вид недели остаются григорианскими.", "Tylko w osobnym Kalendarzu. Daty wydarzeń i widok tygodnia pozostają gregoriańskie."),
