@@ -1,12 +1,10 @@
 //! What each piece of glass shows. Views only read the state; clicking returns an `Act`.
 pub mod bar;
 pub mod clips;
+pub(crate) mod device_battery;
 pub mod home;
 mod notebook;
-mod zfr;
-pub mod marks;
 pub mod menu;
-pub mod note;
 pub mod quick;
 pub mod settings;
 pub mod start;
@@ -26,7 +24,7 @@ pub mod topic {
     pub const SOUND: u32 = 1 << 2;
     pub const NET: u32 = 1 << 3;
     pub const POWER: u32 = 1 << 4;
-    pub const CPU: u32 = 1 << 5;
+    pub const STATS: u32 = 1 << 5;
     pub const APPS: u32 = 1 << 6;
     pub const ICONS: u32 = 1 << 7;
     pub const NOTES: u32 = 1 << 8;
@@ -45,15 +43,15 @@ pub mod topic {
     pub const PILL: u32 = 1 << 21;
     pub const VIEW: u32 = 1 << 22;
     pub const UPDATE: u32 = 1 << 23;
-    pub const PLAYERS: u32 = 1 << 24;
-    pub const MEMORY: u32 = 1 << 25;
-    pub const DISKS: u32 = 1 << 26;
-    pub const TRAFFIC: u32 = 1 << 27;
-    pub const GPU: u32 = 1 << 30;
-    pub const STATS: u32 = CPU | MEMORY | DISKS | TRAFFIC | GPU;
-    pub const KEYBOARD: u32 = 1 << 28;
-    /// Another second on the clock of the bar.
-    pub const SECOND: u32 = 1 << 29;
+    /// Pointer-only selection in the clipboard; its list pictures are unchanged.
+    pub const CLIP_SELECTION: u32 = 1 << 24;
+    /// A live wall-clock second, not a minute/calendar or timer refresh.
+    pub const CLOCK_SECONDS: u32 = 1 << 25;
+    pub const PLAYERS: u32 = 1 << 26;
+    pub const GPU_CARDS: u32 = 1 << 27;
+    pub const DISK_TARGETS: u32 = 1 << 28;
+    /// Actual composed Music presentation clock, not a provider refresh.
+    pub const MEDIA_PROGRESS: u32 = 1 << 29;
     pub const ALL: u32 = u32::MAX;
 }
 
@@ -61,32 +59,26 @@ pub mod topic {
 pub fn title(st: &State, w: &What) -> String {
     use smooth_core::i18n::tr;
     match w {
-        What::Home => tr("Home").into(),
-        What::Player => tr("Music").into(),
-        What::StartFolder(_) => st.start_folder().map_or_else(|| tr("Folder").into(), |f| f.name.clone()),
+        What::Music => tr("Music").into(),
+        What::Notebook => tr("Notes").into(),
         What::Calendar => tr("Calendar").into(),
+        What::Home => tr("Home").into(),
         What::Start => tr("Start").into(),
         What::Code => tr("Login code").into(),
-        What::Spotify => "Spotify".into(),
-        What::Notebook => tr("Notes").into(),
         What::Clips => tr("Clipboard").into(),
         What::Shot => tr("Screenshot").into(),
         What::Update => tr("New version").into(),
         What::Quick(_) => tr("Quick settings").into(),
         What::Weather => tr("Weather").into(),
-        What::Windows(id) => st.app_name(id),
+        What::AppVolume(id,_) | What::Windows(id) => st.app_name(id),
         What::Carried(w) => st.wins.iter().find(|x| x.hwnd == *w).map_or(String::new(), |x| x.title.clone()),
         What::Settings(_) => tr("Settings").into(),
         What::Welcome(_) => smooth_core::APP.into(),
         What::Switcher => tr("Switch windows").into(),
         What::Menu(Menu::Uninstall(id)) => menu::question(st, id),
-        What::Menu(Menu::End(p)) => menu::ending(st, p),
-        What::Menu(Menu::Reset(p)) => settings::reset(*p).0.into(),
-        What::Menu(Menu::Keyboard) => tr("Keyboard language").into(),
-        What::Menu(Menu::Desktops) => tr("Virtual desktops").into(),
+        What::Menu(Menu::TimerPresets(_))=>tr("Timer presets").into(),
         What::Menu(_) => tr("Menu").into(),
         What::Tip(t) => t.clone(),
-        What::Note => tr("Notifications").into(),
         What::Island(i) | What::Widget(i) => settings::island_name(*i).into(),
     }
 }
@@ -95,49 +87,64 @@ pub fn topics(w: &What) -> u32 {
     use smooth_core::config::Island as I;
     use topic::*;
     match w {
-        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | KEYBOARD | WEATHER,
-        What::Island(I::Status) => CLOCK | SECOND | NET | SOUND | POWER | WEATHER | PRIVACY | KEYBOARD,
-        What::Island(I::Tray) | What::Widget(I::Tray) => TRAY | ICONS,
-        What::Island(I::ShowDesktop) => 0,
-        What::Island(I::Desktops) => APPS,
+        What::Music => MEDIA | ICONS | VIEW | EDIT | SOUND | MEDIA_PROGRESS,
+        What::Notebook => VIEW | EDIT | CLOCK,
+        What::Calendar => AGENDA | CLOCK | CLOCK_SECONDS | EDIT | VIEW | NOTES | LISTS | ICONS,
+        What::Island(I::Clipboard) => LISTS | VIEW,
+        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS,
+        What::Island(I::Status) => CLOCK | CLOCK_SECONDS | NET | SOUND | POWER | WEATHER | PRIVACY | TRAY,
         What::Island(I::Apps) | What::Widget(I::Apps) => APPS | ICONS,
-        What::Island(I::Memory) => MEMORY,
-        What::Island(I::Cpu) => CPU,
-        What::Island(I::Gpu) => GPU,
-        What::Island(I::Disk) => DISKS,
-        What::Island(I::Network) => TRAFFIC,
+        What::Island(I::TrayGroup(_)) => TRAY | ICONS | VIEW | CLOCK | CLOCK_SECONDS | NET | SOUND | POWER | WEATHER | PRIVACY,
+        What::Island(I::Memory | I::Cpu | I::Gpu | I::Disk | I::Network) => STATS,
         What::Widget(I::Memory | I::Cpu | I::Gpu | I::Disk | I::Network) => STATS | ICONS,
         What::Island(I::Ai) | What::Widget(I::Ai) => LIMITS | CLOCK,
         What::Island(I::Github) | What::Widget(I::Github) => GITHUB,
         What::Island(I::ScreenTime) | What::Widget(I::ScreenTime) => SCREEN | ICONS | VIEW,
         What::Island(I::Wallpaper) | What::Widget(I::Wallpaper) => WALL | ICONS,
         What::Widget(_) => VIEW,
-        What::Home => MEDIA | SOUND | TIMER | NOTES | ICONS | AGENDA | CLOCK | LISTS | EDIT | VIEW | UPDATE,
-        What::Player => MEDIA | SOUND | ICONS | VIEW,
-        What::Start | What::StartFolder(_) => SEARCH | ICONS | APPS | EDIT | VIEW,
-        What::Calendar => AGENDA | CLOCK | EDIT | VIEW,
+        What::Home => MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | CLOCK_SECONDS | LISTS | EDIT | VIEW | UPDATE,
+        What::Start => SEARCH | ICONS | APPS | EDIT | VIEW,
         What::Code => PILL | VIEW,
-        What::Spotify => VIEW | PLAYERS,
-        What::Notebook => VIEW | EDIT | CLOCK,
-        What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK,
+        What::Clips => LISTS | ICONS | EDIT | VIEW | CLOCK | CLIP_SELECTION,
         What::Shot => PILL | LISTS | ICONS | VIEW,
         What::Update => UPDATE | VIEW,
         What::Switcher => VIEW | ICONS | EDIT,
-        What::Quick(_) => SOUND | NET | POWER | PRIVACY | TRAY | ICONS | VIEW | EDIT | TIMER,
-        What::Weather => WEATHER | VIEW,
+        What::Quick(_) => SOUND | NET | POWER | TRAY | ICONS | VIEW | EDIT | TIMER,
+        What::Weather => WEATHER,
+        What::AppVolume(..)=> SOUND | APPS,
         What::Windows(_) => APPS | ICONS | PLAYERS | MEDIA,
         What::Carried(_) => APPS | ICONS,
-        What::Menu(Menu::Keyboard) => VIEW | KEYBOARD,
-        What::Menu(Menu::Desktops) => VIEW | APPS,
+        What::Menu(Menu::TimerPresets(_))=>VIEW|TIMER,
+        What::Menu(Menu::MetricLocation(_))=>VIEW|STATS,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
-        What::Note => NOTES | ICONS,
-        What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | PLAYERS,
+        What::Settings(Page::Bar) => VIEW | EDIT | ICONS | UPDATE | GPU_CARDS,
+        What::Settings(Page::Alerts) => VIEW | EDIT | ICONS | UPDATE | NOTES,
+        What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE,
     }
+}
+
+/// Do not repaint unrelated status/tray islands on each second just because
+/// one of their siblings contains the actual clock.
+pub fn live_topics(st: &State, what: &What, monitor:isize) -> u32 {
+    let mut all = topics(what);
+    // Refresh only the visible Privacy estimate with existing list/clock
+    // changes; no new wake, polling, filesystem read or search exposure.
+    if matches!(what,What::Settings(Page::Privacy))&&st.cfg.feeds.clipboard&&st.draft(Field::SettingsSearch).trim().is_empty(){all|=topic::LISTS|topic::CLOCK;}
+    if matches!(what,What::Settings(Page::Bar))||matches!(what,What::Settings(_))&&!st.draft(Field::SettingsSearch).trim().is_empty(){all|=topic::DISK_TARGETS;}
+    // Settings search can present the Bar card selector on any settings page.
+    // Only catalog receipts (not every GPU metric tick) invalidate those rows.
+    if matches!(what,What::Settings(_))&&!st.draft(Field::SettingsSearch).trim().is_empty(){all|=topic::GPU_CARDS;}
+    if matches!(what,What::Island(smooth_core::config::Island::Pill))&&st.cfg.bar.idle_pill==smooth_core::config::IdlePill::Weather&&st.pill()==Pill::Idle{
+        all|=topic::WEATHER;
+    }
+    if matches!(what, What::Island(i) if !bar::clock_island_on(st, *i,monitor)) { all & !topic::CLOCK_SECONDS }
+    else { all }
 }
 
 /// What a surface is, in two parts: the panel around the list, and the list in it. The month
 /// in Home is in neither: opening it only makes the panel taller, painted in place.
+#[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Key {
     shell: String,
     content: String,
@@ -148,8 +155,7 @@ pub struct Key {
 pub enum Change {
     /// The same list: paint in place.
     InPlace,
-    /// The same panel, another list in it: the chrome stays, only the list cross-fades. An island has no list: what is
-    /// different on it cross-fades.
+    /// The same panel, another list in it: the chrome stays, only the list cross-fades.
     Content,
     /// Another panel: the whole page cross-fades.
     Page,
@@ -165,41 +171,24 @@ pub fn change(old: &Key, new: &Key) -> Change {
     }
 }
 
-pub fn key(st: &State, w: &What, monitor: isize) -> Key {
+pub fn key(st: &State, w: &What) -> Key {
     use smooth_core::config::Island as I;
     let (shell, content) = match w {
         What::Island(I::Pill) => (
-            match st.pill(monitor) {
-                Pill::Media => format!("m{}", st.track.as_ref().map_or("", |t| t.title.as_str())),
-                Pill::Shot => format!("s{}", st.shot.map_or(0, |s| s.id)),
+            match st.pill() {
+                Pill::Media | Pill::Shot | Pill::Idle | Pill::Code => "player".into(),
                 Pill::Toast => st.toast.as_ref().map_or(String::new(), |t| format!("t{}{}", t.note.id, t.note.title)),
-                Pill::Hint => st.hint.as_ref().map_or(String::new(), |h| format!("h{}{}", h.what, h.how)),
-                Pill::Idle => format!("{:?}", st.cfg.pill.at_rest),
                 p => format!("{p:?}"),
             },
-            match st.keys {
-                _ if st.pill(monitor) != Pill::Media => String::new(),
-                Some(k) if k.monitor == monitor => "keys".into(),
-                _ => {
-                    if bar::singing(st) {
-                        "words".into()
-                    } else {
-                        String::new()
-                    }
-                }
-            } + if st.pill_lies(monitor) { " lies" } else { "" },
+            String::new(),
         ),
         What::Island(i) => (format!("{i:?}"), String::new()),
-        What::Note => (st.toast.as_ref().map_or(String::new(), |t| format!("note{}{}", t.note.id, t.note.title)), String::new()),
         What::Home => ("home".into(), format!("{:?}", st.tab)),
-        What::Player => ("player".into(), (st.tab == Tab::Lyrics).to_string()),
-        What::Clips => (format!("clips{}", st.peek), format!("{:?}", st.sort)),
+        What::Clips => ("clips".into(), format!("{:?}", st.sort)),
         // The results are chrome, not a list, and the panel changes size: a page change.
-        What::Start => (format!("start{}", st.draft(Field::Search).trim().is_empty()), String::new()),
+        What::Start => (format!("start{}", st.browsing), format!("{:?}{:?}{:?}",st.rank,st.folder,st.naming)),
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
-        What::Settings(_) if settings::finding(st) => ("settings".into(), "find".into()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
-        What::Tip(_) => ("tip".into(), String::new()),
         w => (format!("{w:?}"), String::new()),
     };
     Key { shell, content }
@@ -209,14 +198,13 @@ pub fn key(st: &State, w: &What, monitor: isize) -> Key {
 pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
     match w {
         What::Island(i) => bar::size(st, sh, ctx, *i),
-        What::Home => home::size(st, ctx),
-        What::Player => home::player_size(st),
-        What::Calendar => home::month_size(st, ctx),
-        What::Start => start::size(st, ctx),
-        What::StartFolder(_) => start::folder_size(st, ctx),
-        What::Code => bar::CODE_SIZE,
-        What::Spotify => (ctx.w.min(610.),ctx.h.min(480.)),
+        What::Music if st.external_media() => (460.0f32.min(ctx.w - 24.), 144.),
+        What::Music => smooth_core::player_layout::size(ctx.w,ctx.h),
         What::Notebook => st.book.size(ctx.w,ctx.h),
+        What::Calendar => home::date_size(st, ctx),
+        What::Home => home::size(st, ctx),
+        What::Start => start::size(st, ctx),
+        What::Code => bar::CODE_SIZE,
         What::Clips => clips::size(ctx),
         What::Shot => clips::shot_size(st),
         What::Update => update::size(st, sh, ctx),
@@ -225,8 +213,8 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::size(st, ctx, w),
         What::Carried(_) => widgets::PREVIEW,
         What::Menu(m) => menu::size(st, sh, ctx, m),
-        What::Note => note::size(st, sh),
-        What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(640.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
+        What::AppVolume(..)=>(260.,80.),
+        What::Tip(t) => (sh.measure(t, 12.5, 400, None).0.min(420.0).ceil() + 22.0 + if swatch(t).is_some() { 22.0 } else { 0.0 }, 30.0),
         What::Settings(_) => (settings::W.min(ctx.w - 24.0), settings::H.min(ctx.h - 90.0)),
         What::Welcome(_) => welcome::SIZE,
     }
@@ -234,37 +222,35 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
 
 /// Whether one simply takes the place of the other, as colours under a moving pointer do.
 pub fn flows(a: &What, b: &What) -> bool {
-    matches!((a, b), (What::Tip(a), What::Tip(b)) if swatch(a).is_some() && swatch(b).is_some())
+    matches!((a, b), (What::Windows(_), What::Windows(_))) || matches!((a, b), (What::Tip(a), What::Tip(b)) if swatch(a).is_some() && swatch(b).is_some())
 }
 /// A tip that names a colour shows it too.
 fn swatch(t: &str) -> Option<smooth_core::color::Color> {
     t.starts_with('#').then(|| smooth_core::color::Color::parse(t)).flatten()
 }
 
-/// Corner radius of glass of that size.
-pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
-    let round = match what {
-        What::Island(_) => (w.min(h) / 2.0).min(24.0),
-        What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) => 18.0,
+/// Corner radius of the glass.
+pub fn radius(st: &State, w: &What, h: f32) -> f32 {
+    match w {
+        What::Island(_) => (h / 2.0).min(f32::from(st.cfg.bar.panel_radius)),
+        What::Menu(_) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,
-        What::Widget(_) | What::Weather | What::Calendar | What::Windows(_) | What::Note => 24.0,
+        What::Widget(_) | What::Weather | What::Windows(_) => 24.0,
         _ => 28.0,
-    };
-    round * st.cfg.look.corners / 100.0
+    }
 }
 
 pub fn draw(ui: &mut Ui, w: &What) {
+    use smooth_core::i18n::tr;
     match w {
         What::Island(i) => bar::draw(ui, *i),
-        What::Home => home::draw(ui),
-        What::Player => home::draw_player(ui),
-        What::Calendar => home::month(ui),
-        What::Start => start::draw(ui),
-        What::StartFolder(_) => start::folder(ui),
-        What::Code => bar::code(ui),
-        What::Spotify => zfr::draw(ui),
+        What::Music => home::music(ui),
         What::Notebook => notebook::draw(ui),
+        What::Calendar => home::date(ui),
+        What::Home => home::draw(ui),
+        What::Start => start::draw(ui),
+        What::Code => bar::code(ui),
         What::Clips => clips::draw(ui),
         What::Shot => clips::shot(ui),
         What::Update => update::draw(ui),
@@ -272,7 +258,17 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Quick(q) => quick::draw(ui, *q),
         What::Widget(_) | What::Weather | What::Windows(_) | What::Carried(_) => widgets::draw(ui, w),
         What::Menu(m) => menu::draw(ui, m),
-        What::Note => note::draw(ui),
+        What::AppVolume(id,exe)=>{
+            let mut r=ui.p.area().inset(18.,12.);
+            let mut head=r.cut_top(24.);
+            if let Some(session)=ui.st.sound.sessions.iter().find(|s|s.exe.eq_ignore_ascii_case(exe)){
+                let v=session.volume;
+                ui.source_mute(head.cut_right(38.),if session.muted{tr("Unmute")}else{tr("Mute")},&session.exe,session.muted);
+                ui.right(&bar::percent(v),head.cut_right(54.),13.,600,ui.c.dim);
+                ui.slider(r,v,None,tr("Volume"),Slide::App(session.exe.clone()));
+            }else{ui.text(tr("No audio session"),r,12.,400,ui.c.faint);}
+            ui.text(&ui.st.app_name(id),head,13.,600,ui.c.text);
+        }
         What::Tip(t) => {
             let mut a = ui.p.area();
             if let Some(c) = swatch(t) {
@@ -286,19 +282,17 @@ pub fn draw(ui: &mut Ui, w: &What) {
     }
 }
 
-pub use bar::singing;
-pub use home::{crowded_out, day, day_row};
 /// The scrolled part, if `draw` declared one. The area is as wide as the window onto it.
 pub fn body(ui: &mut Ui, w: &What) {
     match w {
-        What::Home | What::Player => home::body(ui),
+        What::Home => home::body(ui),
+        What::Calendar => home::date_body(ui),
         What::Start => start::body(ui),
-        What::StartFolder(_) => start::folder_body(ui),
         What::Clips => clips::body(ui),
         What::Quick(q) => quick::body(ui, *q),
         What::Settings(p) => settings::body(ui, *p),
         What::Update => update::body(ui),
-        What::Menu(m) => menu::body(ui, m),
+        What::Menu(Menu::TimerPresets(revision)) => menu::compact_timer_body(ui,*revision),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::body(ui, w),
         _ => {}
     }
@@ -309,38 +303,20 @@ mod tests {
     use super::*;
     #[test]
     fn only_the_list_changes_under_the_same_chrome() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En };
         let mut st = State::new(Default::default(), look);
-        let home = key(&st, &What::Home, 0);
+        let home = key(&st, &What::Home);
         st.tab = Tab::Todo;
-        let todo = key(&st, &What::Home, 0);
+        let todo = key(&st, &What::Home);
         assert_eq!(change(&home, &todo), Change::Content);
         st.month = true;
-        assert_eq!(change(&todo, &key(&st, &What::Home, 0)), Change::InPlace);
-        assert_eq!(change(&key(&st, &What::Settings(Page::General), 0), &key(&st, &What::Settings(Page::Look), 0)), Change::Content);
-        let clips = key(&st, &What::Clips, 0);
+        assert_eq!(change(&todo, &key(&st, &What::Home)), Change::InPlace);
+        assert_eq!(change(&key(&st, &What::Settings(Page::General)), &key(&st, &What::Settings(Page::Look))), Change::Content);
+        let clips = key(&st, &What::Clips);
         st.sort = smooth_core::stash::Sort::Pictures;
-        assert_eq!(change(&clips, &key(&st, &What::Clips, 0)), Change::Content);
-        let start = key(&st, &What::Start, 0);
-        st.start_folder = Some(1);
-        assert_eq!(change(&start, &key(&st, &What::Start, 0)), Change::InPlace);
-        assert_eq!(change(&key(&st, &What::Quick(Quick::Main), 0), &key(&st, &What::Quick(Quick::Wifi), 0)), Change::Page);
-        assert_eq!(change(&key(&st, &What::Welcome(0), 0), &key(&st, &What::Welcome(1), 0)), Change::Page);
-        assert_eq!(change(&home, &key(&st, &What::Settings(Page::General), 0)), Change::Page);
-        let tip = |t: &str| What::Tip(t.into());
-        assert_eq!(change(&key(&st, &tip("12 MB/s"), 0), &key(&st, &tip("13 MB/s"), 0)), Change::InPlace);
-        assert!(flows(&tip("#ff0000"), &tip("#ff0011")) && !flows(&tip("One icon"), &tip("Another")));
-        let pill = |st: &State, monitor| key(st, &What::Island(smooth_core::config::Island::Pill), monitor);
-        st.track = Some(crate::state::tests::track("player", true));
-        let plain = pill(&st, 1);
-        st.keys = Some(Keys { monitor: 1, width: 200.0, hold: false });
-        assert_eq!((change(&plain, &pill(&st, 1)), change(&plain, &pill(&st, 2))), (Change::Content, Change::InPlace));
-        // The words take the place of the title, and that of the next line is no news.
-        let line = |at| smooth_core::lyrics::Line { at, text: "La".into() };
-        st.lyrics = Some([line(0.0), line(1.0)].into());
-        let words = pill(&st, 2);
-        assert_eq!((change(&plain, &words), change(&words, &pill(&st, 1))), (Change::Content, Change::Content));
-        st.track.as_mut().unwrap().position = 1.5;
-        assert_eq!(change(&words, &pill(&st, 2)), Change::InPlace);
+        assert_eq!(change(&clips, &key(&st, &What::Clips)), Change::Content);
+        assert_eq!(change(&key(&st, &What::Quick(Quick::Main)), &key(&st, &What::Quick(Quick::Wifi))), Change::Page);
+        assert_eq!(change(&key(&st, &What::Welcome(0)), &key(&st, &What::Welcome(1))), Change::Page);
+        assert_eq!(change(&home, &key(&st, &What::Settings(Page::General))), Change::Page);
     }
 }

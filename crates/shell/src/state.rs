@@ -1,27 +1,21 @@
 //! Everything the interface can show, and everything it can ask for.
-use crate::ui::Badge;
 use smooth_compose::Bitmap;
-use smooth_core::agents::{Agent, Maker, Phase};
-use smooth_core::calendars::{self, Day};
-use smooth_core::color::{Color, Contrast, Palette};
-use smooth_core::config::{Agents, Animations, AppsOn, AtRest, Border, Calendar, Config, Corner, DateShows, Hide, Island, Previews, Profile, Saving, Several, Tool, TrayDrop};
-use smooth_core::date::{countdown, minutes, Date};
+use smooth_core::agents::{Agent, Phase};
+use smooth_core::color::{Color, Palette};
+use smooth_core::config::{Agents, Config, Island, Lang};
+#[cfg(test)] use smooth_core::config::AppsOn;
+use smooth_core::date::Date;
 use smooth_core::edit::TextBox;
-use smooth_core::feeds::{Town, Weather};
-use smooth_core::habits::Habits;
-use smooth_core::i18n::{self, tr};
-use smooth_core::ics::Event;
-use smooth_core::jumps::Group;
-use smooth_core::lyrics::{self, Line};
+use smooth_core::feeds::{TownChoice, TownSearch, Weather};
+use smooth_core::ics::{Event, EventKey, HiddenEvent};
 use smooth_core::release::{Release, Version};
-use smooth_core::start::{Folder, StartPins, Tile};
 use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
-use smooth_core::tasks::{Aside, Task};
+use smooth_core::tasks::Task;
 use smooth_core::usage::Plan;
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -30,16 +24,12 @@ use std::time::{Duration, Instant};
 /// Something that can be shown in a piece of glass.
 #[derive(Clone, Debug, PartialEq)]
 pub enum What {
-    Spotify,
-    Notebook,
     Island(Island),
     Home,
-    /// The music card of Home on its own.
-    Player,
-    /// The whole month, which the clock can open.
+    Music,
+    Notebook,
     Calendar,
     Start,
-    StartFolder(u32),
     Code,
     /// What was copied, to choose from.
     Clips,
@@ -56,20 +46,18 @@ pub enum What {
     /// One of them, taken from there by the pointer.
     Carried(isize),
     Menu(Menu),
+    AppVolume(String,String),
     Tip(String),
-    /// A notification on a card in a corner of the screen.
-    Note,
     Settings(Page),
     Welcome(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quick {
-    Main,
     Tray,
+    Main,
     Wifi,
     Bluetooth,
-    Vpn,
     Sound,
     Power,
 }
@@ -77,57 +65,23 @@ pub enum Quick {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Menu {
     App(String),
-    /// An app with an icon for each window, and this one.
-    One(String, isize),
+    AppRecent(u64),
+    DiscordVoice(String, os::wins::WindowBirth),
     StartApp(String),
-    StartFolder(u32),
-    /// The letters all apps begin with.
-    Letters,
+    Folder(String),
+    MoveTo(String),
     /// Asks first: many uninstallers do not.
     Uninstall(String),
     File(String),
     Bar,
-    /// The tools of Windows, as under Win+X.
-    System,
     Power,
-    /// The languages to choose from.
-    Language,
-    /// The calendars to choose from, for the months and as the second one.
-    Calendar,
-    SecondCalendar,
-    /// The typefaces to choose from.
-    Fonts,
-    /// The screens to change the settings for.
-    Screens,
-    /// The ways to show the date.
-    Date,
-    /// The layouts of the keyboard to choose from.
-    Keyboard,
-    /// What the pill can show at rest.
-    AtRest,
-    /// What the web is searched with.
-    Engine,
-    /// The drives the disk island can be about.
-    Drive,
-    /// The network adapters to measure.
-    Adapter,
-    /// The graphics cards.
-    Card,
-    RecycleBin,
-    /// The question before a page of the settings starts over, or with About all of them.
-    Reset(Page),
-    /// How much of the limits is on the bar.
-    Limits,
+    SystemTools,
+    TimerPresets(u64),
+    MetricLocation(crate::metric_location::Row),
     Stash(u64),
-    /// Whoever sent a notification, or only flashed.
-    Sender(String, bool),
     /// A program that may have nothing but its icon in the notification area.
-    Tray(Option<u32>, String),
-    /// The virtual desktops.
-    Desktops,
-    /// One from the list of those that take the most, and the question before it is ended. The list may look different by then.
-    Program(os::stats::Process),
-    End(os::stats::Process),
+    Tray(u32),
+    TrayGroup(u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,12 +89,8 @@ pub enum Page {
     General,
     Look,
     Bar,
-    /// What the islands are and show.
-    Islands,
-    /// Their icons on the bar, their windows and the switching between them.
-    Apps,
+    Panels,
     Home,
-    Quick,
     Search,
     Alerts,
     Keys,
@@ -150,8 +100,7 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 14] =
-        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 12] = [Page::General, Page::Look, Page::Bar, Page::Panels, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -160,18 +109,33 @@ pub enum Tab {
     Stash,
     Todo,
     Notes,
-    /// The words of the song.
-    Lyrics,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Rank {
+    Relevant,
+    Frequent,
+    Newest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
+    SettingsSearch,
+    IdlePillText,
+    CustomShortcut(smooth_core::custom_shortcuts::Action),
+    PaletteCode,
+    WorkspaceName,
+    ThemeName,
     SpotifyClient,
-    NoteSearch,NoteTitle,NoteBody,NotePrompt,
     Search,
+    MusicFilter,
+    NoteSearch, NoteTitle, NoteBody, NotePrompt,
     FolderName,
+    Background,
     Todo,
     Agenda,
+    CalendarLead,
+    TimerPresetMinutes,
     Timer,
     WifiPassword,
     Town,
@@ -180,39 +144,214 @@ pub enum Field {
     /// A file or address with limits.
     Limits,
     Name,
-    /// What the pill says at rest.
-    Words,
-    /// The address of a search engine of one's own.
-    Engine,
+    Font,
     Filter,
     /// The search in what was copied.
     Clips,
-    /// The search in the settings.
-    Find,
+}
+
+/// Which settings popover is expanded within the settings panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsChoice {
+    Messengers,
+    TrayApps,
+    MergeTrayPanels,
+    PinReview,
+    PaletteShare,
+    PortableSettings,
+    Diagnostics,
+    Projects,
+    Integrations,
+    Workspaces,
+    WorkspaceSuggestions,
+    StatusOrder,
+    DisplayAnchors,
+    Themes,
+    Language,
+    StatusDate,
+    SecondaryCalendar,
+    IdlePill,
+    TimerPresets,
+    QuickTileOrder,
+    Colour(ColourSetting),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColourSetting {
+    Panel,
+    Glass,
+    Accent,
+    Shadow,
+    Outline,
+    Bar,
+}
+
+impl ColourSetting {
+    const ALL: [Self; 6] = [Self::Panel, Self::Glass, Self::Accent, Self::Shadow, Self::Outline, Self::Bar];
+
+    pub fn stored(self, c: &Config) -> &str {
+        match self {
+            Self::Glass => &c.look.background,
+            Self::Accent => &c.look.accent,
+            Self::Shadow => &c.look.shadow_color,
+            Self::Outline => &c.look.outline_color,
+            Self::Panel=>&c.bar.panel_color,
+            Self::Bar => &c.bar.background,
+        }
+    }
+    pub fn put(self, c: &mut Config, v: String) {
+        *match self {
+            Self::Glass => &mut c.look.background,
+            Self::Accent => &mut c.look.accent,
+            Self::Shadow => &mut c.look.shadow_color,
+            Self::Outline => &mut c.look.outline_color,
+            Self::Panel=>&mut c.bar.panel_color,
+            Self::Bar => &mut c.bar.background,
+        } = v;
+    }
+    pub fn automatic(self, s: &State) -> Color {
+        match self {
+            Self::Glass => Palette::new(s.pal.dark, s.pal.accent, s.cfg.look.tint).solid,
+            Self::Accent => s.accent,
+            Self::Shadow => Color::BLACK,
+            Self::Outline => s.pal.rim.alpha(1.0),
+            Self::Panel=>if s.cfg.bar.flat_bar {s.bar_colour()} else {s.pal.solid},
+            Self::Bar => s.bar_colour_default(),
+        }
+    }
+    pub fn color(self, s: &State) -> Color {
+        Color::parse(self.stored(&s.cfg)).unwrap_or_else(|| self.automatic(s))
+    }
+    pub fn channels(self,s:&State)->(f32,f32,f32) {
+        if let Some(edit) = &s.colour_edits[self as usize] {
+            if self.stored(&s.cfg) == edit.hex { return edit.hsl; }
+        }
+        self.color(s).hsl()
+    }
+    pub fn adjust(self,s:&mut State,axis:usize,v:f32)->String {
+        let mut hsl=self.channels(s);
+        let value=v.clamp(0.,1.);
+        match axis {0=>hsl.0=value*360.,1=>hsl.1=value,_=>hsl.2=value}
+        let hex=Color::from_hsl(hsl.0,hsl.1,hsl.2).hex();
+        // RGB cannot encode every HSL choice (black, grey or rounding).
+        // Keep the precision local to this picker, not just the last picker.
+        s.colour_edits[self as usize] = Some(ColourEdit { hex: hex.clone(), hsl });
+        hex
+    }
+}
+
+struct ColourEdit {
+    hex: String,
+    hsl: (f32, f32, f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingSlider {
+    Scale,
+    Blur,
+    GlassOpacity,
+    ShadowOpacity,
+    OutlineOpacity,
+    OutlineWidth,
+    BarTransparency,
+    BarBlur,
+    BarFrost,
+    PanelGap,
+    PanelRadius,
+    EdgeOffset,
+    IconSize,
+    PlayerWidth,
+    PreviewSize,
+    BarOutlineWidth,
+    BarOutlineOpacity,
+    PreviewDelay,
+}
+
+impl SettingSlider {
+    pub fn range(self) -> (u16, u16, &'static str) {
+        match self {
+            Self::Scale => (80, 140, "%"),
+            Self::Blur | Self::BarBlur => (0, 30, " px"),
+            Self::GlassOpacity | Self::ShadowOpacity | Self::OutlineOpacity | Self::BarTransparency | Self::BarFrost => (0, 100, "%"),
+            Self::OutlineWidth => (1, 5, " px"),
+            Self::PanelGap => (2, 24, " px"),
+            Self::PanelRadius => (0, 24, " px"),
+            Self::EdgeOffset => (0, 36, " px"),
+            Self::IconSize => (smooth_core::config::APP_ICON_MIN, smooth_core::config::APP_ICON_MAX, " px"),
+            Self::PlayerWidth => (224, 320, " px"),
+            Self::PreviewSize => (120, 260, " px"),
+            Self::BarOutlineWidth => (0, 40, " px"),
+            Self::BarOutlineOpacity => (0, 100, "%"),
+            Self::PreviewDelay => (40, 1000, " ms"),
+        }
+    }
+    pub fn get(self, s: &State) -> u16 {
+        let c = &s.cfg;
+        match self {
+            Self::Scale => s.settings_scale.unwrap_or_else(|| c.general.interface_percent()),
+            Self::Blur => c.look.blur.into(),
+            Self::GlassOpacity => c.look.opacity.into(),
+            Self::ShadowOpacity => c.look.shadow_opacity.into(),
+            Self::OutlineOpacity => c.look.outline_opacity.into(),
+            Self::OutlineWidth => c.look.outline_width.into(),
+            Self::BarTransparency => 100-u16::from(c.bar.background_opacity.min(100)),
+            Self::BarBlur => c.bar.background_blur.into(),
+            Self::BarFrost=>c.bar.background_frost.into(),
+            Self::PanelGap => c.bar.panel_gap.into(),
+            Self::PanelRadius => c.bar.panel_radius.into(),
+            Self::EdgeOffset => c.bar.edge_offset.into(),
+            Self::IconSize => c.bar.icon_size,
+            Self::PlayerWidth => c.bar.player_width,
+            Self::PreviewSize => c.bar.preview_size,
+            Self::BarOutlineWidth => c.bar.rim_width,
+            Self::BarOutlineOpacity => c.bar.rim_strength,
+            Self::PreviewDelay => c.bar.preview_ms as u16,
+        }
+    }
+    pub fn put(self, c: &mut Config, n: u16) {
+        let small = n as u8;
+        match self {
+            Self::Scale => c.general.scale_percent = Some(n),
+            Self::Blur => c.look.blur = small,
+            Self::GlassOpacity => c.look.opacity = small,
+            Self::ShadowOpacity => c.look.shadow_opacity = small,
+            Self::OutlineOpacity => c.look.outline_opacity = small,
+            Self::OutlineWidth => c.look.outline_width = small,
+            Self::BarTransparency => c.bar.background_opacity = 100-small.min(100),
+            Self::BarBlur => c.bar.background_blur = small,
+            Self::BarFrost=>c.bar.background_frost = small.min(100),
+            Self::PanelGap => c.bar.panel_gap = small,
+            Self::PanelRadius => c.bar.panel_radius = small,
+            Self::EdgeOffset => c.bar.edge_offset = small,
+            Self::IconSize => c.bar.icon_size = n,
+            Self::PlayerWidth => c.bar.player_width = n,
+            Self::PreviewSize => c.bar.preview_size = n,
+            Self::BarOutlineWidth => c.bar.rim_width = n,
+            Self::BarOutlineOpacity => c.bar.rim_strength = n,
+            Self::PreviewDelay => c.bar.preview_ms = u64::from(n),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Slide {
-    Spotify(crate::spotify_volume::Source),
+    Mic,
     Volume,
-    Brightness(isize),
+    Brightness(os::power::Target),
+    BrightnessGroup(crate::brightness_group::Target),
     App(String),
-    Seek,
+    SpotifyVolume(crate::spotify_volume::Source),
+    Seek(u64),
     Tint,
-    Shadows,
-    Corners,
-    IconSize,
-    Growth,
-    Recent,
-    Distance,
-    Size,
+    Setting(SettingSlider),
+    Colour(ColourSetting, usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Session {
     Lock,
     Sleep,
-    Hibernate,
+    Hibernate(smooth_core::hibernate::Target),
     SignOut,
     Restart,
     ShutDown,
@@ -221,187 +360,257 @@ pub enum Session {
 /// A change to the settings.
 pub type Change = Rc<dyn Fn(&mut Config)>;
 
-/// Which programs of Claude tell its limits. Claude Code has to be connected; the app is read as well then.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Claude {
-    Off,
-    App,
-    Code,
+/// Immutable identity of a particular Wi-Fi password prompt. A new prompt
+/// for the same SSID and adapter gets a fresh serial; no password is part of it.
+#[derive(Clone,PartialEq,Eq)]
+pub struct WifiPrompt {pub ssid:String,pub adapter:u64,pub serial:u64}
+impl std::fmt::Debug for WifiPrompt {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.debug_struct("WifiPrompt").field("adapter",&self.adapter).field("serial",&self.serial).finish_non_exhaustive()}
+}
+impl WifiPrompt {
+    pub fn matches(&self,net:&os::net::Net)->bool{net.wifi==Some(true)&&net.wifi_adapter==Some(self.adapter)&&net.networks.iter().any(|w|w.ssid==self.ssid&&!w.connected)}
 }
 
-impl Act {
-    /// The app that an icon stands for.
-    pub fn app(&self) -> Option<&String> {
-        match self {
-            Act::App(id) | Act::One(id, _) => Some(id),
-            _ => None,
-        }
+/// A Sound choice is bound to the current visible mixer generation, not
+/// supplied by a row index/friendly name or an earlier expanded dropdown.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SoundChoice {
+    EndpointMenu(os::audio::EndpointKind, bool),
+    Endpoint(os::audio::EndpointKind, String),
+    AppMenu(String, bool),
+    AppRoute(String, Option<String>),
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct SoundEdit { pub generation: u64, pub choice: SoundChoice }
+impl std::fmt::Debug for SoundEdit {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        let kind=match &self.choice {
+            SoundChoice::EndpointMenu(..)=>"endpoint menu",
+            SoundChoice::Endpoint(..)=>"endpoint",
+            SoundChoice::AppMenu(..)=>"app menu",
+            SoundChoice::AppRoute(..)=>"app route",
+        };
+        f.debug_struct("SoundEdit").field("generation",&self.generation).field("kind",&kind).finish()
     }
 }
+
+// The old event store has no persistent row ID. An ephemeral inventory/view
+// generation plus the exact stored record makes even identical replacements
+// distinct, without changing the profile format.
+#[derive(Clone, PartialEq)]
+pub struct AgendaEdit {
+    generation: u64,
+    day: Date,
+    month: bool,
+    page: usize,
+    target: AgendaTarget,
+}
+#[derive(Clone, PartialEq)]
+enum AgendaTarget {
+    Own(usize, OwnEvent),
+    Feed(EventKey, (i64, i64, Option<i64>, bool)),
+}
+impl std::fmt::Debug for AgendaEdit {
+    fn fmt(&self, f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.debug_struct("AgendaEdit")
+            .field("kind",&if self.deletes_own() {"delete own"}else{"hide feed"}).finish_non_exhaustive()
+    }
+}
+impl AgendaEdit {
+    pub fn deletes_own(&self)->bool {matches!(self.target,AgendaTarget::Own(..))}
+}
+pub(crate) enum AgendaEffect {DeleteOwn(usize), HideFeed(HiddenEvent)}
 
 /// What happens when something is clicked.
 #[derive(Clone)]
 pub enum Act {
-    Extra(crate::zfr::Action),
-    Book(crate::notebook::Action),
+    ShowDesktop,
+    OpenRecycleBin,
+    SystemTool(os::system_tools::Tool),
+    /// A fixed Task Manager affordance in one exact metrics popup.
+    MetricTaskManager(Island),
+    MetricFileLocation(crate::metric_location::Row),
+    Discord(crate::discord::Voice,bool),
+    SwitchLayout,
     None,
+    CancelMenu,
     Open(What),
     Toggle(What),
     Close,
     App(String),
-    /// Go to that second of the song.
-    Seek(f64),
-    /// The window of that app with the song that plays.
-    Playing(String),
-    /// One window of an app that has an icon for each.
-    One(String, isize),
+    /// Bring its window forward or start it, without treating it as a toggle.
+    FocusApp(String),
     Windows(String),
     Launch(String),
     Admin(String),
-    /// Something the app itself offers in its menu: a program and what it is given.
-    Jump(String, String),
-    /// A file, to be opened by the app whose menu it was in.
-    Document(String, String),
     NewWindow(String),
+    /// A one-shot explicit read of one exact app's official Recent labels.
+    ReadAppRecent(smooth_core::recent_labels::Target),
     Pin(String),
+    RefreshPinSnapshot,
+    EditWindowsStart,
+    EnableElevatedInput,
+    ResetShortcut(smooth_core::custom_shortcuts::Action),
     Unpin(String),
+    SpotifyLogin,
+    SpotifyDisconnect,
+    Spotify(crate::spotify::Command,Option<crate::spotify_volume::ProviderKey>),
+    SpotifyVolume(crate::spotify_volume::Source, u8),
+    BatteryPin(crate::views::device_battery::Edit),
     StartPin(String, bool),
-    StartTile(Tile),
-    EditFolder(u32),
-    Ungroup(u32),
-    /// Put an app into a folder, or into a new one together with another.
-    Group(String, Tile),
-    /// Take over what is pinned in the Start menu of Windows.
-    TakePins,
-    /// Open or close a folder in the list of all apps.
-    AppFolder(String),
-    /// Go to a letter in all apps.
-    Letter(char),
-    MoveOut(u32, String),
+    StartListVisibility(smooth_core::start_visibility::Edit),
+    Folder(Option<String>),
+    NameFolder(String, bool),
+    MoveTo(String, Option<String>),
+    Ungroup(String),
+    RemoveGroup(String),
     Uninstall(String),
-    HideApp(String),
     ChooseIcon(String),
+    ChooseAvatar,
+    ResetAvatar,
     ResetIcon(String),
     CloseApp(String),
     EndTask(String),
     EndProcess(u32),
-    EndProgram(os::stats::Process),
     Window(isize),
-    ShowDesktop,
-    /// Go to that virtual desktop, or look at the windows of all of them when it is on show already.
-    Desktop(usize),
-    NewDesktop,
-    CloseDesktop,
-    TaskView,
-    EmptyRecycleBin,
-    /// Say nothing more about that app, or only not when it flashes; or do it again.
-    Hush(String, bool),
-    /// Let go of the drive with that number, so that it can be pulled out.
-    Eject(u32),
     CloseWindow(isize),
     Media(os::media::Cmd),
+    PillTransport(crate::pill_hover::Target),
     Timer(i64),
+    OpenTimerPresets(u64),
+    TimerPreset(smooth_core::timer_presets::Start),
+    TimerPresetEdit(smooth_core::timer_presets::Edit),
+    Stopwatch,
+    ForecastDay(smooth_core::feeds::ForecastDay),
+    ForecastWeek(smooth_core::feeds::ForecastWeek),
     Focus,
     TimerPause,
+    TimerExtend(TimerExtension),
     TimerStop,
-    Stopwatch,
-    /// Go on for five more minutes with what is over.
-    Snooze,
-    /// Go to a video call.
-    Join(String),
     Tab(Tab),
-    /// Change the settings for this screen, or for all.
-    Only(Option<String>),
     /// Copy it and put it where the user was writing.
     Paste(u64),
     StashCopy(u64),
+    StashColourCopy(smooth_core::clipboard_colour::Target),
+    StashQr(crate::clips::QrTarget, bool),
+    StashOcr(smooth_core::image_ocr::Target, smooth_core::image_ocr::Command),
     StashPin(u64),
+    /// Explicit desired state from a particular rendered clipboard row.
+    StashSetPinned(u64,bool),
     StashDelete(u64),
     StashClear,
-    /// Copy the words in a picture.
-    Words(String),
-    /// Look at what is selected in the list with all the room there is, or go back to the list.
-    Peek,
+    /// Clear only the exact complete unpinned history set shown in Win+V.
+    StashClearSnapshot(Vec<u64>),
     Sort(Sort),
     /// Draw on a picture.
     Edit(String),
     TodoDone(usize),
     TodoDelete(usize),
-    NoteOpen(u32),
+    NoteOpen(os::notify::NoteKey, Option<u64>),
     /// Show a thread of T3 Code.
     Agent(String),
-    NoteDismiss(u32),
-    NotesDismiss(Vec<u32>),
-    /// Show all notifications of a sender, or only the newest again.
-    Unfold(String),
-    NotesClear,
-    CopyCode,
+    NoteDismiss(os::notify::NoteKey, Option<u64>),
+    ClearCenter(Option<u64>, Vec<os::notify::NoteKey>, Vec<smooth_core::calendar_reminders::NoticeKey>,Vec<(i64,String)>),
+    NotesClear(u64, Vec<os::notify::NoteKey>),
+    CopyCode(u64),
     Day(Date),
-    Forecast(usize),
     Month,
-    EventDelete(usize),
+    AgendaEdit(AgendaEdit),
+    EventRestore(EventKey),
+    CalendarRefresh,
+    LocalCalendar(crate::calendar_file::Action),
+    OpenCalendarEventLink(smooth_core::calendar_links::Target),
+    CalendarReminderEnabled(bool),
+    CalendarReminderLead(u16,bool),
+    CalendarNotice(smooth_core::calendar_reminders::NoticeKey),
+    CalendarNoticeDismiss(smooth_core::calendar_reminders::NoticeKey),
+    CalendarRemove(smooth_core::calendar_sync::CalendarTarget),
+    CenterPage(usize),
+    AgendaPage(usize),
     Field(Field),
+    WifiPasswordField(WifiPrompt),
+    Rank(Rank),
     Submit(Field),
+    WifiPasswordSubmit(WifiPrompt),
     Slide(Slide),
-    Result(usize),
+    Result(crate::search_identity::Invocation),
     Session(Session),
+    ScanWifi,
     Wifi(bool),
-    RefreshWifi,
     Bluetooth(bool),
-    Airplane(bool),
-    Hotspot(bool),
-    /// Connect a VPN, or let it go.
-    Vpn(String, bool),
-    Night(bool),
-    /// Windows and the apps, not our own theme.
-    AllDark(bool),
-    /// Connect a paired device, or let it go.
-    Device(u128, bool),
-    Connect(String, bool),
-    /// Shows what can be done with the network in use, or hides it.
-    Network(String),
-    Disconnect,
-    /// Shows the password that is being typed, or hides it again.
-    ShowPassword,
-    /// Asks whether to forget this network, or stops asking.
-    AskForget(Option<String>),
-    Forget(String),
-    Output(String),
-    Mixer,
+    Connect(u64, String, bool),
+    Disconnect(u64, String),
+    MuteMic,
+    SoundControl(SoundEdit),
+    DiskActivitySelect(crate::disk_activity_choice::Edit),
+    ApplyBrightnessGroup(crate::brightness_group::Apply),
+    GpuSelect(smooth_core::gpu::Select),
+    ShowAppAudioRouting(bool),
     Mute,
     MuteApp(String, bool),
-    /// Mute all microphones, or none.
-    Quiet(bool),
-    /// Type with this layout.
-    Keyboard(isize),
     Mode(os::power::Mode),
     Plan(u128),
     Tray(usize),
     TrayMenu(usize),
+    CopyPalette,
+    CopyTheme,
+    ApplyPalette(smooth_core::palette_code::Transfer),
+    PortableSettings(crate::settings_file::Command),
+    UndoPalette(smooth_core::palette_code::Transfer),
+    DiagnosticsReset,
+    DiagnosticsRefresh,
+    ChooseProject,
+    OpenProject(String, crate::projects::Target),
+    ApplyWorkspace(String),
+    WorkspaceSuggestion(smooth_core::workspace_suggestions::Action),
+    UndoWorkspace,
+    SaveWorkspace,
+    ClearSettingsSearch,
+    SaveTheme,
+    AdvancedLook,
+    TrayPin(String),
+    TrayUnpin(u16, String),
+    TraySplit(u16),
+    TrayRemove(u16),
+    PanelMergeSelect(smooth_core::panel_merge::Selection),
+    PanelMergeBack(smooth_core::panel_merge::Selection),
+    PanelMerge(smooth_core::panel_merge::Merge),
+    PanelMergeUndo(smooth_core::panel_merge::Undo),
     Wallpaper(String),
     ScreenDay(i64),
-    RunDialog,
-    /// As administrator?
-    Terminal(bool),
     Url(String),
+    OpenStartFolder(os::apps::StartFolder),
     Reveal(String),
-    /// Take a file off the list of those opened last. The file itself stays.
-    Unlist(String),
     Copy(String),
-    Town(Town),
-    /// The weather is to be that of where the computer is.
-    Here,
+    CopySetting(String),
+    Town(TownChoice),
     Set(Change),
+    DisplayProfile(smooth_core::display_profiles::Edit),
+    StatusSelect(smooth_core::display_profiles::StatusTarget,smooth_core::status_order::Item),
+    StatusMove(smooth_core::display_profiles::StatusTarget,smooth_core::status_order::Step),
+    SettingsChoice(SettingsChoice),
+    SettingsLanguage(Lang),
+    SettingsColour(ColourSetting, String),
+    ApplyAppearance(Rc<smooth_core::config::Appearance>),
+    SettingsHue(ColourSetting),
+    SettingsGrip,
+    HeadsetControlSettings,
+    ChooseHeadsetControl,
+    ApproveHeadsetControl,
+    RemoveHeadsetControl,
     Autostart(bool),
-    /// Copy this program to the user's programs and go on from there.
-    Install,
-    /// Write the settings into a file of the user's choice, or take them from one.
-    ChooseTool(Tool),
-    KeepSettings,
-    LoadSettings,
-    Claude(Claude),
+    ClaudeSetup,
     /// Ask for a new version now.
+    Book(crate::notebook::Action),
+    RemoveReminder(i64,String),
+    RefreshTray,
+    RestoreApps(bool, u64),
+    ReleaseTour(bool),
+    SwitchDev,
     LookForUpdate,
+    LookForRollback,
+    ConfirmRollback(u64),
+    CancelRollback(u64),
     Update,
     ColorPicker,
     Quit,
@@ -412,6 +621,9 @@ pub enum Act {
 pub enum IconRef {
     Glyph(char),
     App(String),
+    /// A surface that already honored explicitly selected custom app icons.
+    /// Carry the original ID, not its resolved picture path.
+    AppWithChoice(String),
     File(String),
 }
 
@@ -421,60 +633,108 @@ pub struct Hit {
     pub sub: String,
     pub icon: IconRef,
     pub act: Act,
+    pub identity: Option<crate::search_identity::Target>,
     pub kind: &'static str,
     /// Further things to do: glyph, name, action.
     pub more: Vec<(char, &'static str, Act)>,
     pub score: i32,
 }
 
+#[path="timer_extension.rs"]
+mod timer_extension;
+pub use timer_extension::Extension as TimerExtension;
+
 #[derive(Clone, Debug)]
 pub struct Timer {
-    /// In seconds; 0 for a stopwatch.
+    /// Countdown duration; zero only for an explicitly started stopwatch.
     pub total: i64,
-    /// When it ends, or for a stopwatch when it began.
+    /// When a countdown ends, or when the stopwatch began.
     pub ends: Instant,
+    /// Frozen remaining/elapsed duration while paused.
     pub paused: Option<Duration>,
     pub focus: bool,
 }
 impl Timer {
-    pub fn new(secs: i64, focus: bool) -> Timer {
-        Timer { total: secs, ends: Instant::now() + Duration::from_secs(secs.max(1) as u64), paused: None, focus }
+    pub fn stopwatch(now: Instant) -> Self {
+        Self { total: 0, ends: now, paused: None, focus: false }
     }
-    /// A stopwatch that has been going for so long.
-    pub fn up(gone: Duration) -> Timer {
-        let now = Instant::now();
-        Timer { total: 0, ends: now.checked_sub(gone).unwrap_or(now), paused: None, focus: false }
+    pub fn counts_up(&self) -> bool { self.total == 0 }
+    fn countdown(&self)->timer_extension::Countdown{
+        timer_extension::Countdown{total:self.total,ends:self.ends,paused:self.paused,focus:self.focus}
     }
-    pub fn counts_up(&self) -> bool {
-        self.total == 0
+    pub fn extension(&self,revision:u64,now:Instant)->Option<TimerExtension>{
+        self.countdown().target(revision,now)
     }
-    /// What is left, or what has passed on a stopwatch.
-    pub fn left(&self) -> Duration {
-        self.paused.unwrap_or_else(|| if self.counts_up() { self.ends.elapsed() } else { self.ends.saturating_duration_since(Instant::now()) })
+    pub fn extend(&mut self,revision:u64,target:TimerExtension,now:Instant)->bool{
+        let Some(next)=self.countdown().extended(revision,target,now)else{return false;};
+        self.total=next.total;self.ends=next.ends;self.paused=next.paused;
+        true
     }
-    pub fn over(&self) -> bool {
-        !self.counts_up() && self.paused.is_none() && self.left().is_zero()
-    }
-    /// The time to show, and how much of the ring is full.
-    pub fn shown(&self) -> (String, f32) {
-        let left = self.left().as_secs_f32();
-        if self.counts_up() {
-            (countdown(left as i64), left % 60.0 / 60.0)
+    fn value_at(&self, now: Instant) -> Duration {
+        self.paused.unwrap_or_else(|| if self.counts_up() {
+            now.saturating_duration_since(self.ends)
         } else {
-            (countdown(left.ceil() as i64), left / self.total as f32)
+            self.ends.saturating_duration_since(now)
+        })
+    }
+    pub fn left(&self) -> Duration { self.value_at(Instant::now()) }
+    pub fn toggle_pause(&mut self, now: Instant) {
+        if let Some(value) = self.paused {
+            let at = if self.counts_up() { now.checked_sub(value) } else { now.checked_add(value) };
+            if let Some(at) = at {
+                self.ends = at;
+                self.paused = None;
+            }
+        } else {
+            self.paused = Some(self.value_at(now));
         }
     }
-    pub fn go_on(&mut self) {
-        if let Some(t) = self.paused.take() {
-            self.ends = if self.counts_up() { Timer::up(t).ends } else { Instant::now() + t };
-        }
+    pub fn over(&self) -> bool { !self.counts_up() && self.paused.is_none() && self.left().is_zero() }
+    pub fn shown(&self) -> (String, f32) {
+        let v = self.left();
+        let f = v.as_secs_f32();
+        let (seconds, ring) = if self.counts_up() {
+            (v.as_secs() as i64, (v.as_secs() % 60) as f32 / 60.0)
+        } else {
+            (f.ceil() as i64, f / self.total.max(1) as f32)
+        };
+        (smooth_core::date::countdown(seconds), ring)
     }
+    pub fn next_tick(&self, now: Instant) -> Option<u64> {
+        if self.paused.is_some() { return None; }
+        let v = self.value_at(now);
+        let millis = v.subsec_millis() as u64;
+        Some(if self.counts_up() { 1002 - millis }
+            else if millis > 988 || v.is_zero() { 1 } else { millis + 2 })
+    }
+}
+
+#[test]
+fn stopwatch_monotonic_pause_resume_and_tick_do_not_expire() {
+    let now = Instant::now();
+    let mut watch = Timer::stopwatch(now);
+    assert_eq!(watch.next_tick(now), Some(1002));
+    assert!(!watch.over());
+    assert!(!watch.focus);
+    watch.toggle_pause(now + Duration::from_millis(1500));
+    assert_eq!(watch.value_at(now + Duration::from_secs(8)), Duration::from_millis(1500));
+    assert_eq!(watch.next_tick(now + Duration::from_secs(8)), None);
+    assert_eq!(watch.shown().0, "0:01");
+    assert!(!watch.over());
+    watch.toggle_pause(now + Duration::from_secs(8));
+    assert_eq!(watch.value_at(now + Duration::from_millis(9250)), Duration::from_millis(2750));
+    assert_eq!(watch.next_tick(now + Duration::from_millis(9250)), Some(252));
+    let timer = Timer { total: 10, ends: now, paused: None, focus: true };
+    assert!(timer.over());
+    assert_eq!(timer.next_tick(now), Some(1));
 }
 
 /// Something the pill says for a few seconds.
 #[derive(Clone, Debug)]
 pub struct Toast {
     pub note: os::notify::Note,
+    /// Present only for a notification obtained under this Windows listener grant.
+    pub native_lease: Option<u64>,
     pub until: Instant,
     /// Where a click leads.
     pub to: To,
@@ -483,17 +743,13 @@ pub struct Toast {
 pub enum To {
     /// Whoever sent it.
     Sender,
-    /// The same, but it only flashed.
-    Flash,
+    /// Content-free native taskbar activity, not launch authority.
+    Activity,
     /// A thread of T3 Code.
     Thread(String),
-    /// A file that was downloaded.
-    File(String),
+    Calendar(smooth_core::calendar_reminders::NoticeKey),
+    Tour,
     Update,
-    /// A timer that is over; whether it was one to focus.
-    Timer(bool),
-    /// Something in the calendar, with the address if it is a video call.
-    Event(Option<String>),
 }
 
 /// What is known about new versions.
@@ -504,6 +760,29 @@ pub struct Update {
     pub stage: Stage,
     /// When GitHub answered last, in local time.
     pub looked: Option<i64>,
+    /// A manual request may join (but never duplicate) an automatic check.
+    pub check_requested: bool,
+    pub rollback: RollbackView,
+    pub rollback_ticket: u64,
+    pub rollback_probe: Option<u64>,
+    pub rollback_retry: Option<Instant>,
+}
+#[derive(Clone, Debug, Default)]
+pub enum RollbackView {
+    #[default]
+    Closed,
+    Checking { ticket: u64, display: isize },
+    Confirm { ticket: u64, display: isize, since: Instant, offer: crate::update::RollbackOffer },
+    Unavailable(String),
+}
+impl RollbackView {
+    pub fn pending(&self) -> bool { matches!(self, Self::Checking { .. } | Self::Confirm { .. }) }
+    pub fn ticket(&self) -> Option<u64> {
+        match self {
+            Self::Checking { ticket, .. } | Self::Confirm { ticket, .. } => Some(*ticket),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Stage {
@@ -514,23 +793,72 @@ pub enum Stage {
     /// In place; this copy is about to end.
     Ready,
     Failed(String),
+    CheckFailed(String),
 }
 impl Update {
     /// A version newer than this one.
     pub fn newer(&self) -> Option<&Release> {
+        if matches!(self.stage, Stage::CheckFailed(_)) { return None; }
         self.release.as_ref().filter(|r| r.version > Version::own())
     }
-    pub fn busy(&self) -> bool {
+    pub fn installing(&self) -> bool {
         matches!(self.stage, Stage::Fetching(_) | Stage::Ready)
+    }
+    /// Manual clicks during an automatic check join its single request.
+    pub fn can_begin_check(&mut self, asked: bool) -> bool {
+        if self.stage == Stage::Looking {
+            self.check_requested |= asked;
+            return false;
+        }
+        !self.installing() && !self.rollback.pending()
+    }
+    pub fn busy(&self) -> bool {
+        self.installing() || self.stage == Stage::Looking || self.rollback.pending()
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[test]
+fn manual_check_joins_existing_request_without_launching_another() {
+    let mut update = Update::default();
+    assert!(update.can_begin_check(false));
+    update.stage = Stage::Looking;
+    assert!(!update.can_begin_check(false));
+    assert!(!update.check_requested);
+    assert!(!update.can_begin_check(true));
+    assert!(update.check_requested);
+    assert!(!update.can_begin_check(true));
+    update.stage = Stage::Fetching(0.5);
+    assert!(!update.can_begin_check(true));
+    update.stage = Stage::Rest;
+    assert!(update.can_begin_check(true));
+}
+
+#[derive(Clone, PartialEq)]
 pub struct Code {
+    pub id: u64,
     pub digits: String,
     pub from: String,
     pub copied: bool,
     pub until: Instant,
+}
+
+impl Code {
+    pub fn copyable(&self, id: u64, now: Instant) -> bool { self.id == id && !self.copied && self.until > now }
+}
+#[test]
+fn a_code_click_cannot_copy_a_newer_or_expired_offer() {
+    let now = Instant::now();
+    let code = Code { id: 2, digits: "synthetic-auth".into(), from: "fixture".into(), copied: false, until: now + Duration::from_secs(1) };
+    assert!(!code.copyable(1, now));
+    assert!(code.copyable(2, now));
+    assert!(!code.copyable(2, code.until));
+    assert!(!Code { copied: true, ..code.clone() }.copyable(2, now));
+    assert!(!format!("{code:?}").contains("synthetic-auth"));
+}
+impl std::fmt::Debug for Code {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Code").field("copied", &self.copied).field("until", &self.until).finish_non_exhaustive()
+    }
 }
 
 /// A screenshot the pill has on offer.
@@ -542,481 +870,529 @@ pub struct Shot {
     pub away: bool,
 }
 
-/// The pill of one screen is pointed at while it shows music, and has keys for it. On an upright bar it lies down for the
-/// pointer whatever it shows.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Keys {
-    pub monitor: isize,
-    /// How wide it was. It stays that way, or the keys would run away from the pointer with the next song.
-    pub width: f32,
-    /// Paused with them: the music stays, whatever else there is to show, so that it can go on.
-    pub hold: bool,
-}
-
-/// Something small that has just changed: a sign, what it is, and how it is now.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Hint {
-    pub glyph: char,
-    pub what: String,
-    pub how: &'static str,
-    pub until: Instant,
-}
-
-/// How long paused music stays in the pill, where one can go on with it.
-const SILENCE: Duration = Duration::from_secs(300);
-
 /// What the pill is showing while closed; the first that applies.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pill {
+    Resume,
     /// Agents that wait or work, when there is nothing else to tell.
     Agents,
     Volume,
-    /// The language the keyboard has changed to.
-    Keyboard,
-    Light,
-    /// Something small that has just changed.
-    Hint,
+    LockKey(os::keys::LockKind,bool),
+    LayoutLanguage(String),
     Toast,
     Shot,
     Code,
     Timer,
     Media,
-    /// When it starts, and its title.
-    Next(i64, String),
+    Next(smooth_core::calendar_entries::Upcoming),
     Idle,
 }
 
-/// Start, end, title, place, number of an own event, address of its video call.
-pub type Entry = (i64, i64, String, String, Option<usize>, Option<String>);
-
-/// A tray icon on the pointer. The settings change when it is let go.
-pub struct TrayDrag {
-    pub key: String,
-    /// Taken from the bar, not from a panel.
-    pub pinned: bool,
-    pub to: TrayDrop,
-}
-impl TrayDrag {
-    /// The pins after letting go. From the bar into a panel is off the bar as well.
-    pub fn pins(&self, bar: &mut smooth_core::config::Bar) {
-        let off = self.pinned && matches!(self.to, TrayDrop::Among(_));
-        bar.drop_tray(&self.key, if off { &TrayDrop::Out } else { &self.to });
-    }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ElevatedInputStatus {
+    #[default]
+    Idle,
+    Asking,
+    Ready,
+    Declined,
+    Stopping,
 }
 
 pub struct State {
-    pub resume:crate::resume::Session,
-    pub extra:crate::zfr::Extras,
-    pub book:crate::notebook::Book,
     pub cfg: Config,
+    /// Latest config is visible but a normal atomic write could not finish.
+    pub config_save_pending: bool,
+    pub elevated_input_status: ElevatedInputStatus,
+    pub(crate) ctrl_esc_gate: crate::input_policy::CtrlEscGate,
+    pub book:crate::notebook::Book,
+    pub discord_speaking:bool,
+    pub discord:Option<crate::discord::Voice>,
+    pub discord_hover:Option<isize>,
+    pub layout_code:String,
+    pub layout_hint:smooth_core::idle_poll::LayoutHint,
     pub look: os::util::SystemLook,
-    /// The language is read from right to left, and so everything is laid out.
-    pub rtl: bool,
-    /// The day a week begins with in the region of Windows: 0 = Monday … 6 = Sunday.
-    pub week: usize,
-    /// While a contrast theme is on in Windows, its colours are the ones to use.
-    pub contrast: Option<Contrast>,
     pub pal: Palette,
     /// Taken from the wallpaper.
     pub accent: Color,
+    pub previous_palette: Option<smooth_core::palette_code::Transfer>,
+    pub settings_file:crate::settings_file::State,
+    pub theme_share_revisions: smooth_core::palette_code::Revisions,
+    pub diagnostics: crate::diagnostics::Diagnostics,
+    pub choosing_project: bool,
+    pub advanced_look:bool,
+    colour_edits: [Option<ColourEdit>; ColourSetting::ALL.len()],
+    pub settings_choice: Option<SettingsChoice>,
+    pub status_selected: Option<smooth_core::status_order::Item>,
+    pub workspace_observation:Option<smooth_core::workspace_suggestions::Observation>,
+    pub workspace_suggestion_dismissed:Option<smooth_core::workspace_suggestions::Dismissed>,
+    pub workspace_suggestion_revision:u64,
+    pub panel_merge_source: Option<smooth_core::panel_merge::Selection>,
+    pub panel_merge_undo: Option<smooth_core::panel_merge::Undo>,
+    pub panel_merge_revision:u64,
+    pub panel_merge_preview_revision:u64,
+    pub settings_scale: Option<u16>,
+    /// Centre of the moved settings panel as a fraction of its monitor.
+    pub settings_at: Option<(isize, f32, f32)>,
     /// Local time in seconds.
     pub now: i64,
+    pub now_utc: i64,
+    /// Cache only the explicitly requested regional date, not the clock.
+    /// The bounded refresh also picks up changes to Windows' regional format.
+    status_short_date: RefCell<Option<(Date, i64, Option<String>)>>,
+    /// Current exact Windows observation for an explicit local display option.
+    pub(crate) regional_clock_digits: Option<smooth_core::clock_digits::RegionalClockDigits>,
+    pub desktop_index: Option<os::desktop_index::Reading>,
     pub user: String,
-    /// The typefaces there are, as of when the list was opened.
-    pub fonts: Vec<String>,
-    /// The file of the picture of the account.
-    pub user_picture: Option<String>,
+    /// Only enabled by the real interactive shell, never by demo/off-screen rendering.
+    pub current_user_picture: bool,
+    pub pin_drag: Option<(String, f32, f32)>,
+    pub folder: Option<String>,
+    pub naming: Option<(String, bool)>,
 
     pub apps: Vec<os::apps::App>,
+    /// An actual failed or incomplete catalogue read cannot authorize
+    /// persisted pin/history repair; positive rows still serve search.
+    pub catalog_partial:bool,
+    /// A complete native sample independently authorizes native taskbar aliases.
+    pub catalog_native_partial:bool,
+    /// Deny-only duplicate evidence survives incomplete samples, even if
+    /// duplicate rows were filtered out of the visible cold catalogue.
+    pub catalog_ambiguous:HashSet<String>,
     pub wins: Vec<os::wins::Win>,
-    /// Those of them on other virtual desktops, if Windows is set to show them in Alt+Tab only and not on the bar.
-    pub away: Vec<isize>,
     /// Window → app id.
     pub owner: HashMap<isize, String>,
-    /// Apps with windows that ask to be left out, and why. Those that are shown all the same are among them.
-    pub left_out: Vec<(String, Aside)>,
     pub names: HashMap<String, String>,
-    /// The profiles of browsers that have had a window, by the id of their button.
-    pub profiles: HashMap<String, Profile>,
     pub active: isize,
     pub attention: HashSet<isize>,
-    /// Apps whose icon in the notification area blinks, with that icon.
-    pub blinking: HashMap<String, os::tray::Icon>,
-    /// Apps that were closed, the last one first.
-    pub closed: Vec<String>,
-    /// The windows in the order they came.
-    pub opened: Vec<isize>,
-    /// What programs put on their taskbar buttons, by window.
-    pub badges: HashMap<isize, Rc<Bitmap>>,
-    /// How far programs are with something, by window.
-    pub progress: HashMap<isize, os::tray::Progress>,
-    /// The numbers of apps from the Store.
-    pub numbers: os::badges::Numbers,
     pub tasks: Vec<Task>,
-    /// What the app whose menu is open offers in it.
-    pub jumps: Vec<Group>,
-    /// It runs without a window, but with an icon in the notification area.
-    pub in_tray: bool,
+    pub recent_label_view:smooth_core::recent_labels::Session,
+    pub hibernate_offers:smooth_core::hibernate::Offers,
     pub order: Vec<String>,
     pub taskbar_pins: Vec<String>,
-    /// The same pins as Windows keeps them.
-    pub shortcuts: Vec<smooth_core::tasks::Shortcut>,
+    pub native_pin_status: smooth_core::pins::ReadStatus,
+    /// A bad refresh cannot erase the last complete native layout.
+    pub native_taskbar_loaded: bool,
+    pub native_start_status: smooth_core::pins::ReadStatus,
+    pub native_start: Option<smooth_core::pins::NativeStart>,
+    pub native_start_view: Option<smooth_core::pins::StartLayout>,
+    /// The same pins as Windows keeps them: the id and the program.
+    pub shortcuts: Vec<(String, String)>,
+    /// Ephemeral proof from the same complete Taskband read, not config.
+    pub browser_profiles: os::apps::BrowserProfiles,
     pub icons: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
     pub wanted: RefCell<HashSet<String>>,
 
+    pub music_offset: [usize; 3],
+    /// In-memory presentation lease for an actually captured Web track rail.
+    pub(crate) music_scroll_extent:Option<crate::ui::MusicScrollExtent>,
+    pub spotify: crate::spotify::Snapshot,
+    pub spotify_pending: Option<crate::spotify::ActionTicket>,
+    /// A mutation's result belongs to the shown view, not a periodic read.
+    pub spotify_action_note: Option<String>,
+    pub spotify_volume: crate::spotify_volume::Edit,
     pub track: Option<os::media::Track>,
-    /// Since when it has been silent.
-    pub silent: Option<Instant>,
+    /// A pending native seek is visual only until a valid release.
+    pub(crate) seek_preview: Option<crate::seek_preview::Preview>,
+    /// Ephemeral exact selected native media session, never saved.
+    pub media_source: u64,
+    pub(crate) pill_media_hover:Option<crate::pill_hover::Hover>,
     pub players: Vec<os::media::Player>,
     pub cover: Option<(Arc<Pixels>, Rc<Bitmap>, Option<Color>)>,
     pub levels: [f32; os::audio::BANDS],
     pub sound: os::audio::Sound,
-    pub mixer: bool,
+    pub sound_endpoint_menu: Option<os::audio::EndpointKind>,
+    pub app_output_menu: Option<String>,
+    /// Transient mixer control generation; never persisted.
+    pub sound_control_generation: u64,
     pub net: os::net::Net,
+    /// None until the first receiver scan (or after its readings expire).
+    pub radio_devices: Option<Vec<os::radio_battery::Device>>,
+    pub(crate) battery_history: crate::views::device_battery::Memory,
+    /// Ephemeral generation for rendered device-pin edits, never persisted.
+    pub(crate) battery_edit_generation:u64,
+    pub headsetcontrol_status: crate::headsetcontrol::Status,
     pub battery: Option<os::power::Battery>,
-    /// Not 0 while Windows saves energy, see `Ev::Saver`.
-    pub saver: u8,
-    pub can_hibernate: bool,
+    /// Saver observation from the existing system power read, not a battery
+    /// percentage or a guessed power-plan/AC state.
+    pub power_saver:Option<bool>,
     pub screens: Vec<os::power::Screen>,
+    /// Existing worker readbacks, never the individual held slider preview.
+    pub(crate) brightness_measured: Vec<os::power::Screen>,
+    pub brightness_epoch: u64,
+    pub(crate) brightness_group: crate::brightness_group::Session,
     pub mode: Option<os::power::Mode>,
-    /// Whether Windows and the apps are dark.
-    pub all_dark: bool,
-    /// Whether night light is on, if we can tell.
-    pub night: Option<bool>,
+    /// Only a current verified pane snapshot may expose editable choices.
+    pub power_choices_ready: bool,
     pub plans: Vec<os::power::Plan>,
     pub in_use: os::privacy::InUse,
-    /// The drives that can be pulled out, and the numbers of those that somebody wants to.
-    pub drives: Vec<os::drives::Drive>,
-    pub ejecting: Vec<u32>,
-    /// What the keyboard types; without any layouts while nobody wants to know.
-    pub keyboard: os::keyboard::Now,
-    pub keyboard_until: Option<Instant>,
 
     pub stats: os::stats::Stats,
+    pub(crate) disk_choice:crate::disk_activity_choice::Session,
+    pub gpu: os::gpu::Reading,
+    pub gpu_past: smooth_core::gpu::Past,
+    pub(crate) gpu_select_revision:u64,
+    pub(crate) gpu_select_lease:Option<u64>,
+    /// A proved local Settings choice for this process only, never saved.
+    pub(crate) gpu_explicit:Option<(smooth_core::gpu::Adapter,smooth_core::gpu_metrics::AdapterId)>,
     pub cpu: VecDeque<f32>,
-    /// The load of the graphics card that is shown.
-    pub gpu: smooth_core::gpu::Past,
     pub traffic: VecDeque<(f32, f32)>,
-    /// Those to choose from, as they were when somebody last wanted to.
-    pub adapters: Vec<os::stats::Adapter>,
     pub top: Vec<os::stats::Process>,
+    pub(crate) top_location_scope:Option<(u64,bool)>,
 
+    pub reminders:Vec<(i64,String)>,
     pub notes: Vec<os::notify::Note>,
     pub notes_denied: bool,
-    /// The sender whose notifications are all listed.
-    pub unfolded: Option<String>,
+    pub notes_lease: Option<u64>,
     pub toast: Option<Toast>,
     /// The threads of T3 Code, once they are known.
     pub agents: Option<Vec<Agent>>,
     pub code: Option<Code>,
     pub shot: Option<Shot>,
     pub volume_until: Option<Instant>,
-    /// The app whose volume the pill shows, and how loud it is, if it is not that of everything.
-    pub louder: Option<(String, f32)>,
-    /// A new song, or one that was stopped or went on, is shown until then.
-    pub song_until: Option<Instant>,
-    /// Until then the pill of an upright bar lies down for what has begun, see `pill_news`.
-    pub told_until: Option<Instant>,
-    /// The screen where a panel is open in the place an upright pill would lie down in.
-    pub no_place: Cell<Option<isize>>,
-    /// The words of the song that plays. None of them can be known, too; `None` means nobody has said yet.
-    pub lyrics: Option<Arc<[Line]>>,
-    /// The brightness, 0–1, after its keys were pressed, and until when the pill shows it.
-    pub light: Option<(f32, Instant)>,
-    pub hint: Option<Hint>,
-    pub keys: Option<Keys>,
-    /// How bright the panel is in percent, if Windows tells.
-    pub bright: Option<u8>,
+    pub lock_key_hint: Option<(os::keys::LockHintEvent,Instant)>,
     pub tray: Vec<os::tray::Icon>,
-    pub tray_drag: Option<TrayDrag>,
+    pub tray_paths:Vec<String>,
+    pub tray_keys: smooth_core::tray_keys::Keys,
+    pub tray_access_generation: u64,
 
     pub weather: Option<Weather>,
-    /// The day whose hours the weather shows.
-    pub forecast: usize,
-    pub towns: Vec<Town>,
+    pub weather_detail: smooth_core::feeds::ForecastDetail,
+    pub towns: TownSearch,
+    pub calendar_busy:bool,
+    agenda_edit_generation:u64,
+    pub cleared_calendar:Vec<smooth_core::calendar_reminders::NoticeKey>,
+    pub calendar_notices: Vec<smooth_core::calendar_reminders::Notice>,
+    pub calendar_sources:Vec<Option<smooth_core::calendar_sync::CopyKind>>,
     pub events: Vec<Event>,
+    pub local_calendar: crate::calendar_file::Preview,
+    pub hidden_events: Vec<HiddenEvent>,
     pub own: Vec<OwnEvent>,
     pub todos: Vec<Todo>,
     pub stash: Stash,
     pub screen: ScreenTime,
-    pub habits: Habits,
     pub accounts: Vec<Plan>,
     pub found: crate::jobs::Found,
     pub github: Vec<(Date, u8, u32)>,
+    pub resume:crate::resume::Session,
+    pub tour:bool,
     pub update: Update,
-    /// A small picture of the desktop of each screen.
-    pub desktops: std::collections::HashMap<isize, Rc<Bitmap>>,
-    /// The virtual desktops, known while the bar has something to do with them.
-    pub desks: os::desks::Desks,
+    pub wallpaper: Option<Rc<Bitmap>>,
     pub wallpapers: Vec<String>,
     pub recent: Vec<(String, String)>,
     pub timer: Option<Timer>,
+    /// Process-local only, never persisted to the old timer JSON.
+    pub timer_revision:u64,
 
     // The interface itself.
     pub tab: Tab,
     pub day: Date,
     pub month: bool,
+    pub center_page: usize,
+    pub agenda_page: usize,
     pub drafts: BTreeMap<Field, TextBox>,
     pub field: Option<Field>,
+    pub browsing: bool,
+    pub rank: Rank,
+    pub opens: HashMap<String, u64>,
     pub results: Vec<Hit>,
-    pub start_folder: Option<u32>,
-    /// The folders that are open in the list of all apps.
-    pub open_folders: std::collections::BTreeSet<String>,
-    pub pin_drag: Option<smooth_core::start::Drag>,
+    /// Changes on a new query/rank/browsing session, not async reorder.
+    pub search_generation: u64,
     /// What the list of copied things shows, and which part of them.
     pub clips: Vec<u64>,
+    pub(crate) clip_qr: Option<crate::clips::QrPreview>,
+    pub(crate) clip_ocr: smooth_core::image_ocr::Session,
     pub sort: Sort,
-    /// Which of them, in search, in that list and in the switcher.
+    /// Which of them, in search or the clipboard list.
     pub selected: usize,
-    /// What is selected in that list has all the room.
-    pub peek: bool,
-    /// Whether Windows can read words in pictures; asked when it first matters.
-    pub reads: Option<bool>,
     pub screen_day: i64,
-    /// The network whose password is asked for.
-    pub wifi_ask: Option<String>,
-    /// Whether that password can be read while it is typed.
-    pub wifi_show: bool,
-    /// The network in use, when it was clicked.
-    pub wifi_open: Option<String>,
-    /// The network that is forgotten if somebody says yes.
-    pub wifi_forget: Option<String>,
+    pub wifi_ask: Option<WifiPrompt>,
+    pub wifi_prompt_serial: u64,
     pub switch: Vec<isize>,
-    /// The window under the pointer in the switcher.
-    pub pointed: Option<isize>,
+    /// Independent Alt+Tab selection; no-selection is valid while the gesture stays open.
+    pub switch_selected: usize,
     pub monitor: isize,
     /// The main one of the screens with a bar.
     pub main: isize,
-    /// All screens with a bar.
-    pub bars: Vec<isize>,
-    /// All that are connected, the main one first, with a bar or without.
-    pub displays: Vec<Display>,
-    /// The one the settings are changed for, if not for all of them.
-    pub only: Option<String>,
-    /// Where the slider for the size is, until everything is that large.
-    pub size: Option<f32>,
-    /// The only screen that tells about the newest notification or code; none if all of them do.
-    pub told_on: Option<isize>,
+    pub(crate) display_profiles: smooth_core::display_profiles::Topology,
+    /// Ephemeral exact side admission per composed monitor. Requested Mount
+    /// stays in config; an unfit side keeps the old horizontal layout.
+    pub(crate) side_layouts:BTreeMap<isize,crate::layout::SideLayout>,
+    pub(crate) side_layout_revision:u64,
     pub claude_ready: bool,
     pub autostart: bool,
-    /// This is the copy that `--install` made.
-    pub installed: bool,
-    /// How far the settings were moved from the middle of the screen.
-    pub settings_at: (f32, f32),
 }
 
-/// A screen, as the settings list it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Display {
-    pub monitor: isize,
-    /// Stays the same when the computer or the screen starts again.
-    pub key: String,
-    pub name: String,
-}
-impl Display {
-    /// Two of the same make get a number, from left to right.
-    pub fn list(all: &[os::util::Monitor], names: &HashMap<String, os::util::MonitorName>) -> Vec<Display> {
-        let name = |m: &os::util::Monitor| match names.get(&m.name) {
-            Some(n) if !n.label.is_empty() => n.label.clone(),
-            _ => tr("Screen {}").replace("{}", m.name.trim_start_matches(|c: char| !c.is_ascii_digit())),
-        };
-        let path = |m: &os::util::Monitor| names.get(&m.name).map(|n| &n.path);
-        let display = |m: &os::util::Monitor| {
-            let label = name(m);
-            let same = || all.iter().filter(|o| name(o) == label);
-            let before = same().filter(|o| (o.x, o.y) < (m.x, m.y)).count();
-            Display {
-                monitor: m.id,
-                // Some virtual screens share one path. Their names in Windows are different.
-                key: path(m).filter(|p| all.iter().filter(|o| path(o) == Some(*p)).count() == 1).unwrap_or(&m.name).clone(),
-                name: if same().count() > 1 { format!("{label} ({})", before + 1) } else { label },
-            }
-        };
-        all.iter().map(display).collect()
-    }
+pub(crate) fn unresolved_window(id: &str) -> bool { id.starts_with("smooth:unresolved-window:") }
+
+fn cached_native_start(bar: &smooth_core::config::Bar) -> Option<smooth_core::pins::StartLayout> {
+    if bar.start_protect_legacy && bar.start_native_seen.is_none() { return None; }
+    let seen = bar.start_native_seen.as_deref()?;
+    Some(smooth_core::pins::observed_start_layout(seen,
+        bar.start_native_folders_seen.as_ref().unwrap_or(&bar.folders),
+        &bar.start_local_added, &bar.start_local_hidden))
 }
 
-/// A row in the list of notifications.
-pub struct NoteRow {
-    /// Which one it is.
-    pub i: usize,
-    /// The older ones of the same sender.
-    pub behind: Vec<u32>,
-    /// What unfolds them, on the newest one.
-    pub group: Option<String>,
-    /// All of that sender are listed.
-    pub open: bool,
-}
 impl State {
+    pub(crate) fn disk_activity_enabled(&self)->bool{
+        self.cfg.bar.order.contains(&Island::Disk)&&self.cfg.bar.disk==smooth_core::config::DiskShows::Activity
+    }
+    pub(crate) fn disk_activity_rows(&self)->impl Iterator<Item=os::stats::ActivityVolume>+'_ {
+        self.stats.disks.iter().filter_map(|d|d.activity_identity.filter(|id|id.letter()==d.letter&&d.busy.is_some_and(|v|v.is_finite()&&(0.0..=1.0).contains(&v))))
+    }
+    pub(crate) fn disk_activity_edit(&self,monitor:isize,pick:crate::disk_activity_choice::Pick)->Option<crate::disk_activity_choice::Edit>{
+        if !self.disk_activity_enabled()||self.display_profiles.pending()||self.display_profiles.key(monitor).is_none(){return None;}
+        self.disk_choice.bind(monitor,pick,self.disk_activity_rows())
+    }
+    pub(crate) fn disk_activity_edit_current(&self,edit:crate::disk_activity_choice::Edit)->bool{
+        self.disk_activity_edit(edit.monitor,edit.pick)==Some(edit)
+    }
+    pub(crate) fn disk_activity_selected(&self)->Option<os::stats::ActivityVolume>{
+        if !self.disk_activity_enabled(){return None;}
+        match self.disk_choice.selected(){crate::disk_activity_choice::Pick::First=>None,crate::disk_activity_choice::Pick::Volume(target)=>Some(target)}
+    }
+    pub(crate) fn disk_bar_sample(&self)->Option<&os::stats::Disk>{
+        if self.disk_activity_selected().is_none(){return self.stats.disks.first();}
+        let target=self.disk_choice.visible_volume(self.disk_activity_rows())?;
+        self.stats.disks.iter().find(|d|d.activity_identity==Some(target)&&d.letter==target.letter()
+            &&d.busy.is_some_and(|v|v.is_finite()&&(0.0..=1.0).contains(&v)))
+    }
+    pub(crate) fn group_brightness_target(&self,monitor:isize)->Option<crate::brightness_group::Target>{
+        if !self.cfg.general.group_brightness||self.display_profiles.pending(){return None;}
+        let visible=self.display_profiles.entries().iter().map(|(id,_)|self.display_profiles.key(*id).map(|name|(*id,name.to_owned()))).collect::<Option<Vec<_>>>()?;
+        self.brightness_group.target(monitor,visible,self.brightness_epoch,&self.brightness_measured)
+    }
+    pub(crate) fn group_brightness_apply_current(&self,apply:&crate::brightness_group::Apply)->bool{
+        self.group_brightness_target(apply.target.monitor).is_some_and(|target|self.brightness_group.apply_current(&target,apply))
+    }
+    pub fn pause_wave_for_saver(&self)->bool{
+        smooth_core::saver_decoration::pause_wave(self.cfg.general.pause_wave_on_saver,self.power_saver)
+    }
+    pub fn retire_timer_actions(&mut self){self.timer_revision=self.timer_revision.wrapping_add(1);}
+    pub fn timer_preset(&self,minutes:u16,menu:bool)->Option<smooth_core::timer_presets::Start>{
+        smooth_core::timer_presets::Start::bind(&self.cfg.home.timer_presets,self.cfg.home.timer,self.timer.is_some(),self.timer_revision,minutes,menu)
+    }
+    pub fn timer_preset_current(&self,target:smooth_core::timer_presets::Start)->bool{
+        self.timer_preset(target.minutes,target.menu)==Some(target)
+    }
+    pub fn timer_preset_menu_current(&self,revision:u64)->bool{
+        let values=&self.cfg.home.timer_presets;
+        self.cfg.home.timer&&self.timer.is_none()&&self.timer_revision==revision&&smooth_core::timer_presets::valid(values)&&smooth_core::timer_presets::uses_menu(values)
+    }
+    pub fn timer_extension(&self,now:Instant)->Option<TimerExtension>{
+        self.timer.as_ref()?.extension(self.timer_revision,now)
+    }
+    pub(crate) fn retire_gpu_select(&mut self){self.gpu_select_revision=self.gpu_select_revision.saturating_add(1);}
+    pub(crate) fn gpu_select(&self,monitor:isize,pick:smooth_core::gpu::Pick)->Option<smooth_core::gpu::Select>{
+        if !self.cfg.bar.order.contains(&Island::Gpu)||self.display_profiles.pending()||self.display_profiles.key(monitor).is_none(){return None;}
+        smooth_core::gpu::Select::bind(self.gpu_select_revision,monitor,self.gpu_select_lease,self.cfg.bar.gpu,pick,self.gpu.cards.iter().map(|c|(c.id,c.key)))
+    }
+    pub(crate) fn gpu_select_current(&self,edit:smooth_core::gpu::Select)->bool{
+        self.gpu_select(edit.monitor,edit.pick)==Some(edit)
+    }
+    pub(crate) fn gpu_explicit_id(&self)->Option<smooth_core::gpu_metrics::AdapterId>{
+        self.gpu_explicit.filter(|(key,_)|self.cfg.bar.gpu==smooth_core::gpu::Selection::Card(*key)).map(|(_,id)|id)
+    }
+    pub fn gpu_top_reset(&mut self) {
+        self.retire_gpu_select();
+        self.gpu=Default::default();
+        self.gpu_past=Default::default();
+    }
+
+    pub(crate) fn retire_battery_edits(&mut self){
+        self.battery_edit_generation=self.battery_edit_generation.saturating_add(1);
+    }
+    pub fn bar_colour_default(&self) -> Color {
+        use smooth_core::color::rgb;
+        if self.pal.dark { Color::BLACK } else { rgb(0xe8eaf3) }
+    }
+    pub fn bar_colour(&self) -> Color {
+        Color::parse(&self.cfg.bar.background).unwrap_or_else(|| self.bar_colour_default())
+    }
+    pub fn island_palette(&self) -> Palette {
+        let custom=Color::parse(&self.cfg.bar.panel_color);
+        if !self.cfg.bar.flat_bar && custom.is_none() {return self.pal;}
+        let base=custom.unwrap_or_else(||self.bar_colour());
+        let dark = base.contrast(Color::WHITE) >= base.contrast(Color::BLACK);
+        let mut p = Palette::new(dark, self.pal.accent, self.cfg.look.tint);
+        p.solid = base;
+        p.tint = (base, base);
+        p
+    }
     pub fn new(cfg: Config, look: os::util::SystemLook) -> State {
         let accent = smooth_core::color::rgb(0x7aa2f7);
-        let now = os::util::local_now();
+        let now_utc=os::util::now();
+        let now=os::util::to_local(now_utc);
+        let native_start_view = cached_native_start(&cfg.bar);
         State {
-            resume:Default::default(), extra:Default::default(),
-            book:Default::default(),
+            book:Default::default(),discord_speaking:false,discord:None,discord_hover:None,
+            layout_code:os::util::layout_code(),
+            layout_hint:Default::default(),
             pal: Palette::new(true, accent, cfg.look.tint),
             cfg,
+            config_save_pending:false,
+            elevated_input_status: ElevatedInputStatus::Idle,
+            ctrl_esc_gate: Default::default(),
             look,
-            rtl: false,
-            week: 0,
-            contrast: None,
             accent,
+            previous_palette: None,
+            settings_file:Default::default(),
+            theme_share_revisions: Default::default(),
+            diagnostics: Default::default(),
+            choosing_project: false,
+            advanced_look:false,
+            colour_edits: Default::default(),
+            settings_choice: None,
+            status_selected: None,
+            workspace_observation:None,
+            workspace_suggestion_dismissed:None,
+            workspace_suggestion_revision:1,
+            panel_merge_source:None,
+            panel_merge_undo:None,
+            panel_merge_revision:1,
+            panel_merge_preview_revision:1,
+            settings_scale: None,
+            settings_at: None,
             now,
+            now_utc,
+            status_short_date: Default::default(),
+            regional_clock_digits: None,
+            desktop_index: None,
             user: String::new(),
-            fonts: vec![],
-            user_picture: None,
+            current_user_picture: false,
+            pin_drag: None,
+            folder: None,
+            naming: None,
             apps: vec![],
+            catalog_partial:false,
+            catalog_native_partial:false,
+            catalog_ambiguous:HashSet::new(),
             wins: vec![],
-            away: vec![],
             owner: Default::default(),
-            left_out: vec![],
             names: Default::default(),
-            profiles: Default::default(),
             active: 0,
             attention: Default::default(),
-            blinking: Default::default(),
-            closed: vec![],
-            opened: vec![],
-            badges: Default::default(),
-            progress: Default::default(),
-            numbers: Default::default(),
             agents: None,
             tasks: vec![],
-            jumps: vec![],
-            in_tray: false,
+            recent_label_view:Default::default(),
+            hibernate_offers:Default::default(),
             order: vec![],
             taskbar_pins: vec![],
+            native_pin_status: Default::default(),
+            native_taskbar_loaded: false,
+            native_start_status: Default::default(),
+            native_start: None,
+            native_start_view,
             shortcuts: vec![],
+            browser_profiles: os::apps::BrowserProfiles::default(),
             icons: Default::default(),
             wanted: Default::default(),
+            music_offset: [0; 3],music_scroll_extent:None,
+            spotify: Default::default(),
+            spotify_pending:None,spotify_action_note:None,
+            spotify_volume: Default::default(),
             track: None,
-            silent: None,
+            seek_preview: None,
+            media_source: 0,
+            pill_media_hover:None,
             players: vec![],
             cover: None,
             levels: Default::default(),
             sound: Default::default(),
-            mixer: false,
+            sound_endpoint_menu: None,
+            app_output_menu: None,
+            sound_control_generation: 1,
             net: Default::default(),
+            radio_devices: None,
+            battery_history: Default::default(),
+            battery_edit_generation:1,
+            headsetcontrol_status: Default::default(),
             battery: None,
-            saver: 0,
-            can_hibernate: false,
+            power_saver:None,
             screens: vec![],
+            brightness_measured: vec![],
+            brightness_epoch: 0,
+            brightness_group: Default::default(),
             mode: None,
-            all_dark: false,
-            night: None,
+            power_choices_ready: false,
             plans: vec![],
-            drives: vec![],
-            ejecting: vec![],
             in_use: Default::default(),
-            keyboard: Default::default(),
-            keyboard_until: None,
             stats: Default::default(),
-            cpu: Default::default(),
+            disk_choice: Default::default(),
             gpu: Default::default(),
+            gpu_past: Default::default(),
+            gpu_select_revision:1,
+            gpu_select_lease:None,
+            gpu_explicit:None,
+            cpu: Default::default(),
             traffic: Default::default(),
-            adapters: vec![],
             top: vec![],
+            top_location_scope:None,
+            reminders:vec![],
             notes: vec![],
             notes_denied: false,
-            unfolded: None,
+            notes_lease: None,
             toast: None,
             code: None,
             shot: None,
             volume_until: None,
-            louder: None,
-            song_until: None,
-            told_until: None,
-            no_place: Cell::new(None),
-            lyrics: None,
-            light: None,
-            hint: None,
-            keys: None,
-            bright: None,
+            lock_key_hint: None,
             tray: vec![],
-            tray_drag: None,
+            tray_paths:vec![],
+            tray_keys: Default::default(),
+            tray_access_generation: 1,
             weather: None,
-            forecast: 0,
-            towns: vec![],
+            weather_detail: Default::default(),
+            towns: Default::default(),
             events: vec![],
+            local_calendar: Default::default(),
+            calendar_busy:false,calendar_sources:vec![],cleared_calendar:vec![],calendar_notices:vec![],
+            agenda_edit_generation:1,
+            hidden_events: vec![],
             own: vec![],
             todos: vec![],
             stash: Default::default(),
             screen: Default::default(),
-            habits: Default::default(),
             accounts: vec![],
             found: Default::default(),
             github: vec![],
+            resume:Default::default(),
+            tour:false,
             update: Update::default(),
-            desktops: Default::default(),
-            desks: Default::default(),
+            wallpaper: None,
             wallpapers: vec![],
             recent: vec![],
             timer: None,
+            timer_revision:0,
             tab: Tab::Stash,
             day: Date::of(now),
             month: false,
+            center_page: 0,
+            agenda_page: 0,
             drafts: Default::default(),
             field: None,
+            browsing: false,
+            rank: Rank::Relevant,
+            opens: HashMap::new(),
             results: vec![],
-            start_folder: None,
-            open_folders: Default::default(),
-            pin_drag: None,
+            search_generation: 0,
             clips: vec![],
+            clip_qr: None,
+            clip_ocr: Default::default(),
             sort: Sort::All,
             selected: 0,
-            peek: false,
-            reads: None,
             screen_day: 0,
             wifi_ask: None,
-            wifi_show: false,
-            wifi_open: None,
-            wifi_forget: None,
+            wifi_prompt_serial: 0,
             switch: vec![],
-            pointed: None,
+            switch_selected: crate::switch_session::NO_SELECTION,
             monitor: 0,
             main: 0,
-            bars: vec![],
-            displays: vec![],
-            only: None,
-            size: None,
-            told_on: None,
+            display_profiles: Default::default(),
+            side_layouts:Default::default(),
+            side_layout_revision:0,
             claude_ready: false,
             autostart: false,
-            installed: false,
-            settings_at: (0.0, 0.0),
         }
-    }
-    /// Whether things move, or are where they belong at once.
-    pub fn moves(&self) -> bool {
-        match self.cfg.look.animations {
-            Animations::Windows => self.look.animations,
-            Animations::On => true,
-            Animations::Off => false,
-        }
-    }
-    /// Whether to go easy on the battery: calm, with the wallpaper as glass, and nothing that keeps moving.
-    pub fn saving(&self) -> bool {
-        match self.cfg.look.saving {
-            Saving::Windows => self.saver != 0,
-            Saving::Always => true,
-            Saving::Never => false,
-        }
-    }
-    /// The colours for everything.
-    pub fn colour(&mut self, dark: bool, accent: Color) {
-        if let Some(c) = self.contrast {
-            self.pal = Palette::contrast(c);
-            return;
-        }
-        let look = &self.cfg.look;
-        self.pal = Palette::new(dark, accent, look.tint);
-        let line = match look.border {
-            Border::Normal => return,
-            Border::Clear if dark => Color::WHITE.alpha(0.45),
-            Border::Clear => Color::BLACK.alpha(0.30),
-            Border::Off => Color::WHITE.alpha(0.0),
-        };
-        self.pal.rim = (line, line.alpha(line.a * 0.6));
     }
     pub fn today(&self) -> Date {
         Date::of(self.now)
@@ -1029,65 +1405,125 @@ impl State {
             Clock::H12 => false,
         }
     }
-    /// The day weeks begin with: 0 = Monday … 6 = Sunday.
-    pub fn first_day(&self) -> usize {
-        use smooth_core::config::Week;
-        match self.cfg.general.week {
-            Week::Auto => self.week,
-            Week::Monday => 0,
-            Week::Saturday => 5,
-            Week::Sunday => 6,
-        }
-    }
     pub fn clock(&self, minutes: i64) -> String {
         smooth_core::date::clock(minutes, self.h24())
     }
-    /// Whether dots stand for what is typed here.
-    pub fn masked(&self, f: Field) -> bool {
-        f == Field::WifiPassword && !self.wifi_show
+    pub fn begin_wifi_prompt(&mut self,adapter:u64,ssid:String)->Option<WifiPrompt>{
+        let serial=self.wifi_prompt_serial.checked_add(1)?;
+        let prompt=WifiPrompt{ssid,adapter,serial};
+        if !prompt.matches(&self.net){return None;}
+        self.wifi_prompt_serial=serial;self.wifi_ask=Some(prompt.clone());Some(prompt)
     }
-    /// The time at `secs` as the bar shows it.
-    pub fn bar_clock(&self, secs: i64) -> String {
-        if self.cfg.status.seconds {
-            smooth_core::date::clock_seconds(secs, self.h24())
-        } else {
-            self.clock(smooth_core::date::minutes(secs))
+    pub fn wifi_prompt_current(&self,prompt:&WifiPrompt)->bool{self.wifi_ask.as_ref()==Some(prompt)&&prompt.matches(&self.net)}
+    pub fn invalidate_tray_access(&mut self) {self.tray_access_generation=self.tray_access_generation.wrapping_add(1);}
+    pub fn field_for_action(&self,act:&Act)->Option<Field>{
+        match act{
+            Act::Field(f) if *f!=Field::WifiPassword=>Some(*f),
+            Act::WifiPasswordField(prompt) if self.wifi_prompt_current(prompt)=>Some(Field::WifiPassword),
+            _=>None,
         }
     }
-    /// A day in the calendar that months go by. `None` for the Gregorian one, about which nobody needs to be asked.
-    fn dated(&self, day: Date) -> Option<Rc<Day>> {
-        let of = self.cfg.general.calendar;
-        (of != Calendar::Gregorian).then(|| os::calendars::day(of, day))?
+    /// Only the live clock uses the seconds preference; event times use clock().
+    pub fn current_clock(&self) -> String {
+        smooth_core::date::wall_clock(self.now, self.h24(), self.cfg.general.clock_seconds)
     }
-    /// And in the second one, if there is one.
-    pub fn second(&self, day: Date) -> Option<Rc<Day>> {
-        let of = self.cfg.general.second_calendar;
-        (of != self.cfg.general.calendar).then(|| os::calendars::day(of, day))?
+    pub(crate) fn bar_digits(&self)->Option<smooth_core::clock_digits::RegionalClockDigits>{
+        if !self.cfg.general.regional_clock_digits{return None;}
+        let language=self.cfg.general.language.resolve(self.look.language);
+        self.regional_clock_digits.filter(|set|set.matches(language))
     }
-    /// `24`, `Thursday, December 24` and `December 2026`, in the calendar in use.
-    pub fn day_number(&self, day: Date) -> String {
-        self.dated(day).map_or_else(|| day.d.to_string(), |d| d.number.clone())
+    pub(crate) fn bar_number_text(&self,text:String)->String{
+        if let Some(set)=self.bar_digits(){set.show(&text)}else{text}
     }
-    pub fn long_date(&self, day: Date) -> String {
-        self.dated(day).map_or_else(|| i18n::long_date(day), |d| i18n::weekday_and_day(day.weekday(), &d.number, &d.month))
+    pub(crate) fn bar_clock(&self)->String{self.bar_number_text(self.current_clock())}
+    pub fn status_date(&self) -> String {
+        let day = self.today();
+        let date=smooth_core::date::status_date(day, self.cfg.general.status_date, || {
+            let mut cache = self.status_short_date.borrow_mut();
+            if let Some((cached_day, at, value)) = cache.as_ref() {
+                // The sample is stable throughout measurement and painting.
+                if *cached_day == day && self.now_utc.checked_sub(*at).is_some_and(|age| (0..30).contains(&age)) {
+                    return value.clone();
+                }
+            }
+            let value = os::util::system_short_date(day);
+            *cache = Some((day, self.now_utc, value.clone()));
+            value
+        });
+        self.bar_number_text(date)
     }
-    pub fn month_year(&self, day: Date) -> String {
-        self.dated(day).map_or_else(|| i18n::month_year(day), |d| i18n::month_and_year(&d.title, &d.year))
+    pub fn invalidate_status_date(&self) -> bool {
+        use smooth_core::config::DateShows;
+        self.status_short_date.borrow_mut().take();
+        matches!(self.cfg.general.status_date, DateShows::Windows | DateShows::Full)
     }
-    /// The first day of the month a day is in, and how many days that has.
-    pub fn month_of(&self, day: Date) -> (Date, i64) {
-        calendars::month(day, |d| self.dated(d)?.number.parse().ok()).unwrap_or((Date::new(day.y, day.m, 1), day.month_len() as i64))
+    pub fn retire_workspace_suggestion_edits(&mut self){
+        self.workspace_suggestion_revision=self.workspace_suggestion_revision.saturating_add(1);
     }
-    /// Today as the bar would show it.
-    pub fn bar_date(&self, how: DateShows) -> String {
-        let (day, d) = (self.today(), smooth_core::i18n::weekday_alone(self.today().weekday()));
-        // Windows writes a date in the calendar of the region, which may be another one.
-        let short = || self.dated(day).map_or_else(|| os::util::short_date(day), |d| d.digits.clone());
-        match how {
-            DateShows::Day => format!("{d} {}", self.day_number(day)),
-            DateShows::Windows => short(),
-            DateShows::Full => format!("{d} {}", short()),
-            DateShows::Off => String::new(),
+    pub fn observe_workspace_topology(&mut self,next:Option<smooth_core::workspace_suggestions::Observation>)->bool {
+        if self.workspace_observation==next{return false;}
+        if let Some(obs)=next.as_ref(){
+            if self.workspace_suggestion_dismissed.as_ref().is_some_and(|d|!d.same_observation(obs)){self.workspace_suggestion_dismissed=None;}
+        }
+        // Unknown/partial observations freeze suggestions and retire old
+        // UI actions, but cannot undo the user's manual dismissal.
+        self.workspace_observation=next;
+        self.retire_workspace_suggestion_edits();true
+    }
+    /// Manual profile selection/undo wins until the native topology changes
+    /// or the user deliberately binds/enables the feature again.
+    pub fn dismiss_current_workspace_suggestion(&mut self){
+        use smooth_core::workspace_suggestions::Dismissed;
+        if let Some(obs)=&self.workspace_observation{if let Some(rule)=self.cfg.workspace_suggestions.matched(obs){
+            self.workspace_suggestion_dismissed=Some(Dismissed::current(obs,rule));
+        }}
+        self.retire_workspace_suggestion_edits();
+    }
+    pub fn retire_panel_merge(&mut self){
+        self.panel_merge_revision=self.panel_merge_revision.saturating_add(1);
+        self.clear_panel_merge_source();
+        self.panel_merge_undo=None;
+    }
+    pub fn clear_panel_merge_source(&mut self){
+        self.panel_merge_preview_revision=self.panel_merge_preview_revision.saturating_add(1);
+        self.panel_merge_source=None;
+    }
+    pub fn select_panel_merge_source(&mut self,id:u16){
+        self.clear_panel_merge_source();
+        self.panel_merge_source=smooth_core::panel_merge::Selection::bind(&self.cfg.bar,id,self.panel_merge_preview_revision);
+    }
+    pub(crate) fn clear_colour_edit(&mut self, key: ColourSetting) {
+        self.colour_edits[key as usize] = None;
+    }
+    pub(crate) fn clear_colour_edits(&mut self) {
+        self.colour_edits = Default::default();
+    }
+    pub(crate) fn retain_current_colour_edits(&mut self) {
+        // Retire changed RGB values at each settings transaction, even if a
+        // later transaction changes the value back to the same hex.
+        for key in ColourSetting::ALL {
+            let edit = &mut self.colour_edits[key as usize];
+            if edit.as_ref().is_some_and(|e| key.stored(&self.cfg) != e.hex) {
+                *edit = None;
+            }
+        }
+    }
+
+    pub fn retire_theme_share(&mut self) {
+        self.settings_file.retire_view();
+        self.theme_share_revisions.retire_all();
+        self.previous_palette=None;
+    }
+    pub fn theme_share_changed(&mut self, previous:&Config) {
+        if previous!=&self.cfg{self.settings_file.configuration_changed();}
+        if previous.bar.displays!=self.cfg.bar.displays||previous.bar.all_screens!=self.cfg.bar.all_screens
+            ||previous.previous_workspace!=self.cfg.previous_workspace {
+            self.retire_theme_share();
+        } else {
+            self.theme_share_revisions.changed(previous,&self.cfg);
+            if self.previous_palette.as_ref().is_some_and(|undo|!undo.current(&self.cfg,self.theme_share_revisions.get(undo.full()))) {
+                self.previous_palette=None;
+            }
         }
     }
     pub fn draft(&self, f: Field) -> &str {
@@ -1101,7 +1537,19 @@ impl State {
     }
     /// The picture for an app or file, or nothing yet; a missing one is asked for.
     pub fn icon(&self, key: &str) -> Option<Rc<Bitmap>> {
-        let key = self.profile(key).map_or(key, |p| if p.icon.is_empty() { &p.app } else { &p.icon });
+        if !self.face_authorized(key) || unresolved_window(key) { return None; }
+        // Use the ordinary local browser icon, not an arbitrary .lnk icon
+        // reference which could be remote. Profile IDs stay distinct in UI.
+        let browser_key;
+        let key = if self.browser_profiles.claimed(key) {
+            match self.browser_launch(key) {
+                os::apps::ProfileLaunch::Ready(p) => {
+                    browser_key = format!("{}{}", crate::icons::BROWSER, p.executable());
+                    browser_key.as_str()
+                },
+                _ => return None,
+            }
+        } else { key };
         let icons = self.icons.borrow();
         match icons.get(key) {
             Some(i) => i.clone(),
@@ -1111,476 +1559,1246 @@ impl State {
             }
         }
     }
-    /// The picture for an app: the one chosen for it, or its own as long as that one is not there.
-    pub fn app_icon(&self, id: &str) -> Option<Rc<Bitmap>> {
-        self.cfg.bar.icons.get(id).and_then(|p| self.icon(p)).or_else(|| self.icon(id))
+    /// The existing custom-aware bar/Start/search paths keep the selected
+    /// setting, but show the same exact app's own icon while it is missing.
+    pub(crate) fn app_icon(&self,id:&str)->Option<Rc<Bitmap>>{
+        let chosen=self.cfg.bar.icons.get(id).map(String::as_str);
+        if chosen.is_some()&&(unresolved_window(id)||!self.catalog_id_unambiguous(id)){return None;}
+        crate::icons::app_icon_with_choice(id,chosen,|key|self.icon(key))
     }
     /// The app behind a notification. Some programs send theirs under a name of their own.
+    /// Keep the original Windows identity for permission checks and dismissal.
+    /// Redact before requesting an avatar, presenting an accessible label or detecting codes.
+    pub fn display_note<'a>(&self,n:&'a os::notify::Note)->std::borrow::Cow<'a,os::notify::Note>{
+        if self.cfg.alerts.mask_codes && smooth_core::codes::find(&format!("{}\n{}",n.title,n.body)).is_some(){
+            let mut shown=n.clone();
+            shown.title=n.app.clone();
+            shown.body="******".into();
+            return std::borrow::Cow::Owned(shown);
+        }
+        std::borrow::Cow::Borrowed(n)
+    }
+    pub fn present_note(&self, n:&mut os::notify::Note)->bool {
+        use smooth_core::messenger::{mode,Preview};
+        let Some((app,preview))=mode(&self.cfg.alerts.messengers,&n.aumid,&n.app) else{return true;};
+        if preview!=Preview::Message {
+            n.title=app.into();
+            n.body=smooth_core::i18n::tr("New activity").into();
+            n.face=None;
+            n.link=None;
+        }
+        preview!=Preview::Off
+    }
+    /// A canonical messenger name is presentation only. Keep the original
+    /// Windows app name and AUMID for existing sender resolution.
+    pub fn note_label<'a>(&self, n: &'a os::notify::Note) -> &'a str {
+        smooth_core::messenger::identify(&n.aumid, &n.app).map_or(n.app.as_str(), |app| app)
+    }
     pub fn sender(&self, n: &os::notify::Note) -> String {
-        self.sender_of(&n.aumid, &n.app)
-    }
-    /// Is nothing to be said about it?
-    pub fn mutes(&self, n: &os::notify::Note) -> bool {
-        let muted = &self.cfg.alerts.muted;
-        muted.contains(&n.aumid) || !muted.is_empty() && muted.contains(&self.sender(n))
-    }
-    pub fn sender_of(&self, id: &str, name: &str) -> String {
+        let (id, name) = (&n.aumid, &n.app);
         let under = |a: &str| id.strip_prefix(a).is_some_and(|r| r.starts_with('.'));
         let app = self.apps.iter().find(|a| a.id == *id).or_else(|| self.apps.iter().filter(|a| under(&a.id)).max_by_key(|a| a.id.len()));
-        app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).to_string()
+        app.or_else(|| self.apps.iter().find(|a| !name.is_empty() && a.name == *name)).map_or(id, |a| &a.id).clone()
     }
-    /// The list of notifications: the newest of each sender with the others behind it. With one sender there is nothing
-    /// to keep apart.
-    pub fn note_rows(&self) -> Vec<NoteRow> {
-        let from: Vec<_> = self.notes.iter().map(|n| format!("{}\n{}\n{}", self.sender(n), n.app, n.source.as_deref().unwrap_or(""))).collect();
-        let groups = smooth_core::toast::groups(&from);
-        let row = |i| NoteRow { i, behind: vec![], group: None, open: false };
-        if groups.len() < 2 {
-            return (0..from.len()).map(row).collect();
+    /// Notification and agent buttons represent a destination, not a taskbar toggle.
+    /// Include windows hidden from the bar, and prefer the active matching window.
+    pub fn focus_app_window(&self, id: &str) -> Option<isize> {
+        if id.is_empty() {
+            return None;
         }
-        let mut out = vec![];
-        for g in groups {
-            let key = &from[g[0]];
-            let open = self.unfolded.as_ref() == Some(key);
-            let behind = g[1..].iter().map(|i| self.notes[*i].id).collect();
-            out.push(NoteRow { behind, group: (g.len() > 1).then(|| key.clone()), open, ..row(g[0]) });
-            if open {
-                out.extend(g[1..].iter().map(|i| NoteRow { open, ..row(*i) }));
-            }
-        }
-        out
+        self.wins.iter()
+            .filter(|w| {
+                if self.known_browser_profile(id) { return self.browser_window_live(id, w); }
+                self.owner.get(&w.hwnd).is_some_and(|a| a.eq_ignore_ascii_case(id)) || w.aumid.eq_ignore_ascii_case(id) || w.exe.eq_ignore_ascii_case(id)
+            })
+            .min_by_key(|w| (w.hwnd != self.active, w.minimized))
+            .map(|w| w.hwnd)
     }
-    /// Is `filed` what Windows made of `balloon`, a message that came with a tray icon? Another app with the same words
-    /// is not meant; a sender that is no app has no name to borrow.
-    pub fn same_message(&self, balloon: &os::notify::Note, filed: &os::notify::Note) -> bool {
-        let from = self.sender(filed);
-        (&balloon.title, &balloon.body) == (&filed.title, &filed.body) && (balloon.at - filed.at).abs() <= 5 && (from == self.sender(balloon) || self.app(&from).is_none())
-    }
-    /// The app a program is part of, or else the program itself.
-    pub fn app_of(&self, exe: String) -> String {
-        let apps: Vec<(&str, &str)> = self.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
-        smooth_core::tasks::match_app("", &exe, &apps).map_or(exe, |i| self.apps[i].id.clone())
-    }
+
     pub fn app_name(&self, id: &str) -> String {
+        if unresolved_window(id) {
+            if let Some(w) = self.wins.iter().find(|w| self.owner.get(&w.hwnd).is_some_and(|owner| owner == id)) { return w.title.clone(); }
+            // A retiring pane can still hold an old neutral task key. Its
+            // accessible label is not an executable name or a raw HWND/PID.
+            return smooth_core::i18n::tr("Open window").into();
+        }
+        if let Some(p) = self.browser_profiles.display(id) {
+            return format!("{} ({})", os::util::file_stem(p.shortcut()), p.label());
+        }
         if let Some(a) = self.app(id) {
             return a.name.clone();
         }
-        if let Some(p) = self.profile(id) {
-            return p.name.clone();
-        }
         self.names.get(id).cloned().unwrap_or_else(|| os::util::file_stem(id))
+    }
+    pub fn known_browser_profile(&self, id: &str) -> bool {
+        self.browser_profiles.claimed(id) || self.apps.iter().any(|a| a.id.eq_ignore_ascii_case(id) && a.browser_profile_hint())
+    }
+    pub fn browser_drag_blocked(&self, w: &os::wins::Win) -> bool {
+        if self.known_browser_profile(&w.aumid) { return true; }
+        if !os::apps::profile_browser_executable(&w.exe) { return false; }
+        match os::wins::exact_window_identity(w.hwnd, w.pid) {
+            Some((id, _)) => self.known_browser_profile(&id),
+            None => self.browser_profiles.has_browser_executable(&w.exe),
+        }
+    }
+    pub fn browser_launch(&self, id: &str) -> os::apps::ProfileLaunch<'_> {
+        use os::apps::ProfileLaunch;
+        if unresolved_window(id) { return ProfileLaunch::Blocked; }
+        match self.browser_profiles.launch_for(id, self.native_pin_status, &self.apps) {
+            ProfileLaunch::NotProfile if self.apps.iter().any(|a| a.id.eq_ignore_ascii_case(id) && a.browser_profile_hint()) => ProfileLaunch::Blocked,
+            ProfileLaunch::NotProfile if !id.contains(":\\") && !id.starts_with("steam:")
+                && !self.apps.iter().any(|a| a.id.eq_ignore_ascii_case(id))
+                && (self.pins().iter().any(|p| p.eq_ignore_ascii_case(id))
+                    || self.start_layout().pins.iter().any(|p| p.eq_ignore_ascii_case(id)))
+                && !self.shortcuts.iter().any(|(p, target)| p.eq_ignore_ascii_case(id) && !target.is_empty()) => ProfileLaunch::Blocked,
+            other => other,
+        }
+    }
+    /// A profile action never uses the ordinary executable/owner heuristic.
+    pub fn browser_window_live(&self, id: &str, w: &os::wins::Win) -> bool {
+        let os::apps::ProfileLaunch::Ready(proof) = self.browser_launch(id) else { return false; };
+        proof.matches_window(&w.aumid, &w.exe)
+            && os::wins::exact_window_identity(w.hwnd, w.pid).is_some_and(|(a, e)| proof.matches_window(&a, &e))
+    }
+    pub fn browser_window_owner(&self, w: &os::wins::Win) -> Option<String> {
+        if !self.browser_profiles.claimed(&w.aumid) || !self.browser_window_live(&w.aumid, w) { return None; }
+        let proof = self.browser_profiles.window_for(&w.aumid, &w.exe, self.native_pin_status, &self.apps)?;
+        Some(self.effective_pins().into_iter().find(|p| p.eq_ignore_ascii_case(proof.id())).unwrap_or_else(|| proof.id().into()))
+    }
+    pub fn profile_end_task_blocked(&self, id: &str) -> bool {
+        unresolved_window(id) || self.known_browser_profile(id) || self.wins.iter().any(|w|
+            self.owner.get(&w.hwnd).is_some_and(|a| a.eq_ignore_ascii_case(id))
+                && self.wins.iter().any(|other| other.pid == w.pid && self.known_browser_profile(&other.aumid)))
+    }
+    pub(crate) fn hibernate_target(&self,scope:smooth_core::hibernate::Scope)->Option<smooth_core::hibernate::Target>{
+        if self.cfg.general.hibernate_menu{self.hibernate_offers.target(scope)}else{None}
     }
     pub fn app(&self, id: &str) -> Option<&os::apps::App> {
         self.apps.iter().find(|a| a.id == id)
     }
-    /// The profile of a browser that a button stands for, if it is one without a shortcut on the taskbar.
-    pub fn profile(&self, id: &str) -> Option<&Profile> {
-        self.profiles.get(id).or_else(|| self.cfg.bar.profiles.get(id))
+    /// Repeated raw launcher IDs may describe different commands. Keep
+    /// presentation rows intact, but never let first-match pick an action.
+    pub fn observe_catalog_authority(&mut self,observed:HashSet<String>,partial:bool,native_complete:bool){
+        if partial{self.catalog_ambiguous.extend(observed);}
+        else{self.catalog_ambiguous=observed;}
+        // Even a complete list may contain conflicting raw launchers.
+        // Never rewrite a saved pin or alias to an ambiguous action ID.
+        let conflict=!self.catalog_ambiguous.is_empty();
+        self.catalog_partial=partial||conflict;
+        self.catalog_native_partial=!native_complete||conflict;
+    }
+    pub fn catalog_id_unambiguous(&self,id:&str)->bool{
+        !self.catalog_ambiguous.contains(&id.to_ascii_lowercase()) &&
+            self.apps.iter().filter(|a|a.id.eq_ignore_ascii_case(id)).take(2).count()<=1
+    }
+    pub fn app_action(&self,id:&str)->Option<&os::apps::App>{
+        self.catalog_id_unambiguous(id).then(||self.app(id)).flatten()
+    }
+    /// Never collapse different windows under a conflict-bearing launcher
+    /// identity (including a raw AUMID omitted from a partial catalogue).
+    /// The existing neutral running-only item still supports window actions.
+    pub fn catalog_window_owner(&self,hwnd:isize,aumid:&str,owner:String)->String{
+        if !self.catalog_id_unambiguous(aumid)||!self.catalog_id_unambiguous(&owner){
+            format!("smooth:unresolved-window:{hwnd}")
+        }else{owner}
     }
     pub fn pins(&self) -> &[String] {
-        self.cfg.bar.pins.as_deref().unwrap_or(&self.taskbar_pins)
-    }
-    pub fn start_pins(&self) -> StartPins {
-        self.cfg.bar.start_pins.clone().unwrap_or_else(|| StartPins::from_bar(self.pins()))
-    }
-    pub fn start_folder(&self) -> Option<&Folder> {
-        self.cfg.bar.start_pins.as_ref()?.folder(self.start_folder?)
-    }
-    /// Whether the bar of a screen leaves out what is on the others.
-    fn own_only(&self, monitor: isize) -> bool {
-        let on = self.cfg.bar.apps_on;
-        self.bars.len() > 1 && (on == AppsOn::Own || on == AppsOn::MainAndOwn && monitor != self.main)
-    }
-    /// Whether a window counts as being on a screen. Those on a screen without a bar are with the main one, or no bar had them.
-    fn belongs(&self, w: &os::wins::Win, monitor: isize) -> bool {
-        w.monitor == monitor || monitor == self.main && !self.bars.contains(&w.monitor)
-    }
-    /// The screens that can differ from each other. One alone follows the settings for all of them.
-    pub fn choice(&self) -> &[Display] {
-        if self.cfg.bar.all_screens && self.displays.len() > 1 {
-            &self.displays
+        if self.cfg.bar.native_taskbar_pins && self.native_taskbar_loaded {
+            &self.taskbar_pins
         } else {
-            &[]
+            self.cfg.bar.pins.as_deref().unwrap_or_default()
         }
     }
-    pub fn only(&self) -> Option<&Display> {
-        self.choice().iter().find(|d| Some(&d.key) == self.only.as_ref())
+    /// Legacy projection is only a custom Smooth bar option. A native taskbar never receives
+    /// Start pins (nor the installed catalog), even while waiting for a refreshed snapshot.
+    pub fn effective_pins(&self) -> Vec<String> {
+        let known: Vec<_> = self.apps.iter().map(|a| a.id.as_str()).collect();
+        smooth_core::pins::project(self.pins(), self.cfg.bar.start_pins.as_deref(), &known,
+            !self.cfg.bar.native_taskbar_pins && !self.cfg.bar.native_start_pins && self.cfg.bar.follow_start_pins)
+            .into_iter().filter(|id| !unresolved_window(id)).collect()
     }
-    /// What the settings call a screen.
-    fn key(&self, monitor: isize) -> &str {
-        self.choice().iter().find(|d| d.monitor == monitor).map_or("", |d| &d.key)
+    /// Ordinary user dock pin/unpin. This is a config transaction, not an
+    /// Explorer or Start write. Native following only restores/excludes a
+    /// currently imported pin and preserves the independent custom fallback.
+    pub fn change_dock_pin(&self, cfg: &mut Config, id: &str, on: bool) -> bool {
+        if on && unresolved_window(id) { return false; }
+        if cfg.bar.native_taskbar_pins {
+            if !self.pins().iter().any(|p| p.eq_ignore_ascii_case(id)) { return false; }
+            if on { cfg.bar.allow_dock_pin(id); }
+            else { cfg.bar.exclude_dock_pin(id.into()); }
+        } else {
+            let mut pins = self.pins().to_vec();
+            if on {
+                if !pins.iter().any(|p| p.eq_ignore_ascii_case(id)) { pins.push(id.into()); }
+                cfg.bar.allow_dock_pin(id);
+            } else {
+                pins.retain(|p| !p.eq_ignore_ascii_case(id));
+                if self.following_start_pin(id) { cfg.bar.exclude_dock_pin(id.into()); }
+            }
+            cfg.bar.pins = Some(pins);
+        }
+        true
     }
-    pub fn hide_on(&self, monitor: isize) -> Hide {
-        self.cfg.bar.hide_on(self.key(monitor))
+
+    /// Only imported pins have local exclusions; independent custom pins are
+    /// preserved even if an old native/projection override has the same ID.
+    pub fn dock_pin_excluded(&self, id: &str) -> bool {
+        self.cfg.bar.dock_pin_excluded(id) && (self.cfg.bar.native_taskbar_pins
+            || self.following_start_pin(id) && !self.pins().iter().any(|p| p.eq_ignore_ascii_case(id)))
     }
-    /// The islands of a screen, from left to right.
-    pub fn islands_on(&self, monitor: isize) -> impl Iterator<Item = Island> + '_ {
-        let key = self.key(monitor);
-        self.cfg.bar.islands().filter(move |i| self.cfg.bar.is_on(*i, key))
+    pub fn active_dock_unpins(&self) -> Vec<String> {
+        self.cfg.bar.dock_unpinned.iter().filter(|id| self.dock_pin_excluded(id)).cloned().collect()
+    }
+    pub fn following_start_pin(&self, id: &str) -> bool {
+        !self.cfg.bar.native_taskbar_pins && !self.cfg.bar.native_start_pins && self.cfg.bar.follow_start_pins
+            && self.cfg.bar.start_pins.as_ref().is_some_and(|pins| pins.iter().any(|pin| pin.eq_ignore_ascii_case(id)))
+            && self.apps.iter().any(|app| app.id.eq_ignore_ascii_case(id))
+    }
+    pub fn uses_native_start(&self) -> bool {
+        self.cfg.bar.native_start_pins && self.native_start_view.is_some()
+    }
+    pub fn start_layout(&self) -> smooth_core::pins::StartLayout {
+        if self.cfg.bar.native_start_pins {
+            if let Some(layout) = &self.native_start_view { return layout.clone(); }
+        }
+        smooth_core::pins::StartLayout {
+            pins: self.cfg.bar.start_pins.clone().unwrap_or_default(),
+            folders: self.cfg.bar.folders.clone(),
+        }
+    }
+    /// A cold start can receive the export before the installed catalogue.
+    /// Until then actions on cached tiles must use their saved exact identities.
+    pub fn using_cached_start(&self) -> bool {
+        self.catalog_partial || self.native_start.is_none() || self.apps.is_empty() && self.cfg.bar.start_native_seen.is_some()
+    }
+    pub fn local_start_folders(&self) -> bool {
+        !self.uses_native_start() || if self.using_cached_start() {
+            self.cfg.bar.start_native_folders_seen.is_none()
+        } else {
+            self.native_start.as_ref().is_none_or(|s| s.folders.is_none())
+        }
+    }
+    /// All exact aliases of a visible native pin, so local folder moves do not leave
+    /// another copy behind under the original .lnk identifier.
+    pub fn start_aliases(&self, id: &str) -> Vec<String> {
+        if let Some(source) = self.native_start.as_ref().filter(|_| !self.using_cached_start()) {
+            let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
+            if let Some(record) = smooth_core::pins::NativePinObservation::for_edit(&source.observations(&apps), id) {
+                return record.edit_aliases();
+            }
+        }
+        if let Some(record) = self.cfg.bar.start_native_seen.as_ref().and_then(|seen| smooth_core::pins::NativePinObservation::for_edit(seen, id)) {
+            return record.edit_aliases();
+        }
+        vec![id.to_owned()]
+    }
+    pub fn native_start_pin_key(&self, id: &str) -> Option<String> {
+        if let Some(source) = self.native_start.as_ref().filter(|_| !self.using_cached_start()) {
+            let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
+            if let Some(record) = smooth_core::pins::NativePinObservation::for_edit(&source.observations(&apps), id) {
+                return Some(record.raw.clone());
+            }
+            // A complete fresh snapshot can prove the pin is not currently native.
+            if self.native_start_status == smooth_core::pins::ReadStatus::Read { return None; }
+        }
+        self.cfg.bar.start_native_seen.as_ref()
+            .and_then(|seen| smooth_core::pins::NativePinObservation::for_edit(seen, id)).map(|pin| pin.raw.clone())
+    }
+    pub fn change_start_pin(&self, cfg: &mut smooth_core::config::Config, id: &str, on: bool) {
+        if on && unresolved_window(id) { return; }
+        let aliases = self.start_aliases(id);
+        let current_native_known = !self.using_cached_start() && self.native_start_status == smooth_core::pins::ReadStatus::Read;
+        let native_history_known = self.cfg.bar.start_native_seen.is_some() || current_native_known;
+        // Raw native history identifies an exclusion; explicit Pin is stored
+        // independently regardless of whether a last native read was positive.
+        let native_key = self.native_start_pin_key(id);
+        self.record_start_restore_edit(cfg, id, &aliases, native_key.as_deref(), on);
+        // Manual fallback is never seeded with the entire live Windows layout.
+        let mut pins = cfg.bar.start_pins.take().unwrap_or_default();
+        smooth_core::pins::change_local_start(&mut pins, &mut cfg.bar.start_local_added,
+            &mut cfg.bar.start_local_hidden, id, &aliases, on,
+            native_key.as_deref().or_else(|| (!on && !native_history_known).then_some(id)));
+        cfg.bar.start_pins = Some(pins);
+        if !on {
+            for members in cfg.bar.folders.values_mut() {
+                members.retain(|p| !p.eq_ignore_ascii_case(id) && !aliases.iter().any(|a| a.eq_ignore_ascii_case(p)));
+            }
+        }
+    }
+    fn record_start_restore_edit(&self, cfg: &mut Config, id: &str, aliases: &[String], native_key: Option<&str>, on: bool) {
+        if let Some(pending) = &mut cfg.bar.start_restore_v2_once {
+            // A post-upgrade action is new user intent, even if Windows has
+            // not yet returned a complete read. Never undo it in migration.
+            let same = |x: &str| x.eq_ignore_ascii_case(id)
+                || aliases.iter().any(|alias| alias.eq_ignore_ascii_case(x))
+                || native_key.is_some_and(|key| key.eq_ignore_ascii_case(x));
+            pending.retain(|x| !same(x));
+            // Alias churn may conceal a pending-era edit from the old history.
+            // Preserve its latest exact action across restart, and resolve it
+            // against the first complete new observation instead of guessing.
+            cfg.bar.start_restore_v2_edits.retain(|edit| !same(&edit.key));
+            let launch = self.apps.iter().find(|app| app.id.eq_ignore_ascii_case(id)).map(|app| app.pin_identity())
+                .filter(|pin| !pin.target.is_empty() && self.apps.iter().map(|app| app.pin_identity())
+                    .filter(|other| other.target.eq_ignore_ascii_case(&pin.target) && other.arguments == pin.arguments).take(2).count() == 1);
+            let (target, arguments) = launch.map(|pin| (pin.target, pin.arguments)).unwrap_or_default();
+            cfg.bar.start_restore_v2_edits.push(smooth_core::pins::StartRestoreEdit {
+                key: native_key.unwrap_or(id).to_owned(), on, target, arguments,
+            });
+        }
+    }
+
+    /// A successful uninstall is explicit user intent even when a stale native
+    /// link is still hidden in a pending restoration queue.
+    pub fn note_uninstalled_start(&self, cfg: &mut Config, id: &str) {
+        if self.start_layout().pins.iter().any(|p| p.eq_ignore_ascii_case(id))
+            || cfg.bar.start_pins.as_ref().is_some_and(|p| p.iter().any(|p| p.eq_ignore_ascii_case(id))) {
+            self.change_start_pin(cfg, id, false);
+        } else if cfg.bar.start_restore_v2_once.is_some() {
+            // Do not create/seed a manual layout for an unpinned search result.
+            self.record_start_restore_edit(cfg, id, &self.start_aliases(id),
+                self.native_start_pin_key(id).as_deref(), false);
+        }
+    }
+
+    /// Derive the persisted history update only from a complete ordered native
+    /// read and the installed catalog. App applies it via the normal save path.
+    pub fn reconciled_start_config(&self) -> Option<smooth_core::config::Config> {
+        if self.catalog_partial || !self.cfg.bar.native_start_pins || self.native_start_status != smooth_core::pins::ReadStatus::Read
+            || self.apps.is_empty() { return None; }
+        let source = self.native_start.as_ref()?;
+        let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
+        let mut proposed = self.cfg.clone();
+        let bar = &mut proposed.bar;
+        let former = bar.start_restore_v2_once.as_ref().and_then(|_| bar.start_native_seen.clone());
+        let previous_hidden = if bar.start_restore_v2_once.is_some() { bar.start_local_hidden.clone() } else { Vec::new() };
+        let current = source.observations(&apps);
+        // Folder-only or native-derived fallback slots may use a proven raw
+        // link even when there is no independent local addition. Preserve
+        // that exact membership without creating a local pin on native removal.
+        let raw_alias_changes = smooth_core::pins::exact_raw_start_alias_changes(
+            bar.start_pins.iter().flatten().chain(bar.folders.values().flatten()),
+            &current, bar.start_native_seen.as_deref().unwrap_or_default());
+        let local_alias_changes = smooth_core::pins::reconcile_start_history(current,
+            bar.start_pins.as_deref().unwrap_or_default(), &mut bar.start_local_added,
+            &mut bar.start_local_hidden, &mut bar.start_native_seen, &mut bar.start_protect_legacy);
+        if let Some(current) = &bar.start_native_seen {
+            smooth_core::pins::restore_v2_start_once(current, former.as_deref(), &mut bar.start_local_hidden,
+                &previous_hidden, &mut bar.start_restore_v2_once, &mut bar.start_restore_v2_edits);
+        }
+        bar.start_native_folders_seen = source.folders.clone();
+        // The same proven local identity remap applies to its saved fallback
+        // slot and folder membership. Otherwise a manual-mode unpin could
+        // leave behind another copy under the former catalogue id.
+        for (old, new) in local_alias_changes.into_iter().chain(raw_alias_changes) {
+            if let Some(pins) = &mut bar.start_pins {
+                if pins.iter().any(|p| p.eq_ignore_ascii_case(&old)) {
+                    smooth_core::pins::coalesce_local_alias(pins, &new, std::slice::from_ref(&old));
+                }
+            }
+            for members in bar.folders.values_mut() {
+                if members.iter().any(|p| p.eq_ignore_ascii_case(&old)) {
+                    smooth_core::pins::coalesce_local_alias(members, &new, std::slice::from_ref(&old));
+                }
+            }
+        }
+        (proposed != self.cfg).then_some(proposed)
+    }
+    pub fn rebuild_native_start(&mut self) {
+        // Until the first complete observation and identity reconciliation, keep
+        // the saved local layout visible; never flash previously removed apps.
+        if self.cfg.bar.start_protect_legacy && self.cfg.bar.start_native_seen.is_none() {
+            self.native_start_view = None;
+            return;
+        }
+        // The shell initially receives native pins and the app catalogue on
+        // different workers. Rebuild from the last complete resolved observation
+        // before a usable fresh source exists, including any intervening local edits.
+        // Never treat those cached identities as a complete read for reconciliation.
+        if self.catalog_partial {
+            if let Some(cached)=cached_native_start(&self.cfg.bar){self.native_start_view=Some(cached);}
+            return;
+        }
+        let proposed = self.reconciled_start_config();
+        let bar = proposed.as_ref().map_or(&self.cfg.bar, |c| &c.bar);
+        let cached = cached_native_start(bar);
+        if self.native_start.is_none() || self.apps.is_empty() && cached.is_some() {
+            self.native_start_view = cached;
+        } else {
+            // A legacy profile with no cache may still have local groups: wait
+            // for exact launcher IDs rather than briefly flattening those groups.
+            if self.apps.is_empty() && !bar.folders.is_empty() { return; }
+            let apps: Vec<_> = self.apps.iter().map(|a| a.pin_identity()).collect();
+            self.native_start_view = self.native_start.as_ref().map(|layout| layout.layout_with_local_overrides(&apps, &bar.folders, &bar.start_local_added, &bar.start_local_hidden));
+        }
+        if self.uses_native_start() && self.folder.as_ref().is_some_and(|name| !self.native_start_view.as_ref().unwrap().folders.contains_key(name)) {
+            self.folder = None;
+            self.naming = None;
+        }
+    }
+    /// Preserve the last complete read, including an intentionally empty layout.
+    pub fn accept_native_start(&mut self, snapshot: Option<smooth_core::pins::NativeStart>, status: smooth_core::pins::ReadStatus) {
+        use smooth_core::pins::ReadStatus;
+        self.native_start_status = if status == ReadStatus::Read && snapshot.is_none() { ReadStatus::Partial } else { status };
+        if self.native_start_status == ReadStatus::Read {
+            if let Some(snapshot) = snapshot { self.native_start = Some(snapshot); }
+        }
+        self.rebuild_native_start();
+    }
+    #[cfg(test)]
+    pub fn accept_native_taskbar(&mut self, pins: Vec<(String, String)>, status: smooth_core::pins::ReadStatus) {
+        self.accept_native_taskbar_profiles(pins, status, os::apps::BrowserProfiles::default());
+    }
+    pub fn accept_native_taskbar_profiles(&mut self, pins: Vec<(String, String)>, status: smooth_core::pins::ReadStatus, mut profiles: os::apps::BrowserProfiles) {
+        self.native_pin_status = status;
+        if status == smooth_core::pins::ReadStatus::Read {
+            profiles.retain_claims(&self.browser_profiles);
+            self.browser_profiles = profiles;
+            self.native_taskbar_loaded = true;
+            self.shortcuts = pins;
+            self.rebuild_native_taskbar();
+        } else {
+            self.browser_profiles.observe_incomplete(&profiles);
+        }
+    }
+    pub fn rebuild_native_taskbar(&mut self) {
+        if !self.native_taskbar_loaded { return; }
+        if self.catalog_native_partial {
+            // Keep the last resolved native view. At cold start use only
+            // the actual native shortcut IDs, never a partial alias guess.
+            if self.taskbar_pins.is_empty(){self.taskbar_pins=self.shortcuts.iter().map(|(id,_)|id.clone()).collect();}
+            return;
+        }
+        let apps: Vec<_> = self.apps.iter().filter(|a| !a.browser_profile_hint() && !self.browser_profiles.claimed(&a.id) && !self.browser_profiles.claimed(&a.native.shortcut)).map(|a| a.pin_identity()).collect();
+        let source = smooth_core::pins::NativeStart {
+            pins: self.shortcuts.iter().map(|(id, target)| smooth_core::pins::NativePin { id: id.clone(), target: if self.browser_profiles.claimed(id) { String::new() } else { target.clone() }, ..Default::default() }).collect(),
+            folders: None,
+        };
+        self.taskbar_pins = source.resolved(&apps).into_iter().map(|(id, _)| id).collect();
+    }
+    pub fn app_audio_routing(&self) -> bool {
+        self.cfg.general.show_app_audio_routing && self.sound.routing
+    }
+    pub fn sound_edit(&self, choice: SoundChoice) -> Act {
+        Act::SoundControl(SoundEdit { generation: self.sound_control_generation, choice })
+    }
+    pub fn sound_session(&self, exe: &str) -> Option<&os::audio::Session> {
+        if exe.is_empty() { return None; }
+        let mut rows=self.sound.sessions.iter().filter(|s|s.exe.eq_ignore_ascii_case(exe));
+        let row=rows.next()?;
+        (rows.next().is_none() && row.exe == exe).then_some(row)
+    }
+    pub fn sound_control_current(&self, edit: &SoundEdit) -> bool {
+        if edit.generation != self.sound_control_generation || edit.generation == u64::MAX { return false; }
+        match &edit.choice {
+            SoundChoice::EndpointMenu(kind, open) =>
+                *open != (self.sound_endpoint_menu == Some(*kind)) &&
+                self.sound.endpoints(*kind).iter().any(|d|self.sound.endpoint(*kind,&d.id).is_some()),
+            SoundChoice::Endpoint(kind,id) =>
+                self.sound_endpoint_menu == Some(*kind) && self.sound.endpoint(*kind,id).is_some(),
+            SoundChoice::AppMenu(exe,open) =>
+                self.app_audio_routing() && self.sound_session(exe).is_some() &&
+                    *open != (self.app_output_menu.as_ref() == Some(exe)),
+            SoundChoice::AppRoute(exe,output) => self.app_audio_routing() &&
+                self.sound_session(exe).is_some_and(|s| s.output.as_ref() != output.as_ref()) &&
+                match output {
+                    None => true, // explicit reset button, even if old device is disconnected
+                    Some(id) => self.app_output_menu.as_ref() == Some(exe) &&
+                        self.sound.endpoint(os::audio::EndpointKind::Output,id).is_some(),
+                },
+        }
+    }
+    pub fn retire_sound_controls(&mut self) {
+        self.sound_control_generation = self.sound_control_generation.saturating_add(1);
+        self.sound_endpoint_menu = None;
+        self.app_output_menu = None;
+    }
+    /// Ignore scalar/mute refreshes for control identity; changes to actual
+    /// endpoint lists/defaults and visible app-route rows retire old actions.
+    pub fn sound_controls_changed(&self, next: &os::audio::Sound) -> bool {
+        self.sound.devices != next.devices || self.sound.inputs != next.inputs ||
+            self.sound.device != next.device || self.sound.input != next.input ||
+            self.cfg.general.show_app_audio_routing &&
+                (self.sound.routing != next.routing ||
+                 !self.sound.sessions.iter().map(|s|(&s.exe,&s.output))
+                     .eq(next.sessions.iter().map(|s|(&s.exe,&s.output))))
+    }
+
+    pub fn spotify_action_pending(&self)->bool{
+        self.spotify_pending.is_some_and(|t|t.view==crate::spotify::view_epoch())
+    }
+    /// A closed pill may show actual configured Connect metadata when GSMTC
+    /// is absent. This is not a fabricated native track or seek target.
+    pub fn pill_connect(&self)->Option<&crate::spotify::ConnectPlayer>{
+        if self.track.is_some()||self.spotify.control_view!=crate::spotify::view_epoch()||!self.spotify.fresh_player(Instant::now()){
+            return None;
+        }
+        self.spotify.connect_selected(false).filter(|d|!d.title.trim().is_empty())
+    }
+    /// Progress always belongs to the provider whose title the pill draws:
+    /// native GSMTC first, otherwise the exact actual Connect player. A
+    /// cached remote result or another computer/device cannot fill a native
+    /// player's missing timeline.
+    pub fn pill_progress(&self,now:Instant)->Option<os::media::ProgressObservation>{
+        if !self.cfg.bar.song_progress{return None;}
+        if let Some(track)=&self.track{
+            return (self.media_source!=0&&!track.title.trim().is_empty())
+                .then_some(track.pill_progress).flatten().filter(|p|p.fraction(now).is_some());
+        }
+        let q=&self.spotify;
+        let view=crate::spotify::view_epoch();
+        if q.control_view!=view||!q.provider.is_some_and(|p|p.web&&p.view==view)
+            ||!q.web_action_ready(now)||q.auth!=crate::spotify_web::connection()||crate::spotify_web::login_pending(){return None;}
+        let player=self.pill_connect()?;
+        if player.id.is_empty()||player.uri.as_ref().is_none_or(|uri|uri.is_empty()){return None;}
+        let (position,duration)=player.progress?;
+        os::media::ProgressObservation::measured_web(position,duration,q.player_observed_at?)
+            .filter(|p|p.fraction(now).is_some())
+    }
+    /// One actual selected Web track, display-only. Exact bound view/account,
+    /// active device, track URI and original GET age guard local progression.
+    /// A native metadata fallback or stale/held observation cannot lend it rate.
+    pub(crate) fn spotify_panel_progress(&self,now:Instant)->Option<crate::spotify::progress::Frame>{
+        let q=&self.spotify;let native=self.track.is_some();
+        let d=q.connect_selected(native).filter(|_|!native||q.web_action_ready(now))?;
+        let (position,duration)=d.progress?;let view=crate::spotify::view_epoch();
+        let live=q.control_view==view&&q.provider.is_some_and(|p|p.web&&p.view==view)&&q.auth.is_some()
+            &&q.auth==crate::spotify_web::connection()&&!crate::spotify_web::login_pending()
+            &&!d.id.trim().is_empty()&&q.web_action_ready(now)&&!self.spotify_action_pending();
+        crate::spotify::progress::web_frame(position,duration,d.uri.as_deref(),d.playing&&q.playing,live,q.player_progress_stamp,now)
+    }
+    pub(crate) fn native_panel_position(&self,t:&os::media::Track,now:Instant)->f64{
+        if self.seek_preview_current(){return self.native_seek_position(t);}
+        t.pill_progress.map(|p|p.position(now).unwrap_or_else(||p.sampled_position())).unwrap_or_else(||self.native_seek_position(t))
+    }
+    pub(crate) fn native_panel_wake(&self,now:Instant)->Option<Instant>{
+        let t=self.track.as_ref()?;
+        if self.media_source==0||self.seek_preview_current(){return None;}
+        // Unlike the historical display fallback, the new visual-only wake
+        // requires the actual existing native passive timeline/rate proof.
+        t.pill_progress.and_then(|p|p.next_paint(now))
+    }
+    pub fn spotify_control(&self)->Option<&(crate::spotify_volume::Source,u8)>{
+        if self.external_media()||self.spotify.control_view!=crate::spotify::view_epoch()
+            ||!self.spotify.provider.is_some_and(|p|p.web&&p.view==self.spotify.control_view)
+            ||!self.spotify.web_action_ready(Instant::now())
+            ||!crate::spotify::current_volume_proof(&self.spotify)
+            ||self.spotify.volume_deadline().is_none_or(|t|t<=Instant::now()){return None;}
+        let web=self.spotify.connect_selected(self.track.is_some());
+        self.spotify.volume.as_ref().filter(|(source,_)|matches!(source,crate::spotify_volume::Source::Web(id,_) if web.is_some_and(|d|d.id==*id)
+            &&self.spotify.auth.is_some_and(|a|!crate::spotify::web_volume_denied(a,id))))
+            .filter(|(source,_)|crate::spotify::accepts(source))
+    }
+    /// Last real Spotify scalar is visible but never a writable control.
+    /// No system/session/master volume can populate this field.
+    pub fn spotify_reported_volume(&self)->Option<(u8,bool)>{
+        let q=&self.spotify;
+        if self.external_media()||q.control_view!=crate::spotify::view_epoch()
+            ||!q.provider.is_some_and(|p|p.web==q.web&&p.view==q.control_view){return None;}
+        if q.web {
+            // The header can still name an exact previously measured Connect
+            // device while the track footer uses native GSMTC metadata. Its
+            // scalar remains read-only, scoped to the same worker-bound auth,
+            // view/provider and original age. Do not borrow the native track's
+            // volume or create a writable Connect lease from cached data.
+            if q.auth.is_none()||!q.connect.as_ref().is_some_and(|d|!d.id.trim().is_empty()&&!d.name.trim().is_empty()){return None;}
+        }else if q.native_target.is_none(){return None;}
+        let value=q.read_only_volume?;
+        let seen=q.read_only_volume_at?;
+        let now=Instant::now();
+        crate::spotify::fresh_observation(seen,now,std::time::Duration::from_secs(20))
+            .then_some((value,q.volume_report_stale||q.transient_player||q.web&&(!q.fresh_player(now)||!q.web_action_ready(now))
+                ||now.saturating_duration_since(seen)>std::time::Duration::from_secs(13)))
+    }
+    fn seek_receipt(source:u64,t:&os::media::Track)->crate::seek_preview::Receipt<'_>{
+        crate::seek_preview::Receipt{source,app:&t.app,title:&t.title,artist:&t.artist,duration:t.duration,
+            observed_at:t.at,playing:t.playing,can_seek:t.can_seek}
+    }
+    pub(crate) fn preview_native_seek(&mut self,expected:u64,fraction:f32){
+        self.seek_preview=self.track.as_ref().filter(|_|expected==self.media_source)
+            .and_then(|t|crate::seek_preview::Preview::new(Self::seek_receipt(expected,t),fraction,Instant::now()));
+    }
+    pub(crate) fn seek_preview_current(&self)->bool{
+        self.seek_preview.as_ref().is_some_and(|p|self.track.as_ref().is_some_and(|t|p.matches(Self::seek_receipt(self.media_source,t))))
+    }
+    pub(crate) fn seek_preview_replaced(&self,source:u64,next:Option<&os::media::Track>)->bool{
+        self.seek_preview.as_ref().is_some_and(|p|
+            // Exactly the same equality used by App::media_event: a newer
+            // sample of unchanged content/timeline keeps the old observation.
+            (source!=self.media_source||self.track.as_ref()!=next)
+            &&next.is_none_or(|t|!p.matches(Self::seek_receipt(source,t))))
+    }
+    pub(crate) fn take_native_seek(&mut self,expected:u64)->Option<f64>{
+        let p=self.seek_preview.take()?;
+        let t=self.track.as_ref().filter(|_|expected==self.media_source)?;
+        p.target(Self::seek_receipt(expected,t))
+    }
+    pub(crate) fn native_seek_position(&self,t:&os::media::Track)->f64{
+        self.seek_preview.as_ref().and_then(|p|p.shown(Self::seek_receipt(self.media_source,t),Instant::now())).unwrap_or_else(||t.now())
+    }
+    pub fn external_media(&self) -> bool {
+        !self.cfg.bar.spotify_only && self.track.as_ref().is_some_and(|t| !os::media::spotify_source(&t.app))
+    }
+    /// Current profile is keyed by a unique present Windows display name.
+    pub fn panels(&self, monitor:isize)->Option<&smooth_core::config::DisplayPanels> {
+        self.display_profiles.profile(&self.cfg.bar,monitor)
+    }
+    pub fn bar_shows(&self,monitor:isize,island:Island)->bool {
+        self.display_profiles.shows(&self.cfg.bar,monitor,island)
+    }
+    pub fn hide_start(&self,monitor:isize)->bool { self.panels(monitor).is_some_and(|p|p.hide_start) }
+    pub fn time_only(&self,monitor:isize)->bool { self.panels(monitor).is_some_and(|p|p.only_time()) }
+    /// A single scope for rendering, hover, activation, task close and drag.
+    pub(crate) fn own_only(&self, monitor: isize) -> bool {
+        self.display_profiles.own_only(&self.cfg.bar,monitor,self.main)
     }
     /// The app buttons of one screen.
     pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
-        let all = self.apps_on(monitor);
-        if self.cfg.bar.several == Several::Apart {
-            smooth_core::tasks::apart(all, &self.opened)
-        } else {
-            all
-        }
-    }
-    /// The window that a button stands for, if each has its own.
-    pub fn one(&self, t: &Task) -> Option<&os::wins::Win> {
-        let w = t.windows.first().filter(|_| self.cfg.bar.several == Several::Apart)?;
-        self.wins.iter().find(|x| x.hwnd == *w)
-    }
-    /// The picture on the bar that a window of an app has: that of the app, or one of its own.
-    pub fn icon_of(&self, id: &str, window: isize) -> String {
-        if self.cfg.bar.several == Several::Apart {
-            format!("{id}#{window}")
-        } else {
-            id.to_string()
-        }
-    }
-    /// The pinned tray icons, as they would be if the one on the pointer were let go now.
-    pub fn tray_pins(&self) -> Vec<usize> {
-        let mut bar = std::borrow::Cow::Borrowed(&self.cfg.bar);
-        if let Some(d) = self.tray_drag.as_ref().filter(|d| d.to != TrayDrop::Keep) {
-            d.pins(bar.to_mut());
-        }
-        let of = |key: &String| (0..self.tray.len()).filter(|i| self.tray[*i].available() && self.tray[*i].pin_key == *key).collect::<Vec<_>>();
-        bar.tray_pins.iter().flat_map(of).collect()
-    }
-    /// The names of the graphics cards. Two of the same model cannot be told apart.
-    pub fn cards(&self) -> Vec<&str> {
-        let mut all: Vec<&str> = self.stats.gpus.iter().map(|g| g.name.as_str()).collect();
-        all.sort_unstable();
-        all.dedup();
-        all
-    }
-    /// All tray icons somebody wants to see, in their order for the panels.
-    pub fn tray_icons(&self) -> Vec<usize> {
-        let bar = &self.cfg.bar;
-        let mut all: Vec<usize> = (0..self.tray.len()).filter(|i| self.tray[*i].available() && !bar.tray_hidden.contains(&self.tray[*i].pin_key)).collect();
-        all.sort_by_key(|i| bar.tray_order.iter().position(|k| *k == self.tray[*i].pin_key).unwrap_or(usize::MAX));
-        if let Some(TrayDrag { key, to: TrayDrop::Among(there), .. }) = &self.tray_drag {
-            let at = |k: &String| all.iter().position(|i| self.tray[*i].pin_key == *k);
-            if let (Some(from), Some(to)) = (at(key), at(there)) {
-                smooth_core::layout::move_item(&mut all, from, to);
-            }
-        }
-        all
-    }
-    /// The apps of one screen.
-    pub fn apps_on(&self, monitor: isize) -> Vec<Task> {
         if !self.own_only(monitor) {
             return self.tasks.clone();
         }
-        smooth_core::tasks::only(&self.tasks, monitor == self.main, |h| self.wins.iter().any(|w| w.hwnd == h && self.belongs(w, monitor)))
+        smooth_core::tasks::only(&self.tasks, self.display_profiles.keep_local_pins(&self.cfg.bar,monitor,self.main), |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
     }
-    /// The windows an app button of that screen stands for, front to back. If they are all elsewhere, those.
-    /// Whether somebody who points at this app gets to see its windows.
-    pub fn previewed(&self, id: &str, monitor: isize) -> bool {
-        let n = self.windows_on(id, monitor).len();
-        match self.cfg.bar.previews {
-            Previews::Always => n > 0,
-            Previews::Several => n > 1,
-            Previews::Never => false,
-        }
-    }
+    /// The same logical scope as the rendered app tile. Never fall back to another monitor.
     pub fn windows_on(&self, id: &str, monitor: isize) -> Vec<&os::wins::Win> {
-        let all: Vec<_> = self.wins.iter().filter(|w| self.owner.get(&w.hwnd).is_some_and(|o| o == id) && !self.away.contains(&w.hwnd)).collect();
-        let own: Vec<_> = all.iter().copied().filter(|w| self.belongs(w, monitor)).collect();
-        if own.is_empty() || !self.own_only(monitor) {
-            all
-        } else {
-            own
-        }
+        let Some(task) = self.tasks.iter().find(|t| t.id == id) else { return vec![] };
+        task.windows.iter().filter_map(|h| self.wins.iter().find(|w| w.hwnd == *h))
+            .filter(|w| !self.own_only(monitor) || w.monitor == monitor)
+            .collect()
     }
-    /// Of the small things that change the pill says only the last one.
-    pub fn hush(&mut self) {
-        (self.volume_until, self.light, self.hint, self.keyboard_until) = (None, None, None, None);
+    /// One actual currently installed explicit AppUserModelID, never an
+    /// inferred executable path, browser-profile link, guessed name or args.
+    pub(crate) fn app_recent_target(&self,id:&str,monitor:isize)->Option<smooth_core::recent_labels::Target>{
+        use smooth_core::recent_labels as recent;
+        if self.catalog_partial||self.catalog_native_partial||unresolved_window(id)||self.known_browser_profile(id)||
+            !self.tasks_on(monitor).iter().any(|t|t.id==id){return None;}
+        let app=self.app_action(id)?;
+        if !recent::exact_aumid(&app.id,&app.native.id,&app.native.model,&app.native.arguments){return None;}
+        let identity=app.catalog_identity();let fields=identity.each_ref().map(String::as_str);
+        let proof=os::util::sha256(&recent::identity_bytes(&fields));recent::Target::new(app.id.clone(),proof)
     }
-    /// The music, if the pill is to show it.
-    pub fn music(&self) -> Option<&os::media::Track> {
-        self.track.as_ref().filter(|t| self.heard(t))
+    /// New opt-in Shift-click only: a current complete native catalog row
+    /// proves an ordinary launcher, never an inferred executable from HWND.
+    /// Existing launch, middle click, keyboard and window focus stay intact.
+    pub(crate) fn shift_click_launcher(&self,id:&str,monitor:isize)->Option<[String;5]>{
+        if !self.cfg.bar.shift_click_new_window||self.catalog_native_partial||unresolved_window(id)||self.known_browser_profile(id)
+            ||!self.tasks_on(monitor).iter().any(|t|t.id==id)||!matches!(self.browser_launch(id),os::apps::ProfileLaunch::NotProfile){return None;}
+        let app=self.app_action(id)?;
+        let p=&app.native;
+        if app.browser_profile_hint()||!smooth_core::shift_click::ordinary_launcher(id,&p.id,&p.model,&p.target,&p.arguments){return None;}
+        Some(app.catalog_identity())
     }
-    fn heard(&self, t: &os::media::Track) -> bool {
-        self.cfg.pill.music && !self.cfg.pill.quiet.contains(&t.app)
+    /// Only automatic hover eligibility. Explicit chooser/Window/drag and
+    /// Alt+Tab actions must continue to use the unchanged task membership.
+    pub(crate) fn hover_previewed(&self,id:&str,monitor:isize)->bool{
+        let policy=self.cfg.bar.hover_previews;
+        policy!=smooth_core::config::HoverPreviews::Never&&policy.allows(self.windows_on(id,monitor).len())
     }
-    /// The number of the line that is being sung.
-    pub fn line(&self) -> Option<usize> {
-        lyrics::line_at(self.lyrics.as_ref()?, self.music()?.now())
+    pub(crate) fn discord_on_task(&self,id:&str,monitor:isize)->Option<crate::discord::Voice> {
+        if unresolved_window(id)||!self.catalog_id_unambiguous(id){return None;}
+        let voice=self.discord?;
+        voice.instance?;
+        let controls=(self.cfg.bar.discord_mic&&voice.muted.is_some())||(self.cfg.bar.discord_ears&&voice.deaf.is_some());
+        crate::discord::task_member(self.cfg.bar.discord_enabled,controls,(voice.hwnd,voice.pid),
+            self.windows_on(id,monitor).into_iter().map(|w|(w.hwnd,w.pid))).then_some(voice)
     }
-    /// Is this a screen that tells about what is new?
-    pub fn tells(&self, monitor: isize) -> bool {
-        self.told_on.is_none_or(|m| m == monitor)
-    }
-    /// The corner of that screen that has a card for the newest notification now.
-    pub fn card(&self, monitor: isize) -> Option<Corner> {
-        let there = self.tells(monitor) && self.toast.as_ref().is_some_and(|t| t.until > Instant::now());
-        Some(self.cfg.alerts.card).filter(|c| there && *c != Corner::Off)
-    }
-    /// What the pill of that screen shows.
-    pub fn pill(&self, monitor: isize) -> Pill {
+    pub fn pill(&self) -> Pill {
         let now = Instant::now();
+        let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
+        let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
         if self.volume_until.is_some_and(|t| t > now) {
             Pill::Volume
-        } else if self.light.is_some_and(|l| l.1 > now) {
-            Pill::Light
-        } else if self.keyboard_until.is_some_and(|t| t > now) && self.keyboard.layout().is_some() {
-            Pill::Keyboard
-        } else if self.hint.as_ref().is_some_and(|h| h.until > now) {
-            Pill::Hint
-        } else {
-            self.pill_below(monitor)
-        }
-    }
-    /// What it shows when that moment is over.
-    pub fn pill_below(&self, monitor: isize) -> Pill {
-        let now = Instant::now();
-        let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now && self.tells(monitor) && self.cfg.alerts.card == Corner::Off);
-        let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
-        if shot.is_some() && shot > toast {
+        } else if shot.is_some() && shot > toast {
             // Of these two whichever came last.
             Pill::Shot
         } else if toast.is_some() {
             Pill::Toast
-        } else if self.tells(monitor) && self.code.as_ref().is_some_and(|c| c.until > now) {
+        } else if self.code.as_ref().is_some_and(|c| c.until > now) {
             Pill::Code
-        } else if self.music().is_some() && self.song_until.is_some_and(|t| t > now) {
-            Pill::Media
-        } else {
-            self.pill_rest()
-        }
-    }
-    /// What it shows when nothing has just happened. That can last for hours.
-    pub fn pill_rest(&self) -> Pill {
-        if self.timer.is_some() {
+        } else if self.cfg.general.resume_apps && !self.resume.ids.is_empty(){
+            Pill::Resume
+        } else if self.timer.is_some() {
             Pill::Timer
-        } else if self.music().is_some_and(|t| t.playing || self.keys.is_some_and(|k| k.hold)) {
+        } else if let Some((event,_))=self.lock_key_hint.filter(|(event,until)|self.cfg.general.lock_key_hint&&*until>now&&os::keys::lock_hint_valid(event.sample.revision)){
+            Pill::LockKey(event.kind,event.sample.on)
+        } else if let Some(code)=self.layout_hint.active(now).filter(|_|self.cfg.general.layout_language_hint){
+            Pill::LayoutLanguage(code.into())
+        } else if self.track.is_some()||self.pill_connect().is_some() {
             Pill::Media
-        } else if let Some((start, title)) = self.next_event() {
-            Pill::Next(start, title.into())
+        } else if let Some(i) = self.next_event() {
+            Pill::Next(i)
         } else if !self.busy_agents().is_empty() {
             Pill::Agents
-        } else if self.music().is_some() && self.gives_way().is_none_or(|t| t > Instant::now()) {
-            Pill::Media
         } else {
             Pill::Idle
         }
     }
-    /// Between two songs Windows reports a pause, or nothing at all, for a moment. Whether that is worth waiting for: the
-    /// pill would show something else in between. `open`: somebody is looking at the button, which must answer at once.
-    pub fn between_songs(&self, next: Option<&os::media::Track>, open: bool) -> bool {
-        let Some(now) = &self.track else { return false };
-        let Some(next) = next else { return true };
-        !open && now.playing && !next.playing && now.app == next.app && (self.next_event().is_some() || !self.busy_agents().is_empty())
-    }
-    /// How long the pill shows what has become of the music, if that is news.
-    pub fn song_news(&self, next: Option<&os::media::Track>) -> Option<Duration> {
-        let (was, is) = (self.track.as_ref()?, next.filter(|t| self.cfg.home.new_songs && self.heard(t))?);
-        if (&was.title, &was.artist, &was.app) != (&is.title, &is.artist, &is.app) {
-            is.playing.then_some(Duration::from_millis(2500))
-        } else {
-            (was.playing != is.playing).then_some(Duration::from_millis(1500))
-        }
-    }
-    /// When silent music leaves the pill to what the user has chosen to see there. The greeting has always waited for its end.
-    pub fn gives_way(&self) -> Option<Instant> {
-        self.silent.filter(|_| self.cfg.pill.at_rest != AtRest::Greeting).map(|t| t + SILENCE)
-    }
-    /// What the pill of an upright bar tells in full once, and then in short. `None`: nothing, or something that says so itself.
-    pub fn pill_news(&self) -> Option<String> {
-        match self.pill_rest() {
-            Pill::Timer => self.timer.as_ref().map(|t| format!("timer{}{}", t.focus, t.total)),
-            Pill::Agents => self.busy_agents().first().map(|a| format!("{}{}", a.id, a.phase.waits())),
-            Pill::Next(start, title) => Some(format!("{start}{title}")),
-            Pill::Media => Some("music".into()),
-            _ => None,
-        }
-    }
-    /// Whether the pill of an upright bar lies down over the windows to say all it has to say. What goes on for longer has
-    /// done so when it was new, and does it again while it is pointed at.
-    pub fn pill_lies(&self, monitor: isize) -> bool {
-        let (what, now) = (self.pill(monitor), Instant::now());
-        let news = [self.told_until, self.song_until.filter(|_| what == Pill::Media)].into_iter().flatten().any(|t| t > now);
-        let more = what != self.pill_rest() || news || self.keys.is_some_and(|k| k.monitor == monitor);
-        self.cfg.bar.edge.upright() && what != Pill::Idle && more && self.no_place.get() != Some(monitor)
-    }
-    /// Whether the pill stays off the bar, as it has nothing to say.
-    pub fn pill_away(&self, monitor: isize) -> bool {
-        self.cfg.pill.at_rest == AtRest::Nothing && self.pill(monitor) == Pill::Idle
-    }
     /// T3 Code, if it is installed.
     pub fn t3(&self) -> Option<&os::apps::App> {
-        self.app_by(Maker::T3)
-    }
-    /// The app agents of this kind belong to. One that is a command in a terminal has none.
-    pub fn app_by(&self, by: Maker) -> Option<&os::apps::App> {
-        by.apps().iter().find_map(|n| self.apps.iter().find(|a| a.name.starts_with(n)))
-    }
-    /// The window an agent works in, if it is known which processes run it: an app of its own, or the terminal.
-    pub fn window(&self, a: &Agent) -> Option<&os::wins::Win> {
-        a.within.iter().find_map(|p| self.wins.iter().find(|w| w.pid == *p))
-    }
-    /// The app that stands for an agent.
-    pub fn program(&self, a: &Agent) -> Option<&os::apps::App> {
-        self.app_by(a.by).or_else(|| self.app(self.owner.get(&self.window(a)?.hwnd)?))
+        self.apps.iter().find(|a| a.name.starts_with("T3 Code"))
     }
     /// The agents that wait for the user, or else those at work, if that is of interest.
     pub fn busy_agents(&self) -> Vec<&Agent> {
         let all = || self.agents.iter().flatten();
         let waiting: Vec<_> = all().filter(|a| a.phase.waits()).collect();
-        if waiting.is_empty() {
-            all().filter(|a| a.phase == Phase::Working && self.cfg.alerts.of(a.by) == Agents::All).collect()
+        if waiting.is_empty() && self.cfg.alerts.agents == Agents::All {
+            all().filter(|a| a.phase == Phase::Working).collect()
         } else {
             waiting
         }
     }
-    /// What an app wears on its icon: the picture of its first window that has one, or else its number.
-    pub fn badge(&self, t: &Task) -> Option<Badge> {
-        if !self.cfg.bar.badges {
-            return None;
-        }
-        let number = |id: &str| self.numbers.get(&id.to_lowercase()).cloned();
-        let of_window = || self.wins.iter().filter(|w| t.windows.contains(&w.hwnd)).find_map(|w| number(&w.aumid));
-        let picture = t.windows.iter().find_map(|w| self.badges.get(w)).cloned();
-        picture.map(Badge::Picture).or_else(|| number(&t.id).or_else(of_window).map(Badge::Number))
-    }
-    /// How far an app is with something; of several windows the one that will take longest.
-    pub fn progress(&self, t: &Task) -> Option<os::tray::Progress> {
-        t.windows.iter().filter_map(|w| self.progress.get(w)).filter(|_| self.cfg.bar.badges).min_by_key(|p| p.percent).copied()
-    }
     /// Does a program want the user?
     pub fn alert(&self, t: &Task) -> bool {
-        let here = |a: &Agent| match a.within[..] {
-            [] => !t.windows.is_empty() && self.app_by(a.by).is_some_and(|p| p.id == t.id),
-            _ => self.window(a).is_some_and(|w| t.windows.contains(&w.hwnd)),
-        };
-        self.blinking.contains_key(&t.id) || t.windows.iter().any(|w| self.attention.contains(w)) || self.agents.iter().flatten().any(|a| a.phase.waits() && here(a))
+        t.windows.iter().any(|w| self.attention.contains(w)) || !t.windows.is_empty() && self.t3().is_some_and(|a| a.id == t.id) && self.agents.iter().flatten().any(|a| a.phase.waits())
     }
-    /// Does any of those on the bar there, or one that only has an icon in the notification area?
-    pub fn alerts(&self, monitor: isize) -> bool {
-        !self.blinking.is_empty() || self.tasks_on(monitor).iter().any(|t| self.alert(t))
+    fn event_visible(&self, e: &Event) -> bool {
+        e.key.as_ref().is_none_or(|key| !self.hidden_events.iter().any(|h| &h.key == key))
     }
-    /// The first event starting within the hour, own ones included.
-    fn next_event(&self) -> Option<(i64, &str)> {
-        let events = self.events.iter().filter(|e| !e.all_day).map(|e| (e.start, e.title.as_str()));
-        // Without a time they are kept at midnight.
-        let own = self.own.iter().filter(|e| minutes(e.start) != 0).map(|e| (e.start, e.title.as_str()));
-        events.chain(own).filter(|e| (self.now - 300..=self.now + 3600).contains(&e.0)).min_by_key(|e| e.0)
-    }
-    /// The address of the video call that starts then, once it is time to go there.
-    pub fn call(&self, start: i64) -> Option<&String> {
-        self.events.iter().filter(|e| e.start == start && start - self.now <= 600).find_map(|e| e.link.as_ref())
-    }
-    /// What there is on one day: events of the calendars, and own ones with their numbers.
-    fn planned(&self, day: Date) -> (impl Iterator<Item = &Event>, impl Iterator<Item = (usize, &OwnEvent)>) {
+    /// Retain the absolute and displayed clock from one sample.
+    pub fn set_now(&mut self,utc:i64)->bool { let local=os::util::to_local(utc);let changed=self.now!=local;self.now=local;self.now_utc=utc;changed }
+    fn next_event(&self)->Option<smooth_core::calendar_entries::Upcoming> {smooth_core::calendar_entries::next(&self.events,&self.own,&self.hidden_events,self.now,self.now_utc)}
+    /// Visible events touching this day, including events created in Smooth.
+    pub fn agenda(&self, day: Date) -> Vec<AgendaEvent<'_>> {
         let (a, b) = (day.at(0), day.add(1).at(0));
-        (self.events.iter().filter(move |e| e.start < b && e.end.max(e.start + 1) > a), self.own.iter().enumerate().filter(move |(_, e)| e.start >= a && e.start < b))
-    }
-    /// How many that are, for the dots under a day. More than `most` are not counted.
-    pub fn count(&self, day: Date, most: usize) -> usize {
-        let (events, own) = self.planned(day);
-        events.map(drop).chain(own.map(drop)).take(most).count()
-    }
-    /// Events of one day, own ones included, in order.
-    pub fn agenda(&self, day: Date) -> Vec<Entry> {
-        let (a, b) = (day.at(0), day.add(1).at(0));
-        let (events, own) = self.planned(day);
-        let mut v: Vec<_> = events.map(|e| (if e.all_day { a } else { e.start }, if e.all_day { b } else { e.end }, e.title.clone(), e.place.clone(), None, e.link.clone())).collect();
-        v.extend(own.map(|(i, e)| (e.start, e.start, e.title.clone(), String::new(), Some(i), None)));
-        v.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+        let mut v: Vec<_> = self
+            .events
+            .iter()
+            .chain(self.local_calendar.events.iter().flatten())
+            .filter(|e| e.start < b && e.end.max(e.start + 1) > a && self.event_visible(e))
+            .map(|e| AgendaEvent {
+                start: if e.all_day { a } else { e.start },
+                end: if e.all_day { b } else { e.end },
+                all_day: e.all_day,
+                title: &e.title,
+                place: &e.place,
+                own: None,
+                key: e.key.as_ref(),
+                source_event: Some(e),
+            })
+            .collect();
+        v.extend(self.own.iter().enumerate().filter(|(_, e)| e.start >= a && e.start < b).map(|(i, e)| AgendaEvent {
+            start: e.start,
+            end: if e.is_all_day(){b}else{e.start},
+            all_day: e.is_all_day(),
+            title: &e.title,
+            place: "",
+            own: Some(i),
+            key: None,
+            source_event: None,
+        }));
+        v.sort_by(|a, b| (a.start, a.title).cmp(&(b.start, b.title)));
         v
     }
-    /// The day so many leaves of the calendar further: months when a `whole` one is open, otherwise weeks.
-    pub fn leaf(&self, n: i64, whole: bool) -> Date {
-        if whole {
-            calendars::further(self.day, n, |d| self.dated(d)?.number.parse().ok()).unwrap_or_else(|| self.day.add_months(n as i32))
-        } else {
-            self.day.add(n * 7)
+    pub(crate) fn replace_calendar_events(&mut self,mut events:Vec<Event>) {
+        events.sort_by(|a,b|(a.start,&a.title).cmp(&(b.start,&b.title)));
+        // A periodic refresh of identical data must not discard keyboard
+        // focus or a gesture on the same row.
+        if self.events!=events {
+            self.events=events;
+            self.retire_agenda_edits();
         }
     }
-    /// The one on show first: it may know about a tray icon.
-    pub fn note(&self, id: u32) -> Option<&os::notify::Note> {
-        self.toast.iter().map(|t| &t.note).chain(&self.notes).find(|n| n.id == id)
+    pub(crate) fn retire_agenda_edits(&mut self) {
+        self.agenda_edit_generation=self.agenda_edit_generation.wrapping_add(1);
+    }
+    pub(crate) fn agenda_edit(&self, page:usize, row:&AgendaEvent<'_>)->Option<AgendaEdit> {
+        let target=if let Some(index)=row.own {
+            AgendaTarget::Own(index,self.own.get(index)?.clone())
+        }else{
+            let event=row.source_event?;
+            AgendaTarget::Feed(row.key?.clone(),agenda_event_time(event))
+        };
+        Some(AgendaEdit{generation:self.agenda_edit_generation,day:self.day,month:self.month,page,target})
+    }
+    pub(crate) fn agenda_effect(&self,edit:&AgendaEdit)->Option<AgendaEffect> {
+        if edit.generation!=self.agenda_edit_generation || edit.day!=self.day || edit.month!=self.month {return None;}
+        use crate::views::home::AGENDA_PAGE;
+        let rows=self.agenda(self.day);
+        let page=self.agenda_page.min(rows.len().div_ceil(AGENDA_PAGE).saturating_sub(1));
+        if edit.page!=page {return None;}
+        let current=rows.iter().skip(page*AGENDA_PAGE).take(AGENDA_PAGE);
+        match &edit.target {
+            AgendaTarget::Own(index,expected)=>{
+                if self.own.get(*index)!=Some(expected)||!current.into_iter().any(|row|row.own==Some(*index)){return None;}
+                Some(AgendaEffect::DeleteOwn(*index))
+            }
+            AgendaTarget::Feed(key,timing)=>{
+                if !current.into_iter().any(|row|row.key==Some(key)&&row.source_event.is_some_and(|e|agenda_event_time(e)==*timing)){return None;}
+                // Only an unambiguous currently subscribed occurrence may
+                // be hidden. A local preview is never a mutation target.
+                let mut matching=self.events.iter().filter(|e|e.key.as_ref()==Some(key));
+                let event=matching.next()?;
+                if agenda_event_time(event)!=*timing||matching.next().is_some(){return None;}
+                let when=Date::of(event.start).key();
+                Some(AgendaEffect::HideFeed(HiddenEvent{key:key.clone(),label:format!("{} ({when})",event.title)}))
+            }
+        }
+    }
+    pub(crate) fn face_authorized(&self, key: &str) -> bool {
+        let Some(path) = key.strip_prefix(crate::icons::FACE) else { return true; };
+        self.notes_lease.is_some() && !self.notes_denied
+            && (self.notes.iter().any(|n| n.face.as_ref().is_some_and(|f| f.path == path))
+                || self.toast.as_ref().is_some_and(|t| t.native_lease == self.notes_lease
+                    && t.note.face.as_ref().is_some_and(|f| f.path == path)))
+    }
+    pub(crate) fn icon_result_authorized(&self, key: &str, lease: Option<u64>) -> bool {
+        if key.starts_with(crate::icons::FACE) {
+            lease.is_some() && lease == self.notes_lease && self.face_authorized(key)
+        } else { lease.is_none() }
+    }
+    pub(crate) fn revoke_native_notes(&mut self) {
+        self.notes_denied = true;
+        self.notes_lease = None;
+        self.notes.clear();
+        if self.toast.as_ref().is_some_and(|t| t.native_lease.is_some()) { self.toast = None; }
+        self.icons.borrow_mut().retain(|key, _| !key.starts_with(crate::icons::FACE));
+        self.wanted.borrow_mut().retain(|key| !key.starts_with(crate::icons::FACE));
     }
     pub fn unread(&self) -> usize {
         self.notes.len()
     }
 }
 
+fn agenda_event_time(event:&Event)->(i64,i64,Option<i64>,bool) {
+    (event.start,event.end,event.start_utc,event.all_day)
+}
+
+pub struct AgendaEvent<'a> {
+    pub start: i64,
+    pub end: i64,
+    pub all_day: bool,
+    pub title: &'a str,
+    pub place: &'a str,
+    pub own: Option<usize>,
+    pub key: Option<&'a EventKey>,
+    pub source_event: Option<&'a Event>,
+}
+
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
-    fn with(apps: Vec<os::apps::App>) -> State {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        st.apps = apps;
+    fn agenda_fixture()->State {
+        let mut st=State::new(Config::default(),os::util::SystemLook{
+            dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En,
+        });
+        st.day=Date::new(2026,12,30);
+        st.month=true;
         st
     }
     #[test]
-    fn movement_and_saving_follow_windows_unless_told_otherwise() {
-        let mut st = with(vec![]);
-        for windows in [true, false] {
-            (st.look.animations, st.saver) = (windows, if windows { 2 } else { 0 });
-            let mut now = |a, s| {
-                (st.cfg.look.animations, st.cfg.look.saving) = (a, s);
-                (st.moves(), st.saving())
-            };
-            assert_eq!(now(Animations::Windows, Saving::Windows), (windows, windows));
-            assert_eq!(now(Animations::On, Saving::Always), (true, true));
-            assert_eq!(now(Animations::Off, Saving::Never), (false, false));
+    fn agenda_delete_rejects_replaced_shifted_and_identical_aba_rows() {
+        let mut st=agenda_fixture();
+        let same=OwnEvent::on_day("Private appointment".into(),st.day,Some(540));
+        let other=OwnEvent::on_day("Replacement".into(),st.day,Some(540));
+        st.own=vec![same.clone(),same.clone(),other.clone()];
+        let action=|st:&State,row:usize|st.agenda_edit(0,&st.agenda(st.day)[row]).unwrap();
+        let first=action(&st,0);
+        let second=action(&st,1);
+        assert!(matches!(st.agenda_effect(&first),Some(AgendaEffect::DeleteOwn(0))));
+        assert!(matches!(st.agenda_effect(&second),Some(AgendaEffect::DeleteOwn(1))));
+        assert_ne!(first,second);
+        assert!(!format!("{first:?}").contains("Private appointment"));
+        st.own[0]=other;
+        assert!(st.agenda_effect(&first).is_none());
+        st.own.remove(0);
+        assert!(st.agenda_effect(&second).is_none());
+        // Its old index now again contains an exactly equal record, but this
+        // new inventory is not the one that authorized the original press.
+        st.own.insert(0,same);
+        st.retire_agenda_edits();
+        assert!(st.agenda_effect(&first).is_none());
+        assert!(st.agenda_effect(&second).is_none());
+        assert!(matches!(st.agenda_effect(&action(&st,0)),Some(AgendaEffect::DeleteOwn(0))));
+    }
+
+    #[test]
+    fn agenda_page_and_gregorian_view_reject_old_ui_automation_and_pointer_receipts() {
+        use crate::search_identity::{activation_key,press_key};
+        use crate::ui::Role;
+        use crate::uia::Ask;
+        let mut st=agenda_fixture();
+        let day=st.day;
+        st.own=(0..5).map(|i|OwnEvent::on_day("Same title".into(),day,Some(i))).collect();
+        let target=st.agenda_edit(0,&st.agenda(day)[0]).unwrap();
+        let before=Act::AgendaEdit(target.clone());
+        let ask=Ask::Press(activation_key(&before,None),Role::Button);
+        assert!(ask.matches(&activation_key(&before,None),Role::Button));
+        st.agenda_page=1;
+        assert!(st.agenda_effect(&target).is_none());
+        let next=Act::AgendaEdit(st.agenda_edit(1,&st.agenda(day)[4]).unwrap());
+        assert!(!ask.matches(&activation_key(&next,None),Role::Button));
+        assert_ne!(press_key(&before,&Act::None,None),press_key(&next,&Act::None,None));
+        st.agenda_page=0;
+        st.day=day.add(1);
+        assert!(st.agenda_effect(&target).is_none());
+        st.day=day;
+        st.month=false;
+        assert!(st.agenda_effect(&target).is_none());
+        st.month=true;
+        st.retire_agenda_edits();
+        let new=Act::AgendaEdit(st.agenda_edit(0,&st.agenda(day)[0]).unwrap());
+        assert!(!ask.matches(&activation_key(&new,None),Role::Button));
+        assert!(st.agenda_effect(&target).is_none());
+    }
+
+    #[test]
+    fn agenda_hide_requires_a_unique_current_subscribed_occurrence() {
+        let mut st=agenda_fixture();
+        let day=st.day;
+        let key=EventKey{source:7,uid:"Private series".into(),occurrence:Some(day.at(660))};
+        let event=Event{title:"Private series title".into(),place:String::new(),link:None,
+            start:day.at(660),end:day.at(690),start_utc:None,all_day:false,key:Some(key.clone())};
+        st.replace_calendar_events(vec![event.clone()]);
+        let edit=st.agenda_edit(0,&st.agenda(day)[0]).unwrap();
+        assert!(matches!(st.agenda_effect(&edit),Some(AgendaEffect::HideFeed(row)) if row.key==key));
+        assert!(!format!("{edit:?}").contains("Private"));
+        st.replace_calendar_events(vec![event.clone()]);
+        assert!(matches!(st.agenda_effect(&edit),Some(AgendaEffect::HideFeed(_))));
+        st.events.push(event.clone());
+        assert!(st.agenda_effect(&edit).is_none());
+        st.events.truncate(1);
+        st.events[0].end+=60;
+        assert!(st.agenda_effect(&edit).is_none());
+        st.events[0]=event;
+        st.hidden_events.push(HiddenEvent{key:key.clone(),label:"already hidden".into()});
+        assert!(st.agenda_effect(&edit).is_none());
+        st.hidden_events.clear();
+        st.events[0].key.as_mut().unwrap().occurrence=Some(day.at(661));
+        assert!(st.agenda_effect(&edit).is_none());
+    }
+
+    #[test]
+    fn recent_item_read_requires_exact_current_catalog_task_identity(){
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let id="Vendor.App";
+        let app=os::apps::App{id:id.into(),name:"Example".into(),native:smooth_core::pins::NativePin{id:id.into(),model:id.into(),target:r"C:\Apps\example.exe".into(),..Default::default()},..Default::default()};
+        st.apps.push(app.clone());
+        assert!(st.app_recent_target(id,1).is_none());
+        st.tasks.push(Task{id:id.into(),pinned:true,windows:vec![]});
+        let before=st.app_recent_target(id,1).unwrap();
+        assert_eq!(before.aumid(),id);
+        assert!(st.app_recent_target("vendor.app",1).is_none());
+        st.apps[0].native.target=r"C:\Apps\replaced.exe".into();
+        assert_ne!(st.app_recent_target(id,1).unwrap(),before);
+        st.apps[0].native.arguments="--profile other".into();assert!(st.app_recent_target(id,1).is_none());
+        st.apps[0]=app.clone();st.apps[0].native.model="Other.App".into();assert!(st.app_recent_target(id,1).is_none());
+        st.apps[0]=app.clone();st.catalog_native_partial=true;assert!(st.app_recent_target(id,1).is_none());
+        st.catalog_native_partial=false;st.apps.push(app);assert!(st.app_recent_target(id,1).is_none());
+    }
+    #[test]
+    fn local_calendar_preview_is_in_the_agenda_but_not_merged_into_saved_or_remote_events() {
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let day = Date::new(2026, 12, 25);
+        st.local_calendar.finished(Some(vec![Event {
+            title: "Preview".into(), place: "Local".into(), link: None,
+            start:day.at(0),end:day.add(2).at(0),start_utc:None,all_day:true,key:None,
+        }]));
+        for date in [day,day.add(1)] {
+            let agenda=st.agenda(date);
+            assert_eq!(agenda.len(),1);
+            assert_eq!(agenda[0].title,"Preview");
+            assert!(agenda[0].own.is_none()&&agenda[0].key.is_none());
+        }
+        assert!(st.agenda(day.add(2)).is_empty());
+        assert!(st.events.is_empty()&&st.own.is_empty());
+        st.local_calendar.clear();
+        assert!(st.agenda(day).is_empty());
+    }
+    #[test]
+    fn shift_click_ordinary_launcher_requires_the_actual_current_task_and_native_catalog(){
+        use smooth_core::{config::AppsOn,tasks::Task,pins::NativePin};
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        st.cfg.bar.all_screens=true;st.cfg.bar.apps_on=AppsOn::Own;st.main=1;st.display_profiles.replace(vec![(1,"first".into()),(2,"second".into())]);
+        let id="known";
+        let target=r"C:\Fixture\known.exe";
+        st.apps=vec![os::apps::App{id:id.into(),target:target.into(),native:NativePin{id:id.into(),model:id.into(),target:target.into(),..Default::default()},..Default::default()}];
+        let w=os::wins::Win{hwnd:10,pid:1,monitor:1,title:"Fixture".into(),aumid:id.into(),exe:target.into(),minimized:false,extent:(100,100)};
+        st.wins=vec![w];st.tasks=vec![Task{id:id.into(),windows:vec![10],pinned:false}];
+        assert!(st.shift_click_launcher(id,1).is_none());
+        st.cfg.bar.shift_click_new_window=true;
+        assert!(st.shift_click_launcher(id,1).is_some());assert!(st.shift_click_launcher(id,2).is_none());
+        assert!(st.shift_click_launcher("unknown",1).is_none());assert!(st.shift_click_launcher("smooth:unresolved-window:10",1).is_none());
+        st.catalog_native_partial=true;assert!(st.shift_click_launcher(id,1).is_none());st.catalog_native_partial=false;
+        st.apps[0].native.arguments="--unsafe-wrapper".into();assert!(st.shift_click_launcher(id,1).is_none());st.apps[0].native.arguments.clear();
+        st.apps.push(st.apps[0].clone());assert!(st.shift_click_launcher(id,1).is_none());
+        assert_eq!(st.tasks_on(1)[0].id,id);assert_eq!(st.windows_on(id,1)[0].hwnd,10);
+    }
+    #[test]
+    fn hover_preview_policy_counts_exact_display_members_without_changing_explicit_windows(){
+        use smooth_core::{config::{AppsOn,HoverPreviews::*},tasks::Task};
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        st.cfg.bar.all_screens=true;st.cfg.bar.apps_on=AppsOn::Own;st.main=1;
+        st.display_profiles.replace(vec![(1,"first".into()),(2,"second".into())]);
+        let window=|hwnd,pid,monitor|os::wins::Win{hwnd,pid,monitor,title:"fixture".into(),aumid:String::new(),exe:String::new(),minimized:false,extent:(100,100)};
+        st.wins=vec![window(10,1,1),window(20,2,2)];
+        st.tasks=vec![Task{id:"fixture".into(),windows:vec![10,20],pinned:true}];
+        assert!(st.hover_previewed("fixture",1));assert!(st.hover_previewed("fixture",2));
+        st.cfg.bar.hover_previews=Several;
+        assert!(!st.hover_previewed("fixture",1));assert!(!st.hover_previewed("fixture",2));
+        assert_eq!(st.windows_on("fixture",2).iter().map(|w|w.hwnd).collect::<Vec<_>>(),[20]);
+        st.cfg.bar.apps_on=AppsOn::Everywhere;
+        assert!(st.hover_previewed("fixture",1));assert!(st.hover_previewed("fixture",2));
+        st.cfg.bar.hover_previews=Never;
+        assert!(!st.hover_previewed("fixture",1));assert!(!st.hover_previewed("fixture",2));
+        assert_eq!(st.windows_on("fixture",1).iter().map(|w|w.hwnd).collect::<Vec<_>>(),[10,20]);
+        assert!(!st.hover_previewed("missing",1));
+    }
+    #[test]
+    fn hsl_edits_keep_other_axes_even_at_black_and_grey(){
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let k=ColourSetting::Panel;
+        k.put(&mut st.cfg,"#000000".into());
+        for (axis,value,expected) in [(0,0.75,(270.,0.,0.)),(1,0.25,(270.,0.25,0.)),(2,0.5,(270.,0.25,0.5)),(1,0.,(270.,0.,0.5))]{
+            let hex=k.adjust(&mut st,axis,value);
+            k.put(&mut st.cfg,hex);
+            assert_eq!(k.channels(&st),expected);
         }
     }
     #[test]
-    fn an_app_keeps_its_own_icon_until_the_chosen_one_is_there() {
-        let mut st = with(vec![]);
-        st.cfg.bar.icons.insert("app".into(), "chosen.png".into());
-        let (own, chosen) = (Bitmap::new(1, 1, vec![0; 4]), Bitmap::new(1, 1, vec![255; 4]));
-        st.icons.borrow_mut().insert("app".into(), Some(own.clone()));
-        assert!(Rc::ptr_eq(&st.app_icon("app").unwrap(), &own));
-        assert!(st.wanted.borrow().contains("chosen.png"));
-        for (file, seen) in [(None, &own), (Some(chosen.clone()), &chosen)] {
-            st.icons.borrow_mut().insert("chosen.png".into(), file);
-            assert!(Rc::ptr_eq(&st.app_icon("app").unwrap(), seen));
-        }
-    }
-    #[test]
-    fn a_program_is_not_taken_for_an_app_without_one() {
-        let app = |id: &str, target: &str| os::apps::App { id: id.into(), target: target.into(), ..Default::default() };
-        let st = with(vec![app("Store!App", ""), app("Maker.Game", r"C:\Game\GameLauncher.exe")]);
-        for (exe, id) in [("", ""), (r"C:\Game\Bin\Game.exe", "Maker.Game"), (r"C:\Other\o.exe", r"C:\Other\o.exe")] {
-            assert_eq!(st.app_of(exe.into()), id);
-        }
-    }
-    #[test]
-    fn a_message_is_known_again_by_its_words_and_its_sender() {
-        let mut st = with(["Mail", "Chat"].map(|id| os::apps::App { id: id.into(), name: id.into(), ..Default::default() }).into());
-        let note = |id, aumid: &str, body: &str, at| os::notify::Note {
-            id,
-            app: String::new(),
-            aumid: aumid.into(),
-            title: "Hi".into(),
-            body: body.into(),
-            at,
-            face: None,
-            click: None,
-            source: None,
-            asks: false,
-            tray: None,
+    fn hsl_edits_are_independent_across_colour_pickers() {
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let panel = ColourSetting::Panel;
+        let bar = ColourSetting::Bar;
+        panel.put(&mut st.cfg, "#000000".into());
+        bar.put(&mut st.cfg, "#000000".into());
+        let before = st.cfg.clone();
+        let adjust = |st: &mut State, key: ColourSetting, axis, value| {
+            let hex = key.adjust(st, axis, value);
+            key.put(&mut st.cfg, hex);
+            st.retain_current_colour_edits();
         };
-        let balloon = note(0, "Mail", "there", 100);
-        let filed = [note(1, "Mail", "there", 101), note(2, "Some.Program", "there", 100), note(3, "Chat", "there", 100), note(4, "Mail", "you", 100), note(5, "Mail", "there", 90)];
-        assert_eq!(filed.map(|n| st.same_message(&balloon, &n)), [true, true, false, false, false]);
-        // An app is quiet with all of its senders, and one that is in no list goes by its own name.
-        st.cfg.alerts.muted = vec!["Mail".into(), "Some.Program".into()];
-        assert_eq!(["Mail", "Mail.Work", "Some.Program", "Chat"].map(|a| st.mutes(&note(1, a, "", 0))), [true, true, true, false]);
+        adjust(&mut st, panel, 0, 0.75);
+        adjust(&mut st, panel, 1, 0.25);
+        adjust(&mut st, bar, 0, 0.5);
+        adjust(&mut st, bar, 1, 0.75);
+        assert!(st.cfg == before, "latent hue/saturation must not modify the RGB profile");
+        assert_eq!(panel.channels(&st), (270., 0.25, 0.));
+        assert_eq!(bar.channels(&st), (180., 0.75, 0.));
+
+        // Re-selecting the same black swatch authoritatively resets just Bar.
+        st.clear_colour_edit(bar);
+        bar.put(&mut st.cfg, "#000000".into());
+        st.retain_current_colour_edits();
+        assert_eq!(bar.channels(&st), (0., 0., 0.));
+        adjust(&mut st, panel, 2, 0.5);
+        assert_eq!(panel.channels(&st), (270., 0.25, 0.5));
+        assert_ne!(panel.stored(&st.cfg), "#808080", "raising lightness must use the chosen violet");
+    }
+    #[test]
+    fn hsl_edit_intent_retires_on_rgb_aba_and_context_replacement() {
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let panel = ColourSetting::Panel;
+        let bar = ColourSetting::Bar;
+        for (key, hue) in [(panel, 0.75), (bar, 0.5)] {
+            key.put(&mut st.cfg, "#000000".into());
+            let hex = key.adjust(&mut st, 0, hue);
+            key.put(&mut st.cfg, hex);
+            st.retain_current_colour_edits();
+        }
+        panel.put(&mut st.cfg, "#ffffff".into());
+        st.retain_current_colour_edits();
+        panel.put(&mut st.cfg, "#000000".into());
+        st.retain_current_colour_edits();
+        assert_eq!(panel.channels(&st), (0., 0., 0.));
+        assert_eq!(bar.channels(&st), (180., 0., 0.));
+
+        // A theme or workspace transaction can replace the full context
+        // without changing the saved hex. Its old transient intent must go.
+        let before = st.cfg.clone();
+        st.clear_colour_edits();
+        assert!(st.cfg == before);
+        assert_eq!(bar.channels(&st), (0., 0., 0.));
+    }
+    #[test]
+    fn mixer_actions_bind_exact_flow_id_generation_and_explicit_routing_opt_in(){
+        use os::audio::{Device,EndpointKind,Session};
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let d=|id:&str|Device{id:id.into(),name:"same name".into(),headphones:false};
+        st.sound.devices=vec![d("speaker-a"),d("speaker-b")];
+        st.sound.inputs=vec![d("mic-a")];
+        st.sound.device="speaker-b".into();st.sound.input="mic-a".into();
+        st.sound.routing=true;
+        st.sound.sessions=vec![Session{exe:"app.exe".into(),volume:0.5,muted:false,playing:true,output:Some("speaker-b".into())}];
+        let edit=|st:&State,choice|match st.sound_edit(choice){Act::SoundControl(e)=>e,_=>unreachable!()};
+        let menu=edit(&st,SoundChoice::EndpointMenu(EndpointKind::Output,true));
+        let route=edit(&st,SoundChoice::AppMenu("app.exe".into(),true));
+        assert!(st.sound_control_current(&menu));
+        assert!(!st.sound_control_current(&route));
+        assert_eq!(st.sound.sessions[0].output.as_deref(),Some("speaker-b"));
+        st.retire_sound_controls();st.sound_endpoint_menu=Some(EndpointKind::Output);
+        assert!(!st.sound_control_current(&menu));
+        let a=edit(&st,SoundChoice::Endpoint(EndpointKind::Output,"speaker-a".into()));
+        let b=edit(&st,SoundChoice::Endpoint(EndpointKind::Output,"speaker-b".into()));
+        let wrong=edit(&st,SoundChoice::Endpoint(EndpointKind::Input,"speaker-a".into()));
+        assert!(st.sound_control_current(&a)&&st.sound_control_current(&b));
+        assert!(!st.sound_control_current(&wrong));
+        let key=|e:SoundEdit|crate::search_identity::activation_key(&Act::SoundControl(e),None);
+        assert_ne!(key(a.clone()),key(b));
+        let mut incoming=st.sound.clone();incoming.volume=0.25;incoming.sessions[0].muted=true;
+        assert!(!st.sound_controls_changed(&incoming));
+        incoming.devices[0].id="replacement".into();
+        assert!(st.sound_controls_changed(&incoming));
+        st.retire_sound_controls();st.sound=incoming;
+        st.sound_endpoint_menu=Some(EndpointKind::Output);
+        assert!(!st.sound_control_current(&a));
+        let replacement=edit(&st,SoundChoice::Endpoint(EndpointKind::Output,"replacement".into()));
+        assert!(st.sound_control_current(&replacement));
+        assert_ne!(key(a),key(replacement));
+        st.cfg.general.show_app_audio_routing=true;st.retire_sound_controls();
+        let route=edit(&st,SoundChoice::AppMenu("app.exe".into(),true));
+        assert!(st.sound_control_current(&route));
+        st.retire_sound_controls();st.app_output_menu=Some("app.exe".into());
+        let target=edit(&st,SoundChoice::AppRoute("app.exe".into(),Some("replacement".into())));
+        assert!(st.sound_control_current(&target));
+        st.cfg.general.show_app_audio_routing=false;st.retire_sound_controls();
+        assert!(!st.sound_control_current(&target));
+        assert_eq!(st.sound.sessions[0].output.as_deref(),Some("speaker-b"));
+    }
+    #[test]
+    fn cached_pin_cannot_launch_a_known_duplicate_omitted_from_cold_partial_catalogue(){
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        assert!(st.apps.is_empty());
+        st.observe_catalog_authority(HashSet::from(["same".into()]),true,false);
+        assert!(!st.catalog_id_unambiguous("SAME"));
+        assert!(st.catalog_id_unambiguous("unknown-manual-pin"));
+        assert_eq!(st.catalog_window_owner(22,"SAME","fallback.exe".into()),"smooth:unresolved-window:22");
+        assert_eq!(st.catalog_window_owner(23,"","same".into()),"smooth:unresolved-window:23");
+        assert_eq!(st.catalog_window_owner(24,"other","ordinary.exe".into()),"ordinary.exe");
+        st.observe_catalog_authority(HashSet::new(),true,true);
+        assert!(!st.catalog_id_unambiguous("same"));
+        assert!(st.catalog_partial&&st.catalog_native_partial);
+        // Full enumerations are still not repair authority if identities conflict.
+        st.observe_catalog_authority(HashSet::from(["same".into()]),false,true);
+        assert!(st.catalog_partial&&st.catalog_native_partial);
+        assert!(!st.catalog_id_unambiguous("same"));
+        st.observe_catalog_authority(HashSet::new(),false,true);
+        assert!(st.catalog_id_unambiguous("same"));
+        assert!(!st.catalog_partial&&!st.catalog_native_partial);
+    }
+    #[test]
+    fn native_taskbar_alias_survives_unavailable_steam_without_persisted_repairs(){
+        use smooth_core::pins::ReadStatus;
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        st.cfg.bar.native_taskbar_pins=true;
+        st.catalog_partial=true;
+        st.catalog_native_partial=true;
+        let exe=r"C:\Mock\tool.exe";
+        st.apps.push(os::apps::App{id:"Current".into(),target:exe.into(),..Default::default()});
+        let before=st.cfg.clone();
+        st.accept_native_taskbar(vec![(r"C:\Mock\tool.lnk".into(),exe.into())],ReadStatus::Read);
+        assert_eq!(st.taskbar_pins,[r"C:\Mock\tool.lnk"]);
+        st.catalog_native_partial=false;
+        st.rebuild_native_taskbar();
+        assert_eq!(st.taskbar_pins,["Current"]);
+        assert_eq!(st.cfg,before);
+        assert!(st.reconciled_start_config().is_none());
+    }
+    #[test]
+    fn unresolved_window_is_never_an_idle_pin() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: false, animations: false, h24: true, language: smooth_core::config::Lang::En });
+        st.cfg.bar.native_start_pins = false;
+        st.cfg.bar.native_taskbar_pins = false;
+        let id = "smooth:unresolved-window:45";
+        let before = st.cfg.clone();
+        let mut cfg = before.clone();
+        assert!(!st.change_dock_pin(&mut cfg, id, true));
+        st.change_start_pin(&mut cfg, id, true);
+        assert_eq!(cfg, before);
+        st.cfg.bar.pins = Some(vec![id.into(), "other".into()]);
+        assert_eq!(st.effective_pins(), vec!["other"]);
+        assert!(st.icon(id).is_none() && !st.wanted.borrow().contains(id));
+    }
+    #[test]
+    fn selected_app_icon_falls_back_to_exact_original_without_old_pixels_or_repeat_loads(){
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let id="fixture.app";let other="other.app";let old=r"C:\Pictures\old.png";let next=r"C:\Pictures\new.ico";
+        st.apps=vec![os::apps::App{id:id.into(),name:"Same name".into(),..Default::default()},os::apps::App{id:other.into(),name:"Same name".into(),..Default::default()}];
+        let native=Bitmap::new(1,1,vec![1,2,3,255]);let custom=Bitmap::new(1,1,vec![4,5,6,255]);let wrong=Bitmap::new(1,1,vec![7,8,9,255]);
+        st.icons.borrow_mut().extend([(id.into(),Some(native.clone())),(old.into(),Some(custom.clone())),(other.into(),Some(wrong.clone()))]);
+        st.cfg.bar.icons.insert(id.into(),old.into());
+        assert!(Rc::ptr_eq(&st.app_icon(id).unwrap(),&custom));assert!(st.wanted.borrow().is_empty());
+        let chosen=st.cfg.bar.icons.clone();st.icons.borrow_mut().remove(old);
+        assert!(Rc::ptr_eq(&st.app_icon(id).unwrap(),&native));assert!(st.wanted.borrow().contains(old));assert_eq!(st.cfg.bar.icons,chosen);
+        // Negative/inflight cache entries use the old loader policy. They do
+        // not start a new poll or continue to show an earlier chosen bitmap.
+        st.wanted.borrow_mut().clear();st.icons.borrow_mut().insert(old.into(),None);
+        assert!(Rc::ptr_eq(&st.app_icon(id).unwrap(),&native));assert!(st.wanted.borrow().is_empty());
+        st.icons.borrow_mut().insert(old.into(),Some(custom.clone()));st.cfg.bar.icons.insert(id.into(),next.into());
+        assert!(Rc::ptr_eq(&st.app_icon(id).unwrap(),&native));assert!(st.wanted.borrow().contains(next));assert!(!st.wanted.borrow().contains(old));
+        st.wanted.borrow_mut().clear();st.icons.borrow_mut().insert(next.into(),None);st.icons.borrow_mut().remove(id);
+        assert!(st.app_icon(id).is_none());assert!(st.wanted.borrow().contains(id));assert!(!st.wanted.borrow().contains(other));
+        assert_eq!(st.cfg.bar.icons[id],next);assert_eq!(st.app_name(id),"Same name");
+        // An ambiguous raw catalogue ID grants neither selected nor own
+        // fallback artwork for another launcher sharing that ID.
+        st.wanted.borrow_mut().clear();st.apps.push(os::apps::App{id:id.into(),name:"Another launcher".into(),..Default::default()});
+        assert!(st.app_icon(id).is_none());assert!(st.wanted.borrow().is_empty());assert_eq!(st.cfg.bar.icons[id],next);
+        st.apps.pop();st.cfg.bar.icons.remove(id);st.icons.borrow_mut().insert(id.into(),Some(native.clone()));
+        assert!(Rc::ptr_eq(&st.app_icon(id).unwrap(),&native));
+    }
+    #[test]
+    fn unresolved_saved_pin_does_not_fall_back_to_generic_app_launch() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: false, animations: false, h24: true, language: smooth_core::config::Lang::En });
+        st.cfg.bar.native_start_pins = false;
+        st.cfg.bar.native_taskbar_pins = false;
+        st.cfg.bar.pins = Some(vec!["Chrome.Profile".into(), "Chrome".into()]);
+        st.cfg.bar.exclude_dock_pin("Chrome.Profile".into());
+        st.apps.push(os::apps::App { id: "Chrome".into(), ..Default::default() });
+        assert!(matches!(st.browser_launch("Chrome.Profile"), os::apps::ProfileLaunch::Blocked));
+        assert!(matches!(st.browser_launch("Chrome"), os::apps::ProfileLaunch::NotProfile));
+        let before = st.cfg.clone();
+        st.accept_native_taskbar_profiles(vec![], smooth_core::pins::ReadStatus::Partial, Default::default());
+        assert_eq!(st.cfg, before);
+        assert!(st.cfg.bar.dock_pin_excluded("Chrome.Profile"));
+    }
+    #[test]
+    fn a_hidden_subscription_event_is_not_in_the_agenda_or_next_pill() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
+        let d = Date::new(2026, 12, 24);
+        st.now = d.at(11 * 60);
+        let key = EventKey { source: 1, uid: "a".into(), occurrence: None };
+        st.events = vec![Event { title: "Preview".into(), place: String::new(), link:None, start: d.at(690), end: d.at(720), start_utc: None, all_day: false, key: Some(key.clone()) }];
+        st.own = vec![OwnEvent::on_day("Preview".into(),d,Some(690))];
+        assert_eq!(st.agenda(d).len(), 2);
+        assert_eq!(st.next_event(), Some(smooth_core::calendar_entries::Upcoming::Synced(0)));
+        st.hidden_events.push(HiddenEvent { key, label: "Preview".into() });
+        let v = st.agenda(d);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].own, Some(0));
+        assert_eq!(st.next_event(), Some(smooth_core::calendar_entries::Upcoming::Own(0)));
+        st.hidden_events.clear();
+        assert_eq!(st.agenda(d).len(), 2);
+    }
+    #[test]
+    fn notification_focus_never_uses_an_unrelated_active_app() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
+        let win = |hwnd, aumid: &str, minimized| os::wins::Win {
+            hwnd, title: String::new(), aumid: aumid.into(), exe: String::new(), pid: 1, minimized, extent: (800, 600), monitor: 1,
+        };
+        st.wins = vec![win(11, "other", false), win(12, "codex", true), win(13, "codex", false)];
+        st.active = 11;
+        assert!(st.tasks.is_empty());
+        assert_eq!(st.focus_app_window("Codex"), Some(13));
+        st.active = 13;
+        assert_eq!(st.focus_app_window("codex"), Some(13));
+        st.active = 11;
+        st.wins.pop();
+        assert_eq!(st.focus_app_window("codex"), Some(12));
+        assert_eq!(st.focus_app_window("missing-app"), None);
+    }
+    #[test]
+    fn transparent_tint_keeps_independent_blur() {
+        let mut c=Config::default();
+        SettingSlider::BarBlur.put(&mut c,18);
+        SettingSlider::BarTransparency.put(&mut c,100);
+        assert_eq!((c.bar.background_opacity,c.bar.background_blur),(0,18));
+        SettingSlider::BarBlur.put(&mut c,0);
+        assert_eq!(c.bar.background_opacity,0);
     }
     #[test]
     fn a_second_screen_shows_what_is_on_it() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        (st.main, st.bars) = (1, vec![1, 2]);
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
+        st.main = 1;
         for (hwnd, id, monitor) in [(10, "a", 1), (11, "a", 2), (12, "b", 1)] {
-            st.wins.push(os::wins::Win { hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor });
+            st.wins.push(os::wins::Win { extent:(1920,1080), hwnd, title: "x".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized: false, monitor });
             st.owner.insert(hwnd, id.into());
         }
         let task = |id: &str, windows: &[isize], pinned| Task { id: id.into(), windows: windows.to_vec(), pinned };
@@ -1588,305 +2806,101 @@ pub mod tests {
         let shown = |st: &State, m| st.tasks_on(m).iter().map(|t| format!("{}{}", t.id, t.windows.len())).collect::<Vec<_>>().join(" ");
         let windows = |st: &State, id, m| st.windows_on(id, m).iter().map(|w| w.hwnd).collect::<Vec<_>>();
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "pin0 a2 b1".into()));
+        st.display_profiles.replace(vec![(1,"first".into()),(2,"second".into())]);
+        st.cfg.bar.displays.insert("second".into(),smooth_core::config::DisplayPanels::apps_and_time());
+        assert_eq!(shown(&st,2),shown(&st,1),"PR #7 mirroring includes pins and remote windows");
+        assert_eq!(windows(&st,"a",2),[10,11]);
+        st.cfg.bar.displays.get_mut("second").unwrap().local_apps=true;
+        assert_eq!(shown(&st,2),"a1");
+        assert_eq!(windows(&st,"a",2),[11]);
+        assert!(windows(&st,"b",2).is_empty());
+        st.cfg.bar.displays.get_mut("second").unwrap().hide_start=true;
+        assert!(st.hide_start(2));assert!(!st.hide_start(1));assert!(st.time_only(2));
+        assert!(!st.bar_shows(2,Island::Pill));assert!(st.bar_shows(1,Island::Pill));
+        st.cfg.bar.all_screens=false;
+        assert_eq!(shown(&st,2),shown(&st,1));assert!(!st.hide_start(2));
+        st.cfg.bar.all_screens=true;
+        st.cfg.bar.displays.clear();
         st.cfg.bar.apps_on = AppsOn::MainAndOwn;
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "a1".into()));
         assert_eq!((windows(&st, "a", 1), windows(&st, "a", 2)), (vec![10, 11], vec![11]));
-        assert_eq!(windows(&st, "b", 2), [12], "better the one elsewhere than a second one");
+        assert!(windows(&st, "b", 2).is_empty(), "a hidden remote window is not a local target");
         st.cfg.bar.apps_on = AppsOn::Own;
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a1 b1".into(), "a1".into()));
-        // Nor may a window on a screen without a bar go missing.
-        st.wins.push(os::wins::Win { hwnd: 13, title: "x".into(), aumid: "c".into(), exe: String::new(), pid: 1, minimized: false, monitor: 3 });
-        st.owner.insert(13, "c".into());
-        st.tasks.push(task("c", &[13], false));
-        assert_eq!((shown(&st, 1), shown(&st, 2), windows(&st, "c", 1)), ("pin0 a1 b1 c1".into(), "a1".into(), vec![13]));
-        // With a single bar nothing is left out.
-        st.bars = vec![1];
-        assert_eq!(shown(&st, 1), "pin0 a2 b1 c1");
-        st.cfg.bar.several = Several::Apart;
-        st.opened = vec![11, 10];
-        assert_eq!(shown(&st, 1), "pin0 a1 a1 b1 c1");
-        assert_eq!(st.tasks_on(1).iter().filter_map(|t| st.one(t)).map(|w| w.hwnd).collect::<Vec<_>>(), [11, 10, 12, 13]);
-    }
-    #[test]
-    fn screens_are_told_apart() {
-        let m = |id, n: u8, x| os::util::Monitor { id, name: format!(r"\\.\DISPLAY{n}"), x, y: 0, w: 1920, h: 1080, scale: 1.0, primary: id == 1 };
-        let all = [m(1, 1, 0), m(2, 2, -1920), m(3, 3, 1920), m(4, 4, 3840), m(5, 5, 5760)];
-        let name = |n: u8, path: &str, label: &str| (format!(r"\\.\DISPLAY{n}"), os::util::MonitorName { path: path.into(), label: label.into() });
-        let names = HashMap::from([name(1, "p1", "Desk"), name(2, "p2", "Desk"), name(3, "p3", ""), name(4, "twin", "Glasses"), name(5, "twin", "Remote")]);
-        let v = Display::list(&all, &names);
-        assert_eq!(v.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Desk (2)", "Desk (1)", "Screen 3", "Glasses", "Remote"]);
-        assert_eq!(v.iter().map(|d| d.key.as_str()).collect::<Vec<_>>(), ["p1", "p2", "p3", r"\\.\DISPLAY4", r"\\.\DISPLAY5"]);
-    }
-    #[test]
-    fn what_is_said_of_one_screen_counts_beside_others() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        let display = |monitor, key: &str| Display { monitor, key: key.into(), name: key.into() };
-        st.displays = vec![display(1, "desk"), display(2, "tv")];
-        st.cfg.bar.on_screen("tv", |s| (s.hide, s.without) = (Some(Hide::Always), vec![Island::Status]));
-        st.only = Some("tv".into());
-        assert_eq!((st.hide_on(1), st.hide_on(2), st.only().map(|d| d.monitor)), (Hide::Never, Hide::Always, Some(2)));
-        assert_eq!((st.islands_on(1).count(), st.islands_on(2).count()), (7, 6));
-        // Alone, a screen without a clock would be the only one there is.
-        st.displays.remove(0);
-        assert_eq!((st.hide_on(2), st.islands_on(2).count(), st.only()), (Hide::Never, 7, None));
-    }
-    #[test]
-    fn the_calendar_turns_by_what_it_shows() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        st.day = Date::new(2026, 1, 31);
-        assert_eq!(st.leaf(-1, false), Date::new(2026, 1, 24));
-        assert_eq!([st.leaf(1, true), st.leaf(-2, true)], [Date::new(2026, 2, 28), Date::new(2025, 11, 30)]);
-        assert_eq!(st.month_of(st.day), (Date::new(2026, 1, 1), 31));
-        // The months of Iran begin between ours: this is 31 Ordibehesht, and Mehr has only 30 days.
-        st.cfg.general.calendar = Calendar::Persian;
-        st.day = Date::new(2026, 5, 21);
-        assert_eq!((st.month_of(st.day), st.day_number(st.day).as_str()), ((Date::new(2026, 4, 21), 31), "31"));
-        assert_eq!([st.leaf(1, true), st.leaf(5, true), st.leaf(1, false)], [Date::new(2026, 6, 21), Date::new(2026, 10, 22), Date::new(2026, 5, 28)]);
-        // The same one twice says nothing.
-        st.cfg.general.second_calendar = Calendar::Persian;
-        assert_eq!(st.second(st.day), None);
-    }
-    #[test]
-    fn a_stale_notification_click_cannot_open_a_different_toast() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        let note =
-            |id| os::notify::Note { id, app: String::new(), aumid: String::new(), title: String::new(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false };
-        st.notes.push(note(1));
-        st.toast = Some(Toast { note: note(2), until: Instant::now(), to: To::Sender });
-        assert_eq!(st.note(1), Some(&note(1)));
-        assert_eq!(st.note(2), Some(&note(2)));
-        st.notes.clear();
-        assert_eq!(st.note(1), None);
-    }
-    #[test]
-    fn news_is_told_on_one_screen_or_on_all() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        let until = Instant::now() + Duration::from_secs(60);
-        st.code = Some(Code { digits: "482913".into(), from: "Bank".into(), copied: false, until });
-        assert_eq!([st.pill(1), st.pill(2)], [Pill::Code, Pill::Code]);
-        st.told_on = Some(2);
-        assert_eq!([st.pill(1), st.pill(2)], [Pill::Idle, Pill::Code]);
-        // The volume belongs to whoever turns it, wherever they look.
-        st.volume_until = Some(until);
-        assert_eq!([st.pill(1), st.pill(2)], [Pill::Volume, Pill::Volume]);
-    }
-    #[test]
-    fn a_stopwatch_counts_up_and_never_ends() {
-        let mut t = Timer::up(Duration::from_secs(75));
-        assert_eq!((t.shown().0.as_str(), t.over()), ("1:15", false));
-        t.paused = Some(Duration::from_secs(90));
-        t.go_on();
-        assert_eq!((t.shown().0.as_str(), t.paused), ("1:30", None));
-        assert!(Timer { ends: Instant::now(), ..Timer::new(60, false) }.over());
-    }
-    #[test]
-    fn news_is_in_the_pill_or_on_a_card() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        let note = os::notify::Note { id: 1, app: "a".into(), aumid: String::new(), title: "b".into(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false };
-        st.toast = Some(Toast { note, until: Instant::now() + Duration::from_secs(60), to: To::Sender });
-        assert!(st.pill(1) == Pill::Toast && st.card(1).is_none());
-        st.cfg.alerts.card = Corner::TopRight;
-        assert!(st.pill(1) == Pill::Idle && st.card(1) == Some(Corner::TopRight));
-        st.told_on = Some(2);
-        assert_eq!([st.card(1), st.card(2)], [None, Some(Corner::TopRight)]);
-    }
-    pub fn track(app: &str, playing: bool) -> os::media::Track {
-        let (title, artist) = ("Northern Lights".into(), "The Quiet Hours".into());
-        os::media::Track {
-            app: app.into(),
-            title,
-            artist,
-            cover: None,
-            playing,
-            position: 0.0,
-            duration: 200.0,
-            at: Instant::now(),
-            can_next: true,
-            can_prev: true,
-            can_seek: true,
-            source: Some(0),
-            sources: 1,
-        }
-    }
-    #[test]
-    fn the_pill_of_an_upright_bar_lies_down_only_to_tell() {
-        use smooth_core::config::Edge;
-        let look = os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
-        let mut st = State::new(Default::default(), look);
-        st.track = Some(track("player", true));
-        let soon = Some(Instant::now() + Duration::from_secs(60));
-        st.volume_until = soon;
-        assert!(!st.pill_lies(1), "it always does on the others");
-        for edge in [Edge::Left, Edge::Right] {
-            (st.cfg.bar.edge, st.volume_until) = (edge, soon);
-            assert!(st.pill_lies(1) && st.pill_lies(2));
-            // A panel is open there, on one of the screens.
-            st.no_place.set(Some(1));
-            assert!(!st.pill_lies(1) && st.pill_lies(2));
-            (st.volume_until, st.no_place) = (None, Cell::new(None));
-            assert!(!st.pill_lies(1), "music can go on for hours");
-            st.told_until = soon;
-            assert!(st.pill_lies(1));
-            (st.told_until, st.keys) = (None, Some(Keys { monitor: 2, width: 200.0, hold: false }));
-            assert!(!st.pill_lies(1) && st.pill_lies(2), "where it is pointed at");
-            st.keys = None;
-        }
-        let playing = st.pill_news();
-        assert!(playing.is_some());
-        st.track = None;
-        assert_eq!((st.pill_news(), st.pill_lies(1)), (None, false));
-        assert_ne!(playing, st.pill_news());
-    }
-    #[test]
-    fn the_pill_keeps_the_song_until_the_next_one() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        assert!(!st.between_songs(None, false));
-        st.track = Some(track("a", true));
-        let (paused, other) = (track("a", false), track("b", false));
-        assert!(st.between_songs(None, false) && !st.between_songs(Some(&track("a", true)), false));
-        assert!(!st.between_songs(Some(&paused), false), "the song stays in the pill anyway");
-        st.now = Date::new(2026, 12, 24).at(14 * 60 + 30);
-        st.own = vec![OwnEvent { title: "Dentist".into(), start: st.now + 600 }];
-        assert!(st.between_songs(Some(&paused), false));
-        assert!(!st.between_songs(Some(&paused), true) && !st.between_songs(Some(&other), false));
-    }
-    #[test]
-    fn a_new_song_is_shown_for_a_moment_if_that_is_wanted() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        let song = |title: &str, playing| os::media::Track { title: title.into(), ..track("a", playing) };
-        let (a, b) = (song("One", true), song("Two", true));
-        assert!(st.song_news(Some(&a)).is_none(), "it was already playing when Smooth began");
-        st.track = Some(a.clone());
-        assert!(st.song_news(Some(&b)).is_none(), "nobody asked for it");
-        st.cfg.home.new_songs = true;
-        assert!(st.song_news(Some(&b)).is_some() && st.song_news(Some(&song("One", false))).is_some());
-        assert!(st.song_news(Some(&a)).is_none() && st.song_news(None).is_none());
-        st.cfg.pill.quiet = vec!["a".into()];
-        assert!(st.song_news(Some(&b)).is_none(), "the pill leaves this player out");
-        st.cfg.pill.quiet.clear();
-        st.timer = Some(Timer { ends: Instant::now(), total: 60, paused: None, focus: false });
-        assert!(st.pill(0) == Pill::Timer);
-        st.song_until = Some(Instant::now() + Duration::from_secs(9));
-        assert!(st.pill(0) == Pill::Media);
-    }
-    #[test]
-    fn music_that_is_left_out_is_not_in_the_pill() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        st.track = Some(track("video", true));
-        assert_eq!(st.pill(0), Pill::Media);
-        st.cfg.pill.quiet = vec!["video".into()];
-        assert_eq!(st.pill(0), Pill::Idle);
-        st.track = Some(track("songs", false));
-        assert_eq!(st.pill(0), Pill::Media);
-        st.cfg.pill.music = false;
-        assert_eq!(st.pill(0), Pill::Idle);
-    }
-    #[test]
-    fn music_paused_in_the_pill_stays_there() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        st.track = Some(track("player", false));
-        st.events = vec![Event { title: "Dentist".into(), place: String::new(), start: st.now + 600, end: st.now + 1200, all_day: false, link: None }];
-        assert!(matches!(st.pill(0), Pill::Next(..)));
-        st.keys = Some(Keys { monitor: 1, width: 200.0, hold: true });
-        assert_eq!(st.pill(0), Pill::Media);
-        st.track = None;
-        assert!(matches!(st.pill(0), Pill::Next(..)));
-    }
-    #[test]
-    fn silent_music_gives_way_to_what_was_chosen() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        st.track = Some(track("player", false));
-        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s));
-        st.silent = ago(400);
-        assert_eq!(st.pill(0), Pill::Media);
-        st.cfg.pill.at_rest = AtRest::Nothing;
-        assert!(st.pill_away(0));
-        st.silent = ago(20);
-        assert_eq!((st.pill(0), st.pill_away(0)), (Pill::Media, false));
-        st.track = None;
-        assert!(st.pill_away(0));
-        st.volume_until = Some(Instant::now() + Duration::from_secs(60));
-        assert!(!st.pill_away(0));
-    }
-    #[test]
-    fn previews_can_be_kept_for_apps_with_several_windows() {
-        let mut st = with(vec![]);
-        for (hwnd, app) in [(1, "one"), (2, "two"), (3, "two")] {
-            st.owner.insert(hwnd, app.into());
-            st.wins.push(os::wins::Win { hwnd, title: String::new(), aumid: String::new(), exe: String::new(), pid: 1, minimized: false, monitor: 1 });
-        }
-        let mut shown = |p| {
-            st.cfg.bar.previews = p;
-            ["none", "one", "two"].map(|id| st.previewed(id, 1))
-        };
-        assert_eq!(shown(Previews::Always), [false, true, true]);
-        assert_eq!(shown(Previews::Several), [false, false, true]);
-        assert_eq!(shown(Previews::Never), [false; 3]);
-    }
-    #[test]
-    fn an_app_wears_the_badge_of_one_of_its_windows() {
-        let mut st = with(vec![]);
-        let task = |id: &str, windows: &[isize]| Task { id: id.into(), windows: windows.to_vec(), pinned: true };
-        let b = Bitmap::new(1, 1, vec![255; 4]);
-        st.badges.insert(11, b.clone());
-        assert!(st.badge(&task("a", &[10, 11])) == Some(Badge::Picture(b)));
-        assert!(st.badge(&task("a", &[10])).is_none() && st.badge(&task("a", &[])).is_none());
-        // An app from the Store has a number instead, also without a window.
-        st.numbers.insert("shop.chat_x!app".into(), "3".into());
-        assert!(st.badge(&task("Shop.Chat_x!App", &[])) == Some(Badge::Number("3".into())));
-        st.cfg.bar.badges = false;
-        assert!(st.badge(&task("Shop.Chat_x!App", &[])).is_none() && st.badge(&task("a", &[11])).is_none(), "switched off");
-    }
-    #[test]
-    fn an_app_shows_the_work_that_will_take_longest() {
-        let mut st = with(vec![]);
-        let at = |percent| os::tray::Progress { percent, pace: os::tray::Pace::Going };
-        st.progress = [(2, at(98)), (3, at(12)), (9, at(5))].into();
-        let mut of = |windows: &[isize], on| {
-            st.cfg.bar.badges = on;
-            st.progress(&Task { id: "a".into(), windows: windows.to_vec(), pinned: false }).map(|p| p.percent)
-        };
-        assert_eq!((of(&[1, 2, 3], true), of(&[1, 2], true), of(&[1], true), of(&[2], false)), (Some(12), Some(98), None, None));
-    }
-    #[test]
-    fn a_pinned_profile_is_known_without_a_window() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        let p = |name: &str, icon: &str| Profile { app: "B".into(), name: name.into(), icon: icon.into(), command: "b.exe".into() };
-        st.cfg.bar.profiles.insert("B.2".into(), p("Work", r"C:\2.ico"));
-        assert_eq!(st.app_name("B.2"), "Work");
-        assert!(st.icon("B.2").is_none() && st.wanted.borrow().contains(r"C:\2.ico"), "its own picture is asked for");
-        // An open window knows better.
-        st.profiles.insert("B.2".into(), p("Renamed", ""));
-        assert_eq!(st.app_name("B.2"), "Renamed");
-        assert!(st.icon("B.2").is_none() && st.wanted.borrow().contains("B"));
+        // With a single bar nothing may go missing.
+        st.cfg.bar.all_screens = false;
+        assert_eq!(shown(&st, 1), "pin0 a2 b1");
     }
     #[test]
     fn a_holiday_lasts_all_day() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: smooth_core::config::Lang::En });
         let d = Date::new(2026, 12, 24);
-        assert_eq!(st.count(d, 3), 0);
-        st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true, link: None }];
+        st.events = vec![Event { title: "Holiday".into(), place: String::new(), link:None, start: d.at(0), end: d.add(2).at(0), start_utc: None, all_day: true, key: None }];
         for day in [d, d.add(1)] {
             let v = st.agenda(day);
-            assert_eq!((v.len(), v[0].0, v[0].1), (1, day.at(0), day.add(1).at(0)));
+            assert_eq!((v.len(), v[0].start, v[0].end), (1, day.at(0), day.add(1).at(0)));
         }
         assert!(st.agenda(d.add(2)).is_empty());
-        st.own = (0..5).map(|h| OwnEvent { title: "x".into(), start: d.at(h * 60) }).collect();
-        assert_eq!([st.count(d, 3), st.count(d, 9), st.count(d.add(1), 3), st.count(d.add(2), 3)], [3, 6, 1, 0]);
     }
     #[test]
-    fn the_pill_shows_events_of_your_own() {
-        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
-        let d = Date::new(2026, 12, 24);
-        let own = |title: &str, start| OwnEvent { title: title.into(), start };
-        st.now = d.at(14 * 60 + 30);
-        st.own = vec![own("Later", d.at(16 * 60)), own("Dentist", d.at(15 * 60))];
-        assert_eq!(st.pill(0), Pill::Next(d.at(15 * 60), "Dentist".into()));
-        st.events = vec![Event { title: "Call".into(), place: String::new(), start: d.at(14 * 60 + 45), end: d.at(15 * 60), all_day: false, link: None }];
-        assert_eq!(st.pill(0), Pill::Next(d.at(14 * 60 + 45), "Call".into()));
-        // One without a time is kept at midnight, and does not start then.
-        st.now = d.at(23 * 60 + 30);
-        st.own = vec![own("Birthday", d.add(1).at(0))];
-        assert_eq!(st.next_event(), None);
+    fn private_messenger_preview_preserves_identity_without_message_data() {
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:true,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let mut n=os::notify::Note{id:9,arrival_ticks:10,at:1,app:"Telegram Desktop".into(),aumid:"Telegram.TelegramDesktop".into(),title:"Example".into(),body:"Login code 123456".into(),link:Some("https://example.org".into()),face:Some(smooth_core::toast::Face{path:"fixture-face".into(),round:true})};
+        let key=n.key();
+        assert!(st.present_note(&mut n));
+        assert_eq!(n.body,"Login code 123456");
+        st.cfg.alerts.mask_codes=true;
+        assert_eq!(st.display_note(&n).body,"******");
+        assert_eq!(n.body,"Login code 123456");
+        assert_eq!(n.key(),key);
+        st.cfg.alerts.mask_codes=false;
+        st.cfg.alerts.messengers.insert("Telegram".into(),smooth_core::messenger::Preview::App);
+        assert!(st.present_note(&mut n));
+        assert!(n.link.is_none() && n.face.is_none() && !n.body.contains("123456"));
+        assert_eq!(n.title,"Telegram");
+        assert_eq!(n.key(),key);
+        assert_eq!(n.app,"Telegram Desktop");
+        assert_eq!(st.note_label(&n),"Telegram");
+        st.cfg.alerts.messengers.insert("Telegram".into(),smooth_core::messenger::Preview::Off);
+        assert!(!st.present_note(&mut n));
     }
+    #[test]
+    fn revoked_notifications_clear_native_cache_and_late_faces_but_keep_local_toast() {
+        let mut st = State::new(Config::default(), os::util::SystemLook {
+            dark: true, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::En,
+        });
+        let native = os::notify::Note { link:None, id: 7, app: "Fixture".into(), aumid: "fixture.native".into(),
+            title: "Synthetic title".into(), body: "Synthetic body".into(), at: 1, arrival_ticks: 116444736010000000,
+            face: Some(smooth_core::toast::Face { path: "synthetic-face".into(), round: false }) };
+        st.notes_lease = Some(42);
+        st.notes = vec![native.clone()];
+        st.toast = Some(Toast { note: native.clone(), native_lease: Some(42), until: Instant::now(), to: To::Sender });
+        let face_key = format!("{}synthetic-face", crate::icons::FACE);
+        assert!(st.face_authorized(&face_key));
+        st.icons.borrow_mut().insert(face_key.clone(), None);
+        st.icons.borrow_mut().insert("synthetic-generic".into(), None);
+        st.wanted.borrow_mut().insert(face_key.clone());
+        st.revoke_native_notes();
+        assert!(st.notes_denied && st.notes.is_empty() && st.notes_lease.is_none() && st.toast.is_none());
+        assert!(!st.face_authorized(&face_key));
+        assert!(!st.icons.borrow().contains_key(&face_key));
+        assert!(!st.wanted.borrow().contains(&face_key));
+        assert!(st.icons.borrow().contains_key("synthetic-generic"));
+        // An old result already posted by a separate loader thread may arrive
+        // after the same face path becomes visible under a completely new grant.
+        st.notes_denied = false;
+        st.notes_lease = Some(43);
+        st.notes = vec![native];
+        assert!(st.face_authorized(&face_key));
+        assert!(!st.icon_result_authorized(&face_key, Some(42)));
+        assert!(!st.icon_result_authorized(&face_key, None));
+        assert!(st.icon_result_authorized(&face_key, Some(43)));
+        assert!(st.icon_result_authorized("synthetic-generic", None));
+        let local = os::notify::Note { link:None, id: 0, app: "Smooth".into(), aumid: String::new(),
+            title: "Local result".into(), body: String::new(), at: 1, arrival_ticks: 0, face: None };
+        st.toast = Some(Toast { note: local, native_lease: None, until: Instant::now(), to: To::Sender });
+        st.revoke_native_notes();
+        assert!(st.toast.is_some_and(|t| t.native_lease.is_none()));
+    }
+
 }

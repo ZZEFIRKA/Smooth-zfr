@@ -1,19 +1,8 @@
 # Smooth-zfr
 
-A customisable taskbar and Start menu for Windows 11 x64. **Smooth-zfr 1.9.0**, maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA), builds on [Smooth 0.7.1 by fursonek](https://github.com/fursonek/smooth/releases/tag/v0.7.1).
+A customisable taskbar and Start menu for Windows 11 x64. Smooth-zfr is maintained by [ZZEFIRKA](https://github.com/ZZEFIRKA) and builds on [Smooth by fursonek](https://github.com/fursonek/smooth).
 
 [**Download smooth.exe**](https://github.com/ZZEFIRKA/Smooth-zfr/releases/latest/download/smooth.exe)
-
-## Testing 0.7.1
-
-This branch imports compatible preferences and saves changes to config-zfr.toml. The download link points to the latest published version. See [integration notes](docs/UPSTREAM.md) for known differences.
-
-## Prior features in 1.8.2
-
-- Spotify keeps your library in memory between visits and refreshes it in the background.
-- The Discord dot turns green on microphone activity, grey when quiet and red with a slash when muted.
-- Keep panel shortcuts available in fullscreen games. Change this under General.
-- Hide login codes in Smooth while keeping one-click copy. Supported incoming call notifications stay visible for 20 seconds.
 
 ## Desktop controls
 
@@ -35,7 +24,7 @@ This branch imports compatible preferences and saves changes to config-zfr.toml.
 - Running-app taskbar, standard pin/unpin and reversible Show Desktop.
 - Spotify, Windows media, per-app audio routing and optional Bluetooth/compatible USB wireless battery.
 - Calendar, clipboard, screenshot editing and adjustable live window previews.
-- Independent updates, local settings, and 16 languages for the base interface. Some fork-specific controls fall back to English.
+- Independent updates, local settings, and 38 left-to-right languages for the base interface. Explicit language choices are preserved; untranslated fork-specific controls fall back to English.
 
 ## Getting started
 

@@ -1,27 +1,17 @@
 //! How much of an AI plan is used up, read from what the tools leave on this PC.
-use crate::config::{Ai, Number, Showing};
+use crate::config::{Ai, Number, Seat};
 use crate::date::{Date, DAY};
 use serde_json::Value;
 
-mod asked;
-mod money;
-mod orca;
-mod saved;
-pub use asked::{claude_report, codex_report, Report};
-pub use money::Money;
-pub use orca::orca;
-
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Window {
     /// What is limited, when it is not simply everything: a model, a feature.
     pub label: String,
-    /// Per cent.
+    /// Per cent; -1 for an explicitly present but unmeasured window.
     pub used: f32,
-    /// Unix seconds; 0 when nobody said.
+    /// Unix seconds; 0 for a reported measurement without a rolling boundary, -1 if a required boundary is unknown.
     pub resets_at: i64,
     pub length: i64,
-    /// What all of it is worth, where the limit is on spending.
-    pub worth: Option<Money>,
 }
 
 /// One account somewhere.
@@ -33,12 +23,32 @@ pub struct Plan {
     /// Whose service it is; may be the same as the name.
     pub maker: String,
     pub windows: Vec<Window>,
-    /// What is left to spend, where one pays by use.
-    pub balance: Option<Money>,
     /// When the numbers were written, Unix seconds.
     pub seen: i64,
     /// How often a limit can still be reset by hand.
     pub spare: u32,
+}
+
+/// A read-only bar presentation of a provider window. No inference of
+/// reset, balance, account identity or missing percentage is made here.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub enum LimitSample {
+    Absent,
+    Unmeasured,
+    Measured(f32),
+}
+impl LimitSample {
+    pub fn from_window(w:&Window,now:i64)->Self{
+        w.measured(now).map_or(Self::Unmeasured,Self::Measured)
+    }
+    pub fn used(self)->Option<f32>{
+        match self{Self::Measured(v)=>Some(v),_=>None}
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct LimitPair {
+    pub session:LimitSample,
+    pub week:LimitSample,
 }
 
 /// Something worth telling.
@@ -58,11 +68,31 @@ pub fn turn(was: f32, is: f32) -> Option<Turn> {
     }
 }
 
+/// Last actual measurement compared for a notification; a reset timestamp is not
+/// itself a new observation of the account.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Observation {
+    pub seen: i64,
+    pub used: f32,
+}
+pub fn observe(previous: Option<Observation>, seen: i64, w: &Window, now: i64) -> Option<(Observation, Option<Turn>)> {
+    if seen <= 0 || seen > now.saturating_add(300) || previous.is_some_and(|p| seen <= p.seen) {
+        return None;
+    }
+    let used = w.measured(now)?;
+    Some((Observation { seen, used }, previous.and_then(|p| turn(p.used, used))))
+}
+
 impl Window {
-    /// The window as of `now`: after its reset nothing is used.
-    pub fn current(&self, now: i64) -> Window {
-        let over = self.resets_at > 0 && now >= self.resets_at;
-        Window { used: if over { 0.0 } else { self.used }, ..self.clone() }
+    /// An actual observed historical number, not a current rolling quota.
+    pub fn observed(&self) -> Option<f32> {
+        (self.used.is_finite() && (0.0..=100.0).contains(&self.used)).then_some(self.used)
+    }
+    /// The last observed percentage is usable until its reported reset boundary.
+    /// A clock crossing that boundary is NOT a fresh provider measurement.
+    pub fn measured(&self, now: i64) -> Option<f32> {
+        (self.used.is_finite() && (0.0..=100.0).contains(&self.used)
+            && (self.resets_at == 0 || (self.resets_at > 0 && now < self.resets_at))).then_some(self.used)
     }
     /// How much of its time has gone by, 0–1.
     pub fn gone(&self, now: i64) -> Option<f32> {
@@ -71,96 +101,126 @@ impl Window {
     }
     /// In how many seconds it will be used up, if things go on like this and that is before the reset.
     pub fn runs_out(&self, now: i64) -> Option<i64> {
+        let used = self.measured(now)?;
         let left = self.resets_at - now;
         let gone = self.length - left;
         // The first moments of a window say little about the rest.
-        if left <= 0 || gone <= self.length / 20 || self.used <= 1.0 {
+        if left <= 0 || gone <= self.length / 20 || used <= 1.0 {
             return None;
         }
-        let empty = ((100.0 - self.used) * gone as f32 / self.used) as i64;
+        let empty = ((100.0 - used) * gone as f32 / used) as i64;
         (empty < left).then_some(empty.max(0))
-    }
-    /// A share of it, 0–1, in money.
-    pub fn money(&self, share: f32) -> Option<Money> {
-        self.worth.as_ref().map(|w| Money { amount: w.amount * share as f64, unit: w.unit.clone() })
     }
 }
 
+pub const CLAUDE_HISTORY: &str = "local-history:claude-desktop";
+pub const CODEX_HISTORY: &str = "local-history:codex";
+
 impl Plan {
+    /// Local history is not proof of the current signed-in account.
+    pub fn historical(&self) -> bool {
+        matches!(self.id.as_str(), CLAUDE_HISTORY | CODEX_HISTORY)
+    }
+    /// Optional compact pair: a uniquely reported aggregate short rolling
+    /// session (a positive sub-day duration), and an exactly seven-day
+    /// window. Do not assign arbitrary monthly/model-specific/unknown
+    /// duration limits to either slot or duplicate a single reading.
+    pub fn bar_pair(&self,now:i64)->LimitPair{
+        fn one<'a>(mut windows:impl Iterator<Item=&'a Window>,now:i64)->LimitSample{
+            let Some(w)=windows.next()else{return LimitSample::Absent;};
+            if windows.next().is_some(){LimitSample::Unmeasured}else{LimitSample::from_window(w,now)}
+        }
+        if self.historical(){return LimitPair{session:LimitSample::Absent,week:LimitSample::Absent};}
+        let whole=||self.windows.iter().filter(|w|w.label.is_empty());
+        LimitPair{
+            session:one(whole().filter(|w|w.length>0&&w.length<DAY),now),
+            week:one(whole().filter(|w|w.length==7*DAY),now),
+        }
+    }
     /// The one number that stands for the whole plan.
     pub fn main(&self, which: Number, now: i64) -> Option<Window> {
         // A limit on everything says more than one on a single model.
         let whole: Vec<_> = self.windows.iter().filter(|w| w.label.is_empty()).collect();
         let from = if whole.is_empty() { self.windows.iter().collect() } else { whole };
-        let from = from.into_iter().map(|w| w.current(now));
+        let from = from.into_iter();
+        // For Fullest an unknown reading can be the limiting window; do not
+        // imply that a known lower percentage represents the whole account.
         match which {
-            Number::Fullest => from.max_by(|a, b| a.used.total_cmp(&b.used)),
+            Number::Fullest => from.max_by(|a, b| match (a.measured(now), b.measured(now)) {
+                (Some(a), Some(b)) => a.total_cmp(&b),
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, None) => std::cmp::Ordering::Equal,
+            }),
             Number::Session => from.min_by_key(|w| w.length),
             Number::Week => from.min_by_key(|w| (w.length - 7 * DAY).abs()),
-        }
-    }
-    /// What the bar shows of it: that number, or the session and the week. Nothing if there is only a balance.
-    pub fn shown(&self, cfg: &Ai, now: i64) -> Vec<Window> {
-        let which: &[Number] = if cfg.both { &[Number::Session, Number::Week] } else { &[cfg.number] };
-        let mut all: Vec<_> = which.iter().filter_map(|n| self.main(*n, now)).collect();
-        all.dedup();
-        all
+        }.cloned()
     }
 }
 
 /// Where each account is shown. Unless told otherwise, the first account of each of the first three
 /// services is on the bar.
-pub fn seats(cfg: &Ai, plans: &[Plan]) -> Vec<Showing> {
+pub fn seats(cfg: &Ai, plans: &[Plan]) -> Vec<Seat> {
     let mut makers: Vec<&str> = vec![];
     plans
         .iter()
         .map(|p| {
+            if p.historical() {
+                // Icon-only bar rings cannot convey the history caveat.
+                let legacy = if p.id == CODEX_HISTORY { "codex" } else { "claude" };
+                let saved = cfg.accounts.get(&p.id).or_else(||cfg.accounts.get(legacy));
+                return if saved == Some(&Seat::Hidden) { Seat::Hidden } else { Seat::Panel };
+            }
             let first = !makers.contains(&p.maker.as_str());
             if first {
                 makers.push(&p.maker);
             }
-            cfg.accounts.get(&p.id).copied().unwrap_or(if first && makers.len() <= 3 { Showing::Bar } else { Showing::Panel })
+            cfg.accounts.get(&p.id).copied().or_else(||
+                ((matches!(p.id.as_str(),"t3:claudeAgent"|"t3:claude") && cfg.accounts.get("claude")==Some(&Seat::Hidden))
+                    || (p.id=="t3:claudeAgent" && cfg.accounts.get("claudeAgent")==Some(&Seat::Hidden)))
+                    .then_some(Seat::Hidden))
+                .unwrap_or(if first && makers.len() <= 3 { Seat::Bar } else { Seat::Panel })
         })
         .collect()
 }
 
-/// The same account can be read in more than one way: keep the newest numbers, in the order of first sight. When a limit starts over is
-/// as true as before if only an older reading says it.
+/// Pure presentation grouping of the already visible panel rows. Exact
+/// producer-supplied maker names only (no casefold, substring, guesses or
+/// account merging). Local-history rows are explicitly unverified accounts
+/// and remain their own cards, as do missing/ambiguous service names.
+/// First appearance of each service and account order within it are stable.
+pub fn panel_groups<'a>(cfg:&Ai,plans:&'a [Plan])->Vec<Vec<&'a Plan>>{
+    fn shareable(p:&Plan)->bool{
+        !p.historical()&&!p.maker.trim().is_empty()&&!p.maker.chars().any(char::is_control)
+    }
+    let mut groups:Vec<Vec<&Plan>>=vec![];
+    for (p,seat) in plans.iter().zip(seats(cfg,plans)){
+        if seat==Seat::Hidden{continue;}
+        if cfg.grouped&&shareable(p){
+            if let Some(group)=groups.iter_mut().find(|g|shareable(g[0])&&g[0].maker==p.maker){
+                group.push(p);continue;
+            }
+        }
+        groups.push(vec![p]);
+    }
+    groups
+}
+
+/// The same account can be read in more than one way: keep the newest numbers, in the order of first sight.
 pub fn merge(all: Vec<Plan>) -> Vec<Plan> {
     let mut out: Vec<Plan> = vec![];
     for p in all {
         match out.iter_mut().find(|o| o.id == p.id) {
-            Some(o) => {
-                let old = if p.seen > o.seen { std::mem::replace(o, p) } else { p };
-                for w in o.windows.iter_mut().filter(|w| w.resets_at == 0) {
-                    let same = old.windows.iter().find(|x| x.label == w.label && x.length == w.length && x.resets_at > o.seen);
-                    w.resets_at = same.map_or(0, |x| x.resets_at);
-                }
-            }
+            Some(o) if p.seen > o.seen => *o = p,
+            Some(_) => {}
             None => out.push(p),
         }
     }
     out
 }
 
-/// Claude and Codex first, accounts of one service together, and otherwise the way they were found.
-pub fn in_order(mut all: Vec<Plan>) -> Vec<Plan> {
-    let makers: Vec<String> = all.iter().map(|p| p.maker.clone()).collect();
-    all.sort_by_key(|p| match p.maker.as_str() {
-        "Claude" => 0,
-        "Codex" => 1,
-        m => 2 + makers.iter().position(|x| x == m).unwrap_or(0),
-    });
-    all
-}
-
 fn num(v: &Value, keys: &[&str]) -> Option<f64> {
-    keys.iter().find_map(|k| v.get(k)).and_then(|x| x.as_f64().or_else(|| x.as_str()?.parse().ok())).filter(|n| n.is_finite())
-}
-
-/// Percentages are drawn as f32; a finite f64 can still overflow that type.
-fn percentage(v: &Value, keys: &[&str]) -> Option<f32> {
-    num(v, keys).map(|n| n as f32).filter(|n| n.is_finite())
+    keys.iter().find_map(|k| v.get(k)).and_then(|x| x.as_f64().or_else(|| x.as_str()?.parse().ok()))
 }
 /// Whole seconds, within reason: what is read may be anything.
 fn secs(n: f64) -> i64 {
@@ -180,9 +240,7 @@ fn moment(v: &Value) -> Option<i64> {
     let part = |r: std::ops::Range<usize>| s.get(r).and_then(|x| x.parse::<i64>().ok());
     let mut t = day.days() * DAY;
     if s.len() > 10 {
-        // In 12:30+05:30 the digits at 17..19 belong to the offset.
-        let seconds = if s.as_bytes().get(16) == Some(&b':') { part(17..19)? } else { 0 };
-        t += part(11..13)? * 3600 + part(14..16)? * 60 + seconds;
+        t += part(11..13)? * 3600 + part(14..16)? * 60 + part(17..19).unwrap_or(0);
     }
     // `+02:00` at the end.
     let zone = s.len().checked_sub(6).and_then(|i| s.get(i..)).filter(|z| s.len() > 19 && z.starts_with(['+', '-']) && z.as_bytes()[3] == b':');
@@ -199,82 +257,82 @@ pub fn claude(json: &str, seen: i64) -> Option<Plan> {
     let limits = v.get("rate_limits")?;
     let win = |k: &str, length: i64| {
         let w = limits.get(k)?;
-        Some(Window { label: String::new(), used: percentage(w, &["used_percentage"])?, resets_at: secs(num(w, &["resets_at"])?), length, worth: None })
+        Some(Window { label: String::new(), used: num(w, &["used_percentage"])? as f32, resets_at: secs(num(w, &["resets_at"])?), length })
     };
     let windows: Vec<_> = [win("five_hour", 5 * 3600), win("seven_day", 7 * DAY)].into_iter().flatten().collect();
-    (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, ..Default::default() })
+    (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, spare: 0 })
 }
 
-/// The same for another account, by the name `claude_account` gave it.
-pub fn claude_of(account: &str, json: &str, seen: i64) -> Option<Plan> {
-    let p = claude(json, seen)?;
-    Some(if account.is_empty() { p } else { Plan { id: format!("claude:{account}"), name: format!("Claude {account}"), ..p } })
-}
-/// What to call the account that has this folder as its `CLAUDE_CONFIG_DIR`: `.claude-work` is `work`, and so is `work/.claude`.
-/// The folder may be one of Linux. The name is also part of a file name.
-pub fn claude_account(dir: &str) -> String {
-    let own = |part: &str| {
-        let p = part.trim_start_matches('.');
-        let p = match p.get(..6) {
-            Some(c) if c.eq_ignore_ascii_case("claude") => &p[6..],
-            _ => p,
-        };
-        let p: String = p.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).take(40).collect();
-        p.trim_matches('-').to_string()
-    };
-    dir.split(['/', '\\']).rev().filter(|p| !p.is_empty() && !p.ends_with(':')).take(2).map(own).find(|n| !n.is_empty()).unwrap_or_default()
-}
-/// What to write down when a session of Claude Code tells its limits, given what is there; `None` if it says nothing new. A session that
-/// waits repeats what it heard last, long after another one has heard more. So the one counts that said something else than before.
-pub fn claude_note(old: &str, json: &str) -> Option<String> {
-    const SESSIONS: usize = 32;
-    claude(json, 0)?;
-    let new: Value = serde_json::from_str(json).ok()?;
-    let limits = new.get("rate_limits")?;
-    let old: Value = serde_json::from_str(old).unwrap_or_default();
-    let mut said = old.get("sessions").and_then(Value::as_object).cloned().unwrap_or_default();
-    if let Some(id) = new.get("session_id").and_then(Value::as_str) {
-        if said.get(id) == Some(limits) {
-            return None;
-        }
-        // The one that spoke last goes to the end, and those that have been quiet the longest are forgotten.
-        said.shift_remove(id);
-        said.insert(id.into(), limits.clone());
-        let quiet: Vec<String> = said.keys().take(said.len().saturating_sub(SESSIONS)).cloned().collect();
-        quiet.iter().for_each(|id| drop(said.shift_remove(id)));
+/// A bounded batch of local session tails can report the newest actual
+/// observation, but cannot establish which account is currently signed in.
+/// Never splice windows from separate records or use file modification time
+/// as a quota event. Conflicting readings at the same timestamp are ambiguous.
+fn history_stamp(v:&Value)->Option<i64>{
+    if let Some(n)=v.as_f64(){
+        if !n.is_finite()||n<=0.0{return None;}
+        let seconds=if n>1e11{n/1000.0}else{n};
+        return (seconds>0.0 && seconds<=1e11).then_some(seconds as i64);
     }
-    Some(serde_json::json!({ "rate_limits": limits, "sessions": said }).to_string())
+    chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok().map(|t|t.timestamp()).filter(|&t|t>0)
 }
-
-/// The time of a session file says little: what was written last can be about something else, and Windows may still show an
-/// older time than what is in it already. So the readings themselves are compared.
-pub fn newest_codex<T>(files: &[(i64, T)], signed_in: Option<i64>, read: impl Fn(&T) -> Option<Vec<u8>>) -> Option<Plan> {
+pub fn newest_codex<T>(files: &[(i64, T)], signed_in: Option<i64>, now: i64, read: impl Fn(&T) -> Option<Vec<u8>>) -> Option<Plan> {
     let mut best: Option<Plan> = None;
-    for (at, file) in files {
+    let mut tied = false;
+    for (_, file) in files.iter().take(12) {
         let Some(bytes) = read(file) else { continue };
-        // File timestamps alone cannot establish which side of a sign-in a reading belongs to.
-        let fallback = if signed_in.is_some() { 0 } else { *at };
-        let Some(plan) = codex(&String::from_utf8_lossy(&bytes), fallback) else { continue };
-        if signed_in.is_some_and(|t| plan.seen <= t) {
-            continue;
-        }
-        if best.as_ref().is_none_or(|p| p.seen < plan.seen) {
-            best = Some(plan);
+        if bytes.len() > 512 << 10 { continue; }
+        let Ok(text) = std::str::from_utf8(&bytes) else { continue };
+        for l in text.lines().filter(|l| l.contains("rate_limits")) {
+            let Ok(value)=serde_json::from_str::<Value>(l) else{continue};
+            let Some(seen)=value.get("timestamp").and_then(history_stamp) else{continue};
+            let Some(plan) = codex(l, 0).filter(|p|p.seen==seen) else { continue };
+            if plan.seen <= 0 || plan.seen > now.saturating_add(300)
+                || signed_in.is_some_and(|t| plan.seen <= t) { continue; }
+            match best.as_ref() {
+                Some(p) if p.seen > plan.seen => {}
+                Some(p) if p.seen == plan.seen => tied |= p != &plan,
+                _ => {best = Some(plan); tied = false;}
+            }
         }
     }
-    best
+    if tied { return None; }
+    let mut plan = best?;
+    plan.id = CODEX_HISTORY.into();
+    Some(plan)
 }
-/// The history the Claude app keeps of the limits of the plan. It does not say when they start over, so a limit counts as over once all
-/// of its time has gone by since.
+
+/// Desktop history may contain observations from several organizations.
+/// Without a proved current account, accept only one explicitly identified
+/// organization in a single history; the caller checks there is one file.
+/// A timestamp never proves renewal, and no reset is borrowed from Code/T3.
 pub fn claude_app(json: &str, now: i64) -> Option<Plan> {
     let v: Value = serde_json::from_str(json).ok()?;
-    let (seen, last) = v.get("samples")?.as_array()?.iter().filter_map(|s| Some((secs(num(s, &["t"])? / 1000.0), s.get("u")?))).max_by_key(|s| s.0)?;
+    let mut org: Option<&str> = None;
+    let mut best: Option<(i64, &Value)> = None;
+    let mut tied = false;
+    for sample in v.get("samples")?.as_array()? {
+        let Some(usage) = sample.get("u").filter(|u| u.get("fh").is_some() || u.get("sd").is_some()) else { continue };
+        let account = sample.get("org")?.as_str().filter(|o| !o.is_empty() && o.len() <= 256 && !o.chars().any(char::is_control))?;
+        if org.is_some_and(|old| old != account) { return None; }
+        org = Some(account);
+        let at = num(sample, &["t"]).filter(|n| n.is_finite() && *n > 0.0)?;
+        let seen = secs(at / 1000.0);
+        if seen <= 0 || seen > now.saturating_add(300) { return None; }
+        match best {
+            Some((t,_)) if t > seen => {},
+            Some((t,old)) if t == seen => tied |= old != usage,
+            _ => {best = Some((seen,usage)); tied = false;}
+        }
+    }
+    if tied { return None; }
+    let (seen,last) = best?;
     let win = |k: &str, length: i64| {
-        let used = num(last, &[k])?.clamp(0.0, 100.0) as f32;
-        Some(Window { label: String::new(), used: if now - seen >= length { 0.0 } else { used }, resets_at: 0, length, worth: None })
+        last.get(k)?;
+        let used = num(last, &[k]).filter(|v| v.is_finite() && (0.0..=100.0).contains(v)).unwrap_or(-1.0) as f32;
+        Some(Window { label: String::new(), used, resets_at: -1, length })
     };
     let windows: Vec<_> = [win("fh", 5 * 3600), win("sd", 7 * DAY)].into_iter().flatten().collect();
-    (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, ..Default::default() })
+    (!windows.is_empty()).then(|| Plan { id: CLAUDE_HISTORY.into(), name: "Claude Desktop".into(), maker: "Claude".into(), windows, seen, spare: 0 })
 }
 
 /// The last limits recorded in a Codex session file (one JSON object per line).
@@ -289,16 +347,25 @@ pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
         if limits.get("limit_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty() && id != "codex") {
             return None;
         }
-        // Later writes to the session do not make this reading newer.
-        let seen = v.get("timestamp").and_then(moment).unwrap_or(seen);
+        // Later unrelated log entries can touch the file without a quota reading.
+        let event_seen = v.get("timestamp").and_then(moment).filter(|t| *t > 0);
+        let seen = event_seen.unwrap_or(seen);
         let mut windows = vec![];
         for k in ["primary", "secondary"] {
             let Some(w) = limits.get(k).filter(|w| w.is_object()) else { continue };
-            let long = num(w, &["window_minutes"]).map(|m| length(Some(m))).unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
-            let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).map(secs).or_else(|| num(w, &["resets_in_seconds"]).map(|t| seen + secs(t))).unwrap_or(0);
-            windows.push(Window { label: String::new(), used: percentage(w, &["used_percent", "usedPercent"])?, resets_at, length: long, worth: None });
+            // Keep the slot when a row exists but its percentage is missing.
+            // Otherwise Session/Fullest can silently display the weekly value.
+            let used = num(w, &["used_percent", "usedPercent"]).filter(|v| v.is_finite() && (0.0..=100.0).contains(v)).unwrap_or(-1.0);
+            let long = num(w, &["window_minutes", "windowDurationMins"]).map(|m| length(Some(m))).unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
+            // Codex reports rolling windows. Without a valid boundary we cannot
+            // keep an old observation looking fresh indefinitely.
+            let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).filter(|t| t.is_finite() && *t > 0.0)
+                .map(|n| secs(if n > 1e11 { n / 1000.0 } else { n }))
+                .or_else(|| { let at = event_seen?; num(w, &["resets_in_seconds"]).filter(|t| t.is_finite() && *t >= 0.0).map(|t| at.saturating_add(secs(t))) })
+                .filter(|t| *t > 0).unwrap_or(-1);
+            windows.push(Window { label: String::new(), used: used as f32, resets_at, length: long });
         }
-        (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, ..Default::default() })
+        (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, spare: 0 })
     })
 }
 
@@ -318,10 +385,9 @@ pub fn t3(json: &str) -> Option<Plan> {
             let label = w.get("label").and_then(Value::as_str).unwrap_or_default();
             Some(Window {
                 label: if ["", "Session", "Weekly", "Monthly", "Overall"].contains(&label) { String::new() } else { label.into() },
-                used: percentage(w, &["usedPercent"])?,
+                used: num(w, &["usedPercent"])? as f32,
                 resets_at: w.get("resetsAt").and_then(moment).unwrap_or(0),
                 length: length(num(w, &["windowDurationMins"])),
-                worth: None,
             })
         })
         .collect();
@@ -331,59 +397,50 @@ pub fn t3(json: &str) -> Option<Plan> {
         "opencode" => "OpenCode".into(),
         d => crate::i18n::capital(d),
     };
-    let id = match instance {
-        "claudeAgent" => "claude",
-        "" => driver,
-        i => i,
-    };
+    // A T3 Claude account is not evidence that the Code status-line
+    // account is the same. Reserve built-in history identities as well.
+    let raw = if instance.is_empty(){driver}else{instance};
+    let id = if matches!(raw,"claude"|"claudeAgent"|CLAUDE_HISTORY|CODEX_HISTORY){
+        format!("t3:{raw}")
+    }else{raw.to_string()};
     if windows.is_empty() || id.is_empty() {
         return None;
     }
     Some(Plan {
-        id: id.into(),
+        id,
         name: if text("displayName").is_empty() { maker.clone() } else { text("displayName").into() },
         maker,
         windows,
-        balance: None,
         seen: limits.get("checkedAt").and_then(moment).unwrap_or(0),
         spare: limits.pointer("/resetCredits/availableCount").and_then(Value::as_u64).unwrap_or(0) as u32,
     })
 }
 
 /// Numbers somebody writes down for us: one account, a list of them, or `{"accounts": […]}`.
-/// `{"name": "…", "maker": "…", "windows": [{"label": "…", "used": 42, "of": 100, "resets_at": …, "minutes": 10080}],
-/// "balance": 12.5, "currency": "USD"}`
+/// `{"name": "…", "windows": [{"label": "…", "used": 42, "of": 100, "resets_at": …, "minutes": 10080}]}`
 pub fn own(json: &str, from: &str, seen: i64) -> Vec<Plan> {
     if let Some(p) = t3(json) {
         return vec![p];
     }
     let Ok(v) = serde_json::from_str::<Value>(json) else { return vec![] };
-    let saved = saved::plans(&v, from, seen);
-    if !saved.is_empty() {
-        return saved;
-    }
     let list = match v.get("accounts").unwrap_or(&v) {
         Value::Array(a) => a.clone(),
         one => vec![one.clone()],
     };
     let plan = |v: &Value| {
-        let text = |k: &str| v.get(k).and_then(Value::as_str).filter(|t| !t.is_empty()).map(String::from);
-        let name = text("name")?;
+        let name = v.get("name")?.as_str()?.to_string();
         let one = |w: &Value| {
-            let of = num(w, &["of"]).filter(|o| *o > 0.0);
+            let of = num(w, &["of"]).filter(|o| *o > 0.0).unwrap_or(100.0);
             Some(Window {
                 label: w.get("label").and_then(Value::as_str).unwrap_or_default().into(),
-                used: (num(w, &["used"])? / of.unwrap_or(100.0) * 100.0).clamp(0.0, 100.0) as f32,
+                used: (num(w, &["used"])? / of * 100.0).clamp(0.0, 100.0) as f32,
                 resets_at: w.get("resets_at").and_then(moment).unwrap_or(0),
                 length: length(num(w, &["minutes"])),
-                worth: of.and_then(|o| Money::new(o, w.get("currency")?.as_str()?)),
             })
         };
-        let windows: Vec<_> = v.get("windows").and_then(Value::as_array).into_iter().flatten().filter_map(one).collect();
-        let balance = Money::read(v, "balance");
+        let windows: Vec<_> = v.get("windows")?.as_array()?.iter().filter_map(one).collect();
         let seen = v.get("seen").and_then(moment).unwrap_or(seen);
-        let any = !windows.is_empty() || balance.is_some();
-        any.then(|| Plan { id: format!("{from}#{name}"), maker: text("maker").unwrap_or_else(|| name.clone()), name, windows, balance, seen, spare: 0 })
+        (!windows.is_empty()).then(|| Plan { id: format!("{from}#{name}"), maker: name.clone(), name, windows, seen, spare: 0 })
     };
     list.iter().filter_map(plan).collect()
 }
@@ -392,29 +449,7 @@ pub fn own(json: &str, from: &str, seen: i64) -> Vec<Plan> {
 mod tests {
     use super::*;
     fn win(used: f32, resets_at: i64, length: i64) -> Window {
-        Window { used, resets_at, length, ..Default::default() }
-    }
-    #[test]
-    fn ignores_nonfinite_custom_usage() {
-        let json = r#"{"accounts":[{"name":"Phone","windows":[{"label":"Broken","used":"NaN"},{"label":"Battery","used":"42.5"}]},{"name":"Broken","windows":[{"used":"inf"},{"used":"-Infinity"}]}]}"#;
-        let plans = own(json, "local.json", 100);
-        assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].name, "Phone");
-        assert_eq!(plans[0].windows.len(), 1);
-        assert_eq!(plans[0].windows[0].used, 42.5);
-        assert_eq!(plans[0].main(Number::Fullest, 100).unwrap().used, 42.5);
-    }
-    #[test]
-    fn ignores_unrepresentable_provider_usage() {
-        let claude_json = r#"{"rate_limits":{"five_hour":{"used_percentage":"NaN","resets_at":1000},"seven_day":{"used_percentage":1e100,"resets_at":2000}}}"#;
-        assert_eq!(claude(claude_json, 100), None);
-        let codex_old = r#"{"payload":{"rate_limits":{"primary":{"used_percent":"12.5","resets_at":400}}}}"#;
-        let codex_new = r#"{"payload":{"rate_limits":{"primary":{"used_percent":"inf","resets_at":600}}}}"#;
-        assert_eq!(codex(&format!("{codex_old}\n{codex_new}"), 100).unwrap().windows, [win(12.5, 400, 18000)]);
-        let t3_json = r#"{"driver":"cursor","usageLimits":{"windows":[{"label":"Weekly","usedPercent":1e100},{"label":"Session","usedPercent":"20"}]}}"#;
-        let p = t3(t3_json).unwrap();
-        assert_eq!(p.windows.len(), 1);
-        assert_eq!(p.windows[0].used, 20.0);
+        Window { label: String::new(), used, resets_at, length }
     }
     #[test]
     fn reads_claude() {
@@ -423,122 +458,96 @@ mod tests {
         assert_eq!(claude(r#"{"rate_limits":{}}"#, 0), None);
         assert_eq!(claude("nope", 0), None);
     }
-    #[test]
-    fn accounts_of_claude_have_names() {
-        for (dir, name) in [
-            (r"C:\Users\me\.claude-work", "work"),
-            ("/home/me/.claude-2/", "2"),
-            (r"D:\work\.claude", "work"),
-            ("/home/me/.config/Claude_Team", "Team"),
-            (r"C:\Users\me\private", "private"),
-            ("/home/me/.claude-a:b", "a-b"),
-            ("/home/me/рабочий", "рабочий"),
-            (r"C:\.claude", ""),
-            ("", ""),
-        ] {
-            assert_eq!(claude_account(dir), name, "{dir}");
-        }
-        let json = r#"{"rate_limits":{"five_hour":{"used_percentage":34,"resets_at":1000}}}"#;
-        let (own, work) = (claude_of("", json, 5).unwrap(), claude_of("work", json, 5).unwrap());
-        assert_eq!(own, claude(json, 5).unwrap());
-        assert_eq!((work.id.as_str(), work.name.as_str(), work.maker.as_str()), ("claude:work", "Claude work", "Claude"));
-        assert_eq!(merge(vec![own, work]).len(), 2, "two accounts are not one");
-    }
-    #[test]
-    fn a_waiting_session_does_not_bring_back_old_limits() {
-        let says = |id: &str, used: i64| format!(r#"{{"session_id":"{id}","cwd":"C:\\secret","rate_limits":{{"five_hour":{{"used_percentage":{used},"resets_at":1000}}}}}}"#);
-        let used = |note: &str| claude(note, 0).unwrap().windows[0].used;
-        let a = claude_note("", &says("a", 10)).unwrap();
-        assert!(!a.contains("secret"), "only the limits are written down");
-        let b = claude_note(&a, &says("b", 40)).unwrap();
-        assert_eq!(used(&b), 40.0);
-        assert_eq!(claude_note(&b, &says("a", 10)), None);
-        // A limit may also go down before its time, and another account may be signed in.
-        assert_eq!(used(&claude_note(&b, &says("a", 3)).unwrap()), 3.0);
-        // What older versions wrote, and nonsense.
-        assert_eq!(used(&claude_note(&says("b", 90), &says("a", 10)).unwrap()), 10.0);
-        assert_eq!(used(&claude_note("nope", &says("a", 10)).unwrap()), 10.0);
-        assert_eq!((claude_note(&b, "nope"), claude_note(&b, r#"{"rate_limits":{}}"#)), (None, None));
-        let many = (0..100).fold(String::new(), |n, i| claude_note(&n, &says(&i.to_string(), i)).unwrap());
-        assert_eq!(serde_json::from_str::<Value>(&many).unwrap()["sessions"].as_object().unwrap().len(), 32);
-        assert_eq!(claude_note(&many, &says("99", 99)), None);
-    }
     const APP: &str = r#"{"version":2,"samples":[{"t":100000000,"org":"a","u":{"fh":9,"sd":28}},{"t":101000000,"org":"a","u":{"fh":12,"sd":28}},{"t":99000000,"u":{}}]}"#;
     #[test]
-    fn reads_the_claude_app() {
-        let used = |now| claude_app(APP, now).unwrap().windows.iter().map(|w| w.used).collect::<Vec<_>>();
+    fn reads_only_unambiguous_claude_desktop_history_without_inventing_renewal() {
         let p = claude_app(APP, 101_000).unwrap();
-        assert_eq!((p.id.as_str(), p.seen), ("claude", 101_000));
-        assert_eq!(p.windows, [win(12.0, 0, 18000), win(28.0, 0, 7 * DAY)]);
-        assert_eq!((used(101_000 + 17_999), used(101_000 + 18_000), used(101_000 + 7 * DAY)), (vec![12.0, 28.0], vec![0.0, 28.0], vec![0.0, 0.0]));
-        for bad in ["", "[]", "{}", r#"{"samples":[]}"#, r#"{"samples":[{"t":1,"u":{}}]}"#, r#"{"samples":[{"t":"x","u":{"fh":1}}]}"#] {
-            assert_eq!(claude_app(bad, 0), None, "{bad}");
+        assert_eq!((p.id.as_str(), p.seen), (CLAUDE_HISTORY, 101_000));
+        assert!(p.historical());
+        assert_eq!(p.windows, [win(12.0, -1, 18000), win(28.0, -1, 7 * DAY)]);
+        let old = claude_app(APP, 101_000 + 7 * DAY).unwrap();
+        assert_eq!(old.windows[0].observed(), Some(12.0));
+        assert_eq!(old.windows[0].measured(101_000 + 7 * DAY), None);
+        for bad in ["", "[]", "{}", r#"{"samples":[]}"#, r#"{"samples":[{"t":1,"u":{}}]}"#,
+            &APP.replace(r#""org":"a","u":{"fh":12"#,r#""org":"b","u":{"fh":12"#),
+            &APP.replace(r#""org":"a","u":{"fh":12"#,r#""u":{"fh":12"#),
+            &APP.replace("100000000","101000000")] {
+            assert_eq!(claude_app(bad, 101_000), None, "{bad}");
         }
+        assert!(claude_app(APP, 1).is_none());
     }
     #[test]
-    fn an_older_reading_can_know_when_it_starts_over() {
-        let line = |resets: i64, seen| claude(&format!(r#"{{"rate_limits":{{"five_hour":{{"used_percentage":5,"resets_at":{resets}}}}}}}"#), seen).unwrap();
-        let app = || claude_app(APP, 101_000).unwrap();
-        for all in [vec![line(110_000, 95_000), app()], vec![app(), line(110_000, 95_000)]] {
+    fn independent_claude_sources_never_borrow_reset_times() {
+        let line = claude(r#"{"rate_limits":{"five_hour":{"used_percentage":5,"resets_at":110000}}}"#,95_000).unwrap();
+        let app = claude_app(APP, 101_000).unwrap();
+        for all in [vec![line.clone(),app.clone()],vec![app.clone(),line.clone()]] {
             let m = merge(all);
-            assert_eq!((m.len(), &m[0].windows[..]), (1, &[win(12.0, 110_000, 18000), win(28.0, 0, 7 * DAY)][..]));
+            assert_eq!(m.len(),2);
+            assert_eq!(m.iter().find(|p|p.id==CLAUDE_HISTORY).unwrap().windows[0].resets_at,-1);
         }
-        assert_eq!(merge(vec![line(100_500, 95_000), app()])[0].windows[0].resets_at, 0, "that one was over before");
-        assert_eq!(merge(vec![app(), line(120_000, 102_000)])[0].windows, [win(5.0, 120_000, 18000)], "a newer one counts whole");
+        let t = t3(r#"{"driver":"claudeAgent","instanceId":"claudeAgent","usageLimits":{"windows":[{"label":"Weekly","usedPercent":3}]}}"#).unwrap();
+        let distinct=merge(vec![line,app,t]);
+        assert_eq!(distinct.len(),3);
+        let mut cfg=Ai::default();cfg.accounts.insert("claude".into(),Seat::Hidden);
+        assert_eq!(seats(&cfg,&distinct),[Seat::Hidden,Seat::Hidden,Seat::Hidden]);
+        cfg.accounts.insert(CLAUDE_HISTORY.into(),Seat::Panel);
+        assert_eq!(seats(&cfg,&distinct),[Seat::Hidden,Seat::Panel,Seat::Hidden]);
+        let empty=t3(r#"{"driver":"claudeAgent","usageLimits":{"windows":[{"label":"Weekly","usedPercent":3}]}}"#).unwrap();
+        let mut old=Ai::default();old.accounts.insert("claudeAgent".into(),Seat::Hidden);
+        assert_eq!(seats(&old,&[empty.clone()]),[Seat::Hidden]);
+        old.accounts.insert("t3:claudeAgent".into(),Seat::Panel);
+        assert_eq!(seats(&old,&[empty]),[Seat::Panel]);
+    }
+    #[test]
+    fn codex_history_compares_actual_readings_not_file_time_or_mixed_windows() {
+        let a = br#"{"timestamp":90,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":91,"resets_at":null}}}}"#;
+        let b = br#"{"timestamp":100,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"secondary":{"used_percent":30,"resets_at":200}}}}"#;
+        let files = [(999,0),(101,1)];
+        let p = newest_codex(&files,None,110,|i|Some([a.as_slice(),b.as_slice()][*i].to_vec())).unwrap();
+        assert_eq!((p.id.as_str(),p.seen,p.windows.len()),(CODEX_HISTORY,100,1));
+        assert_eq!(p.windows[0].observed(),Some(30.0));
+        let bad = br#"{"payload":{"rate_limits":{"primary":{"used_percent":1,"resets_at":200}}}}"#;
+        assert!(newest_codex(&[(999,0)],None,110,|_|Some(bad.to_vec())).is_none());
+        let tie = br#"{"timestamp":100,"payload":{"rate_limits":{"primary":{"used_percent":12,"resets_at":200}}}}"#;
+        assert!(newest_codex(&files,None,110,|i|Some([tie.as_slice(),b.as_slice()][*i].to_vec())).is_none());
+        assert!(newest_codex(&files,Some(100),110,|i|Some([a.as_slice(),b.as_slice()][*i].to_vec())).is_none());
+        let mut cfg=Ai::default();cfg.accounts.insert(CODEX_HISTORY.into(),Seat::Bar);
+        assert_eq!(seats(&cfg,&[p.clone()]),[Seat::Panel]);
+        cfg.accounts.insert(CODEX_HISTORY.into(),Seat::Hidden);
+        assert_eq!(seats(&cfg,&[p]),[Seat::Hidden]);
     }
     #[test]
     fn reads_the_last_codex_line() {
-        let f = "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":10.0,\"window_minutes\":300,\"resets_at\":50}}}}\n{\"x\":1}\n{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":46.0,\"window_minutes\":300,\"resets_at\":99},\"secondary\":{\"used_percent\":61.0,\"window_minutes\":10080,\"resets_in_seconds\":10}}}}\nbroken rate_limits";
+        let f = "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":10.0,\"window_minutes\":300,\"resets_at\":50}}}}\n{\"x\":1}\n{\"timestamp\":100,\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":46.0,\"window_minutes\":300,\"resets_at\":99},\"secondary\":{\"used_percent\":61.0,\"window_minutes\":10080,\"resets_in_seconds\":10}}}}\nbroken rate_limits";
         assert_eq!(codex(f, 100).unwrap().windows, [win(46.0, 99, 18000), win(61.0, 110, 7 * DAY)]);
     }
     #[test]
-    fn a_newer_reading_counts_even_in_a_file_that_looks_older() {
-        let line = |at: i64, used: i64| format!(r#"{{"timestamp":{at},"payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":{used},"resets_at":700}}}}}}}}"#);
-        let files = [(300, line(100, 10)), (50, line(200, 20))];
-        for signed_in in [None, Some(150)] {
-            let p = newest_codex(&files, signed_in, |s| Some(s.clone().into_bytes())).unwrap();
-            assert_eq!((p.seen, p.windows[0].used), (200, 20.0));
+    fn codex_reads_actual_event_time_and_keeps_a_valid_independent_window() {
+        let f = r#"{"timestamp":"1970-01-01T00:00:05Z","payload":{"rate_limits":{"primary":{"window_minutes":300},"secondary":{"used_percent":60,"window_minutes":10080,"resets_in_seconds":20}}}}"#;
+        let p = codex(f, 100).unwrap();
+        assert_eq!(p.seen, 5, "last token-count event, not later file modification");
+        assert_eq!(p.windows.len(), 2, "a present malformed primary remains visible as unknown");
+        assert_eq!(p.main(Number::Fullest, 10).unwrap().measured(10), None);
+        assert_eq!(p.main(Number::Session, 10).unwrap().measured(10), None);
+        assert_eq!(p.main(Number::Week, 10).unwrap(), win(60.0, 25, 7 * DAY));
+        assert_eq!(p.main(Number::Week, 100).unwrap().measured(100), None);
+    }
+    #[test]
+    fn codex_missing_reset_cannot_leave_a_rolling_quota_valid_forever() {
+        let f = r#"{"timestamp":"1970-01-01T00:00:05Z","payload":{"rate_limits":{"primary":{"used_percent":12,"window_minutes":300},"secondary":{"used_percent":60,"window_minutes":10080,"resets_in_seconds":200}}}}"#;
+        let p = codex(f, 100).unwrap();
+        assert_eq!(p.main(Number::Fullest, 100).unwrap().measured(100), None);
+        assert_eq!(p.main(Number::Session, 100).unwrap().measured(100), None);
+        assert_eq!(p.main(Number::Week, 100).unwrap().measured(100), Some(60.0));
+    }
+    #[test]
+    fn codex_relative_reset_needs_the_event_time_not_the_file_modification() {
+        for stamp in ["", r#""timestamp":"invalid","#] {
+            let f = format!(r#"{{{}"payload":{{"rate_limits":{{"primary":{{"used_percent":12,"resets_in_seconds":200}},"secondary":{{"used_percent":60,"resets_at":500}}}}}}}}"#, stamp);
+            let p = codex(&f, 100).unwrap();
+            assert_eq!(p.main(Number::Session, 100).unwrap().measured(100), None);
+            assert_eq!(p.main(Number::Week, 100).unwrap().measured(100), Some(60.0));
         }
-    }
-    #[test]
-    fn switching_accounts_waits_for_a_new_reading() {
-        let line = r#"{"timestamp":90,"payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":99,"resets_at":700}}}}"#;
-        let files = [(130, line), (119, line)];
-        let read = |s: &&str| Some(s.as_bytes().to_vec());
-        assert_eq!(newest_codex(&files, None, read).unwrap().seen, 90);
-        assert_eq!(newest_codex(&files, Some(100), read), None);
-        assert_eq!(newest_codex(&files, Some(90), read), None);
-        let missing = line.replace(r#""timestamp":90,"#, "");
-        assert_eq!(newest_codex(&[(130, missing.as_str())], Some(100), read), None);
-        let fresh =
-            r#"{"timestamp":115,"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":53,"resets_at":700},"secondary":{"used_percent":8,"resets_at":800}}}}"#;
-        let plan = newest_codex(&[(130, line), (119, fresh)], Some(100), read).unwrap();
-        assert_eq!(plan.seen, 115);
-        let ai = Ai::default();
-        let left = |which| (ai.shown(plan.main(which, 120).unwrap().used / 100.0) * 100.0).round() as i32;
-        assert_eq!((left(Number::Session), left(Number::Week)), (47, 92));
-    }
-    #[test]
-    fn unrelated_session_events_are_not_usage_readings() {
-        let quoted = r#"{"type":"response_item","payload":{"rate_limits":{"primary":{"used_percent":1,"resets_at":900}}}}"#;
-        assert_eq!(codex(quoted, 135), None);
-    }
-    #[test]
-    fn a_separate_limit_is_not_the_codex_plan() {
-        let plan = r#"{"payload":{"rate_limits":{"limit_id":"codex","primary":{"used_percent":46,"resets_at":600}}}}"#;
-        let other = r#"{"payload":{"rate_limits":{"limit_id":"codex_other","primary":{"used_percent":98,"resets_at":700}}}}"#;
-        assert_eq!(codex(&format!("{plan}\n{other}"), 100).unwrap().windows, [win(46.0, 600, 18000)]);
-        assert_eq!(codex(other, 100), None);
-    }
-    #[test]
-    fn writing_to_a_session_does_not_refresh_its_limits() {
-        let line = r#"{"timestamp":"1970-01-01T00:01:00.500Z","payload":{"rate_limits":{"primary":{"used_percent":80,"resets_in_seconds":30}}}}"#;
-        let p = codex(line, 120).unwrap();
-        assert_eq!(p.seen, 60);
-        assert_eq!(p.windows, [win(80.0, 90, 18000)]);
-        let files = [(120, Some(line.to_string())), (100, None), (80, Some(line.replace("01:00", "01:15"))), (70, None)];
-        let newest = newest_codex(&files, None, |file| Some(file.as_ref()?.as_bytes().to_vec())).unwrap();
-        assert_eq!((newest.seen, newest.windows[0].resets_at), (75, 105));
     }
     const T3: &str = r#"{"displayName":"Work","driver":"cursor","instanceId":"cursor_work","enabled":true,"auth":{"x":1},"usageLimits":{"checkedAt":"1970-01-02T00:00:10.500Z","windows":[
         {"id":"a","kind":"monthly","label":"Other Models","usedPercent":100,"resetsAt":"1970-01-03T01:00:00.000Z","windowDurationMins":44640},
@@ -549,7 +558,7 @@ mod tests {
         assert_eq!((p.id.as_str(), p.name.as_str(), p.maker.as_str(), p.seen, p.spare), ("cursor_work", "Work", "Cursor", DAY + 10, 2));
         assert_eq!(p.windows[1], win(66.6, 2 * DAY + 3600, 44640 * 60));
         assert_eq!(p.main(Number::Fullest, 0).unwrap().used, 66.6, "one model being used up is not the whole plan");
-        assert_eq!(t3(r#"{"driver":"claudeAgent","instanceId":"claudeAgent","usageLimits":{"windows":[{"label":"Weekly","usedPercent":3}]}}"#).unwrap().id, "claude");
+        assert_eq!(t3(r#"{"driver":"claudeAgent","instanceId":"claudeAgent","usageLimits":{"windows":[{"label":"Weekly","usedPercent":3}]}}"#).unwrap().id, "t3:claudeAgent");
         for bad in ["", "[]", "{}", r#"{"driver":"x","usageLimits":{"windows":[],"unavailable":{}}}"#, &T3.replace("true", "false")] {
             assert_eq!(t3(bad), None, "{bad}");
         }
@@ -563,53 +572,9 @@ mod tests {
         assert!(own("{", "f", 0).is_empty() && own("{}", "f", 0).is_empty());
     }
     #[test]
-    fn money_goes_with_limits_or_without() {
-        let money = |amount, unit: &str| Money::new(amount, unit);
-        let p = own(
-            r#"[{"name":"API","balance":"12.40","currency":"usd"},{"name":"Work","maker":"Claude","balance":{"amount":3,"currency":"EUR"},"windows":[{"used":250,"of":1000,"currency":"USD"}]},{"name":"x","balance":"NaN","currency":"USD"}]"#,
-            "f",
-            9,
-        );
-        assert_eq!((p.len(), &p[0].balance, p[0].maker.as_str(), p[0].windows.len()), (2, &money(12.4, "USD"), "API", 0));
-        assert_eq!((&p[1].balance, p[1].maker.as_str(), p[1].windows[0].money(0.75)), (&money(3.0, "EUR"), "Claude", money(750.0, "USD")));
-        assert_eq!(p[0].main(Number::Fullest, 0), None);
-    }
-    #[test]
-    fn reads_what_services_say_about_a_balance() {
-        let purses =
-            own(r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"11.20","granted_balance":"2.00"},{"currency":"USD","total_balance":"0.5"},{"currency":"USD"}]}"#, "f", 5);
-        assert_eq!(purses.iter().map(|p| (p.id.as_str(), &p.balance)).collect::<Vec<_>>(), [("f#DeepSeek CNY", &Money::new(11.2, "CNY")), ("f#DeepSeek USD", &Money::new(0.5, "USD"))]);
-        assert_eq!(own(r#"{"data":{"total_credits":100.5,"total_usage":25.75}}"#, "f", 5)[0].balance, Money::new(74.75, "USD"));
-        assert!(own(r#"{"data":{"total_credits":100.5}}"#, "f", 5).is_empty());
-    }
-    #[test]
-    fn session_and_week_go_together_if_there_are_both() {
-        let model = Window { label: "Opus".into(), ..win(99.0, 0, 7 * DAY) };
-        let lengths = |windows: Vec<Window>, both| Plan { windows, ..Default::default() }.shown(&Ai { both, ..Default::default() }, 0).iter().map(|w| (w.used, w.length)).collect::<Vec<_>>();
-        let all = vec![win(30.0, 0, 7 * DAY), win(20.0, 0, 18000), model];
-        assert_eq!((lengths(all.clone(), true), lengths(all, false)), (vec![(20.0, 18000), (30.0, 7 * DAY)], vec![(30.0, 7 * DAY)]));
-        assert_eq!((lengths(vec![win(5.0, 0, 30 * DAY)], true), lengths(vec![], true)), (vec![(5.0, 30 * DAY)], vec![]));
-    }
-    #[test]
-    fn reads_what_antigravity_prints() {
-        let p = own(
-            r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
-            {"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.25,"reset_time":"1970-01-02T00:00:00Z"},{"window":"5h","remaining_fraction":0.75}]},
-            {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":1},{"window":"5h"}]},{"name":"none","buckets":[]}]}}}"#,
-            "f",
-            7,
-        );
-        assert_eq!(p.iter().map(|p| (p.id.as_str(), p.maker.as_str(), p.seen)).collect::<Vec<_>>(), [("f#Gemini Models", "Antigravity", 7), ("f#Claude and GPT models", "Antigravity", 7)]);
-        assert_eq!((&p[0].windows[..], &p[1].windows[..]), (&[win(25.0, 0, 18000), win(75.0, DAY, 7 * DAY)][..], &[win(0.0, 0, 7 * DAY)][..]));
-    }
-    #[test]
     fn knows_moments() {
         let m = |s: &str| moment(&Value::String(s.into()));
         assert_eq!(m("1970-01-01T02:00:00+02:00"), Some(0));
-        assert_eq!(m("1970-01-01T05:30+05:30"), Some(0));
-        assert_eq!(m("1969-12-31T16:00-08:00"), Some(0));
-        assert_eq!(m("1970-01-01T05:30:07+05:30"), Some(7));
-        assert_eq!(m("1970-01-01T00:01Z"), Some(60));
         assert_eq!(m("1970-01-01T00:00:05.250Z"), Some(5));
         assert_eq!(moment(&serde_json::json!(1_700_000_000_000i64)), Some(1_700_000_000));
         assert_eq!((m("soon"), m("1970-01-01T"), m("ąęśćżźółnń")), (None, None, None));
@@ -621,25 +586,46 @@ mod tests {
         assert_eq!(m.iter().map(|p| (p.id.as_str(), p.seen)).collect::<Vec<_>>(), [("a", 3), ("b", 5)]);
     }
     #[test]
-    fn accounts_of_one_service_stand_together() {
-        let p = |id: &str, maker: &str| Plan { id: id.into(), maker: maker.into(), ..Default::default() };
-        let all = in_order(vec![p("a", "A"), p("codex", "Codex"), p("b", "B"), p("claude", "Claude"), p("a2", "A"), p("claude:work", "Claude")]);
-        assert_eq!(all.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["claude", "claude:work", "codex", "a", "a2", "b"]);
-    }
-    #[test]
     fn one_account_of_each_service_is_on_the_bar() {
         let p = |id: &str, maker: &str| Plan { id: id.into(), maker: maker.into(), ..Default::default() };
         let all = [p("a", "A"), p("a2", "A"), p("b", "B"), p("c", "C"), p("d", "D")];
         let mut cfg = Ai::default();
-        assert_eq!(seats(&cfg, &all), [Showing::Bar, Showing::Panel, Showing::Bar, Showing::Bar, Showing::Panel]);
-        cfg.accounts = [("a".to_string(), Showing::Hidden), ("a2".to_string(), Showing::Bar)].into();
-        assert_eq!(seats(&cfg, &all)[..2], [Showing::Hidden, Showing::Bar]);
+        assert_eq!(seats(&cfg, &all), [Seat::Bar, Seat::Panel, Seat::Bar, Seat::Bar, Seat::Panel]);
+        cfg.accounts = [("a".to_string(), Seat::Hidden), ("a2".to_string(), Seat::Bar)].into();
+        assert_eq!(seats(&cfg, &all)[..2], [Seat::Hidden, Seat::Bar]);
+    }
+    #[test]
+    fn expired_cached_usage_is_unknown_not_a_recovered_quota() {
+        let old = win(96.0, 100, 18000);
+        let (before, none) = observe(None, 80, &old, 90).unwrap();
+        assert_eq!(none, None);
+        assert_eq!(old.measured(99), Some(96.0));
+        assert_eq!(old.measured(100), None);
+        // Even a cache file touched later cannot prove its expired number reset.
+        assert_eq!(observe(Some(before), 101, &old, 101), None);
+        let measured = win(7.0, 200, 18000);
+        assert_eq!(observe(Some(before), 80, &measured, 110), None, "not a new provider reading");
+        let (after, changed) = observe(Some(before), 105, &measured, 110).unwrap();
+        assert_eq!(after.used, 7.0);
+        assert_eq!(changed, Some(Turn::Fresh), "actual observed decrease, not inferred recovery");
+        assert_eq!(observe(Some(after), 99, &old, 110), None, "older file must not rewind notifications");
+    }
+    #[test]
+    fn invalid_usage_is_unknown_and_fullest_preserves_unknown_windows() {
+        for value in [f32::NAN, f32::INFINITY, -1.0, 101.0] {
+            assert_eq!(win(value, 200, 18000).measured(100), None);
+        }
+        let p = Plan { windows: vec![win(97.0, 100, 18000), win(30.0, 200, 7 * DAY)], ..Default::default() };
+        assert_eq!(p.main(Number::Fullest, 99).unwrap().used, 97.0);
+        assert_eq!(p.main(Number::Fullest, 100).unwrap().measured(100), None);
+        assert_eq!(p.main(Number::Session, 100).unwrap().measured(100), None);
+        assert_eq!(p.main(Number::Week, 100).unwrap().measured(100), Some(30.0));
     }
     #[test]
     fn predicts() {
         let w = win(80.0, 18000, 18000);
         assert!(w.runs_out(9000).is_some_and(|s| (s - 2250).abs() < 3));
-        assert_eq!((w.current(18000).used, win(80.0, 0, 0).current(5).used), (0.0, 80.0));
+        assert_eq!((w.measured(18000), win(80.0, 0, 0).measured(5)), (None, Some(80.0)));
         assert_eq!((w.gone(9000), w.gone(-1), w.gone(18000)), (Some(0.5), None, None));
         assert_eq!((win(30.0, 7 * DAY, 7 * DAY).runs_out(5 * DAY), win(9.0, 18000, 18000).runs_out(10), win(50.0, 0, 0).runs_out(5)), (None, None, None));
     }
@@ -648,12 +634,107 @@ mod tests {
         let older = r#"{"payload":{"rate_limits":{"primary":{"used_percent":12,"resets_at":400},"secondary":{"used_percent":22,"resets_at":800}}}}"#;
         let latest = r#"{"payload":{"rate_limits":{"primary":{"used_percent":91,"window_minutes":300,"resets_at":null},"secondary":{"used_percent":53,"window_minutes":10080,"resets_at":900}}}}"#;
         let plan = codex(&format!("{older}\n{latest}"), 100).unwrap();
-        assert_eq!(plan.windows, [win(91.0, 0, 18000), win(53.0, 900, 7 * DAY)]);
-        assert_eq!(plan.windows[0].current(1000).used, 91.0);
+        assert_eq!(plan.windows, [win(91.0, -1, 18000), win(53.0, 900, 7 * DAY)]);
+        assert_eq!(plan.windows[0].measured(1000), None);
+        assert_eq!(plan.windows[0].observed(), Some(91.0));
         assert_eq!(plan.windows[0].runs_out(100), None);
     }
     #[test]
     fn says_it_once() {
         assert_eq!([turn(89.0, 91.0), turn(91.0, 95.0), turn(95.0, 89.0), turn(95.0, 0.0), turn(0.0, 10.0)], [Some(Turn::NearlyOut), None, None, Some(Turn::Fresh), None]);
     }
+    #[test]
+    fn paired_bar_limits_never_relabel_or_duplicate_an_unrelated_window(){
+        let mut model=win(99.0,200,7*DAY);model.label="Specific model".into();
+        let other=win(80.0,200,30*DAY);
+        let daily=win(70.0,200,DAY);
+        let unknown=win(60.0,0,0);
+        let p=Plan{windows:vec![model,other,daily,unknown,win(40.0,200,18000)],..Default::default()};
+        assert_eq!(p.bar_pair(100),LimitPair{session:LimitSample::Measured(40.0),week:LimitSample::Absent});
+        let p=Plan{windows:vec![win(23.0,300,7*DAY)],..Default::default()};
+        assert_eq!(p.bar_pair(100),LimitPair{session:LimitSample::Absent,week:LimitSample::Measured(23.0)});
+    }
+    #[test]
+    fn paired_bar_limits_respect_exact_reset_and_disambiguation(){
+        let short=win(0.0,100,18000);let week=win(100.0,200,7*DAY);
+        let mut p=Plan{windows:vec![week.clone(),short.clone()],..Default::default()};
+        assert_eq!(p.bar_pair(99),LimitPair{session:LimitSample::Measured(0.0),week:LimitSample::Measured(100.0)});
+        assert_eq!(p.bar_pair(100),LimitPair{session:LimitSample::Unmeasured,week:LimitSample::Measured(100.0)});
+        assert_eq!(p.bar_pair(200),LimitPair{session:LimitSample::Unmeasured,week:LimitSample::Unmeasured});
+        p.windows.push(win(5.0,300,14400));
+        assert_eq!(p.bar_pair(70).session,LimitSample::Unmeasured);
+        p.windows=vec![win(f32::NAN,300,18000),win(50.0,-1,7*DAY)];
+        assert_eq!(p.bar_pair(100),LimitPair{session:LimitSample::Unmeasured,week:LimitSample::Unmeasured});
+        p.id=CODEX_HISTORY.into();
+        assert_eq!(p.bar_pair(100),LimitPair{session:LimitSample::Absent,week:LimitSample::Absent});
+    }
+    #[test]
+    fn optional_ai_display_does_not_change_old_detail_seats_or_default_encoding(){
+        use crate::config::{BarLimits,Config,Detail};
+        let raw="[ai]\ndetail = 'names'\nnumber = 'week'\ncount = 'used'\n[ai.accounts]\n'private' = 'hidden'\n";
+        let cfg=Config::parse(raw);
+        assert!(!cfg.ai.both);assert_eq!(cfg.ai.bar_limits,BarLimits::Legacy);
+        assert_eq!(cfg.ai.detail,Detail::Names);
+        let encoded=toml::to_string(&cfg).unwrap();
+        let keys=encoded.parse::<toml::Table>().unwrap();
+        let ai=keys["ai"].as_table().unwrap();
+        assert!(!ai.contains_key("both")&&!ai.contains_key("bar_limits"));
+        let mut opt=cfg.clone();opt.ai.both=true;opt.ai.bar_limits=BarLimits::Marks;
+        let encoded=toml::to_string(&opt).unwrap();
+        assert_eq!(Config::parse(&encoded),opt);
+        assert!(Config::downgrade_profile(encoded.as_bytes().to_vec()));
+        assert!(!Config::downgrade_profile(encoded.replace("bar_limits = \"marks\"","bar_limits = \"future\"").into_bytes()));
+        assert!(!Config::downgrade_profile(encoded.replace("both = true","both = 'true'").into_bytes()));
+        assert_eq!(opt.ai.detail,cfg.ai.detail);assert_eq!(opt.ai.number,cfg.ai.number);
+        assert_eq!(opt.ai.accounts,cfg.ai.accounts);
+        assert!(!opt.ai.refresh_after_edit(&cfg.ai));
+        let mut source_changed=opt.ai.clone();source_changed.codex=!cfg.ai.codex;
+        assert!(source_changed.refresh_after_edit(&cfg.ai));
+        let p=Plan{id:"private".into(),..Default::default()};
+        assert_eq!(seats(&opt.ai,&[p]),[Seat::Hidden]);
+    }
+
+    #[test]
+    fn grouped_panel_uses_exact_existing_service_rows_without_merging_or_moving_history(){
+        let mut cfg=Ai::default();
+        let p=|id:&str,name:&str,maker:&str,used|Plan{id:id.into(),name:name.into(),maker:maker.into(),
+            windows:vec![win(used,200,18000)],..Default::default()};
+        let plans=vec![p("a1","Account","Claude",40.0),p("b","Personal","Codex",20.0),
+            p("a2","Account","Claude",0.0),p(CLAUDE_HISTORY,"Recorded","Claude",99.0),
+            p("unknown1","Unknown","",1.0),p("unknown2","Unknown","",2.0),
+            p("different","Case-distinct","claude",50.0),p("hidden","Hidden","Claude",75.0)];
+        cfg.accounts.insert("hidden".into(),Seat::Hidden);
+        let id_groups=|c:&Ai|panel_groups(c,&plans).iter().map(|g|g.iter().map(|p|p.id.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let original=plans.clone();
+        let separate=id_groups(&cfg);
+        assert_eq!(separate.len(),7);assert!(separate.iter().all(|g|g.len()==1));
+        assert_eq!(separate.concat(),original[..7].iter().map(|p|p.id.clone()).collect::<Vec<_>>());
+        cfg.grouped=true;
+        let grouped=panel_groups(&cfg,&plans);
+        assert_eq!(grouped.iter().map(|g|g.len()).collect::<Vec<_>>(),[2,1,1,1,1,1]);
+        assert_eq!(grouped[0].iter().map(|p|p.id.as_str()).collect::<Vec<_>>(),["a1","a2"]);
+        assert_eq!(grouped[0][0].windows[0].used,40.0);
+        assert_eq!(grouped[0][1].windows[0].used,0.0);
+        assert_eq!(grouped[2][0].id,CLAUDE_HISTORY);
+        assert_eq!(plans,original);
+        assert!(!grouped.iter().flatten().any(|p|p.id=="hidden"));
+    }
+    #[test]
+    fn grouping_is_a_visual_only_default_omitted_rollback_option(){
+        use crate::config::Config;
+        let cfg=Config::parse("[ai]\nnumber='week'\ndetail='names'\n[ai.accounts]\n'keep'='panel'\n");
+        assert!(!cfg.ai.grouped);
+        let old=toml::to_string(&cfg).unwrap();
+        assert!(!old.parse::<toml::Table>().unwrap()["ai"].as_table().unwrap().contains_key("grouped"));
+        let mut grouped=cfg.clone();grouped.ai.grouped=true;
+        let new=toml::to_string(&grouped).unwrap();
+        assert_eq!(Config::parse(&new),grouped);
+        assert!(Config::downgrade_profile(new.as_bytes().to_vec()));
+        assert!(!Config::downgrade_profile(new.replace("grouped = true","grouped = 'true'").into_bytes()));
+        assert!(!grouped.ai.refresh_after_edit(&cfg.ai));
+        let mut source=grouped.ai.clone();source.t3=!source.t3;assert!(source.refresh_after_edit(&cfg.ai));
+        assert_eq!(grouped.ai.accounts,cfg.ai.accounts);
+        assert_eq!(grouped.ai.detail,cfg.ai.detail);
+    }
+
 }

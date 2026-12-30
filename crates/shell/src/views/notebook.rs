@@ -51,7 +51,7 @@ fn reminder(ui: &mut Ui, mut row: Rect) {
     ui.icon_button(header.cut_left(36.), g::LEFT, tr("Earlier"), act(A::Month(-1)));
     ui.icon_button(header.cut_right(36.), g::RIGHT, tr("Later"), act(A::Month(1)));
     ui.center(&month_year(month), header, 15., 600, c.text);
-    let first = Date::new(month.y, month.m, 1).week_start(st.first_day());
+    let first = Date::new(month.y, month.m, 1).week_start(st.cfg.general.week_starts_monday);
     let cell = a.w / 7.;
     for col in 0..7 {
         ui.center(weekday_short(first.add(col).weekday()).trim_end_matches('.'), rect(a.x + col as f32 * cell, a.y, cell, 21.), 12., 400, c.dim);
@@ -319,7 +319,7 @@ fn native_notebook_controls_and_multiline_hit_testing() -> windows::core::Result
     };
     let gfx = smooth_compose::Gfx::new()?;
     let mut st =
-        crate::state::State::new(Default::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: false, h24: true, language:"ru", accent:None });
+        crate::state::State::new(Default::default(), smooth_platform::util::SystemLook { dark: true, transparency: true, animations: false, h24: true, language: smooth_core::config::Lang::Ru });
     crate::notebook::fixture(&mut st);
     st.field = Some(NoteBody);
     let ctx = Ctx { apps: 1, monitor: 1, w: 1400., h: 900. };

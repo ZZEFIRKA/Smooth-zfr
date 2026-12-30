@@ -4,23 +4,19 @@
 pub enum Source {
     /// Only Spotify Connect devices that advertise and accept absolute-volume commands.
     Web(String, u64),
-    /// One verified Windows app render session, not Spotify’s internal player.
-    Windows { epoch:u64, ticket:u64 },
 }
 impl std::fmt::Debug for Source {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
         match self {
             Self::Web(_,epoch)=>f.debug_tuple("Web").field(epoch).finish(),
-            Self::Windows{epoch,ticket}=>f.debug_struct("Windows").field("epoch",epoch).field("ticket",ticket).finish(),
         }
     }
 }
 impl Source {
-    pub fn is_windows(&self)->bool { matches!(self,Self::Windows{..}) }
-    pub fn epoch(&self)->u64 { match self {Self::Web(_,epoch)|Self::Windows{epoch,..}=>*epoch} }
+    pub fn epoch(&self)->u64 { match self {Self::Web(_,epoch)=>*epoch} }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode { Off=0, Web=1, Windows=2 }
+pub enum Mode { Off=0, Web=1 }
 /// Atomically scoped to the current rendered provider. No cross-provider mutation fallback.
 #[derive(Default)]
 pub struct Scope(std::sync::atomic::AtomicU64);
@@ -35,11 +31,11 @@ impl Scope {
         self.current()
     }
     /// Failure only retires the exact still-current rendered source. A late
-    /// rejected operation cannot turn off a newer provider or local session.
+    /// rejected operation cannot turn off a newer exact device.
     pub fn revoke(&self,source:&Source)->bool{
         use std::sync::atomic::Ordering::SeqCst;
         let old=source.epoch();
-        if old&3!=(if source.is_windows(){Mode::Windows as u64}else{Mode::Web as u64}){return false;}
+        if old&3!=Mode::Web as u64{return false;}
         let next=(old&!3).checked_add(4).unwrap_or(u64::MAX&!3);
         self.0.compare_exchange(old,next,SeqCst,SeqCst).is_ok()
     }
@@ -52,17 +48,86 @@ impl Scope {
         if !self.accepts(source){return None;}
         let next=old.checked_add(4)?;
         self.0.compare_exchange(old,next,SeqCst,SeqCst).ok()?;
-        Some(match source{Source::Web(id,_)=>Source::Web(id.clone(),next),Source::Windows{ticket,..}=>Source::Windows{epoch:next,ticket:*ticket}})
+        Some(match source{Source::Web(id,_)=>Source::Web(id.clone(),next)})
     }
     pub fn current(&self)->u64 { self.0.load(std::sync::atomic::Ordering::SeqCst) }
     pub fn accepts(&self,source:&Source)->bool {
         let current=self.current();
-        current==source.epoch() && current&3==if source.is_windows(){Mode::Windows as u64}else{Mode::Web as u64}
+        current==source.epoch() && current&3==Mode::Web as u64
     }
 }
-/// Only an unsuccessful read-only refresh permits local fallback, never an
-/// unconfirmed mutation or a successful remote/non-adjustable player result.
-pub fn read_failed_fallback(read_only:bool,failed:bool,has_player_proof:bool)->bool {read_only&&failed&&!has_player_proof}
+/// A definitive denial applies only to the exact authenticated Connect
+/// device, not to another account or device.
+/// Metadata GETs are never proof that the denied permission has recovered.
+pub struct Denied<Auth> { auth:Option<Auth>, devices:Vec<String>, saturated:bool }
+impl<Auth: Copy+Eq> Denied<Auth> {
+    pub const fn new()->Self{Self{auth:None,devices:Vec::new(),saturated:false}}
+    pub fn hold(&mut self,auth:Auth,device:&str){
+        if self.auth!=Some(auth){self.auth=Some(auth);self.devices.clear();self.saturated=false;}
+        if self.devices.iter().any(|id|id==device){return;}
+        if self.devices.len()>=32||device.len()>1024{
+            // A cap may retire further Web writes until reconnect, but
+            // cannot invent another exact 403.
+            self.saturated=true;
+            return;
+        }
+        self.devices.push(device.to_owned());
+    }
+    pub fn exact(&self,auth:Auth,device:&str)->bool{
+        self.auth==Some(auth)&&self.devices.iter().any(|id|id==device)
+    }
+    pub fn blocks(&self,auth:Auth,device:&str)->bool{
+        self.auth==Some(auth)&&(self.saturated||self.exact(auth,device))
+    }
+}
+pub fn denied_put(method:&str,code:u32)->bool { method=="PUT"&&code==403 }
+
+/// A live explicit absolute intent is not a no-op merely because the
+/// preceding GET already reports that scalar: a previous accepted PUT may
+/// still be applying. Only a retired/superseded intent is omitted.
+pub fn admitted_absolute(requested:u8,_measured_before:u8,current:bool,superseded:bool)->Option<u8>{
+    (current&&!superseded).then_some(requested.min(100))
+}
+#[test]
+fn new_same_level_absolute_intent_is_not_skipped_while_previous_write_can_lag(){
+    assert_eq!(admitted_absolute(15,55,true,false),Some(15));
+    assert_eq!(admitted_absolute(55,55,true,false),Some(55));
+    assert_eq!(admitted_absolute(55,55,true,true),None);
+    assert_eq!(admitted_absolute(55,55,false,false),None);
+}
+
+/// Player endpoints can acknowledge a write before the device reports it.
+/// Read-only verification has a small bounded schedule; no repeated PUT.
+/// A measured different value is not proof of quantization or rejection.
+pub struct ReadbackPlan {requested:u8,attempts:usize,started:std::time::Instant}
+impl ReadbackPlan {
+    pub fn new(requested:u8,started:std::time::Instant)->Self{Self{requested:requested.min(100),attempts:0,started}}
+    pub fn next(&mut self,now:std::time::Instant)->Option<std::time::Duration>{
+        use std::time::Duration;
+        let delay=*([0,250,750,1750].get(self.attempts)?) as u64;
+        if self.attempts>0&&now.checked_duration_since(self.started)? >= Duration::from_secs(3){return None;}
+        self.attempts+=1;Some((self.started+Duration::from_millis(delay)).saturating_duration_since(now))
+    }
+    pub fn confirmed(&self,measured:u8)->bool{self.requested==measured}
+}
+#[test]
+fn accepted_volume_confirmation_waits_for_a_real_match_without_repeating_the_write(){
+    use std::time::{Duration,Instant};
+    let t=Instant::now();let mut plan=ReadbackPlan::new(15,t);
+    assert_eq!(plan.next(t),Some(Duration::ZERO));assert!(!plan.confirmed(55));
+    assert_eq!(plan.next(t),Some(Duration::from_millis(250)));assert!(!plan.confirmed(55));
+    assert_eq!(plan.next(t+Duration::from_millis(250)),Some(Duration::from_millis(500)));assert!(plan.confirmed(15));
+    let mut persistent=ReadbackPlan::new(15,t);
+    for _ in 0..4{assert!(persistent.next(t).is_some());assert!(!persistent.confirmed(55));}
+    assert!(persistent.next(t).is_none());
+    let mut slow=ReadbackPlan::new(15,t);assert!(slow.next(t).is_some());assert!(slow.next(t+Duration::from_secs(3)).is_none());
+    // New B wants 55 while accepted A15 has not landed; its preflight 55
+    // is not a completion receipt. B must send its own explicit intent,
+    // then verify from actual post-write data (which can still report A).
+    let mut b=ReadbackPlan::new(55,t);assert!(b.next(t).is_some());assert!(!b.confirmed(15));
+    assert!(b.confirmed(55));
+}
+pub fn retry_delay(header:Option<i64>)->i64 { header.unwrap_or(120).max(1) }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ProviderKey { pub web:bool, pub view:u64, pub revision:u64 }
 pub fn provider_moved(expected:Option<ProviderKey>,current:ProviderKey)->bool {expected.is_some_and(|key|key!=current)}
@@ -115,7 +180,7 @@ impl Drag {
         Some(value)
     }
     fn interval(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(if self.source.is_windows() { 100 } else { 180 })
+        std::time::Duration::from_millis(180)
     }
     /// First press sends immediately; unchanged values never repeat, and a
     /// deliberate release can flush a newer absolute value before its deadline.
@@ -198,17 +263,13 @@ mod tests {
         let scope=Scope::default();
         let web=Source::Web("device".into(),scope.set(Mode::Web,false));
         assert!(scope.accepts(&web));
-        let local=Source::Windows{epoch:scope.set(Mode::Windows,false),ticket:1};
-        assert!(!scope.accepts(&web)); assert!(scope.accepts(&local));
-        assert_eq!(scope.set(Mode::Windows,false),local.epoch());
-        scope.set(Mode::Off,true); assert!(!scope.accepts(&local));
+        let other=Source::Web("another".into(),scope.set(Mode::Web,true));
+        assert!(!scope.accepts(&web));assert!(scope.accepts(&other));
+        scope.set(Mode::Off,true);assert!(!scope.accepts(&other));
         assert_ne!(scope.set(Mode::Web,false),web.epoch());
         assert!(!scope.revoke(&web));
         let current=Source::Web("exact".into(),scope.current());
         assert!(scope.revoke(&current));assert!(!scope.accepts(&current));
-        assert!(read_failed_fallback(true,true,false));
-        assert!(!read_failed_fallback(false,true,false)); assert!(!read_failed_fallback(true,false,false));
-        assert!(!read_failed_fallback(true,true,true));
         let key=ProviderKey{web:true,view:1,revision:1};
         assert!(!provider_moved(Some(key),key));
         assert!(provider_moved(Some(key),ProviderKey{web:false,..key}));
@@ -217,8 +278,39 @@ mod tests {
         assert!(!provider_moved(None,ProviderKey{web:false,..key}));
     }
     #[test]
+    fn exact_denial_does_not_change_device_or_account_and_only_a_put_403_is_sticky() {
+        let mut d=Denied::new();
+        assert!(denied_put("PUT",403));
+        for other in [("GET",403),("PUT",401),("PUT",429),("PUT",0x8007_0005)] {
+            assert!(!denied_put(other.0,other.1));
+        }
+        let scope=Scope::new();
+        let departed=Source::Web("desktop".into(),scope.set(Mode::Web,false));
+        let reopened=Source::Web("new".into(),scope.set(Mode::Web,true));
+        // A definitive 403 can record exact evidence despite retired UI.
+        assert!(!scope.revoke(&departed));assert!(scope.accepts(&reopened));
+        d.hold(1,"desktop");
+        d.hold(1,"other-denied-device");
+        assert!(d.exact(1,"desktop")); assert!(!d.blocks(2,"desktop"));
+        assert!(!d.blocks(1,"remote"));
+        for i in 0..31{d.hold(1,&format!("device-{i}"));}
+        assert!(d.blocks(1,"unknown"));
+        assert!(!d.exact(1,"unknown")); // cap is not evidence of a separate device refusal
+        assert!(d.exact(1,"desktop"));
+        d.hold(2,"new-account");
+        assert!(!d.blocks(2,"desktop"));assert!(d.exact(2,"new-account"));
+    }
+    #[test]
+    fn spotify_retry_after_never_shortens_and_missing_is_conservative(){
+        assert_eq!(retry_delay(Some(7)),7);
+        assert_eq!(retry_delay(Some(0)),1);
+        assert_eq!(retry_delay(Some(3600)),3600);
+        assert_eq!(retry_delay(Some(i64::MAX)),i64::MAX);
+        assert_eq!(retry_delay(None),120);
+    }
+    #[test]
     fn pending_old_edit_does_not_revive_after_source_change() {
-        let a=Source::Windows{epoch:6,ticket:1};let b=Source::Windows{epoch:6,ticket:2};
+        let a=Source::Web("one".into(),5);let b=Source::Web("two".into(),9);
         let mut edit=Edit::default(); edit.preview(a.clone(),0.5); edit.sent(1,a.clone(),40,30);
         edit.retain_source(Some(&b)); assert_eq!(edit.take(),None); assert!(!edit.finished(1)); assert_eq!(edit.shown(&a,30),30);
     }
@@ -247,8 +339,7 @@ mod tests {
     fn held_drag_sends_immediately_and_coalesces_to_latest_at_provider_cadence() {
         use std::time::{Duration, Instant};
         let now = Instant::now();
-        for (source, ms) in [(Source::Windows { epoch: 6, ticket: 1 }, 100),
-                             (Source::Web("speaker".into(), 5), 180)] {
+        for (source, ms) in [(Source::Web("speaker".into(), 5), 180)] {
             let at = |n| now + Duration::from_millis(n);
             let mut drag = Drag::new(source.clone());
             assert_eq!(drag.source(), &source);
@@ -272,8 +363,8 @@ mod tests {
 
     #[test]
     fn held_preview_survives_old_acks_until_exact_source_or_release() {
-        let source = Source::Windows { epoch: 6, ticket: 1 };
-        let other = Source::Windows { epoch: 10, ticket: 2 };
+        let source = Source::Web("one".into(),5);
+        let other = Source::Web("two".into(),9);
         let mut edit = Edit::default();
         edit.preview(source.clone(), 0.0);
         edit.sent(1, source.clone(), 0, 43);
@@ -314,12 +405,7 @@ mod tests {
 
 #[test]
 fn exact_warm_remint_retires_old_activation_epoch(){
-    let scope=Scope::new();let epoch=scope.set(Mode::Windows,true);
-    let old=Source::Windows{epoch,ticket:7};
-    let next=scope.remint(&old).unwrap();
-    assert!(matches!(&next,Source::Windows{ticket:7,..}));
-    assert!(!scope.accepts(&old)&&scope.accepts(&next));
-    assert!(scope.remint(&old).is_none());
+    let scope=Scope::new();
     let old=Source::Web("exact-device".into(),scope.set(Mode::Web,true));
     let next=scope.remint(&old).unwrap();
     assert!(matches!(&next,Source::Web(id,_) if id=="exact-device"));

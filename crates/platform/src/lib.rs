@@ -4,44 +4,36 @@
 //! Nothing here knows about the interface.
 pub mod agents;
 pub mod apps;
-pub mod ask;
 pub mod audio;
-pub mod badges;
-pub mod calendars;
 pub mod clipboard;
-pub mod copilot;
+pub mod desktop_index;
+pub mod discord_owner;
 mod counters;
-pub mod desks;
-pub mod downloads;
-pub mod drives;
+pub mod gpu;
+pub mod elevated_input;
 pub mod files;
-mod gpu;
-mod headset;
-pub mod hotspot;
 pub mod image;
-pub mod indicator;
-pub mod jumps;
-pub mod keyboard;
 pub mod keys;
 pub mod media;
 pub mod net;
-pub mod night;
 pub mod notify;
 pub mod ocr;
-pub mod opencode;
-pub mod place;
 pub mod power;
+pub mod radio_battery;
+pub mod recent_labels;
 pub mod privacy;
 pub mod sqlite;
+pub mod shell_trace;
+pub mod secondary_calendar;
 pub mod stats;
+pub mod system_tools;
 pub mod taskbar;
 pub mod tray;
 pub mod util;
-pub mod vault;
-pub mod vpn;
 pub mod wallpaper;
 pub mod web;
 pub mod wins;
+mod window_cache;
 
 use std::sync::Arc;
 
@@ -49,5 +41,3 @@ use std::sync::Arc;
 pub type Post<T> = Arc<dyn Fn(T) + Send + Sync>;
 
 pub use windows::core::{Error, Result};
-
-pub mod spotify_http;

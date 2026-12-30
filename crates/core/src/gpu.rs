@@ -1,102 +1,118 @@
 //! Graphics cards: how busy they are and who works them, from how long each of their engines ran for each program.
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
-/// An engine that worked for a program between two readings.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Work {
-    pid: u32,
-    card: u64,
-    engine: u32,
-    /// Of the time, 0–1.
-    share: f32,
+/// DXGI model signature, not a serial number. LUIDs identify an actual
+/// adapter within a Windows boot; a saved preference matches only a unique
+/// currently enumerated model, never a particular physical device across boots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Adapter(pub [u32; 4]);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Selection {
+    #[default]
+    Automatic,
+    Card(Adapter),
 }
-#[derive(Default)]
-pub struct Load(Vec<Work>);
-impl Load {
-    /// Of the busiest engine, as Windows counts it. A card can show a film and draw at the same time.
-    fn of(&self, which: impl Fn(&Work) -> bool) -> f32 {
-        let mut engines: Vec<(u64, u32, f32)> = vec![];
-        for w in self.0.iter().filter(|w| which(w)) {
-            match engines.iter_mut().find(|e| (e.0, e.1) == (w.card, w.engine)) {
-                Some(e) => e.2 += w.share,
-                None => engines.push((w.card, w.engine, w.share)),
+pub fn automatic(selection: &Selection) -> bool {
+    *selection == Selection::Automatic
+}
+
+/// Exact, process-local receipt for an explicit adapter choice from Settings.
+/// The identity is never serialized; Config retains only the model signature.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Pick {Automatic,Card{ id:crate::gpu_metrics::AdapterId,key:Adapter }}
+impl Pick {
+    pub fn selection(self)->Selection{match self{Self::Automatic=>Selection::Automatic,Self::Card{key,..}=>Selection::Card(key)}}
+    pub fn explicit(self)->Option<(Adapter,crate::gpu_metrics::AdapterId)>{match self{Self::Automatic=>None,Self::Card{id,key}=>Some((key,id))}}
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub struct Select {revision:u64,pub monitor:isize,pub lease:Option<u64>,expected:Selection,pub pick:Pick}
+impl std::fmt::Debug for Select {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str("GpuSelect(<local receipt>)")}
+}
+impl Select {
+    pub fn bind(revision:u64,monitor:isize,lease:Option<u64>,expected:Selection,pick:Pick,
+        cards:impl Iterator<Item=(crate::gpu_metrics::AdapterId,Adapter)>)->Option<Self>{
+        if revision==0||revision==u64::MAX||monitor==0||lease.is_some_and(|l|l==0||l==u64::MAX)||expected==pick.selection(){return None;}
+        if let Pick::Card{id,key}=pick{
+            if lease.is_none(){return None;}
+            let (mut ids,mut keys,mut exact)=(0,0,0);
+            for (at,model) in cards {
+                ids+=usize::from(at==id);keys+=usize::from(model==key);exact+=usize::from(at==id&&model==key);
             }
+            if (ids,keys,exact)!=(1,1,1){return None;}
         }
-        engines.iter().map(|e| e.2).fold(0.0, f32::max).min(1.0)
+        Some(Self{revision,monitor,lease,expected,pick})
     }
-    pub fn card(&self, card: u64) -> f32 {
-        self.of(|w| w.card == card)
-    }
-    /// What some processes ask of a card together.
-    pub fn program(&self, card: u64, pids: &[u32]) -> f32 {
-        self.of(|w| w.card == card && pids.contains(&w.pid))
+    pub fn current(self,revision:u64,monitor:isize,lease:Option<u64>,expected:Selection,
+        cards:impl Iterator<Item=(crate::gpu_metrics::AdapterId,Adapter)>)->bool{
+        Self::bind(revision,monitor,lease,expected,self.pick,cards)==Some(self)
     }
 }
 
-/// How long the engines ran so far, to compare the next reading with.
-#[derive(Default)]
-pub struct Engines {
-    at: u64,
-    ran: HashMap<(u32, u64, u32), u64>,
-}
-impl Engines {
-    /// The next reading, taken at `at`: the engines and how long they ran, both times in units of 100 ns.
-    pub fn next(&mut self, at: u64, all: &[((u32, u64, u32), u64)]) -> Load {
-        let time = at.saturating_sub(std::mem::replace(&mut self.at, at));
-        let mut load = Load::default();
-        for ((pid, card, engine), ran) in all {
-            // One that was not there before has nothing to compare with.
-            let new = self.ran.get(&(*pid, *card, *engine)).map_or(0, |was| ran.saturating_sub(*was));
-            if new > 0 && time > 0 {
-                load.0.push(Work { pid: *pid, card: *card, engine: *engine, share: new as f32 / time as f32 });
-            }
-        }
-        self.ran.clear();
-        self.ran.extend(all.iter().copied());
-        load
-    }
+/// A fixed choice must still identify precisely one card. Identical signatures
+/// are ambiguous, including after a hardware change.
+pub fn selected<T: Copy>(selection: Selection, auto: Option<T>, cards: impl Iterator<Item = (Adapter, T)>) -> Option<T> {
+    let Selection::Card(key) = selection else { return auto };
+    let mut matched = cards.filter_map(|(id, value)| (id == key).then_some(value));
+    let first = matched.next()?;
+    matched.next().is_none().then_some(first)
 }
 
-/// `luid_0x00000000_0x00015462_phys_0` and what follows: which card it is, and which part of one that is several.
-fn card(s: &str) -> Option<(u64, u32, &str)> {
-    let mut parts = s.strip_prefix("luid_")?.splitn(5, '_');
-    let mut hex = || u32::from_str_radix(parts.next()?.strip_prefix("0x")?, 16).ok();
-    let id = (hex()? as u64) << 32 | hex()? as u64;
-    let part = parts.next().filter(|p| *p == "phys").and(parts.next())?;
-    Some((id, part.parse().ok()?, parts.next().unwrap_or("")))
-}
-/// The card whose memory is counted.
-pub fn memory_of(name: &str) -> Option<u64> {
-    card(name).map(|c| c.0)
-}
-/// `pid_1328_luid_…_phys_0_eng_13_engtype_VideoDecode`: a process, a card and an engine of it.
-pub fn engine(name: &str) -> Option<(u32, u64, u32)> {
-    let (pid, rest) = name.strip_prefix("pid_")?.split_once('_')?;
-    let (id, part, rest) = card(rest)?;
-    let engine: u32 = rest.strip_prefix("eng_")?.split('_').next()?.parse().ok()?;
-    Some((pid.parse().ok()?, id, part << 16 | engine))
-}
-
-/// Which card stands for all of them: the busiest, but not a different one with every reading.
+/// Which currently measured card represents an automatic aggregate view.
+/// Unknown load is neither zero nor evidence of sleeping hardware.
 #[derive(Default)]
 pub struct Choice {
     now: Option<u64>,
     usual: HashMap<u64, f32>,
 }
 impl Choice {
-    /// `cards` with their loads; the first is what counts while nothing goes on.
-    pub fn next(&mut self, cards: &[(u64, f32)]) -> Option<u64> {
-        self.usual = cards.iter().map(|(id, v)| (*id, self.usual.get(id).map_or(*v, |was| was * 0.7 + v * 0.3))).collect();
+    pub fn next(&mut self, cards: &[(u64, Option<f32>)]) -> Option<u64> {
+        self.usual = cards.iter().filter_map(|(id, v)|{
+            let v=v.filter(|v|v.is_finite()&&(0.0..=1.0).contains(v))?;
+            Some((*id,self.usual.get(id).map_or(v,|was|was*0.7+v*0.3)))
+        }).collect();
         let usual = |id: u64| self.usual[&id];
-        let best = cards.iter().map(|c| c.0).reduce(|a, b| if usual(b) > usual(a) { b } else { a })?;
-        // One that sleeps gives way to any other that works. Asking for its temperature would wake it up.
-        let stays = |now: &u64| self.usual.get(now).is_some_and(|v| usual(best) < if *v < 0.01 { 0.01 } else { v + 0.1 });
-        self.now = Some(self.now.filter(stays).unwrap_or(best));
+        let best = cards.iter().map(|c| c.0).filter(|id|self.usual.contains_key(id))
+            .reduce(|a,b|if usual(b)>usual(a){b}else{a});
+        let Some(best)=best else{self.now=None;return None;};
+        let stays=|now:&u64|self.usual.get(now).is_some_and(|v|usual(best)<if *v<0.01{0.01}else{v+0.1});
+        self.now=Some(self.now.filter(stays).unwrap_or(best));
         self.now
     }
-    /// Has it had nothing to do lately? Then it may be switched off.
-    pub fn sleeps(&self, card: u64) -> bool {
-        self.usual.get(&card).is_none_or(|v| *v < 0.01)
+}
+
+/// Runtime-only binding of the saved model preference to its first exactly
+/// identified LUID. Retained across panel/visibility leases in this process;
+/// a disappeared, replaced or ambiguous match cannot silently rebind until
+/// the user explicitly changes the selection (e.g. Automatic then model).
+#[derive(Clone,Default)]
+pub struct FixedChoice{
+    mode:Selection,
+    explicit:Option<u64>,
+    bound:Option<u64>,
+    blocked:bool,
+}
+impl FixedChoice{
+    pub fn mode(&mut self,mode:Selection,explicit:Option<u64>){
+        let explicit=if mode==Selection::Automatic{None}else{explicit};
+        if self.mode!=mode||self.explicit!=explicit{
+            self.mode=mode;self.explicit=explicit;self.bound=explicit;self.blocked=false;
+        }
+    }
+    pub fn resolve(&mut self,mode:Selection,explicit:Option<u64>,auto:Option<u64>,cards:impl Iterator<Item=(Adapter,u64)>)->Option<u64>{
+        self.mode(mode,explicit);
+        if mode==Selection::Automatic{return auto;}
+        if self.blocked{return None;}
+        let candidate=selected(mode,None,cards);
+        match (self.bound,candidate){
+            (None,Some(id))=>{self.bound=Some(id);Some(id)},
+            (Some(old),Some(id)) if old==id=>Some(id),
+            _=>{self.blocked=true;None},
+        }
     }
 }
 
@@ -107,7 +123,7 @@ impl Past {
     /// One more reading of all cards. Of each the last `n` are kept, and nothing of one that is gone.
     pub fn next(&mut self, cards: impl Iterator<Item = (u64, f32)>, n: usize) {
         let mut was = std::mem::take(&mut self.0);
-        for (id, load) in cards {
+        for (id, load) in cards.filter(|(_,v)|v.is_finite()&&(0.0..=1.0).contains(v)) {
             let mut loads = was.remove(&id).unwrap_or_default();
             loads.push_back(load);
             while loads.len() > n {
@@ -122,56 +138,97 @@ impl Past {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn names_say_who_works_which_engine() {
-        assert_eq!(engine("pid_1328_luid_0x00000000_0x00015462_phys_0_eng_13_engtype_Video Codec 1"), Some((1328, 0x15462, 13)));
-        assert_eq!(engine("pid_4_luid_0x00000001_0x0000000A_phys_1_eng_2_engtype_"), Some((4, 0x1_0000_000A, 0x1_0002)));
-        assert_eq!(memory_of("luid_0x00000000_0x00015462_phys_0"), Some(0x15462));
-        for no in ["", "_Total", "pid_4", "pid_x_luid_0x0_0x1_phys_0_eng_1", "luid_0x0_0x1", "luid_0x0_0x1_eng_0"] {
-            assert_eq!((engine(no), memory_of(no)), (None, None), "{no}");
-        }
+#[test]
+fn gpu_defaults_preserve_the_old_profile() {
+    use crate::config::{Config, Island, PROFILE_FILE};
+    let c = Config::parse("[bar]\norder=['cpu','clipboard','pill','apps','status']");
+    assert_eq!(PROFILE_FILE, "config.toml");
+    assert!(!c.bar.order.contains(&Island::Gpu));
+    let text = toml::to_string(&c).unwrap();
+    assert!(!text.contains("gpu"));
+    let mut chosen = c;
+    chosen.bar.gpu = Selection::Card(Adapter([1, 2, 3, 4]));
+    chosen.bar.order.push(Island::Gpu);
+    assert_eq!(Config::parse(&toml::to_string(&chosen).unwrap()).bar.gpu, chosen.bar.gpu);
+}
+
+#[test]
+fn fixed_adapter_never_silently_switches() {
+    let a = Adapter([1, 2, 3, 4]);
+    let b = Adapter([4, 3, 2, 1]);
+    assert_eq!(selected(Selection::Card(a), Some(2), [(b, 2), (a, 1)].into_iter()), Some(1));
+    assert_eq!(selected(Selection::Card(a), Some(2), [(b, 2)].into_iter()), None);
+    assert_eq!(selected(Selection::Card(a), Some(2), [(a, 2), (a, 1)].into_iter()), None);
+    assert_eq!(selected(Selection::Automatic, Some(2), [(b, 2), (a, 1)].into_iter()), Some(2));
+}
+
+#[test]
+fn automatic_choice_does_not_invent_zero_and_unknown_retires_smoothed_value(){
+    let mut c=Choice::default();
+    assert_eq!(c.next(&[(1,None),(2,None)]),None);
+    assert_eq!(c.next(&[(1,Some(0.9)),(2,Some(0.0))]),Some(1));
+    assert_eq!(c.next(&[(1,None),(2,Some(0.0))]),Some(2));
+    assert_eq!(c.next(&[(1,Some(f32::NAN)),(2,None)]),None);
+    assert_eq!(c.next(&[(1,Some(0.0)),(2,Some(0.3))]),Some(2));
+}
+#[test]
+fn fixed_choice_requires_explicit_reselection_after_identity_loss(){
+    let a=Adapter([1,2,3,4]);let b=Adapter([4,3,2,1]);let mode=Selection::Card(a);
+    let mut f=FixedChoice::default();
+    assert_eq!(f.resolve(mode,None,Some(2),[(a,1),(b,2)].into_iter()),Some(1));
+    // Same model on a different live LUID is not the selected adapter.
+    assert_eq!(f.resolve(mode,None,Some(2),[(a,3),(b,2)].into_iter()),None);
+    assert_eq!(f.resolve(mode,None,Some(2),[(a,1),(b,2)].into_iter()),None);
+    f.mode(Selection::Automatic,None);
+    assert_eq!(f.resolve(mode,None,None,[(a,3)].into_iter()),Some(3));
+    assert_eq!(f.resolve(mode,None,None,[(a,3),(a,4)].into_iter()),None);
+    assert_eq!(f.resolve(mode,None,None,[(a,3)].into_iter()),None);
+}
+#[test]
+fn exact_gpu_selection_rejects_recycled_names_views_and_ambiguous_live_signatures(){
+    use crate::gpu_metrics::AdapterId;
+    let x=AdapterId::from_windows(0,1).unwrap();let y=AdapterId::from_windows(0,2).unwrap();
+    let a=Adapter([1,2,3,4]);let b=Adapter([4,3,2,1]);let pick=Pick::Card{id:x,key:a};
+    let cards=[(x,a),(y,b)];let edit=Select::bind(7,11,Some(9),Selection::Automatic,pick,cards.into_iter()).unwrap();
+    let current=|revision,monitor,lease,expected,cards:Vec<_>|edit.current(revision,monitor,lease,expected,cards.into_iter());
+    assert!(current(7,11,Some(9),Selection::Automatic,vec![(y,b),(x,a)]));
+    assert!(!current(8,11,Some(9),Selection::Automatic,cards.to_vec()));
+    assert!(!current(7,22,Some(9),Selection::Automatic,cards.to_vec()));
+    assert!(!current(7,11,Some(10),Selection::Automatic,cards.to_vec()));
+    assert!(!current(7,11,None,Selection::Automatic,cards.to_vec()));
+    assert!(!current(7,11,Some(9),Selection::Automatic,vec![(x,b),(y,a)]));
+    assert!(!current(7,11,Some(9),Selection::Automatic,vec![(x,a),(y,a)]));
+    assert!(!current(7,11,Some(9),Selection::Automatic,vec![(x,a),(x,b)]));
+    assert!(!current(7,11,Some(9),Selection::Card(b),cards.to_vec()));
+    let auto=Select::bind(7,11,None,Selection::Card(a),Pick::Automatic,std::iter::empty()).unwrap();
+    assert!(auto.current(7,11,None,Selection::Card(a),std::iter::empty()));
+    assert!(!auto.current(8,11,None,Selection::Card(a),std::iter::empty()));
+    assert!(Select::bind(u64::MAX,11,Some(9),Selection::Automatic,pick,cards.into_iter()).is_none());
+}
+#[test]
+fn explicit_luid_cannot_bind_a_same_model_replacement_before_the_next_sample(){
+    let a=Adapter([1,2,3,4]);let mode=Selection::Card(a);let mut f=FixedChoice::default();
+    assert_eq!(f.resolve(mode,Some(11),None,[(a,22)].into_iter()),None);
+    assert_eq!(f.resolve(mode,Some(11),None,[(a,11)].into_iter()),None,"loss blocks until another explicit selection");
+    f.mode(Selection::Automatic,None);
+    assert_eq!(f.resolve(mode,Some(22),None,[(a,22)].into_iter()),Some(22));
+    assert_eq!(f.resolve(mode,Some(22),None,[(a,33)].into_iter()),None);
+    assert_eq!(f.resolve(mode,Some(22),None,[(a,22)].into_iter()),None);
+}
+#[test]
+fn existing_island_accessibility_identity_and_old_rollback_schema_are_unchanged(){
+    use crate::{accessibility::{encode,Part,Surface},config::{Config,Island}};
+    let old=[Island::Status,Island::Clipboard,Island::Pill,Island::Apps,Island::Memory,
+        Island::Cpu,Island::Disk,Island::Network,Island::Ai,Island::Github,Island::ScreenTime,Island::Wallpaper];
+    assert_eq!(&Island::ALL[..old.len()],&old);
+    for (i,island) in old.into_iter().enumerate(){
+        assert_eq!(encode(Surface::Bar(island),Part::Chrome(0)),Some((4+i)<<20));
     }
-    #[test]
-    fn the_busiest_engine_counts_for_the_whole_card() {
-        let mut e = Engines::default();
-        let one = |pid, engine| (pid, 7, engine);
-        assert_eq!(e.next(1000, &[(one(1, 0), 500), (one(2, 0), 500), (one(1, 3), 900)]).card(7), 0.0, "nothing to compare with yet");
-        let l = e.next(2000, &[(one(1, 0), 800), (one(2, 0), 700), (one(1, 3), 1300), (one(9, 0), 5000), ((1, 8, 0), 0)]);
-        assert_eq!([l.card(7), l.card(8)], [0.5, 0.0]);
-        assert_eq!([l.program(7, &[1]), l.program(7, &[2]), l.program(7, &[1, 2]), l.program(7, &[9])], [0.4, 0.2, 0.5, 0.0]);
-        // Two clocks that are not read at the very same moment.
-        assert_eq!(e.next(2100, &[(one(1, 0), 1000)]).card(7), 1.0);
-        assert_eq!(e.next(2100, &[(one(1, 0), 1200)]).card(7), 0.0);
-    }
-    #[test]
-    fn each_card_has_its_own_past() {
-        let mut p = Past::default();
-        for i in 0..4 {
-            p.next([(1, 0.9), (2, i as f32 / 10.0)].into_iter(), 3);
-        }
-        assert_eq!((p.of(1), p.of(2)), (&VecDeque::from([0.9, 0.9, 0.9]), &VecDeque::from([0.1, 0.2, 0.3])));
-        p.next([(2, 0.5)].into_iter(), 3);
-        assert_eq!((p.of(1).len(), p.of(2).back()), (0, Some(&0.5)), "the first one was taken out");
-    }
-    #[test]
-    fn a_card_stays_until_another_has_clearly_more_to_do() {
-        let mut c = Choice::default();
-        assert_eq!(c.next(&[]), None);
-        assert_eq!(c.next(&[(1, 0.0), (2, 0.0)]), Some(1));
-        assert_eq!(c.next(&[(1, 0.05), (2, 0.1)]), Some(1), "a moment is not enough");
-        for _ in 0..5 {
-            c.next(&[(1, 0.05), (2, 0.8)]);
-        }
-        assert_eq!(c.next(&[(1, 0.05), (2, 0.8)]), Some(2));
-        assert_eq!(c.next(&[(1, 0.3), (2, 0.6)]), Some(2));
-        for _ in 0..20 {
-            c.next(&[(1, 0.03), (2, 0.0)]);
-        }
-        assert_eq!(c.next(&[(1, 0.03), (2, 0.0)]), Some(1), "the other one sleeps");
-        assert_eq!([1, 2, 3].map(|id| c.sleeps(id)), [false, true, true]);
-        assert_eq!(c.next(&[(2, 0.0)]), Some(2), "it is gone");
-    }
+    let raw=toml::to_string(&Config::default()).unwrap();
+    assert!(Config::downgrade_profile(raw.into_bytes()));
+    let mut cfg=Config::default();cfg.bar.order.push(Island::Gpu);
+    assert!(!Config::downgrade_profile(toml::to_string(&cfg).unwrap().into_bytes()),
+        "1.8.3 cannot decode an opted-in GPU island; never drop old neighboring order");
+    cfg.bar.order.retain(|i|*i!=Island::Gpu);cfg.bar.gpu=Selection::Card(Adapter([1,2,3,4]));
+    assert!(!Config::downgrade_profile(toml::to_string(&cfg).unwrap().into_bytes()));
 }

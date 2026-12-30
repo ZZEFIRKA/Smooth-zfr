@@ -59,14 +59,13 @@ fn calendars() {
 
 #[test]
 fn network_answers() {
-    feed(&[r#"{"results":[{"name":"London","latitude":51.5,"longitude":-0.1,"country":"UK","admin1":"England"}]}"#], |t| drop(feeds::towns(t, "London")));
+    feed(&[r#"{"results":[{"name":"London","latitude":51.5,"longitude":-0.1,"country":"UK","admin1":"England"}]}"#], |t| drop(feeds::towns(t)));
     feed(
         &[
-            r#"{"current":{"time":"2026-12-24T11:15","temperature_2m":1.5,"apparent_temperature":-2,"relative_humidity_2m":80,"wind_speed_10m":12,"weather_code":3,"is_day":1},"hourly":{"time":["2026-12-24T00:00"],"temperature_2m":[1],"weather_code":[61],"precipitation_probability":[40]},"daily":{"time":["2026-12-24"],"temperature_2m_min":[0],"temperature_2m_max":[4],"weather_code":[0],"sunrise":["2026-12-24T07:40"],"sunset":["2026-12-24T15:29"]}}"#,
+            r#"{"current":{"temperature_2m":1.5,"apparent_temperature":-2,"relative_humidity_2m":80,"wind_speed_10m":12,"weather_code":3,"is_day":1},"hourly":{"time":["2026-12-24T00:00"],"temperature_2m":[1],"weather_code":[61],"precipitation_probability":[40]},"daily":{"time":["2026-12-24"],"temperature_2m_min":[0],"temperature_2m_max":[4],"weather_code":[0]}}"#,
         ],
-        |t| assert!(feeds::weather(t).is_none_or(|w| w.hours(0).len() <= 7 && w.sun().is_none_or(|s| s.1 < 1440))),
+        |t| drop(feeds::weather(t)),
     );
-    feed(&[r#"{"current":{"european_aqi":44,"us_aqi":63}}"#], |t| assert!(feeds::air(t).is_none_or(|v| v.iter().all(|v| v.is_finite()))));
     feed(&[r#"<td data-date="2026-12-24" id="c-1" data-level="2"></td><tool-tip for="c-1">13 contributions on December 24th.</tool-tip>"#], |t| drop(feeds::contributions(t)));
     feed(&["\"libraryfolders\"\n{\n \"0\"\n {\n  \"path\"\t\t\"C:\\\\Games\"\n }\n}"], |t| assert!(feeds::vdf(t, "path").len() < 100));
 }
@@ -75,85 +74,32 @@ fn network_answers() {
 fn releases() {
     feed(
         &[
-            r##"{"tag_name":"v0.3.0","html_url":"https://github.com/fursonek/smooth/releases/tag/v0.3.0","body":"Hi\n## New\n- **a** [b](c) `d`\n  e","assets":[{"name":"smooth.exe","size":3000000,"digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","url":"https://api.github.com/repos/fursonek/smooth/releases/assets/1","browser_download_url":"https://github.com/fursonek/smooth/releases/download/v0.3.0/smooth.exe"}]}"##,
+            r##"{"tag_name":"v0.3.0","html_url":"https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v0.3.0","body":"Hi\n## New\n- **a** [b](c) `d`\n  e","assets":[{"name":"smooth.exe","size":3000000,"digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","url":"https://api.github.com/repos/ZZEFIRKA/Smooth-zfr/releases/assets/1","browser_download_url":"https://github.com/ZZEFIRKA/Smooth-zfr/releases/download/v0.3.0/smooth.exe"}]}"##,
         ],
         |t| drop(release::read(t)),
     );
 }
 
 #[test]
-fn copilot_sessions() {
-    feed(
-        &[
-            r#"{"type":"assistant.message","data":{"content":"x","toolRequests":[{"name":"view"}]},"id":"a","agentId":"b"}"#,
-            r#"{"type":"tool.execution_start","data":{"toolCallId":"q","toolName":"ask_user"},"id":"c"}"#,
-        ],
-        |t| {
-            let mut s = copilot::Session::new(true);
-            t.lines().for_each(|l| s.read(l));
-            let _ = (s.phase(true), s.phase(false));
-        },
-    );
-    feed(&["name: |-\n  Dark theme\ncwd: C:\\notes\nrepository: 'me/notes'", "name: \"a\\n\"\ncwd: '"], |t| drop(copilot::about(t)));
-}
-
-#[test]
 fn plan_limits() {
     let look = |p: usage::Plan| {
         for w in &p.windows {
-            let _ = (w.current(1_782_290_000), w.runs_out(1_782_290_000), w.gone(1_782_290_000));
+            let _ = (w.measured(1_782_290_000), w.runs_out(1_782_290_000), w.gone(1_782_290_000));
         }
         let _ = p.main(Default::default(), 1_782_290_000);
-        let money = p.balance.into_iter().chain(p.windows.iter().filter_map(|w| w.money(0.3)));
-        money.for_each(|m| assert!(m.text().len() < 60));
     };
     feed(&[r#"{"rate_limits":{"five_hour":{"used_percentage":58.2,"resets_at":1782300000},"seven_day":{"used_percentage":34,"resets_at":1782900000}},"model":{"display_name":"x"}}"#], |t| {
         usage::claude(t, 1_782_290_000).into_iter().for_each(look)
     });
-    feed(&[r#"{"version":2,"samples":[{"t":1782280000000,"org":"x","u":{"fh":9,"sd":28}},{"t":1782289000000,"org":"x","u":{"fh":12,"sd":28}}]}"#], |t| {
-        usage::claude_app(t, 1_782_290_000).into_iter().for_each(look)
-    });
     feed(
         &[
             r#"{"displayName":"Work","driver":"cursor","instanceId":"cursor_work","enabled":true,"usageLimits":{"checkedAt":"2026-12-24T21:05:33.309Z","windows":[{"label":"Overall","usedPercent":66.6,"resetsAt":"2027-01-16T12:10:54.000Z","windowDurationMins":44640}],"resetCredits":{"availableCount":1}}}"#,
-            r#"[{"name":"Budget","windows":[{"label":"Tokens","used":40,"of":200,"resets_at":"2027-02-01T00:00:00+02:00","minutes":43200,"currency":"USD"}],"balance":12.5,"currency":"EUR"}]"#,
-            r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"110.00"}]}"#,
-            r#"{"data":{"total_credits":100.5,"total_usage":25.75}}"#,
-            r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.76,"reset_time":"2026-12-26T17:53:51Z"}]}]}}}"#,
+            r#"[{"name":"Budget","windows":[{"label":"Tokens","used":40,"of":200,"resets_at":"2027-02-01T00:00:00+02:00","minutes":43200}]}]"#,
         ],
         |t| usage::own(t, "file", 0).into_iter().for_each(look),
     );
-    feed(
-        &[
-            r#"{"usage_report":{"rate_limits":{"limits":[{"group":"session","percent":32,"resets_at":"2026-12-24T21:05:33+00:00","scope":null},{"group":"weekly","percent":7,"scope":{"model":{"display_name":"Opus"}}}]}}}"#,
-            r#"{"usage_report":{"rate_limits":{"limits":[],"extra_usage":{"is_enabled":true,"monthly_limit":100000,"used_credits":25000,"utilization":25.0,"currency":"USD"}}}}"#,
-        ],
-        |t| {
-            if let usage::Report::Limits(p) = usage::claude_report(t, 0) {
-                look(p)
-            }
-        },
-    );
-    feed(
-        &[
-            r#"{"rateLimits":{"limitId":"codex","primary":{"usedPercent":19,"windowDurationMins":300,"resetsAt":1782300000},"individualLimit":{"unit":"usd","used":"12.5","limit":"50","resetsAt":1782300000}}}"#,
-        ],
-        |t| {
-            if let Ok(usage::Report::Limits(p)) = serde_json::from_str(t).map(|v| usage::codex_report(&v, 0)) {
-                look(p)
-            }
-        },
-    );
-    feed(
-        &[
-            r#"{"version":1,"series":{"local|claude|me|fableWeekly":{"windowMinutes":10080,"points":[[1782280000000,1,1782300000000]]},"local|antigravity|default|3p-5h":{"points":[[1782280000000,34.5,null]]}}}"#,
-        ],
-        |t| usage::orca(t).into_iter().for_each(look),
-    );
     feed(&[r#"<toast><visual><image placement="appLogoOverride" hint-crop="circle" src="file:///C%3A/a%C4%85.png"/></visual></toast>"#], |t| drop(smooth_core::toast::face(t)));
-    feed(&[r#"<toast><visual><text>a</text><text placement="attribution">www.a.example</text></visual></toast>"#], |t| drop((smooth_core::toast::lines(t, &[]), smooth_core::toast::source(t, &[]))));
-    feed(&[r#"<toast activationType="protocol" launch="ms-settings:a&amp;b"><visual/></toast>"#], |t| drop(smooth_core::toast::click(t)));
-    feed(&[r#"<Application Id="App"><a:ToastNotificationActivation ToastActivatorCLSID="849d5497-0c74-4be8-a4e0-6f1b2a4f2c11"/></Application>"#], |t| drop(smooth_core::toast::listener(t, "App")));
+    feed(&[r#"<toast activationType="protocol" launch="ms-settings:a&amp;b"><visual/></toast>"#], |t| drop(smooth_core::toast::link(t)));
     feed(
         &[
             r#"{"timestamp":"2026-12-24T10:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":81.0,"window_minutes":300,"resets_at":1782300000},"secondary":{"used_percent":61.0,"window_minutes":10080,"resets_in_seconds":4000},"plan_type":"plus"}}}"#,
@@ -165,30 +111,10 @@ fn plan_limits() {
 #[test]
 fn typed_text() {
     let today = Date::new(2026, 12, 24);
-    i18n::set_typed(&["ja", "ko", "vi", "es", "fr"].map(String::from));
-    feed(
-        &[
-            "Dentist at 3 pm tomorrow",
-            "Dentysta jutro o 15:30",
-            "Obiad w czwartek 12.00",
-            "1h 30m",
-            "Dentist on Tuesday, the 5th of January 2027",
-            "Trip 2027-05-05",
-            "2028年1月5日に歯医者",
-            "1월 5일 오후 3시",
-            "Nha sĩ ngày 5 tháng 1 năm 2028",
-            "5 de enero",
-        ],
-        |t| {
-            let _ = (quickadd::parse(t, today, today), quickadd::duration(t));
-        },
-    );
-    feed(&["tomorrow + 90 days", "24.12. - 2026-01-01", "friday - today"], |t| {
-        let _ = quickadd::sum(t, today);
+    feed(&["Dentist at 3 pm tomorrow", "Dentysta jutro o 15:30", "Obiad w czwartek 12.00", "1h 30m"], |t| {
+        let _ = (quickadd::parse(t, today), quickadd::duration(t));
     });
-    feed(&["2*(3+4)^2/sqrt(2)", "15% of 80", "-2^-3^2", "1,234.5+1,00,000"], |t| {
-        drop((calc::eval(t, false, false).map(|v| calc::show(v, false)), calc::eval(t, true, true).map(|v| calc::show(v, true))))
-    });
+    feed(&["2*(3+4)^2/sqrt(2)", "15% of 80", "-2^-3^2"], |t| drop(calc::eval(t).map(calc::show)));
     feed(&["Your code is 482 913", "Kod: 4829-13, ważny 5 minut", "G-482913 is your verification code"], |t| drop(codes::find(t)));
     feed(&["yt lo fi", "github.com/x?a=b", "wiki Łódź"], |t| {
         let _ = (search::score(t, "Visual Studio Code"), search::score("code", t), search::shortcut(t), search::as_url(t), search::encode(t));
@@ -196,7 +122,7 @@ fn typed_text() {
     let text = toml_of(&config::Config::default());
     feed(&[&text], |t| {
         let c = config::Config::parse(t);
-        assert!(c.bar.zone(config::Island::Apps).is_some() && (0.3..=0.95).contains(&c.look.tint));
+        assert!(c.bar.order.contains(&config::Island::Apps) && (0.3..=0.95).contains(&c.look.tint));
     });
 }
 

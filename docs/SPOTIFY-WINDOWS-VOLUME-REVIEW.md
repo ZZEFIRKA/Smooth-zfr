@@ -1,5 +1,7 @@
 # Spotify Desktop: local Windows app volume
 
+> Historical 1.8-era implementation, superseded in the rebuild. The owner now requires internal Spotify volume only; do not restore the Windows app-volume route from this note. See [current acceptance](SPOTIFY-VOLUME-ACCEPTANCE.md).
+
 The native Spotify accessibility range may report a level but its setter is not reliable.
 Keep a valid Spotify Connect/Web device first. Without it, Smooth can offer a distinctly
 labelled **Windows app volume** slider for a verified, locally playing Spotify Desktop

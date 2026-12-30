@@ -1,23 +1,14 @@
 //! Small helpers shared by the other modules.
-use smooth_core::color::{rgb, Contrast};
-use std::collections::HashMap;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::*;
-use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Globalization::*;
+use windows::Win32::Globalization::{GetDateFormatEx, DATE_SHORTDATE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Time::*;
-use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -33,15 +24,32 @@ pub fn id(h: HWND) -> isize {
 pub fn text(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())])
 }
-/// A file that another program keeps. Nobody promises how long it is, and one that is far too long is as good as none.
-pub fn read(path: impl AsRef<Path>) -> Option<String> {
-    read_up_to(path.as_ref(), 8 << 20)
+/// The date as Windows writes it using the user's regional short date format.
+pub fn system_short_date(day: smooth_core::date::Date) -> Option<String> {
+    let time = SYSTEMTIME { wYear: day.y.try_into().ok()?, wMonth: day.m.into(), wDay: day.d.into(), ..Default::default() };
+    let mut buffer = [0u16; 128];
+    let count = unsafe { GetDateFormatEx(PCWSTR::null(), DATE_SHORTDATE, Some(&time), PCWSTR::null(), Some(&mut buffer), PCWSTR::null()) };
+    let count = usize::try_from(count).ok()?;
+    if count <= 1 || count > buffer.len() || buffer[count - 1] != 0 { return None; }
+    String::from_utf16(&buffer[..count - 1]).ok()
 }
-fn read_up_to(path: &Path, most: u64) -> Option<String> {
-    let mut b = vec![];
-    std::fs::File::open(path).ok()?.take(most + 1).read_to_end(&mut b).ok()?;
-    (b.len() as u64 <= most).then(|| String::from_utf8_lossy(&b).into_owned())
+
+/// Read-only regional snapshot for the explicit bar-clock digit option. A
+/// caller with the option disabled never calls this function. Do not query
+/// arbitrary locale registry keys or alter Windows digit settings.
+pub fn regional_clock_digits()->Option<smooth_core::clock_digits::RegionalClockDigits>{
+    use windows::Win32::Globalization::{GetLocaleInfoEx,LOCALE_SISO639LANGNAME,LOCALE_IDIGITSUBSTITUTION,LOCALE_SNATIVEDIGITS};
+    let region=|what:u32|{
+        let mut buffer=[0u16;32];
+        let count=usize::try_from(unsafe{GetLocaleInfoEx(PCWSTR::null(),what,Some(&mut buffer))}).ok()?;
+        if count<=1||count>buffer.len()||buffer[count-1]!=0{return None;}
+        String::from_utf16(&buffer[..count-1]).ok()
+    };
+    let lang=region(LOCALE_SISO639LANGNAME)?;let mode=region(LOCALE_IDIGITSUBSTITUTION)?;
+    let native=region(LOCALE_SNATIVEDIGITS)?;
+    smooth_core::clock_digits::RegionalClockDigits::from_windows(&lang,&mode,&native)
 }
+
 /// Take over a string allocated by COM.
 pub fn take(p: PWSTR) -> String {
     unsafe {
@@ -68,19 +76,36 @@ pub fn now() -> i64 {
 }
 const EPOCH: i64 = 11_644_473_600;
 /// Seconds of local time for a moment in UTC, daylight saving included.
-pub fn to_local(utc: i64) -> i64 {
+pub fn to_local(utc: i64) -> i64 { to_local_checked(utc).unwrap_or(utc) }
+/// Strict form for an alarm: a failed timezone lookup is not UTC evidence.
+pub fn to_local_checked(utc: i64) -> Option<i64> {
     unsafe {
-        let t = ((utc + EPOCH) * 10_000_000) as u64;
+        let t = u64::try_from(utc.checked_add(EPOCH)?).ok()?.checked_mul(10_000_000)?;
         let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
         let (mut s, mut l, mut out) = (SYSTEMTIME::default(), SYSTEMTIME::default(), FILETIME::default());
-        if FileTimeToSystemTime(&ft, &mut s).is_err() || SystemTimeToTzSpecificLocalTime(None, &s, &mut l).is_err() || SystemTimeToFileTime(&l, &mut out).is_err() {
-            return utc;
-        }
-        ((out.dwHighDateTime as u64) << 32 | out.dwLowDateTime as u64) as i64 / 10_000_000 - EPOCH
+        FileTimeToSystemTime(&ft, &mut s).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &s, &mut l).ok()?;
+        SystemTimeToFileTime(&l, &mut out).ok()?;
+        i64::try_from((out.dwHighDateTime as u64) << 32 | out.dwLowDateTime as u64).ok()
+            .map(|t|t/10_000_000-EPOCH)
     }
 }
 pub fn local_now() -> i64 {
     to_local(now())
+}
+
+/// Shared read-only build receipt. An unreadable or malformed value is not
+/// evidence for an optional Windows 11 feature.
+pub(crate) fn windows_build()->Option<u32>{
+    static BUILD:std::sync::OnceLock<Option<u32>>=std::sync::OnceLock::new();
+    *BUILD.get_or_init(||reg_text(HKEY_LOCAL_MACHINE,r"SOFTWARE\Microsoft\Windows NT\CurrentVersion","CurrentBuildNumber")
+        .and_then(|v|v.parse::<u32>().ok()))
+}
+
+/// Live host blur is supported on Windows 11 (build 22000+).
+/// Unavailable build metadata chooses the wallpaper/solid fallback.
+pub fn live_glass_supported() -> bool {
+    windows_build().is_some_and(|build|build>=22000)
 }
 
 pub fn reg_u32(root: HKEY, path: &str, name: &str) -> Option<u32> {
@@ -100,13 +125,16 @@ pub fn reg_bytes(root: HKEY, path: &str, name: &str) -> Option<Vec<u8>> {
 }
 /// The names of the keys under a key.
 pub fn reg_keys(root: HKEY, path: &str) -> Vec<String> {
+    reg_keys_bounded(root, path, usize::MAX)
+}
+pub(crate) fn reg_keys_bounded(root: HKEY, path: &str, max: usize) -> Vec<String> {
     let mut out = vec![];
     unsafe {
         let mut k = HKEY::default();
         if RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ, &mut k).is_ok() {
             // No key has a longer name.
             let (mut b, mut n) = ([0u16; 256], 256);
-            while RegEnumKeyExW(k, out.len() as u32, Some(PWSTR(b.as_mut_ptr())), &mut n, None, None, None, None).is_ok() {
+            while out.len() < max && RegEnumKeyExW(k, out.len() as u32, Some(PWSTR(b.as_mut_ptr())), &mut n, None, None, None, None).is_ok() {
                 out.push(String::from_utf16_lossy(&b[..n as usize]));
                 n = 256;
             }
@@ -116,55 +144,17 @@ pub fn reg_keys(root: HKEY, path: &str) -> Vec<String> {
     out
 }
 pub fn reg_text(root: HKEY, path: &str, name: &str) -> Option<String> {
-    Some(utf16(&reg_bytes(root, path, name)?))
+    let b = reg_bytes(root, path, name)?;
+    Some(text(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>()))
 }
-/// Text the way Windows keeps it, up to the first zero.
-pub fn utf16(b: &[u8]) -> String {
-    text(&b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect::<Vec<_>>())
-}
-/// Which Windows this is.
-/// Live host backdrop blur requires Windows 11 (build 22000+).
-pub fn win11() -> bool {
-    build() >= 22000
-}
-/// Which Windows this is.
-pub fn build() -> u32 {
-    static BUILD: OnceLock<u32> = OnceLock::new();
-    *BUILD.get_or_init(|| reg_text(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber").and_then(|s| s.parse().ok()).unwrap_or(0))
-}
-/// Whether glass can show the windows behind it. Windows 10 needs a call without documentation for that, see `see_behind`.
-pub fn live_glass() -> bool {
-    win11() || build() >= 19041 && !BLIND.load(Ordering::Relaxed)
-}
-/// Set when that call has failed.
-static BLIND: AtomicBool = AtomicBool::new(false);
-/// Let a new window of Windows 10 show what is behind it. Has to come before anything is drawn there. Says whether it worked.
-pub fn see_behind(h: isize) -> bool {
-    #[repr(C)]
-    struct Accent {
-        state: i32,
-        flags: u32,
-        colour: u32,
-        animation: u32,
-    }
-    #[repr(C)]
-    struct Attribute {
-        which: u32,
-        data: *mut Accent,
-        size: usize,
-    }
-    type Set = unsafe extern "system" fn(HWND, *mut Attribute) -> BOOL;
-    // WCA_ACCENT_POLICY and ACCENT_ENABLE_HOSTBACKDROP.
-    let mut accent = Accent { state: 5, flags: 0, colour: 0, animation: 0 };
-    let mut what = Attribute { which: 19, data: &mut accent, size: size_of::<Accent>() };
-    let ok = !win11()
-        && live_glass()
-        && unsafe {
-            let set = GetModuleHandleW(w!("user32.dll")).ok().and_then(|m| GetProcAddress(m, s!("SetWindowCompositionAttribute")));
-            set.is_some_and(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Set>(f)(hwnd(h), &mut what).as_bool())
-        };
-    BLIND.store(!ok, Ordering::Relaxed);
-    ok
+/// A short REG_SZ from the current user's GameConfigStore; never allocate using a value length.
+pub(crate) fn game_registry_text(root: HKEY, path: &str, name: &str) -> Option<String> {
+    let mut b = [0u16; 2048];
+    let mut n = std::mem::size_of_val(&b) as u32;
+    unsafe { RegGetValueW(root, &HSTRING::from(path), &HSTRING::from(name), RRF_RT_REG_SZ,
+        None, Some(b.as_mut_ptr().cast()), Some(&mut n)) }.ok().ok()?;
+    (n >= 2 && n % 2 == 0 && n as usize <= std::mem::size_of_val(&b))
+        .then(|| text(&b[..n as usize / 2]))
 }
 pub fn reg_set_text(root: HKEY, path: &str, name: &str, value: &str) -> Result<()> {
     let v: Vec<u16> = value.encode_utf16().chain([0]).collect();
@@ -172,9 +162,6 @@ pub fn reg_set_text(root: HKEY, path: &str, name: &str, value: &str) -> Result<(
 }
 pub fn reg_set_u32(root: HKEY, path: &str, name: &str, value: u32) -> Result<()> {
     unsafe { RegSetKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name), REG_DWORD.0, Some(&value as *const _ as _), 4).ok() }
-}
-pub fn reg_set_bytes(root: HKEY, path: &str, name: &str, value: &[u8]) -> Result<()> {
-    unsafe { RegSetKeyValueW(root, &HSTRING::from(path), &HSTRING::from(name), REG_BINARY.0, Some(value.as_ptr() as _), value.len() as u32).ok() }
 }
 pub fn reg_delete(root: HKEY, path: &str, name: &str) {
     unsafe {
@@ -200,44 +187,6 @@ pub fn short_path(p: &std::path::Path) -> String {
     }
 }
 
-/// Whether decimals are written with a comma, as the region settings of Windows have it.
-pub fn decimal_comma() -> bool {
-    reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sDecimal").is_some_and(|d| d == ",")
-}
-/// Whether points part the thousands of a number there.
-pub fn thousand_points() -> bool {
-    reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sThousand").is_some_and(|d| d == ".")
-}
-
-/// What the region settings of Windows say about something, with the changes the user made to them.
-fn region(what: u32) -> String {
-    let mut b = [0u16; 80];
-    unsafe { GetLocaleInfoEx(PCWSTR::null(), what, Some(&mut b)) };
-    text(&b)
-}
-/// The first of the ten digits Windows writes the numbers of a language with, if that is the one of the region. Arabic has
-/// others in Egypt than in Morocco.
-pub fn zero_digit(language: &str) -> Option<char> {
-    if region(LOCALE_SISO639LANGNAME) != language {
-        return None;
-    }
-    let plain = region(LOCALE_IDIGITSUBSTITUTION) == "1";
-    region(LOCALE_SNATIVEDIGITS).chars().next().map(|c| if plain { '0' } else { c })
-}
-
-/// The day a week begins with where the user is: 0 = Monday … 6 = Sunday.
-pub fn first_day() -> usize {
-    region(LOCALE_IFIRSTDAYOFWEEK).parse().unwrap_or(0)
-}
-
-/// A date the way Windows writes it on its own taskbar, with the changes the user made to that.
-pub fn short_date(d: smooth_core::date::Date) -> String {
-    let day = SYSTEMTIME { wYear: d.y as u16, wMonth: d.m as u16, wDay: d.d as u16, ..Default::default() };
-    let mut b = [0u16; 128];
-    unsafe { GetDateFormatEx(PCWSTR::null(), DATE_SHORTDATE, Some(&day), PCWSTR::null(), Some(&mut b), PCWSTR::null()) };
-    text(&b)
-}
-
 /// Choices the user made in Windows that the shell follows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SystemLook {
@@ -245,69 +194,111 @@ pub struct SystemLook {
     pub transparency: bool,
     pub animations: bool,
     pub h24: bool,
-    /// The language Windows is in, one of `i18n::locales`.
-    pub language: &'static str,
-    /// The accent colour of Windows as `0xrrggbb`. Programs with moving wallpapers can keep it in step with the picture.
-    pub accent: Option<u32>,
+    pub language: smooth_core::config::Lang,
 }
-/// The language Windows shows itself in, such as `pl-PL`. The region is set on its own there and says nothing about it.
-fn ui_language() -> String {
-    language_name(unsafe { GetUserDefaultUILanguage() })
+/// The Windows display language, never the independent regional format.
+fn windows_language(ui: u16, ui_locale: &str) -> smooth_core::config::Lang {
+    use smooth_core::config::Lang;
+    match ui & 0x3ff {
+        0x04 => if matches!(ui, 0x0404 | 0x0c04 | 0x1404 | 0x7c04) { Lang::ZhTw } else { Lang::ZhCn },
+        0x05 => Lang::Cs, 0x07 => Lang::De, 0x09 => Lang::En, 0x0a => Lang::Es,
+        0x0c => Lang::Fr, 0x0e => Lang::Hu, 0x10 => Lang::It,
+        0x11 => Lang::Ja, 0x12 => Lang::Ko, 0x15 => Lang::Pl,
+        0x16 => Lang::Pt, 0x19 => Lang::Ru, 0x1f => Lang::Tr, 0x2a => Lang::Vi,
+        0x02=>Lang::Bg,0x45=>Lang::Bn,0x03=>Lang::Ca,0x06=>Lang::Da,0x08=>Lang::El,
+        0x25=>Lang::Et,0x0b=>Lang::Fi,0x39=>Lang::Hi,0x21=>Lang::Id,0x3f=>Lang::Kk,
+        0x27=>Lang::Lt,0x26=>Lang::Lv,0x14=>Lang::Nb,0x13=>Lang::Nl,0x18=>Lang::Ro,
+        0x1b=>Lang::Sk,0x24=>Lang::Sl,0x1d=>Lang::Sv,0x1e=>Lang::Th,0x22=>Lang::Uk,
+        // Croatian, Serbian and Bosnian share the primary LANGID 0x1a.
+        // Match the actual SDK SUBLANG variants; Bosnian is not in this port.
+        0x1a=>match ui>>10{
+            1|4=>Lang::Hr,
+            2|3|6|7|9|10|11|12=>Lang::Sr,
+            5|8=>Lang::En,
+            _=>smooth_core::i18n::detect(ui_locale),
+        },
+        _ => smooth_core::i18n::detect(ui_locale),
+    }
 }
-fn language_name(id: u16) -> String {
+fn language_name(lang: u16) -> String {
     let mut name = [0u16; 85];
-    unsafe { LCIDToLocaleName(id as u32, Some(&mut name), 0) };
-    text(&name)
+    let len = unsafe { windows::Win32::Globalization::LCIDToLocaleName(u32::from(lang), Some(&mut name), 0) };
+    if len <= 1 { String::new() } else { text(&name) }
 }
-/// The languages of the keyboards the user can switch between.
+/// Bounded, read-only snapshot of configured keyboard languages; never changes layouts.
 pub fn typed_languages() -> Vec<String> {
-    let mut all = [windows::Win32::UI::Input::KeyboardAndMouse::HKL::default(); 32];
-    let n = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList(Some(&mut all)) };
-    all.iter().take(n.max(0) as usize).map(|k| language_name(k.0 as usize as u16)).collect()
-}
-const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
-
-/// Whether Windows and the apps are dark, and not only one of them.
-pub fn all_dark() -> bool {
-    ["SystemUsesLightTheme", "AppsUseLightTheme"].iter().all(|v| reg_u32(HKEY_CURRENT_USER, PERSONALIZE, v) == Some(0))
-}
-/// Make Windows and the apps dark or light, and tell them. That waits for each of them, so it needs a thread.
-pub fn set_all_dark(dark: bool) {
-    for v in ["SystemUsesLightTheme", "AppsUseLightTheme"] {
-        let _ = reg_set_u32(HKEY_CURRENT_USER, PERSONALIZE, v, !dark as u32);
+    let mut all = [HKL::default(); 32];
+    let n = unsafe { GetKeyboardLayoutList(Some(&mut all)) };
+    let mut out = Vec::new();
+    for key in all.iter().take(n.max(0) as usize) {
+        let name = language_name(key.0 as usize as u16);
+        if !name.is_empty() && !out.contains(&name) { out.push(name); }
     }
-    unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, WPARAM(0), LPARAM(w!("ImmersiveColorSet").as_ptr() as isize), SMTO_ABORTIFHUNG, 1000, None) };
+    out
 }
-
-/// The colours of the contrast theme, while one is on.
-pub fn contrast() -> Option<Contrast> {
+/// Use the input language of the foreground thread, independent of the shell locale.
+pub fn keyboard_language() -> u16 { keyboard_language_sample(false).0 }
+/// The already-demanded language observation, with optional read-only proof
+/// for the hint. A null foreground causes Windows' thread-0 fallback; it
+/// must never create a language-change notice. Default status label stays
+/// exactly as before. No extra layout observation or keyboard hooks.
+pub fn keyboard_language_sample(prove:bool)->(u16,bool){
+    unsafe{
+        let front=GetForegroundWindow();
+        let tid=GetWindowThreadProcessId(front,None);
+        let layout=GetKeyboardLayout(tid).0 as usize as u16;
+        let verified=prove&&!front.is_invalid()&&tid!=0&&layout!=0
+            &&GetForegroundWindow()==front&&GetWindowThreadProcessId(front,None)==tid;
+        (layout,verified)
+    }
+}
+/// Only resolve a language name when its numeric identity actually changed.
+pub fn layout_label(lang: u16) -> Option<String> {
+    use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME};
     unsafe {
-        let mut h = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
-        SystemParametersInfoW(SPI_GETHIGHCONTRAST, h.cbSize, Some(&mut h as *mut _ as _), Default::default()).ok()?;
-        // Kept as 0x00bbggrr.
-        let c = |i| rgb(GetSysColor(i).swap_bytes() >> 8);
-        h.dwFlags.contains(HCF_HIGHCONTRASTON).then(|| Contrast {
-            window: c(COLOR_WINDOW),
-            text: c(COLOR_WINDOWTEXT),
-            highlight: c(COLOR_HIGHLIGHT),
-            highlight_text: c(COLOR_HIGHLIGHTTEXT),
-            link: c(COLOR_HOTLIGHT),
-        })
+        let mut buf = [0u16; 16];
+        if GetLocaleInfoW(u32::from(lang), LOCALE_SISO639LANGNAME, Some(&mut buf)) > 1 {
+            Some(text(&buf).to_ascii_uppercase())
+        } else { None }
     }
 }
+pub fn layout_code() -> String {
+    layout_label(keyboard_language()).unwrap_or_else(|| "—".into())
+}
+
+pub fn cycle_layout(){
+    unsafe {
+        let target=GetForegroundWindow();
+        if !target.is_invalid() {
+            let _=PostMessageW(Some(target),WM_INPUTLANGCHANGEREQUEST,WPARAM(2),LPARAM(0));
+        }
+    }
+}
+
+/// User's regional decimal separator, not the display language or keyboard.
+/// Windows resolves custom user-locale overrides; failure leaves ambiguity unknown.
+pub fn decimal_style() -> smooth_core::calc::DecimalStyle {
+    use smooth_core::calc::DecimalStyle;
+    use windows::Win32::Globalization::{GetLocaleInfoW, GetUserDefaultLCID, LOCALE_SDECIMAL};
+    let mut b = [0u16; 8];
+    let n = unsafe { GetLocaleInfoW(GetUserDefaultLCID(), LOCALE_SDECIMAL, Some(&mut b)) };
+    if n <= 1 { return DecimalStyle::Unknown; }
+    match text(&b).as_str() { "." => DecimalStyle::Dot, "," => DecimalStyle::Comma, _ => DecimalStyle::Unknown }
+}
+
 pub fn system_look() -> SystemLook {
+    const P: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
     unsafe {
         let mut anim = BOOL(1);
         let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut anim as *mut _ as _), Default::default());
+        let ui = windows::Win32::Globalization::GetUserDefaultUILanguage();
         let h24 = reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sShortTime").is_none_or(|f| f.contains('H'));
         SystemLook {
-            dark: reg_u32(HKEY_CURRENT_USER, PERSONALIZE, "SystemUsesLightTheme") != Some(1),
-            transparency: reg_u32(HKEY_CURRENT_USER, PERSONALIZE, "EnableTransparency") != Some(0),
+            dark: reg_u32(HKEY_CURRENT_USER, P, "SystemUsesLightTheme") != Some(1),
+            transparency: reg_u32(HKEY_CURRENT_USER, P, "EnableTransparency") != Some(0),
             animations: anim.as_bool(),
             h24,
-            language: smooth_core::i18n::detect(&ui_language()),
-            // Kept as 0xaabbggrr.
-            accent: reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM", "AccentColor").map(|c| c.swap_bytes() >> 8),
+            language: windows_language(ui, &language_name(ui)),
         }
     }
 }
@@ -323,83 +314,31 @@ pub struct Monitor {
     pub scale: f32,
     pub primary: bool,
 }
-pub fn monitors() -> Vec<Monitor> {
+pub fn monitors() -> Vec<Monitor> {monitors_with_proof().0}
+/// A full connected-set observation for optional display layout suggestions.
+/// Keep the existing best-effort overlay fallback, but never let a skipped
+/// monitor or unresolved DPI masquerade as an exact one-monitor/100% match.
+pub fn monitors_with_proof()->(Vec<Monitor>,bool){
+    struct Scan{rows:Vec<Monitor>,complete:bool}
     unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, l: LPARAM) -> BOOL {
         unsafe {
-            let out = &mut *(l.0 as *mut Vec<Monitor>);
-            let mut i = MONITORINFOEXW::default();
-            i.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-            if GetMonitorInfoW(m, &mut i as *mut _ as _).as_bool() {
-                let (mut dx, mut dy) = (96, 96);
-                let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
-                let r = i.monitorInfo.rcMonitor;
-                out.push(Monitor {
-                    id: m.0 as isize,
-                    name: text(&i.szDevice),
-                    x: r.left,
-                    y: r.top,
-                    w: r.right - r.left,
-                    h: r.bottom - r.top,
-                    scale: dx as f32 / 96.0,
-                    primary: i.monitorInfo.dwFlags & 1 != 0,
-                });
-            }
+            let out=&mut *(l.0 as *mut Scan);
+            let mut i=MONITORINFOEXW::default();
+            i.monitorInfo.cbSize=size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(m,&mut i as *mut _ as _).as_bool(){
+                let (mut dx,mut dy)=(96,96);
+                if GetDpiForMonitor(m,MDT_EFFECTIVE_DPI,&mut dx,&mut dy).is_err()||dx==0||dy==0||dx!=dy{out.complete=false;}
+                let r=i.monitorInfo.rcMonitor;
+                out.rows.push(Monitor{id:m.0 as isize,name:text(&i.szDevice),x:r.left,y:r.top,w:r.right-r.left,h:r.bottom-r.top,scale:dx as f32/96.0,
+                    primary:i.monitorInfo.dwFlags&1!=0});
+            }else{out.complete=false;}
             true.into()
         }
     }
-    let mut v: Vec<Monitor> = vec![];
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut v as *mut _ as isize));
-    }
-    v.sort_by_key(|m| (!m.primary, m.x, m.y));
-    v
-}
-/// What a monitor is called.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MonitorName {
-    /// Names the device and where it is plugged in. Unlike `Monitor::name` it survives a restart.
-    pub path: String,
-    /// The one it gives itself. Empty when it does not, as with many built-in ones.
-    pub label: String,
-}
-/// By `Monitor::name`. Those that Windows says nothing about are missing.
-pub fn monitor_names() -> HashMap<String, MonitorName> {
-    let mut out = HashMap::new();
-    unsafe {
-        let mut paths = vec![];
-        // One may be plugged in between the two calls.
-        for _ in 0..3 {
-            let (mut np, mut nm) = (0, 0);
-            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
-                return out;
-            }
-            paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
-            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-            let e = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None);
-            paths.truncate(if e.is_ok() { np as usize } else { 0 });
-            if e != ERROR_INSUFFICIENT_BUFFER {
-                break;
-            }
-        }
-        for p in &paths {
-            let mut s = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-            s.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-            s.header.size = size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
-            (s.header.adapterId, s.header.id) = (p.sourceInfo.adapterId, p.sourceInfo.id);
-            let mut t = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
-            t.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
-            t.header.size = size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
-            (t.header.adapterId, t.header.id) = (p.targetInfo.adapterId, p.targetInfo.id);
-            if DisplayConfigGetDeviceInfo(&mut s.header) == 0 && DisplayConfigGetDeviceInfo(&mut t.header) == 0 {
-                let path = text(&t.monitorDevicePath);
-                if !path.is_empty() {
-                    // Of two that show the same picture the first speaks for both.
-                    out.entry(text(&s.viewGdiDeviceName)).or_insert(MonitorName { path, label: text(&t.monitorFriendlyDeviceName).trim().to_owned() });
-                }
-            }
-        }
-    }
-    out
+    let mut scan=Scan{rows:vec![],complete:true};
+    if !unsafe{EnumDisplayMonitors(None,None,Some(add),LPARAM(&mut scan as *mut _ as isize))}.as_bool(){scan.complete=false;}
+    scan.rows.sort_by_key(|m|(!m.primary,m.x,m.y));
+    (scan.rows,scan.complete)
 }
 pub fn cursor() -> (i32, i32) {
     let mut p = POINT::default();
@@ -420,13 +359,21 @@ pub fn monitor_at(x: i32, y: i32) -> isize {
 pub fn open(target: &str) -> bool {
     run(target, "", false)
 }
+/// An externally provided appointment URL is intentionally not accepted by
+/// the generic path/command/shell dispatcher. No arguments, working directory,
+/// elevation request or network probe: only the verified HTTPS handler.
+pub fn open_calendar_https(target:&str)->bool{
+    // Match the existing browser-profile policy: ShellExecute can inherit an
+    // elevated Smooth token. Elevated foreground apps are not that token.
+    if crate::wins::confirmed_elevated(std::process::id())!=Some(false)
+        || !smooth_core::calendar_links::safe_url(target){return false;}
+    unsafe{ShellExecuteW(None,w!("open"),&HSTRING::from(target),None,None,SW_SHOWNORMAL).0 as isize>32}
+}
+
 pub fn run(target: &str, args: &str, admin: bool) -> bool {
     let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     unsafe {
-        // Asked without a window of ours in front, Windows takes it for something in the background, and its question
-        // waits minimized on the taskbar that is out of sight.
-        let owner = admin.then(|| GetForegroundWindow()).filter(|w| crate::wins::pid(*w) == GetCurrentProcessId());
-        let r = ShellExecuteW(owner, if admin { w!("runas") } else { w!("open") }, &HSTRING::from(target), &HSTRING::from(args), &HSTRING::from(dir), SW_SHOWNORMAL);
+        let r = ShellExecuteW(None, if admin { w!("runas") } else { w!("open") }, &HSTRING::from(target), &HSTRING::from(args), &HSTRING::from(dir), SW_SHOWNORMAL);
         r.0 as isize > 32
     }
 }
@@ -434,78 +381,15 @@ pub fn run(target: &str, args: &str, admin: bool) -> bool {
 pub fn edit(path: &str) -> bool {
     unsafe { ShellExecuteW(None, w!("edit"), &HSTRING::from(path), None, None, SW_SHOWNORMAL).0 as isize > 32 }
 }
-/// The full path of a program that comes with Windows. By its name alone Windows would look next to our own file first,
-/// and that may still be in the folder for downloads.
-pub fn system(name: &str) -> String {
-    let mut b = [0u16; 260];
-    unsafe { GetSystemDirectoryW(Some(&mut b)) };
-    format!("{}\\{name}", text(&b))
-}
-/// Explorer is the one that lies elsewhere.
-pub fn explorer() -> String {
-    let mut b = [0u16; 260];
-    unsafe { GetSystemWindowsDirectoryW(Some(&mut b)) };
-    format!("{}\\explorer.exe", text(&b))
-}
-/// What Win+E opens: Explorer, or the folder of the user where another program has put itself in charge of folders.
-pub fn files() -> String {
-    let taken = |class: &str| reg_text(HKEY_CLASSES_ROOT, &format!(r"{class}\shell\open\command"), "").is_some_and(|c| !by_explorer(&c));
-    let home = std::env::var("USERPROFILE").ok().filter(|p| Path::new(p).is_dir());
-    home.filter(|_| taken("Folder") || taken("Directory")).unwrap_or_else(explorer)
-}
-fn by_explorer(command: &str) -> bool {
-    let program = smooth_core::removal::split(command, |p| Path::new(p).is_file()).0.to_lowercase();
-    program.is_empty() || program.rsplit(['\\', '/']).next() == Some("explorer.exe")
-}
 /// Show a file selected in its folder.
 pub fn reveal(path: &str) {
-    run(&explorer(), &format!("/select,\"{path}\""), false);
+    run("explorer.exe", &format!("/select,\"{path}\""), false);
 }
 
-/// Windows asks before it does this, and says so when it did not work. Blocks, as `recycle` does.
-pub fn empty_recycle_bin() {
-    for_dialogs();
+/// Ask Windows for the right to bring a window forward. It is granted to whoever sent the last input.
+pub fn earn_foreground() {
     unsafe {
-        let _ = SHEmptyRecycleBinW(None, None, 0);
-    }
-}
-/// Move files where they can be brought back from. Windows asks whatever it asks in Explorer, above all before they are
-/// gone for good, as on many a stick or network drive. `false` if they are still there.
-pub fn recycle(files: &[String]) -> bool {
-    if files.is_empty() || !files.iter().all(|f| can_go(f)) {
-        return false;
-    }
-    for_dialogs();
-    // An empty one ends the list.
-    let list: Vec<u16> = files.iter().flat_map(|f| f.encode_utf16().chain([0])).chain([0]).collect();
-    let flags = FOF_ALLOWUNDO | FOF_WANTNUKEWARNING;
-    let mut op = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(list.as_ptr()), fFlags: flags.0 as u16, ..Default::default() };
-    unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
-}
-/// Not a whole drive, and nothing that would be looked for in the folder we happen to be in.
-fn can_go(file: &str) -> bool {
-    let p = Path::new(file);
-    p.is_absolute() && p.file_name().is_some()
-}
-/// The dialogs of Windows want a thread of the old kind.
-fn for_dialogs() {
-    unsafe {
-        CoUninitialize();
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
-}
-
-/// Bring a window to the front and give it the keyboard.
-pub fn foreground(w: HWND) {
-    unsafe {
-        // Windows grants the right to do so to whoever sent the last input. While some games run it takes no input from
-        // programs; then only the way Alt+Tab goes is open.
-        let nothing = [INPUT { r#type: INPUT_MOUSE, ..Default::default() }];
-        if SendInput(&nothing, size_of::<INPUT>() as i32) == 1 {
-            let _ = SetForegroundWindow(w);
-        } else if !SetForegroundWindow(w).as_bool() {
-            SwitchToThisWindow(w, true);
-        }
+        SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
     }
 }
 
@@ -519,18 +403,6 @@ pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// Ends the thread this runs on, here and now. What it holds stays as it is.
-pub fn end_thread() -> ! {
-    unsafe { ExitThread(0) }
-}
-/// Ends the program, here and now, without the goodbyes of the libraries: after a panic nobody knows what state they are in.
-pub fn end_process(code: u32) -> ! {
-    unsafe {
-        let _ = TerminateProcess(GetCurrentProcess(), code);
-    }
-    std::process::abort()
-}
-
 pub fn process_path(pid: u32) -> Option<String> {
     unsafe {
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -540,50 +412,6 @@ pub fn process_path(pid: u32) -> Option<String> {
         r.ok()?;
         Some(String::from_utf16_lossy(&b[..n as usize]))
     }
-}
-/// When a process has begun, if it is still running.
-pub fn started(pid: u32) -> Option<SystemTime> {
-    unsafe {
-        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let (mut from, mut to, mut kernel, mut user) = Default::default();
-        let r = GetProcessTimes(p, &mut from, &mut to, &mut kernel, &mut user);
-        // Somebody may still hold on to one that has ended.
-        let mut code = 0;
-        let ended = GetExitCodeProcess(p, &mut code).is_err() || code != STILL_ACTIVE.0 as u32;
-        let _ = CloseHandle(p);
-        r.ok()?;
-        if ended {
-            return None;
-        }
-        let t = (from.dwHighDateTime as u64) << 32 | from.dwLowDateTime as u64;
-        UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(t.checked_sub(EPOCH as u64 * 10_000_000)? * 100))
-    }
-}
-/// A process, the one that started it, and so on. Ends before Explorer, which starts most programs and
-/// has windows of its own.
-pub fn ancestry(pid: u32) -> Vec<u32> {
-    use windows::Win32::System::Diagnostics::ToolHelp::*;
-    let mut all = std::collections::HashMap::new();
-    unsafe {
-        if let Ok(s) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
-            let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-            let mut more = Process32FirstW(s, &mut e).is_ok();
-            while more {
-                if !text(&e.szExeFile).eq_ignore_ascii_case("explorer.exe") {
-                    all.insert(e.th32ProcessID, e.th32ParentProcessID);
-                }
-                more = Process32NextW(s, &mut e).is_ok();
-            }
-            let _ = CloseHandle(s);
-        }
-    }
-    // Numbers are used again, so this could go in circles: each is taken out.
-    let (mut out, mut at) = (vec![], pid);
-    while let Some(parent) = all.remove(&at) {
-        out.push(at);
-        at = parent;
-    }
-    out
 }
 /// SHA-256 in small hexadecimal letters; empty if Windows cannot say.
 pub fn sha256(b: &[u8]) -> String {
@@ -616,40 +444,14 @@ pub fn user_name() -> String {
     std::env::var("USERNAME").unwrap_or_default()
 }
 
-/// The picture of the account, if one was ever chosen. Windows keeps it as files of several sizes.
-pub fn account_picture() -> Option<String> {
-    let key = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\{}", own_sid()?);
-    ["Image192", "Image208", "Image240", "Image448", "Image96"].into_iter().filter_map(|n| reg_text(HKEY_LOCAL_MACHINE, &key, n)).find(|p| Path::new(p).is_file())
-}
-/// The number of the account, the way the registry writes it.
-fn own_sid() -> Option<String> {
-    use windows::Win32::Security::*;
-    unsafe {
-        let mut t = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).ok()?;
-        // As long as the longest one there can be.
-        let mut b = [0u64; 16];
-        let r = GetTokenInformation(t, TokenUser, Some(b.as_mut_ptr() as _), size_of_val(&b) as u32, &mut 0);
-        let _ = CloseHandle(t);
-        r.ok()?;
-        let sid = (*(b.as_ptr() as *const TOKEN_USER)).User.Sid;
-        let who = (*GetSidIdentifierAuthority(sid)).Value.iter().fold(0, |n, b| n << 8 | *b as u64);
-        let parts = (0..*GetSidSubAuthorityCount(sid) as u32).map(|i| *GetSidSubAuthority(sid, i));
-        Some(parts.fold(format!("S-1-{who}"), |s, p| format!("{s}-{p}")))
-    }
-}
-
 pub mod session {
-    //! Lock, sleep, hibernate, sign out, restart, shut down.
+    //! Lock, sleep, sign out, restart, shut down.
     use windows::core::*;
     use windows::Win32::Foundation::*;
     use windows::Win32::Security::*;
     use windows::Win32::System::Power::*;
     use windows::Win32::System::Shutdown::*;
     use windows::Win32::System::Threading::*;
-    use windows::Win32::UI::WindowsAndMessaging::*;
-
-    const HIBERFILE_REDUCED: u8 = 1;
 
     pub fn lock() {
         unsafe {
@@ -673,46 +475,83 @@ pub mod session {
             r
         }
     }
-    /// Whether the computer sleeps in Modern Standby. Such a one refuses to be suspended: it sleeps as soon as its screens
-    /// are off.
-    fn modern_standby() -> bool {
-        let mut can = SYSTEM_POWER_CAPABILITIES::default();
-        unsafe { GetPwrCapabilities(&mut can) && can.AoAc && !can.SystemS3 }
+    /// Distinguish an absent policy from an unreadable or malformed value.
+    fn hibernate_policy_dword(path:&str,name:&str)->Option<Option<u32>>{
+        use windows::Win32::System::Registry::*;
+        let(mut value,mut len)=(0u32,4u32);
+        let status=unsafe{RegGetValueW(HKEY_LOCAL_MACHINE,&HSTRING::from(path),&HSTRING::from(name),
+            RRF_RT_REG_DWORD,None,Some(&mut value as *mut _ as _),Some(&mut len))};
+        if status==ERROR_SUCCESS&&len==4{Some(Some(value))}
+        else if status==ERROR_FILE_NOT_FOUND||status==ERROR_PATH_NOT_FOUND{Some(None)}
+        else{None}
     }
+    pub fn can_hibernate()->bool{
+        use windows::Win32::{System::SystemServices::HIBERFILE_TYPE_FULL,UI::Shell::{SHRestricted,REST_NOCLOSE}};
+        let mut cap=SYSTEM_POWER_CAPABILITIES::default();
+        let allowed=unsafe{IsPwrHibernateAllowed()};
+        let full=unsafe{GetPwrCapabilities(&mut cap)}&&cap.SystemS4&&cap.HiberFilePresent
+            &&cap.HiberFileType as u32==HIBERFILE_TYPE_FULL;
+        if !allowed||!full||unsafe{SHRestricted(REST_NOCLOSE)}!=0{return false;}
+        smooth_core::hibernate::available(allowed,full,false,
+            hibernate_policy_dword(r"Software\Policies\Microsoft\Windows\Explorer","ShowHibernateOption"),
+            hibernate_policy_dword(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FlyoutMenuSettings","ShowHibernateOption"),
+            // Effective device policy projection, if present, is deny-only.
+            hibernate_policy_dword(r"Software\Microsoft\PolicyManager\current\device\Start","HideHibernate"))
+    }
+    // Same already-assigned shutdown privilege used by Sleep; unlike the
+    // old generic route this is restored on every return. Never ask for
+    // administrator/elevated rights or add a privilege not held by the token.
+    #[cfg(not(test))]
+    struct HibernatePermit{token:HANDLE,previous:TOKEN_PRIVILEGES}
+    #[cfg(not(test))]
+    impl HibernatePermit{
+        fn restore(&mut self)->bool{unsafe{
+            if self.previous.PrivilegeCount==0{return true;}
+            SetLastError(ERROR_SUCCESS);
+            let restored=AdjustTokenPrivileges(self.token,false,Some(&self.previous),0,None,None).is_ok()
+                &&GetLastError()==ERROR_SUCCESS;
+            if restored{self.previous.PrivilegeCount=0;}restored
+        }}
+    }
+    #[cfg(not(test))]
+    impl Drop for HibernatePermit{
+        fn drop(&mut self){let _=self.restore();unsafe{let _=CloseHandle(self.token);}}
+    }
+    #[cfg(not(test))]
+    fn hibernate_permit()->Result<HibernatePermit>{unsafe{
+        let mut token=HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(),TOKEN_ADJUST_PRIVILEGES|TOKEN_QUERY,&mut token)?;
+        let mut scope=HibernatePermit{token,previous:Default::default()};
+        let mut p=TOKEN_PRIVILEGES{PrivilegeCount:1,..Default::default()};
+        LookupPrivilegeValueW(None,SE_SHUTDOWN_NAME,&mut p.Privileges[0].Luid)?;
+        p.Privileges[0].Attributes=SE_PRIVILEGE_ENABLED;
+        let mut len=0u32;
+        SetLastError(ERROR_SUCCESS);
+        AdjustTokenPrivileges(scope.token,false,Some(&p),size_of::<TOKEN_PRIVILEGES>() as u32,
+            Some(&mut scope.previous),Some(&mut len))?;
+        let error=GetLastError();
+        if error!=ERROR_SUCCESS{return Err(Error::from_hresult(error.to_hresult()));}
+        Ok(scope)
+    }}
+    /// One direct user action, no delayed job, no fallback to another power
+    /// operation and never disable wake events. OS policy may deny it.
+    #[cfg(not(test))]
+    pub fn hibernate(interactive:impl Fn()->bool)->bool{
+        if !interactive()||!can_hibernate(){return false;}
+        let Ok(mut permit)=hibernate_permit()else{return false;};
+        let done=can_hibernate()&&interactive()&&unsafe{SetSuspendState(true,false,false)};
+        let restored=permit.restore();done&&restored
+    }
+    #[cfg(test)]
+    pub fn hibernate(_interactive:impl Fn()->bool)->bool{false}
     pub fn sleep() {
         let _ = allow();
-        std::thread::spawn(|| unsafe {
-            if !modern_standby() {
-                SetSuspendState(false, false, false);
-                return;
-            }
-            // The hand is still on the mouse, and moving it would switch the screens on again.
-            std::thread::sleep(std::time::Duration::from_millis(700));
-            // Any window that leaves the answer to Windows will do.
-            if let Ok(h) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP, 0, 0, 0, 0, None, None, None, None) {
-                SendMessageW(h, WM_SYSCOMMAND, Some(WPARAM(SC_MONITORPOWER as usize)), Some(LPARAM(2)));
-                let _ = DestroyWindow(h);
-            }
-        });
+        std::thread::spawn(|| unsafe { SetSuspendState(false, false, false) });
     }
-    pub fn hibernate() {
+    pub fn restart() {
         let _ = allow();
-        std::thread::spawn(|| unsafe { SetSuspendState(true, false, false) });
-    }
-    /// Whether Windows can do it, and nobody has taken it out of the power menu of Windows.
-    pub fn can_hibernate() -> bool {
-        const MENU: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FlyoutMenuSettings";
-        let mut c = SYSTEM_POWER_CAPABILITIES::default();
-        // The small file is only good for a fast start.
-        let able = unsafe { GetPwrCapabilities(&mut c) } && c.SystemS4 && c.HiberFilePresent && c.HiberFileType != HIBERFILE_REDUCED;
-        able && super::reg_u32(super::HKEY_LOCAL_MACHINE, MENU, "ShowHibernateOption") != Some(0)
-    }
-    /// With `recovery`, Windows shows its recovery options before it starts again.
-    pub fn restart(recovery: bool) {
-        let _ = allow();
-        let how = EWX_REBOOT | EWX_RESTARTAPPS;
         unsafe {
-            let _ = ExitWindowsEx(if recovery { how | EWX_BOOTOPTIONS } else { how }, SHTDN_REASON_FLAG_PLANNED);
+            let _ = ExitWindowsEx(EWX_REBOOT | EWX_RESTARTAPPS, SHTDN_REASON_FLAG_PLANNED);
         }
     }
     pub fn shut_down() {
@@ -736,45 +575,46 @@ pub fn give_back() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn no_whole_drive_goes_to_the_recycle_bin() {
-        assert!([r"C:\a.txt", r"D:\Old things\", r"\\server\share\a.txt"].iter().all(|f| super::can_go(f)));
-        assert!(![r"D:\", "D:", r"\\server\share", r"\\server\share\", "a.txt", r"\a.txt", r"D:\a\..", ""].iter().any(|f| super::can_go(f)));
-    }
-    #[test]
-    fn a_file_that_is_too_long_is_not_read() {
-        let p = std::env::temp_dir().join(format!("smooth-read-{}", std::process::id()));
-        std::fs::write(&p, "12345").unwrap();
-        assert_eq!((super::read_up_to(&p, 5).as_deref(), super::read_up_to(&p, 4)), (Some("12345"), None));
-        std::fs::remove_file(&p).unwrap();
-        assert_eq!(super::read(&p), None);
-    }
-    #[test]
-    fn the_number_of_the_account_is_the_one_in_the_registry() {
-        let sid = super::own_sid().unwrap();
-        assert!(!super::reg_keys(super::HKEY_USERS, &sid).is_empty());
-    }
-    #[test]
-    fn knows_the_language_of_windows() {
-        let name = super::ui_language();
-        assert!(name.len() >= 2 && name.is_ascii(), "{name}");
-    }
-    #[test]
-    fn programs_of_windows_are_where_they_should_be() {
-        for f in ["cmd.exe", "taskmgr.exe", "DisplaySwitch.exe", r"WindowsPowerShell\v1.0\powershell.exe"].map(super::system).into_iter().chain([super::explorer()]) {
-            assert!(std::path::Path::new(&f).is_absolute() && std::path::Path::new(&f).is_file(), "{f}");
-        }
-    }
-    #[test]
-    fn folders_may_belong_to_another_program() {
-        for ours in [r"%SystemRoot%\Explorer.exe", r#""C:\Windows\explorer.exe" /root,"%1""#, "explorer.exe", ""] {
-            assert!(super::by_explorer(ours), "{ours}");
-        }
-        for other in [r#""C:\Program Files\Arke\arke.exe" "%1""#, r#"D:\Apps\arke.exe "%1""#] {
-            assert!(!super::by_explorer(other), "{other}");
-        }
-    }
-    #[test]
     fn sums() {
         assert_eq!(super::sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn windows_display_language_is_independent_of_region() {
+    use smooth_core::config::Lang;
+    assert_eq!(windows_language(0x0419, "en-US"), Lang::Ru);
+    assert_eq!(windows_language(0x0409, "ru-RU"), Lang::En);
+    assert_eq!(windows_language(0x0409, "RU_ru"), Lang::En);
+    assert_eq!(windows_language(0x0415, "en-US"), Lang::Pl);
+    assert_eq!(windows_language(0x0409, "pl-PL"), Lang::En);
+    assert_eq!(windows_language(0x0419, "pl-PL"), Lang::Ru);
+    assert_eq!(windows_language(0x0415, "ru-RU"), Lang::Pl);
+    assert_eq!(windows_language(0x0409, "en-US"), Lang::En);
+    assert_eq!(windows_language(0x0409, "de-DE"), Lang::En);
+    assert_eq!(windows_language(0x041d,"sv-SE"),Lang::Sv);
+    // The true UI LANGID remains authoritative when regional/format tags differ.
+    for (id,lang) in [(0x0402,Lang::Bg),(0x0445,Lang::Bn),(0x0403,Lang::Ca),(0x0406,Lang::Da),(0x0408,Lang::El),
+        (0x0425,Lang::Et),(0x040b,Lang::Fi),(0x0439,Lang::Hi),(0x041a,Lang::Hr),(0x101a,Lang::Hr),(0x0421,Lang::Id),
+        (0x043f,Lang::Kk),(0x0427,Lang::Lt),(0x0426,Lang::Lv),(0x0414,Lang::Nb),(0x0814,Lang::Nb),
+        (0x0413,Lang::Nl),(0x0418,Lang::Ro),(0x041b,Lang::Sk),(0x0424,Lang::Sl),(0x081a,Lang::Sr),(0x241a,Lang::Sr),
+        (0x041d,Lang::Sv),(0x041e,Lang::Th),(0x0422,Lang::Uk)]{
+        assert_eq!(windows_language(id,"en-US"),lang,"{id:04X}");
+    }
+    assert_eq!(windows_language(0x141a,"bs-Latn-BA"),Lang::En);
+    assert_eq!(windows_language(0x0401,"ar-SA"),Lang::En);
+    assert_eq!(windows_language(0x0429,"fa-IR"),Lang::En);
+    assert_eq!(windows_language(0, ""), Lang::En);
+    assert_eq!(windows_language(0x0407, "de-DE"), Lang::De);
+    assert_eq!(windows_language(0x0407, "ru-RU"), Lang::De);
+    assert_eq!(windows_language(0x0404, "zh-CN"), Lang::ZhTw);
+    assert_eq!(windows_language(0x0804, "zh-TW"), Lang::ZhCn);
+    assert_eq!(windows_language(0x0411, "en-US"), Lang::Ja);
+    assert_eq!(windows_language(0x0412, "en-US"), Lang::Ko);
+    assert_eq!(windows_language(0x0409, ""), Lang::En);
+}
+
+pub fn windows_accent()->Option<u32>{
+    reg_u32(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\DWM","AccentColor").map(|c|c.swap_bytes()>>8)
 }

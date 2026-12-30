@@ -7,20 +7,27 @@ $previous = $env:SMOOTH_HOME
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $env:SMOOTH_HOME = Join-Path (Get-Location) ("target\desktop-test-" + [guid]::NewGuid().ToString('N'))
-    $filters = @('native_notebook_controls_and_multiline_hit_testing')
+    $filters = @(
+        'minimized_windows_have_a_picture_too'
+        'display_profiles_render_exact_controls_and_no_stale_edit'
+        'adaptive_player_real_spots_preserve_exact_volume_and_transport_sources'
+        'compact_mixer_actual_spots_show_only_current_requested_dropdown'
+        'ui_polish_settings_all_pages_reachable_and_layout_measure_matches_paint'
+        'ui_polish_search_compact_keeps_launch_preview_and_complete_context_actions'
+        'ui_polish_start_responsive_tiles_and_footer_stay_reachable'
+        'private_settings_controls_render_in_both_themes'
+        'private_russian_language_selector_and_glyphs'
+        'private_headsetcontrol_settings_requires_explicit_consent_in_every_locale'
+        'seconds_clock_status_detached_and_setting_fit_every_locale_and_dpi'
+        'keyboard_settings_field_reveal_and_confirmation_keep_real_controls'
+        'start_scrollbar_drags_real_page_without_overlapping_tile_actions'
+        'explicit_empty_stash_has_a_drop_zone_but_todo_and_disabled_stash_do_not'
+        'synthetic_com_effect_and_getdata_follow_destination_source_and_consent'
+        'local_calendar_command'
+        'private_live_material'
+    )
     if ($MeasureInstalledApps) {
-        Write-Output 'Installed app timings from the 0.6 launcher are unavailable on 0.7.1.'
-    }
-    cargo build --profile fast --locked -p smooth-shell
-    if ($LASTEXITCODE) { throw 'Desktop build failed.' }
-    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
-    $exe = (Resolve-Path (Join-Path $target 'fast/smooth.exe')).Path
-    New-Item -ItemType Directory -Force $env:SMOOTH_HOME | Out-Null
-    foreach ($view in 'start','bar','home','notebook','spotify-zfr') {
-        $path = Join-Path $env:SMOOTH_HOME "$view.png"
-        $process = Start-Process $exe -ArgumentList @('--render',$view,('"'+$path+'"'),'ru','scale=0.8') -PassThru -Wait -WindowStyle Hidden
-        if ($process.ExitCode -or !(Test-Path $path) -or (Get-Item $path).Length -lt 1000) { throw "Failed to render $view" }
-        Write-Output "PASS $view"
+        $filters += @('settings_search_timing', 'installed_search_timing')
     }
     foreach ($filter in $filters) {
         $output = cargo test --locked --profile fast -p smooth-shell $filter -- --ignored --test-threads=1 --nocapture

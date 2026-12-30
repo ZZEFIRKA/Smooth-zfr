@@ -1,131 +1,66 @@
 //! Ranking for Start and Alt+Tab: accent-blind, forgiving, and fast enough to run on every key.
 
 pub fn fold(c: char) -> char {
-    if c.is_ascii() {
-        return c.to_ascii_lowercase();
-    }
     match c.to_lowercase().next().unwrap_or(c) {
-        'ą' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ă' | 'ā' | 'ả' | 'ạ' => 'a',
-        'ằ' | 'ẳ' | 'ẵ' | 'ắ' | 'ặ' | 'ầ' | 'ẩ' | 'ẫ' | 'ấ' | 'ậ' => 'a',
+        'ą' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
         'ć' | 'ç' | 'č' => 'c',
-        'ď' | 'đ' => 'd',
-        'ę' | 'é' | 'è' | 'ê' | 'ë' | 'ě' | 'ē' | 'ė' | 'ẻ' | 'ẽ' | 'ẹ' | 'ề' | 'ể' | 'ễ' | 'ế' | 'ệ' => 'e',
-        'ğ' | 'ģ' => 'g',
-        'í' | 'ì' | 'î' | 'ï' | 'ı' | 'ī' | 'į' | 'ỉ' | 'ĩ' | 'ị' => 'i',
-        'ķ' => 'k',
-        'ł' | 'ľ' | 'ĺ' | 'ļ' => 'l',
-        'ń' | 'ñ' | 'ň' | 'ņ' => 'n',
-        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ő' | 'ỏ' | 'ọ' => 'o',
-        'ồ' | 'ổ' | 'ỗ' | 'ố' | 'ộ' | 'ơ' | 'ờ' | 'ở' | 'ỡ' | 'ớ' | 'ợ' => 'o',
-        'ř' | 'ŕ' => 'r',
-        'ś' | 'š' | 'ß' | 'ș' | 'ş' => 's',
-        'ť' | 'ț' | 'ţ' => 't',
-        'ú' | 'ù' | 'û' | 'ü' | 'ů' | 'ű' | 'ū' | 'ų' | 'ủ' | 'ũ' | 'ụ' => 'u',
-        'ư' | 'ừ' | 'ử' | 'ữ' | 'ứ' | 'ự' => 'u',
+        'ę' | 'é' | 'è' | 'ê' | 'ë' | 'ě' => 'e',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'ł' => 'l',
+        'ń' | 'ñ' | 'ň' => 'n',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' => 'o',
+        'ś' | 'š' | 'ß' => 's',
+        'ú' | 'ù' | 'û' | 'ü' | 'ů' => 'u',
         'ź' | 'ż' | 'ž' => 'z',
-        'ý' | 'ÿ' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+        'ý' | 'ÿ' => 'y',
         'ё' => 'е',
-        'ά' => 'α',
-        'έ' => 'ε',
-        'ή' => 'η',
-        'ί' | 'ϊ' | 'ΐ' => 'ι',
-        'ό' => 'ο',
-        'ύ' | 'ϋ' | 'ΰ' => 'υ',
-        'ώ' => 'ω',
-        'ς' => 'σ',
-        // Arabic is typed without the signs on its letters, and a Persian keyboard has two letters of its own.
-        'أ' | 'إ' | 'آ' | 'ٱ' => 'ا',
-        'ي' | 'ى' | 'ئ' => 'ی',
-        'ك' => 'ک',
-        'ة' => 'ه',
-        'ؤ' => 'و',
-        '\u{660}'..='\u{669}' | '\u{6f0}'..='\u{6f9}' => (b'0' + (c as u32 & 15) as u8) as char,
         c => c,
     }
 }
 
-/// Letters that stand for two are written out: `Straße` has the ones of `Strasse`.
-fn both(c: char) -> Option<[char; 2]> {
+/// Additional *display search* approximations from the localized upstream
+/// catalogue. Deliberately do not change public fold(): removal matching,
+/// stored names and other identity-sensitive callers retain their old rules.
+fn search_extension(c: char) -> Option<char> {
     Some(match c {
-        'ß' | 'ẞ' => ['s', 's'],
-        'æ' => ['a', 'e'],
-        'Æ' => ['A', 'e'],
-        'œ' => ['o', 'e'],
-        'Œ' => ['O', 'e'],
+        'ă' | 'Ă' => 'a',
+        'ď' | 'Ď' | 'đ' | 'Đ' => 'd',
+        'ľ' | 'Ľ' | 'ĺ' | 'Ĺ' => 'l',
+        'ő' | 'Ő' => 'o',
+        'ř' | 'Ř' | 'ŕ' | 'Ŕ' => 'r',
+        'ș' | 'Ș' | 'ş' | 'Ş' => 's',
+        'ť' | 'Ť' | 'ț' | 'Ț' | 'ţ' | 'Ţ' => 't',
+        'ű' | 'Ű' => 'u',
         _ => return None,
     })
 }
-/// Some keyboards write an accent behind its letter, as a character of its own. So are the short vowels of Arabic, the line
-/// that makes a word longer, and what keeps two Persian letters apart, which many leave out.
-fn accent(c: &char) -> bool {
-    matches!(c, '\u{300}'..='\u{36f}' | '\u{640}' | '\u{64b}'..='\u{65f}' | '\u{670}' | '\u{200c}')
+fn display_fold(c: char) -> char {
+    search_extension(c).unwrap_or_else(|| fold(c))
 }
-fn letters(text: &str) -> Vec<char> {
-    let mut out = Vec::with_capacity(text.len());
-    for c in text.chars().filter(|c| !accent(c)) {
-        match both(c) {
-            Some(two) => out.extend(two),
-            None => out.push(c),
-        }
-    }
-    out
-}
-/// A text the way it is compared: small letters without accents.
-pub fn plain(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars().filter(|c| !accent(c)) {
-        match both(c) {
-            _ if c.is_ascii() => out.push(c.to_ascii_lowercase()),
-            Some(two) => out.extend(two.map(fold)),
-            None => out.push(fold(c)),
-        }
-    }
-    out
-}
-
-/// The same keys on the other layout, English for Russian and Russian for English: `вшысщкв` is `discord`.
-pub fn other_layout(query: &str) -> Option<String> {
-    const EN: &str = "`qwertyuiop[]asdfghjkl;',.zxcvbnm~QWERTYUIOP{}ASDFGHJKL:\"<>ZXCVBNM";
-    const RU: &str = "ёйцукенгшщзхъфывапролджэбюячсмитьЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭБЮЯЧСМИТЬ";
-    let mut typed = query.chars().filter(|c| c.is_alphabetic());
-    let latin = typed.next()?.is_ascii();
-    if typed.next().is_none() || query.contains(['/', '\\', '@']) || as_url(query).is_some() {
-        return None;
-    }
-    let (from, to) = if latin { (EN, RU) } else { (RU, EN) };
-    let same = |c: char| c.is_whitespace() || c.is_ascii_digit() || "-_!%*()=+".contains(c);
-    query.chars().map(|c| if same(c) { Some(c) } else { from.chars().zip(to.chars()).find(|x| x.0 == c).map(|x| x.1) }).collect()
-}
-
-/// Higher is better; `None` when `query` does not match. Every query word must match somewhere, each may have one slip.
+/// Higher is better; `None` when `query` does not match. Every query word must match somewhere.
+/// Preserve every existing score. Only if the old spelling cannot match,
+/// try the extra locale letters; give a directly matching spelling priority
+/// (also over the ordinary running-app bonus in Start).
 pub fn score(query: &str, name: &str) -> Option<i32> {
-    rank(query, name, true)
+    score_with(query, name, fold).or_else(|| {
+        if !query.chars().chain(name.chars()).any(|c| search_extension(c).is_some()) {
+            return None;
+        }
+        score_with(query, name, display_fold).map(|s| s - 32)
+    })
 }
-/// The same without slips: for what must not happen by mistake, and for long texts, where something always looks alike.
-pub fn score_exact(query: &str, name: &str) -> Option<i32> {
-    rank(query, name, false)
-}
-fn rank(query: &str, name: &str, slips: bool) -> Option<i32> {
-    let name = letters(name);
+fn score_with(query: &str, name: &str, fold: fn(char) -> char) -> Option<i32> {
+    let name: Vec<char> = name.chars().collect();
     let low: Vec<char> = name.iter().map(|&c| fold(c)).collect();
     let start = |i: usize| i == 0 || !low[i - 1].is_alphanumeric() || (name[i].is_uppercase() && name[i - 1].is_lowercase()) || (low[i].is_ascii_digit() && !low[i - 1].is_ascii_digit());
     let mut total = 0;
     let mut any = false;
     for word in query.split_whitespace() {
-        let q: Vec<char> = plain(word).chars().collect();
-        if q.is_empty() {
-            continue;
-        }
         any = true;
-        total += word_score(&q, &low, &start).or_else(|| (slips && slipped(&q, &low, &start)).then_some(80))?;
+        let q: Vec<char> = word.chars().map(fold).collect();
+        total += word_score(&q, &low, &start)?;
     }
     any.then_some(total - (low.len() as i32) / 4)
-}
-
-/// Whether each word of `query` is somewhere in one of the texts.
-pub fn mentions(query: &str, texts: &[&str]) -> bool {
-    let texts: Vec<String> = texts.iter().map(|t| plain(t)).collect();
-    query.split_whitespace().map(plain).all(|w| texts.iter().any(|t| t.contains(&w)))
 }
 
 fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option<i32> {
@@ -174,106 +109,193 @@ fn word_score(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> Option
         .max()
 }
 
-/// The first letter has to be right, and short words are taken at their word: that keeps the noise out. What is found
-/// like this comes after everything that was typed right.
-fn slipped(q: &[char], low: &[char], start: &dyn Fn(usize) -> bool) -> bool {
-    q.len() >= 4 && (0..low.len()).any(|i| low[i] == q[0] && start(i) && slip(&q[1..], &low[i + 1..], true))
+/// Lower-priority display-only fallback for Start. Keep core score and fold
+/// unchanged: they also select local commands, accounts and windows.
+pub struct AppFallback {
+    plain: String,
+    layout: Option<String>,
 }
-/// Whether `q` begins `name` but for one slip, if there is one to `spare`: a wrong letter, one too many,
-/// one left out, or two the wrong way round.
-fn slip(q: &[char], name: &[char], spare: bool) -> bool {
-    match (q, name) {
-        ([], _) => true,
-        ([_], []) => spare,
-        (_, []) => false,
-        ([a, q @ ..], [b, name @ ..]) if a == b => slip(q, name, spare),
-        _ if !spare => false,
-        _ => {
-            slip(&q[1..], &name[1..], false)
-                || slip(&q[1..], name, false)
-                || slip(q, &name[1..], false)
-                || (q.len() > 1 && name.len() > 1 && q[0] == name[1] && q[1] == name[0] && slip(&q[2..], &name[2..], false))
+
+impl AppFallback {
+    pub fn new(query: &str) -> Option<Self> {
+        if query.len() > 128 || query.chars().count() > 64
+            || !query.chars().all(|c| c.is_alphanumeric() || c.is_whitespace()
+                || matches!(c, '-' | '_' | '\u{0300}'..='\u{036f}'))
+            || as_url(query).is_some() || shortcut(query).is_some()
+        {
+            return None;
         }
+        let plain = app_plain(query);
+        if plain.chars().filter(|c| c.is_alphabetic()).count() < 3 { return None; }
+        Some(Self { plain, layout: other_layout(query).map(|s| app_plain(&s)) })
+    }
+
+    pub fn score(&self, name: &str) -> Option<i32> {
+        if name.len() > 512 { return None; }
+        let name = app_plain(name);
+        let prefix_match = |q: &str| {
+            q.split_whitespace().next().is_some() && q.split_whitespace().all(|word| {
+                name.split(|c: char| !c.is_alphanumeric()).any(|part| part.starts_with(word))
+            })
+        };
+        if name == self.plain || prefix_match(&self.plain) { return Some(260); }
+        if self.layout.as_ref().is_some_and(|s| name == *s || prefix_match(s)) { return Some(220); }
+        // A wrong, missing, surplus or transposed letter. Keep numeric tokens
+        // exact, and require the first letter to avoid noisy candidates.
+        let typo = self.plain.split_whitespace().all(|word| {
+            let q: Vec<char> = word.chars().collect();
+            name.split(|c: char| !c.is_alphanumeric()).any(|part| {
+                if part.starts_with(word) { return true; }
+                if !(4..=40).contains(&q.len()) || !q.iter().all(|c| c.is_alphabetic()) { return false; }
+                let candidate: Vec<char> = part.chars().take(q.len() + 1).collect();
+                candidate.first() == q.first() && [q.len() - 1, q.len(), q.len() + 1]
+                    .into_iter().filter_map(|len| candidate.get(..len))
+                    .any(|p| close_word(&q, p))
+            })
+        });
+        typo.then_some(120)
     }
 }
 
-/// An app by the file of its program, as people know it from elsewhere: `cmd`, `regedit`, `services.msc`. What only starts
-/// other programs says nothing about the app.
-pub fn program_score(query: &str, target: &str) -> Option<i32> {
-    const STARTERS: [&str; 11] = ["update", "launcher", "rundll32", "msiexec", "java", "javaw", "wscript", "cscript", "conhost", "chrome_proxy", "msedge_proxy"];
-    let file = target.rsplit(['\\', '/']).next()?;
-    let (name, end) = file.rsplit_once('.')?;
-    let one_of = |all: &[&str], s: &str| all.iter().any(|a| s.eq_ignore_ascii_case(a));
-    if !one_of(&["exe", "msc", "cpl"], end) || one_of(&STARTERS, name) {
-        return None;
+/// Display-only normalization, not an app/process identity.
+fn app_plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\u{0300}'..='\u{036f}' => {}
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'æ' | 'Æ' => out.push_str("ae"),
+            'œ' | 'Œ' => out.push_str("oe"),
+            _ => out.push(display_fold(c)),
+        }
     }
-    if one_of(&[name, file], query) {
-        return Some(1000);
+    out
+}
+
+fn other_layout(query: &str) -> Option<String> {
+    const EN: &str = "qwertyuiop[]asdfghjkl;',.zxcvbnm";
+    const RU: &str = "йцукенгшщзхъфывапролджэбюячсмить";
+    let lower = query.to_lowercase();
+    let latin = lower.chars().find(|c| c.is_alphabetic())?.is_ascii();
+    let (from, to) = if latin { (EN, RU) } else { (RU, EN) };
+    lower.chars().map(|c| {
+        if c.is_whitespace() || c.is_ascii_digit() || matches!(c, '-' | '_') { return Some(c); }
+        from.chars().zip(to.chars()).find_map(|(a, b)| (a == c).then_some(b))
+    }).collect()
+}
+
+fn close_word(q: &[char], p: &[char]) -> bool {
+    let same = q.iter().zip(p).take_while(|(a, b)| a == b).count();
+    let (q, p) = (&q[same..], &p[same..]);
+    match q.len().cmp(&p.len()) {
+        std::cmp::Ordering::Less => p.get(1..) == Some(q),
+        std::cmp::Ordering::Greater => q.get(1..) == Some(p),
+        std::cmp::Ordering::Equal => q.is_empty() || q[1..] == p[1..] ||
+            (q.len() > 1 && q[0] == p[1] && q[1] == p[0] && q[2..] == p[2..]),
     }
-    (query.len() > 1 && file.get(..query.len()).is_some_and(|f| f.eq_ignore_ascii_case(query))).then_some(290)
+}
+
+/// Exact basename of a previously catalogued application, never a new
+/// command or a fuzzy path. The caller must reject duplicate launcher rows.
+pub fn program_name(query: &str, target: &str) -> bool {
+    if query.len() < 2 || query.len() > 128 || as_url(query).is_some()
+        || !query.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        return false;
+    }
+    let Some(file) = target.rsplit(['\\', '/']).next() else { return false };
+    let Some((name, ext)) = file.rsplit_once('.') else { return false };
+    const STARTERS: &[&str] = &["update", "launcher", "rundll32", "msiexec", "java", "javaw",
+        "wscript", "cscript", "conhost", "chrome_proxy", "msedge_proxy"];
+    let one_of = |choices: &[&str], item: &str| choices.iter().any(|c| item.eq_ignore_ascii_case(c));
+    one_of(&["exe", "msc", "cpl"], ext) && !one_of(STARTERS, name)
+        && one_of(&[name, file], query)
+}
+
+#[test]
+fn start_fallback_does_not_change_old_action_or_identity_scores() {
+    for (query, name, want) in [
+        ("strasse", "Straße", 260), ("Cafe\u{0301}", "Café", 260),
+        ("вшысщкв", "Discord", 220), ("lrj", "дко", 220),
+        ("discrod", "Discord", 120), ("disord", "Discord", 120),
+        ("disscord", "Discord", 120), ("disxord", "Discord", 120),
+        ("visual studoi", "Visual Studio Code", 120),
+    ] {
+        assert_eq!(AppFallback::new(query).unwrap().score(name), Some(want), "{query}");
+    }
+    for (query, name) in [("xiscord", "Discord"), ("disxxrd", "Discord"),
+        ("dict", "Discord"), ("game 2025", "Game 2026"), ("notepad", "вg")] {
+        assert_eq!(AppFallback::new(query).unwrap().score(name), None, "{query}");
+    }
+    for q in ["", "yt lofi", "discord.com", r"C:\Discord.exe", "disc@rd", "abc/def", "do", "１２３"] {
+        assert!(AppFallback::new(q).is_none(), "{q}");
+    }
+    // No implicit broadening of the old search used by commands/workspaces.
+    assert_eq!(score("discrod", "Discord"), None);
+    assert_eq!(fold('ß'), 's');
+    assert_eq!(score("вшысщкв", "Discord"), None);
+    assert!(program_name("regedit", r"C:\Windows\regedit.EXE"));
+    assert!(program_name("regedit.exe", r"C:\Windows\regedit.EXE"));
+    assert!(!program_name("reged", r"C:\Windows\regedit.EXE"));
+    assert!(!program_name("update.exe", r"C:\Apps\Update.exe"));
+    assert!(!program_name("anything.com", r"C:\Apps\anything.com"));
+    assert!(!program_name("powershell.exe -arg", r"C:\Windows\PowerShell.exe"));
 }
 
 /// `yt lofi` and friends. Returns the label and the address.
+pub const SHORTCUTS: &[(&str, &str, &str)] = &[
+    ("sp", "Spotify", "spotify:search:"),
+    ("steam", "Steam", "https://store.steampowered.com/search/?term="),
+    ("ytm", "YouTube Music", "https://music.youtube.com/search?q="),
+    ("cal", "Google Calendar", "https://calendar.google.com/calendar/u/0/r/search?q="),
+    ("mail", "Gmail", "https://mail.google.com/mail/u/0/#search/"),
+    ("yt", "YouTube", "https://www.youtube.com/results?search_query="),
+    ("gh", "GitHub", "https://github.com/search?q="),
+    ("wiki", "Wikipedia", "https://en.wikipedia.org/w/index.php?search="),
+    ("maps", "Google Maps", "https://www.google.com/maps/search/?api=1&query="),
+    ("so", "Stack Overflow", "https://stackoverflow.com/search?q="),
+    ("crates", "crates.io", "https://crates.io/search?q="),
+];
+
 pub fn shortcut(query: &str) -> Option<(&'static str, String)> {
+    shortcut_enabled(query, &[])
+}
+
+pub fn shortcut_enabled(query: &str, disabled: &[String]) -> Option<(&'static str, String)> {
     let (key, rest) = query.trim().split_once(char::is_whitespace)?;
     let rest = rest.trim();
-    if rest.is_empty() {
-        return None;
-    }
-    let (name, base) = match key.to_lowercase().as_str() {
-        "yt" => ("YouTube", "https://www.youtube.com/results?search_query="),
-        "gh" => ("GitHub", "https://github.com/search?q="),
-        "wiki" | "w" => return Some(("Wikipedia", wikipedia(crate::i18n::language_code(), rest))),
-        "maps" => ("Google Maps", "https://www.google.com/maps/search/"),
-        "so" => ("Stack Overflow", "https://stackoverflow.com/search?q="),
-        "crates" => ("crates.io", "https://crates.io/search?q="),
-        _ => return None,
-    };
+    if rest.is_empty() { return None; }
+    let key = if key.eq_ignore_ascii_case("w") { "wiki" } else { key };
+    let &(id, name, base) = SHORTCUTS.iter().find(|(id, _, _)| id.eq_ignore_ascii_case(key))?;
+    if disabled.iter().any(|d| d == id) { return None; }
     Some((name, format!("{base}{}", encode(rest))))
 }
 
-/// The one in the language on the screen. Both kinds of Chinese share one.
-fn wikipedia(code: &str, what: &str) -> String {
-    let language = code.split('-').next().unwrap_or(code);
-    format!("https://{language}.wikipedia.org/w/index.php?search={}", encode(what))
+#[test]
+fn shortcuts_encode_once_and_respect_disabled_aliases() {
+    for &(key,name,base) in SHORTCUTS {
+        assert_eq!(shortcut(&format!("{key} A&B/#?")), Some((name,format!("{base}A%26B%2F%23%3F"))));
+        assert_eq!(shortcut_enabled(&format!("{key} abc"), &[key.into()]), None);
+    }
+    assert_eq!(shortcut_enabled("W term", &["wiki".into()]), None);
 }
 
 pub fn encode(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// `example.com/x`, `localhost:3000` or `192.168.1.1` typed into search is an address, `file.txt` is not.
+/// `example.com/x` typed into search is an address, `file.txt` is not.
 pub fn as_url(q: &str) -> Option<String> {
     let q = q.trim();
     if q.contains(char::is_whitespace) {
         return None;
     }
-    for scheme in ["https://", "http://"] {
-        if q.get(..scheme.len()).is_some_and(|s| s.eq_ignore_ascii_case(scheme)) {
-            // A local host can be just one letter. A path or query alone is not a host.
-            let authority = q[scheme.len()..].split(['/', '?', '#']).next()?;
-            let host = authority.rsplit('@').next()?;
-            return (!host.is_empty() && !host.starts_with(':')).then(|| q.to_string());
-        }
+    if q.starts_with("https://") || q.starts_with("http://") {
+        return (q.len() > 10).then(|| q.to_string());
     }
-    let host = q.split(['/', '?', '#']).next()?;
-    let (host, port) = host.split_once(':').unwrap_or((host, "443"));
-    port.parse::<u16>().ok()?;
-    // Things on this PC or in the house seldom have a certificate.
-    if host.eq_ignore_ascii_case("localhost") {
-        return Some(format!("http://{q}"));
-    }
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        let near = ip.is_loopback() || ip.is_private() || ip.is_link_local();
-        return Some(format!("{}://{q}", if near { "http" } else { "https" }));
-    }
-    let tld = host.rsplit('.').next()?.to_ascii_lowercase();
-    // Besides these the countries that speak a language of the interface, but not `py` and `do`: those are files.
-    let known = [
-        "com", "org", "net", "io", "dev", "pl", "eu", "de", "uk", "app", "ai", "gg", "tv", "me", "co", "gov", "edu", "xyz", "rs", "ar", "at", "bo", "br", "by", "ch", "cl", "cn", "cr", "cu", "cz",
-        "ec", "es", "fr", "gt", "hk", "hn", "hu", "it", "jp", "kr", "kz", "mx", "ni", "pa", "pe", "pt", "ru", "sv", "tr", "tw", "uy", "ve", "vn",
-    ];
-    (host.contains('.') && !host.starts_with('.') && !host.contains('@') && known.contains(&tld.as_str())).then(|| format!("https://{q}"))
+    let host = q.split('/').next()?;
+    let tld = host.rsplit('.').next()?;
+    let known = ["com", "org", "net", "io", "dev", "pl", "eu", "de", "uk", "app", "ai", "gg", "tv", "me", "co", "gov", "edu", "xyz", "rs"];
+    (host.contains('.') && !host.starts_with('.') && known.contains(&tld)).then(|| format!("https://{q}"))
 }
 
 #[cfg(test)]
@@ -281,15 +303,6 @@ mod tests {
     use super::*;
     fn best<'a>(q: &str, names: &[&'a str]) -> Option<&'a str> {
         names.iter().filter_map(|n| score(q, n).map(|s| (s, *n))).max_by_key(|x| x.0).map(|x| x.1)
-    }
-    #[test]
-    fn settings_are_found_by_any_of_their_texts() {
-        let row = ["Automatyczne ukrywanie", "Hide by itself", "Dotknij krawędzi"];
-        assert!(["ukryw", "HIDE", "krawedzi hide", " "].iter().all(|q| mentions(q, &row)));
-        assert!(!mentions("hide clock", &row));
-        for (typed, text) in [("grösse", "Größe"), ("grosse", "Größe"), ("schliessen", "Fenster schließen"), ("größe", "Groesse, Grösse"), ("kich thuoc", "Ki\u{301}ch thu\u{31b}o\u{301}c")] {
-            assert!(mentions(typed, &[text]), "{typed}");
-        }
     }
     #[test]
     fn ranks() {
@@ -305,138 +318,42 @@ mod tests {
         assert!(score("steam", "Steam") > score("steam", "Steam Support Center"));
     }
     #[test]
-    fn accents_need_not_be_typed() {
-        for (typed, name) in
-            [("priklad", "Příklad"), ("tazky", "Ťažký"), ("dabel", "Ďábel"), ("lubica", "Ľubica"), ("erzsebet furdo", "Erzsébet Fürdő"), ("stiri tari", "Știri Țări"), ("dorde", "Đorđe")]
-        {
-            assert!(score(typed, name).is_some(), "{typed}");
-            assert_eq!(score(typed, name), score(name, name), "{typed}");
-        }
-    }
-    #[test]
-    fn letters_that_stand_for_two() {
-        for (query, name) in [("strasse", "Hauptstraße"), ("straße", "Strasse"), ("aeroskobing", "Ærøskøbing"), ("coeur", "Cœur"), ("STRASSE", "STRAẞE")] {
-            assert!(score(query, name).is_some_and(|s| s >= 260), "{query}");
-        }
-    }
-    #[test]
-    fn every_language_can_be_typed_plainly() {
-        // Turkish, Vietnamese, Russian, Latvian, Lithuanian and Greek.
+    fn extra_accent_matches_are_display_fallbacks_only() {
         for (typed, name) in [
-            ("dogrulama", "Doğrulama"),
-            ("isik", "Işık"),
-            ("duvar kagidi", "Duvar kâğıdı"),
-            ("istanbul", "İstanbul"),
-            ("cai dat", "Cài đặt"),
-            ("trinh duyet", "Trình duyệt"),
-            ("dieu khien", "Điều khiển"),
-            ("елка", "Ёлка"),
-            ("isinajumtaustini", "Īsinājumtaustiņi"),
-            ("irenginiu tvarkytuve", "Įrenginių tvarkytuvė"),
-            ("ηχοσ", "Ήχος"),
-            ("ρολοι", "Ρολόι"),
-            ("الاعدادات", "الإعدادات"),
-            ("نافذه", "نافذة"),
-            ("مؤقت", "مُؤقّت"),
-            ("پیشنمایش", "پيش\u{200c}نمايش"),
-            ("ويندوز 11", "ویندوز ۱۱"),
+            ("priklad", "Příklad"), ("tazky", "Ťažký"), ("dabel", "Ďábel"),
+            ("lubica", "Ľubica"), ("laska", "Ĺáska"), ("martin", "Maŕtin"),
+            ("erzsebet furdo", "Erzsébet Fürdő"), ("tuz", "Tűz"),
+            ("stiri tari", "Știri Țări"), ("scoala", "Şcoală"), ("tara", "Ţară"),
+            ("dorde", "Đorđe"), ("da bang", "Đà Băng"),
         ] {
-            assert!(score(typed, name).is_some(), "{typed}");
-            assert_eq!(score(typed, name), score(name, name), "{typed}");
+            assert_eq!(score_with(typed, name, fold), None, "{typed} / {name}");
+            let fallback = score(typed, name).unwrap();
+            assert_eq!(fallback, score_with(typed, name, display_fold).unwrap() - 32);
+            assert!(score(typed, typed).unwrap() > fallback, "{typed}");
+            assert_eq!(score(name, name), score_with(name, name, fold));
         }
-        // All the vowels of Vietnamese, with every tone.
-        for (plain, marked) in [('a', "àảãáạăằẳẵắặâầẩẫấậ"), ('e', "èẻẽéẹêềểễếệ"), ('i', "ìỉĩíị"), ('o', "òỏõóọôồổỗốộơờởỡớợ"), ('u', "ùủũúụưừửữứự"), ('y', "ỳỷỹýỵ")]
-        {
-            for c in marked.chars().chain(marked.to_uppercase().chars()) {
-                assert_eq!(fold(c), plain, "{c}");
-            }
+        assert!(score("Příklad", "Příklad") > score("Příklad", "Priklad"));
+        assert!(score("Priklad", "Priklad").unwrap() > score("Priklad", "Příklad").unwrap() + 25);
+        assert_eq!(score("Příklad xyz", "Priklad"), None);
+        // Existing Polish, Russian, ASCII and other ranking scores unchanged,
+        // including the historical global fold used for removal identities.
+        for (q,n) in [
+            ("zrodlo", "Źródło"), ("елка", "Ёлка"), ("vsc", "Visual Studio Code"),
+            ("dscrd", "Discord"), ("steam", "Steam Support Center"), ("設定", "設定"),
+            ("q", "Ťažký"), ("", "Tűz"), ("x", "Priklad"),
+        ] { assert_eq!(score(q,n), score_with(q,n,fold)); }
+        for c in ['ă','ď','đ','ľ','ĺ','ő','ř','ŕ','ș','ş','ť','ț','ţ','ű'] {
+            assert_eq!(fold(c), c);
         }
-    }
-    #[test]
-    fn an_accent_can_be_a_character_of_its_own() {
-        assert_eq!(score("Ca\u{300}i \u{111}a\u{323}\u{306}t", "Cài đặt"), score("Cài đặt", "Cài đặt"));
-        assert_eq!(score("cafe", "Cafe\u{301}"), score("cafe", "Café"));
-        assert_eq!(score("\u{300}", "Cài đặt"), None, "nothing but an accent");
-    }
-    #[test]
-    fn a_slip_of_the_fingers_still_finds_it() {
-        let apps = ["Google Chrome", "Discord", "Spotify", "Notepad", "Visual Studio Code"];
-        // Two the wrong way round, a wrong one, one too many, one left out.
-        for typed in ["chorme", "chrime", "chroome", "chome"] {
-            assert_eq!(best(typed, &apps), Some("Google Chrome"), "{typed}");
-        }
-        assert_eq!(best("sptify", &apps), Some("Spotify"));
-        assert_eq!(best("studoi", &apps), Some("Visual Studio Code"));
-        // Typed right always wins, two slips are one too many, and short words are taken at their word.
-        assert!(score("note", "Notepad") > score("nite", "Notepad"));
-        assert_eq!((best("chorem", &apps), best("dsi", &apps), best("xhrome", &apps)), (None, None, None));
-        assert_eq!((score_exact("chorme", "Google Chrome"), score_exact("chrome", "Google Chrome")), (None, score("chrome", "Google Chrome")));
-    }
-    #[test]
-    fn explicit_urls_need_a_host_instead_of_a_minimum_length() {
-        for q in ["http://pi", "HTTPS://nas", "http://x/a", "https://[::1]:8443/"] {
-            assert_eq!(as_url(q).as_deref(), Some(q));
-        }
-        for q in ["http:///folder", "https://?query", "http://#anchor", "http://:8080", "https://user@/path"] {
-            assert_eq!(as_url(q), None, "{q}");
-        }
-    }
-    #[test]
-    fn programs_go_by_their_files() {
-        let cmd = r"C:\Windows\System32\cmd.exe";
-        assert_eq!([program_score("cmd", cmd), program_score("CMD.EXE", cmd), program_score("cm", cmd)], [Some(1000), Some(1000), Some(290)]);
-        assert_eq!(program_score("services.msc", r"C:\Windows\system32\services.msc"), Some(1000));
-        for (q, target) in
-            [("windows", cmd), ("md", cmd), ("c", cmd), ("żółw", cmd), ("update", r"C:\Chat\Update.exe"), ("chrome", r"C:\Chrome\chrome_proxy.exe"), ("notes", r"C:\notes.txt"), ("x", "")]
-        {
-            assert_eq!(program_score(q, target), None, "{q}");
-        }
-    }
-    #[test]
-    fn the_other_layout_has_the_same_keys() {
-        for (en, ru) in [("ghbdtn!", "привет!"), (",kjryjn", "блокнот"), ("Discord", "Вшысщкв"), ("Yo 42", "Нщ 42"), ("`;", "ёж")] {
-            assert_eq!(other_layout(ru).as_deref(), Some(en));
-        }
-        assert_eq!(other_layout(",kjryjn").as_deref(), Some("блокнот"));
-        for q in ["x", "42", "app тест", "rust-lang.org", "https://example.com", "Łódź"] {
-            assert_eq!(other_layout(q), None, "{q}");
-        }
+        assert_eq!(fold('Ё'), 'е');
+        assert_eq!(fold('Ź'), 'z');
     }
     #[test]
     fn urls_and_shortcuts() {
         assert_eq!(as_url("github.com/x").as_deref(), Some("https://github.com/x"));
         assert_eq!(as_url("notes.txt"), None);
-        for q in ["localhost", "LocalHost:3000/app", "127.0.0.1:8080", "192.168.1.1", "10.0.0.2/admin"] {
-            assert_eq!(as_url(q), Some(format!("http://{q}")), "{q}");
-        }
-        assert_eq!(as_url("1.1.1.1").as_deref(), Some("https://1.1.1.1"));
-        for q in ["1.2.3", "300.1.1.1", "192.168.1.1:x", "localhost.txt"] {
-            assert_eq!(as_url(q), None, "{q}");
-        }
         assert_eq!(as_url("hello world.com"), None);
-        for q in ["GITHUB.COM", "example.com:8443/x", "example.com?q=a.b", "example.com#top"] {
-            assert_eq!(as_url(q), Some(format!("https://{q}")));
-        }
-        assert_eq!(as_url("HTTPS://Example.com").as_deref(), Some("HTTPS://Example.com"));
-        for q in ["ola@example.com", "example.com:x", "example.com:", "example.com:99999", "notes.txt?a.com", ".com:80", "https://"] {
-            assert_eq!(as_url(q), None, "{q}");
-        }
-        assert_eq!(["en", "pl", "zh-tw"].map(|l| wikipedia(l, "a b")), ["en", "pl", "zh"].map(|l| format!("https://{l}.wikipedia.org/w/index.php?search=a%20b")));
-        for q in ["sat.gob.mx", "mercadolibre.com.mx/ofertas", "rae.es", "allegro.cz", "www.gov.br"] {
-            assert_eq!(as_url(q), Some(format!("https://{q}")));
-        }
-        for q in ["main.py", "run.sh", "README.md", "a.mxl"] {
-            assert_eq!(as_url(q), None, "{q}");
-        }
         assert_eq!(shortcut("yt lo fi").unwrap().1, "https://www.youtube.com/results?search_query=lo%20fi");
         assert_eq!(encode("zażółć"), "za%C5%BC%C3%B3%C5%82%C4%87");
-    }
-    #[test]
-    fn shortcuts_accept_pasted_whitespace_and_full_width_spaces() {
-        for q in ["yt\tlo fi", "yt\u{3000}lo fi", "yt\u{a0} lo fi"] {
-            assert_eq!(shortcut(q), shortcut("yt lo fi"), "{q}");
-        }
-        assert_eq!(shortcut("yt\t "), None);
-        assert_eq!(shortcut("ytlo fi"), None);
     }
 }

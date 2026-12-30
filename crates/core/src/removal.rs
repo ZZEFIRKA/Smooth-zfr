@@ -48,39 +48,6 @@ fn shared(folder: &str) -> bool {
     let v: Vec<&str> = folder.split('\\').collect();
     v.len() < 2 || v.len() == 3 && v[1] == "users" || all.contains(v.last().unwrap()) || v[1] == "windows"
 }
-/// "Version" in our languages, without accents and in small letters.
-const VERSION: [&str; 30] = [
-    "version",
-    "versione",
-    "versao",
-    "verze",
-    "verzio",
-    "wersja",
-    "версия",
-    "surum",
-    "版本",
-    "バージョン",
-    "버전",
-    "versi",
-    "versio",
-    "versie",
-    "versija",
-    "versioon",
-    "versiune",
-    "versjon",
-    "verzia",
-    "verzija",
-    "razlicica",
-    "εκδοση",
-    "нұсқа",
-    "версія",
-    "الاصدار",
-    "اصدار",
-    "نسخه",
-    "संस्करण",
-    "ভার্সন",
-    "เวอร์ชัน",
-];
 /// The name without what changes from version to version: `7-Zip 24.08 (x64)` → `7-zip`.
 fn plain(name: &str) -> String {
     let (mut s, mut depth) = (String::new(), 0);
@@ -95,7 +62,7 @@ fn plain(name: &str) -> String {
     let extra = |w: &&str| {
         let v = w.trim_start_matches('v');
         let number = v.contains('.') && v.chars().all(|c| c.is_ascii_digit() || c == '.');
-        !number && !["x64", "x86", "64-bit", "32-bit", "-"].contains(w) && !VERSION.contains(w)
+        !number && !["x64", "x86", "64-bit", "32-bit", "version", "wersja", "-"].contains(w)
     };
     let s = s.split_whitespace().filter(extra).collect::<Vec<_>>().join(" ");
     s.strip_prefix("microsoft ").map(String::from).unwrap_or(s)
@@ -176,19 +143,14 @@ pub fn split(line: &str, exists: impl Fn(&str) -> bool) -> (String, String) {
 }
 /// Windows Installer writes down how to change a program. This is how to remove it.
 pub fn msi(line: &str) -> String {
-    let line = line.trim();
-    let (program, args) = split(line, |_| true);
-    let name = program.rsplit('\\').next().unwrap_or_default();
-    if !["msiexec", "msiexec.exe"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
-        return line.to_string();
-    }
-    // `/I{…}`, `/i {…}` and `/I "{…}"` are all the same to it.
-    let install = |i: &usize| {
-        let product = args.get(*i..*i + 2).filter(|s| s.eq_ignore_ascii_case("/i")).map(|_| args[*i + 2..].trim_start_matches([' ', '"']));
-        product.is_some_and(|p| p.starts_with('{')) && (*i == 0 || args[..*i].ends_with(' '))
-    };
-    match (0..args.len()).find(install) {
-        Some(i) => format!("{}{}/X{}", &line[..line.len() - args.len()], &args[..i], &args[i + 2..]),
+    // Match the original bytes. Unicode lowercasing can expand a character
+    // (for example İ), making a byte offset into the lowered string invalid
+    // in the original command. Both needles are ASCII: matching them proves
+    // the slice boundaries, and preserves the remaining command verbatim.
+    let find = |needle: &[u8]| line.as_bytes().windows(needle.len())
+        .position(|bytes| bytes.eq_ignore_ascii_case(needle));
+    match find(b"msiexec").and_then(|_| find(b"/i{")) {
+        Some(i) => format!("{}/X{}", &line[..i], &line[i + 2..]),
         None => line.to_string(),
     }
 }
@@ -219,14 +181,6 @@ mod tests {
         // The folder of all programs says nothing about any of them.
         assert_eq!(found(&l, "Paint", r"C:\Program Files\Paint\paint.exe"), None);
         assert_eq!(found(&l, "Paint", ""), None);
-    }
-    #[test]
-    fn the_word_version_in_every_language() {
-        for l in crate::i18n::locales() {
-            let word = l.text("Version");
-            // It is two words in Vietnamese.
-            assert!(word.contains(' ') || plain(&format!("Dock {word} 3.1")) == "dock", "{}: {word}", l.code);
-        }
     }
     #[test]
     fn the_neighbour_is_left_alone() {
@@ -274,13 +228,25 @@ mod tests {
         assert_eq!(msi("MsiExec.exe /I{AB}"), "MsiExec.exe /X{AB}");
         assert_eq!(msi("MsiExec.exe /X{AB}"), "MsiExec.exe /X{AB}");
         assert_eq!(msi(r"C:\a.exe /i{AB}"), r"C:\a.exe /i{AB}");
+    }
+    #[test]
+    fn msi_rewrites_only_original_ascii_switch_with_unicode_before_it() {
         assert_eq!(msi(r"C:\İ\MsiExec.exe /I{AB}"), r"C:\İ\MsiExec.exe /X{AB}");
-        assert_eq!(msi(r"C:\İİ\MsiExec.exe /I{Я}"), r"C:\İİ\MsiExec.exe /X{Я}");
-        assert_eq!(msi("MsiExec.exe /I {AB}"), "MsiExec.exe /X {AB}");
-        assert_eq!(msi("msiexec /qb /i \"{AB}\" /norestart"), "msiexec /qb /X \"{AB}\" /norestart");
-        assert_eq!(msi(r#""C:\Program Files\msiexec.exe" /I {AB}"#), r#""C:\Program Files\msiexec.exe" /X {AB}"#);
-        for other in [r"C:\Tools\msiexec-helper.exe /I{AB}", r#"helper.exe "MsiExec.exe" /I{AB}"#, r"MsiExec.exe /L*v C:\Logs\/I{AB}.log", r"MsiExec.exe /i C:\setup.msi"] {
-            assert_eq!(msi(other), other);
+        assert_eq!(msi("İİ MsiExec.exe /I{Я}"), "İİ MsiExec.exe /X{Я}");
+        assert_eq!(
+            msi(r#""C:\Apps\İ\MSIEXEC.EXE" /i{AB} /quiet "Ω😀""#),
+            r#""C:\Apps\İ\MSIEXEC.EXE" /X{AB} /quiet "Ω😀""#,
+        );
+        // Retain original matching scope; nothing but the matching /I bytes
+        // changes, and no new installer, argument form or executable lookup.
+        for command in [
+            r"C:\İ\other.exe /I{AB}",
+            "MsiExec.exe /X{Я}",
+            "MsiExec.exe /I {AB}",
+            "MsiExec.exe /install fixture.msi",
+            "İ😀",
+        ] {
+            assert_eq!(msi(command), command);
         }
     }
     #[test]

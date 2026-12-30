@@ -72,6 +72,11 @@ impl Finger {
     pub fn resting(&self) -> bool {
         self.doing == Doing::Resting
     }
+    /// The release can be farther away than the last delivered move.
+    pub fn inside_tap(&self, (x, y): (f32, f32)) -> bool {
+        (x - self.from.0).hypot(y - self.from.1) <= TREMBLE
+    }
+
     pub fn dragging(&self) -> bool {
         self.doing == Doing::Dragging
     }
@@ -86,7 +91,7 @@ impl Finger {
             Doing::Dragging => Step::Follow,
             Doing::Resting => {
                 let (dx, dy) = (x - self.from.0, y - self.from.1);
-                if dx.hypot(dy) <= TREMBLE {
+                if self.inside_tap((x, y)) {
                     return Step::Nothing;
                 }
                 // The list starts to move from here, without a jump.
@@ -96,11 +101,7 @@ impl Finger {
                     (Under::Slider | Under::Page | Under::Moving, false) => Doing::Scrolling,
                     _ => Doing::Spent,
                 };
-                if self.dragging() {
-                    Step::Take
-                } else {
-                    Step::Nothing
-                }
+                if self.dragging() { Step::Take } else { Step::Nothing }
             }
             Doing::Scrolling => {
                 let time = now.saturating_duration_since(self.at).as_secs_f32();
@@ -141,6 +142,8 @@ mod tests {
         assert_eq!(f.moved((106.0, 95.0), ms(t, 30)), Step::Nothing);
         assert!(f.resting());
         assert_eq!(f.lift(ms(t, 90)), Lift::Tap);
+        assert!(f.inside_tap((106.0, 95.0)));
+        assert!(!f.inside_tap((120.0, 100.0)));
     }
 
     #[test]

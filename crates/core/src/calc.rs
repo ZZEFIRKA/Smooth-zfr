@@ -1,85 +1,202 @@
 //! The calculator inside search: `2*(3+4)`, `sqrt(2)`, `15% of 80`.
 
-use crate::date::Date;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecimalStyle { Dot, Comma, Unknown }
 
-/// `comma`: the user writes decimals with one, so `1,500` is one and a half. Everybody else means fifteen hundred.
-/// `points`: and thousands with points. Where they are parted by spaces, as in Polish or French, `1.500` is one and a half too.
-pub fn eval(src: &str, comma: bool, points: bool) -> Option<f64> {
-    let s = crate::quickadd::narrow(src);
-    let s = s.trim().trim_end_matches('=');
-    // Names of functions and of mean the same with capitals.
-    let s = s.to_lowercase();
-    let s = match (comma, points) {
-        (false, _) => ungroup(&s, ',', '.'),
-        (true, true) => ungroup(&s, '.', ','),
-        (true, false) => s,
-    };
-    let s = s.replace(',', ".").replace('×', "*").replace('÷', "/").replace(" of ", "*").replace(" z ", "*");
+/// A conventional grouped integer: 1-3 nonzero-leading digits, then groups
+/// of exactly three. A zero-leading "0,100" remains an unambiguous decimal.
+fn grouped(s: &str, separator: char) -> Option<String> {
+    let mut parts = s.split(separator);
+    let first = parts.next()?;
+    if first.is_empty() || first.len() > 3 || first.starts_with('0') || !first.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let mut out = first.to_string();
+    let mut count = 0;
+    for p in parts {
+        if p.len() != 3 || !p.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        out.push_str(p); count += 1;
+    }
+    (count > 0).then_some(out)
+}
+
+fn number(s: &str, style: DecimalStyle) -> Option<String> {
+    // These are explicit numeric punctuation, not locale-dependent aliases
+    // for a Latin dot/comma. Do not repair mixed grouping.
+    if s.contains(['٫','٬']) {
+        if s.contains(['.',',']) { return None; }
+        let (whole, fraction) = s.split_once('٫').map_or((s,None), |(a,b)|(a,Some(b)));
+        let whole = if whole.contains('٬') { grouped(whole,'٬')? } else {
+            if !whole.bytes().all(|b|b.is_ascii_digit()) { return None; }
+            whole.to_owned()
+        };
+        return match fraction {
+            Some(f) if !f.is_empty() && f.bytes().all(|b|b.is_ascii_digit()) =>
+                Some(format!("{whole}.{f}")),
+            Some(_) => None,
+            None => Some(whole),
+        };
+    }
+    let (decimal, thousand) = match style { DecimalStyle::Dot => ('.',','), DecimalStyle::Comma => (',','.'), DecimalStyle::Unknown => ('\0','\0') };
+    let dots = s.matches('.').count(); let commas = s.matches(',').count();
+    if dots == 0 && commas == 0 { return Some(s.into()); }
+    if dots > 0 && commas > 0 {
+        if style == DecimalStyle::Unknown { return None; }
+        let (left,right) = s.split_once(decimal)?;
+        if right.is_empty() || !right.bytes().all(|b|b.is_ascii_digit()) { return None; }
+        return Some(format!("{}.{}",grouped(left,thousand)?,right));
+    }
+    let sep = if dots > 0 { '.' } else { ',' };
+    let count = dots + commas;
+    if sep == decimal { return (count == 1).then(||s.replace(sep,".")); }
+    if let Some(g) = grouped(s,sep) {
+        // A single group could also be a decimal with 3 places. Only a known
+        // regional preference chooses the interpretation; no hidden guess.
+        if style == DecimalStyle::Unknown { return None; }
+        return Some(g);
+    }
+    // Retain the existing alternate decimal spelling for input such as 1,5
+    // and 0.1. Multiple malformed separators are not a number.
+    (count == 1).then(||s.replace(sep,"."))
+}
+
+/// A space-separated number represents a conventional thousands group, never
+/// two adjacent arbitrary numbers or a decimal split by a space. The final
+/// group may carry a decimal fraction; punctuation cannot mix grouping styles.
+fn spaced_number(parts: &[String], style: DecimalStyle) -> Option<String> {
+    if parts.len() == 1 { return number(&parts[0], style); }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let first = &parts[0];
+    if first.len() > 3 || first.starts_with('0') || !digits(first) { return None; }
+    let mut out = first.clone();
+    for (i, part) in parts.iter().enumerate().skip(1) {
+        let (whole, fraction) = match part.find(['.', ',', '٫']) {
+            Some(n) if i + 1 == parts.len() => {
+                let separator=part[n..].chars().next()?;
+                (&part[..n], Some((separator, &part[n+separator.len_utf8()..])))
+            },
+            Some(_) => return None,
+            None => (part.as_str(), None),
+        };
+        if whole.len() != 3 || !digits(whole) { return None; }
+        out.push_str(whole);
+        if let Some((separator, fraction)) = fraction {
+            if !digits(fraction) { return None; }
+            // With a known regional preference an alternate three-place
+            // separator could be an attempted mixed grouping. Do not guess.
+            if fraction.len() == 3 && matches!((style, separator),
+                (DecimalStyle::Dot, ',') | (DecimalStyle::Comma, '.')) { return None; }
+            out.push('.'); out.push_str(fraction);
+        }
+    }
+    Some(out)
+}
+
+fn normalize(src: &str, style: DecimalStyle) -> Option<String> {
+    let digit = crate::quickadd::digit;
+    let numeric = |c: char| digit(c).is_some() || matches!(c, '.' | ',' | '٫' | '٬');
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !numeric(chars[i]) { out.push(chars[i]); i += 1; continue; }
+        let mut parts: Vec<String> = Vec::new();
+        let mut set = None;
+        loop {
+            let mut part = String::new();
+            while i < chars.len() && numeric(chars[i]) {
+                let c = chars[i];
+                if let Some((ascii, next)) = digit(c) {
+                    if set.is_some_and(|old| old != next) { return None; }
+                    set = Some(next);
+                    part.push(ascii);
+                } else {
+                    part.push(c);
+                }
+                i += 1;
+            }
+            parts.push(part);
+            let gap = i;
+            while i < chars.len() && chars[i].is_whitespace() { i += 1; }
+            if gap == i || i == chars.len() || !numeric(chars[i]) { i = gap; break; }
+            // Only spaces used as digit group separators, including common
+            // non-breaking spaces. Newlines/tabs never glue digits together.
+            if !chars[gap..i].iter().all(|c| matches!(c, ' ' | '\u{00a0}' | '\u{202f}' | '\u{2009}')) { return None; }
+        }
+        // An exponent has an ungrouped mantissa: a result such as 1.234e-7
+        // must remain reusable in either decimal locale, not become 1234e-7.
+        if chars.get(i) == Some(&'e') {
+            let [mantissa] = parts.as_slice() else { return None };
+            if mantissa.contains('٬') || mantissa.matches(['.', ',', '٫']).count() > 1 { return None; }
+            out.push_str(&mantissa.replace([',','٫'], "."));
+        } else {
+            out.push_str(&spaced_number(&parts, style)?);
+        }
+    }
+    Some(out)
+}
+
+pub fn eval(src: &str) -> Option<f64> { eval_locale(src, DecimalStyle::Unknown) }
+pub fn eval_locale(src: &str, style: DecimalStyle) -> Option<f64> {
+    let src = crate::quickadd::wide(src).to_ascii_lowercase();
+    let s = normalize(src.trim().trim_end_matches('='), style)?.replace('×', "*").replace('÷', "/").replace(" of ", "*").replace(" z ", "*");
     if !s.chars().any(|c| c.is_ascii_digit() || c == 'e') && !s.contains("pi") {
         return None;
     }
-    let whole: String = s.split_whitespace().collect();
-    // A bare number is not a calculation, and neither is `2027-02-01`.
-    if whole == "e" || whole.parse::<f64>().is_ok() || whole.len() == 10 && Date::parse(&whole).is_some() || !spaced(&s) {
-        return None;
-    }
+    // A bare number is not a calculation.
+    let whole: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    let iso_date = whole.len() == 10 && whole.as_bytes().iter().enumerate()
+        .all(|(i, b)| if matches!(i, 4 | 7) { *b == b'-' } else { b.is_ascii_digit() })
+        && crate::date::Date::parse(&whole).is_some();
+    if whole == "e" || whole.parse::<f64>().is_ok() || iso_date { return None; }
     let mut p = P { c: whole.chars().collect(), i: 0, depth: 0 };
     let v = p.sum()?;
     (p.i == p.c.len() && v.is_finite()).then_some(v)
 }
 
-/// `5,000` → `5000`. What is not grouped in thousands stays as it is: `1,5`, `0,500`. `part` stands between the thousands,
-/// `point` before the decimals.
-fn ungroup(s: &str, part: char, point: char) -> String {
-    let number = |c: char| c.is_ascii_digit() || matches!(c, ',' | '.');
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(at) = rest.find(number) {
-        let (before, from) = rest.split_at(at);
-        let (n, after) = from.split_at(from.find(|c| !number(c)).unwrap_or(from.len()));
-        let whole = n.split(point).next().unwrap_or("");
-        let groups: Vec<&str> = whole.split(part).collect();
-        let grouped = match groups[..] {
-            [first, ref more @ ..] => !more.is_empty() && (1..=3).contains(&first.len()) && !first.starts_with('0') && more.iter().all(|g| g.len() == 3),
-            _ => false,
-        };
-        out += before;
-        out += &if grouped { whole.replace(part, "") + &n[whole.len()..] } else { n.to_string() };
-        rest = after;
-    }
-    out + rest
-}
-
-/// Between two digits a space can only part thousands: `10 000`, but not `2 3`.
-fn spaced(s: &str) -> bool {
-    let other = |c: char| !c.is_ascii_digit() && c != '.';
-    let words: Vec<&str> = s.split_whitespace().collect();
-    words.windows(2).all(|w| {
-        let (a, b) = (w[0].rsplit(other).next().unwrap_or(""), w[1].split(other).next().unwrap_or(""));
-        a.is_empty() || b.is_empty() || a.len() <= 3 && !a.contains('.') && b.split('.').next().is_some_and(|b| b.len() == 3)
-    })
-}
-
-/// `comma`: the same as for `eval`, so that a result can be typed or pasted again.
-pub fn show(v: f64, comma: bool) -> String {
+pub fn show(v: f64) -> String {
     if v == v.trunc() && v.abs() < 1e15 {
         return format!("{}", v as i64);
     }
-    let s = if v.abs() < 1e-6 {
-        // Too many zeros to count, or nothing at all with ten decimals.
+    if v.is_finite() && v != 0.0 && v.abs() < 1e-6 {
         let s = format!("{v:.6e}");
-        let (n, power) = s.split_once('e').unwrap_or((&s, "0"));
-        format!("{}e{power}", n.trim_end_matches('0').trim_end_matches('.'))
-    } else {
-        // A computer keeps some fifteen digits. What a large number has behind them is noise: `45000.55*12` is `540006.6`.
-        let decimals = (14 - v.abs().log10().floor() as i32).clamp(1, 10) as usize;
-        format!("{v:.decimals$}").trim_end_matches('0').trim_end_matches('.').to_string()
-    };
-    if comma {
-        s.replace('.', ",")
-    } else {
-        s
+        let (mantissa, exponent) = s.split_once('e').unwrap_or((&s, "0"));
+        return format!("{}e{exponent}", mantissa.trim_end_matches('0').trim_end_matches('.'));
     }
+    let digits = (14 - v.abs().log10().floor() as i32).clamp(1, 10) as usize;
+    let s = format!("{v:.digits$}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// Bounded exact decimal addition for plain literals. Once a term involves
+/// multiplication, a function, an exponent or a percentage, use the normal
+/// floating-point path. Never heuristically erase a small result based on
+/// the magnitude of another term.
+#[derive(Clone, Copy)]
+struct Decimal(i128, u32);
+impl Decimal {
+    fn read(chars: &[char]) -> Option<Self> {
+        if chars.len() > 25 { return None; }
+        let (sign, digits) = match chars {
+            ['-', digits @ ..] => (-1, digits),
+            ['+', digits @ ..] => (1, digits),
+            _ => (1, chars),
+        };
+        let (mut value, mut places, mut after_point, mut seen_digit) = (0_i128, 0, false, false);
+        for &c in digits {
+            if c == '.' && !after_point { after_point = true; continue; }
+            let n = c.to_digit(10)?;
+            seen_digit = true;
+            value = value * 10 + i128::from(n);
+            places += u32::from(after_point);
+        }
+        seen_digit.then_some(Self(sign * value, places))
+    }
+    fn combine(self, other: Self, sign: i128) -> Option<Self> {
+        let scale = self.1.max(other.1);
+        let a = self.0.checked_mul(10_i128.pow(scale - self.1))?;
+        let b = other.0.checked_mul(10_i128.pow(scale - other.1))?.checked_mul(sign)?;
+        Some(Self(a.checked_add(b)?, scale))
+    }
+    fn value(self) -> f64 { self.0 as f64 / 10_f64.powi(self.1 as i32) }
 }
 
 struct P {
@@ -102,40 +219,18 @@ impl P {
         if self.depth > 64 {
             return None;
         }
-        let mut from = self.i;
+        let from = self.i;
         let mut v = self.product()?;
-        // As long as there are only percentages they add up by themselves: `5%+5%` is `10%`.
-        let mut of_nothing = self.percentage(from);
-        let mut largest = v.abs();
+        let mut decimal = Decimal::read(&self.c[from..self.i]);
         loop {
-            let sign = if self.eat('+') {
-                1.0
-            } else if self.eat('-') {
-                -1.0
-            } else {
-                self.depth -= 1;
-                return v.is_finite().then_some(v);
-            };
-            from = self.i;
-            let mut by = self.product()?;
-            // `100+10%` is ten percent more, as on every pocket calculator.
-            if !self.percentage(from) {
-                of_nothing = false;
-            } else if !of_nothing {
-                by *= v;
-            }
-            largest = largest.max(by.abs());
-            v += sign * by;
-            // `1-0.9-0.1` is a hair below zero, only because computers count in halves.
-            if v.abs() < largest * 1e-14 {
-                // What comes next is compared with nothing: `5-5+1/10^15`.
-                (v, largest) = (0.0, 0.0);
-            }
+            let sign = if self.eat('+') { 1 } else if self.eat('-') { -1 }
+                else { self.depth -= 1; return Some(v); };
+            let from = self.i;
+            let by = self.product()?;
+            decimal = decimal.and_then(|a| a.combine(Decimal::read(&self.c[from..self.i])?, sign));
+            v = decimal.map_or(v + sign as f64 * by, Decimal::value);
+            if !v.is_finite() { return None; }
         }
-    }
-    /// Whether what was read since `from` is only a number with `%`.
-    fn percentage(&self, from: usize) -> bool {
-        matches!(&self.c[from..self.i], [n @ .., '%'] if n.first().is_some_and(|c| "0123456789.".contains(*c)) && n.iter().all(|c| "0123456789.e+-".contains(*c)))
     }
     fn product(&mut self) -> Option<f64> {
         let mut v = self.unary()?;
@@ -147,8 +242,9 @@ impl P {
             } else if self.peek() == Some('(') {
                 v *= self.unary()?
             } else {
-                return v.is_finite().then_some(v);
+                return Some(v);
             }
+            if !v.is_finite() { return None; }
         }
     }
     fn unary(&mut self) -> Option<f64> {
@@ -185,12 +281,9 @@ impl P {
             self.i += 1;
         }
         if self.i > s {
-            // `1.25e-7`, as very small results are shown. Without a number behind it the `e` is a mistake, and so is all of it.
             if self.eat('e') {
                 self.i += matches!(self.peek(), Some('+' | '-')) as usize;
-                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    self.i += 1;
-                }
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) { self.i += 1; }
             }
             return self.c[s..self.i].iter().collect::<String>().parse().ok();
         }
@@ -210,13 +303,19 @@ impl P {
         if !self.eat(')') {
             return None;
         }
-        // The sine of pi is nothing, but pi has more digits than fit here.
-        let round = |v: f64| if v.abs() < 1e-15 { 0.0 } else { v };
+        // Preserve zero at representable right angles without rounding
+        // every small trigonometric answer to zero.
+        let step = (v / std::f64::consts::FRAC_PI_2).round();
+        let quadrant = (step.abs() <= 128.0 && v == step * std::f64::consts::FRAC_PI_2)
+            .then(|| (step as i32).rem_euclid(4));
         Some(match name.as_str() {
             "sqrt" => v.sqrt(),
-            "sin" => round(v.sin()),
-            "cos" => round(v.cos()),
-            "tan" => round(v.tan()),
+            "sin" if matches!(quadrant, Some(0 | 2)) => 0.0,
+            "sin" => v.sin(),
+            "cos" if matches!(quadrant, Some(1 | 3)) => 0.0,
+            "cos" => v.cos(),
+            "tan" if matches!(quadrant, Some(0 | 2)) => 0.0,
+            "tan" => v.tan(),
             "ln" => v.ln(),
             "log" => v.log10(),
             "abs" => v.abs(),
@@ -230,129 +329,81 @@ impl P {
 mod tests {
     use super::*;
     #[test]
-    fn works() {
-        let ok = |s: &str, v: &str| assert_eq!(eval(s, false, false).map(|v| show(v, false)).as_deref(), Some(v), "{s}");
-        ok("2*(3+4)", "14");
-        ok("2+3*4-1", "13");
-        ok("-2^2", "-4");
-        ok("15% of 80", "12");
-        ok("۱۲+۳", "15");
-        ok("٢٫٥*٢", "5");
-        ok("1,5 * 2", "3");
-        ok("0.1+0.2", "0.3");
-        ok("sqrt(2)*10", "14.1421356237");
-        ok("2(3)", "6");
-        for (s, v) in [("100+10%", "110"), ("80-25%", "60"), ("100+10%+10%", "121"), ("5%+5%", "0.1"), ("100+10%*2", "100.2"), ("100+(10%)", "100.1"), ("2*(50+10%)", "110")] {
-            ok(s, v);
-        }
-        for (s, v) in [
-            ("1/10^12", "1e-12"),
-            ("-1/8000000", "-1.25e-7"),
-            ("1/1000000", "0.000001"),
-            ("100.1-100-0.1", "0"),
-            ("(0.1+0.2-0.3)*10", "0"),
-            ("cos(pi/2)", "0"),
-            ("5-5+1/10^15", "1e-15"),
-            ("0*5", "0"),
-            ("0*-5", "0"),
-        ] {
-            ok(s, v);
-        }
-        for bad in ["42", "disc", "3+", "1/0", "c++", "2026-", "x64", "2027-02-01"] {
-            assert_eq!(eval(bad, false, false), None, "{bad}");
-        }
-        assert_eq!(eval(&"(".repeat(100_000), false, false), None);
-        assert_eq!(eval(&"2^".repeat(100_000), false, false), None);
-        ok("2^3^2", "512");
-        ok("1-0.9-0.1", "0");
-        ok("-sin(pi)", "0");
-        ok("ln(e)", "1");
-        ok("e*e", "7.3890560989");
-        assert_eq!(eval("e", false, false), None);
-        ok("10 000 * 2", "20000");
-        ok("1 000 000.5+1", "1000001.5");
-        ok(" 2 * ( 3 + 4 ) ", "14");
-        ok("Sqrt(16)", "4");
-        ok("PI-pi", "0");
-        ok("15% OF 80", "12");
-        for bad in ["7 11", "2026 12", "10 000", "2 3*4", "4*2 3", "1.5 000+1", "1000 000+1"] {
-            assert_eq!(eval(bad, false, false), None, "{bad}");
-        }
+    fn many_digit_separators_follow_explicit_regional_format_not_a_guess() {
+        let check = |text,style,want| assert_eq!(eval_locale(text,style).map(show).as_deref(),want,"{text} {style:?}");
+        for (text,want) in [("5,000+500",Some("5500")),("1,000,000+1",Some("1000001")),("1,234.50*2",Some("2469")),("1,5 * 2",Some("3")),("0,100+1",Some("1.1")),("1,23,456+1",None)] { check(text,DecimalStyle::Dot,want); }
+        for (text,want) in [("5,000+500",Some("505")),("1.000+2",Some("1002")),("1.234,50*2",Some("2469")),("0.1+0.2",Some("0.3")),("1,000,000+1",None)] { check(text,DecimalStyle::Comma,want); }
+        check("1,500*2",DecimalStyle::Unknown,None);
+        check("1.500*2",DecimalStyle::Unknown,None);
+        check("1,5*2",DecimalStyle::Unknown,Some("3"));
     }
     #[test]
-    fn invalid_intermediate_results_cannot_become_answers() {
-        for bad in ["1/(1/0)", "sqrt(-1)^0", "1/ln(0)", "1/(10^400)", "1/(10^200*10^200)"] {
-            assert_eq!(eval(bad, false, false), None, "{bad}");
-        }
-        assert_eq!(eval("1/(1/2)", false, false), Some(2.0));
-        assert_eq!(eval("(-1)^0", false, false), Some(1.0));
-    }
-    #[test]
-    fn scientific_results_can_be_reused() {
-        for comma in [false, true] {
-            let v = eval("1/8000000", comma, comma).unwrap();
-            let shown = show(v, comma);
-            assert_eq!(eval(&format!("{shown}*1"), comma, comma), Some(v), "{shown}");
-            assert_eq!(eval("1E-7*1e7", comma, comma), Some(1.0));
-            assert_eq!(eval("2e+3+1", comma, comma), Some(2001.0));
-            assert_eq!(eval("100+1e1%", comma, comma), Some(110.0));
-            assert_eq!(eval("100-2.5e1%", comma, comma), Some(75.0));
-            assert_eq!(eval("1e1%+1e1%", comma, comma), Some(0.2));
-            assert_eq!(eval("100+-5%", comma, comma), Some(99.95));
-            assert_eq!(eval("e*e", comma, comma), Some(std::f64::consts::E.powi(2)));
-            for bad in ["1e", "1e+", "1e2", "1e309*0", "1e+*2"] {
-                assert_eq!(eval(bad, comma, comma), None, "{bad}");
+    fn regional_number_marks_have_explicit_unambiguous_roles() {
+        for style in [DecimalStyle::Dot,DecimalStyle::Comma,DecimalStyle::Unknown] {
+            for (expr,value) in [("٢٫٥٠٠*٢",5.),("١٬٢٣٤٫٥+١",1235.5),
+                ("۱۲٬۳۴۵+۶",12351.),("2+٣",5.),("١ ٢٣٤٫٥+١",1235.5)] {
+                assert_eq!(eval_locale(expr,style),Some(value),"{expr} {style:?}");
+            }
+            for bad in ["١٬٢+٣","١٢٣٤٬٥٦٧+١","١٬٢٣٤.٥+١","١٫٢٫٣+٤",
+                "١2+٣","٣.۵+١","١ 234٫٥+١","١٬٠٠٠e2+1"] {
+                assert_eq!(eval_locale(bad,style),None,"{bad} {style:?}");
             }
         }
     }
     #[test]
-    fn commas() {
-        for (s, point, comma) in [
-            ("5,000+500", "5500", "505"),
-            ("1,234.56*2", "2469.12", ""),
-            ("1,000,000+1", "1000001", ""),
-            ("1,00,000+1", "", ""),
-            ("(2,000+1)*1,000", "2001000", "3"),
-            ("1,5 * 2", "3", "3"),
-            ("0,500*2", "1", "1"),
-            ("1,5000*2", "3", "3"),
-            ("1.234,500*2", "", "2469"),
-            ("1.000*3", "3", "3000"),
-            ("1.234.567+1", "", "1234568"),
-            ("0.500*2", "1", "1"),
-            ("1.5*2", "3", "3"),
-            ("1.00.000+1", "", ""),
-            (",500*2", "1", "1"),
-        ] {
-            assert_eq!(eval(s, false, false).map(|v| show(v, false)).unwrap_or_default(), point, "{s}");
-            assert_eq!(eval(s, true, true).map(|v| show(v, false)).unwrap_or_default(), comma, "{s} where decimals have a comma");
-        }
-        for (s, v) in [("3.141*2", 6.282), ("1.500*2", 3.0), ("1,5*2", 3.0)] {
-            assert_eq!(eval(s, true, false), Some(v), "{s} where spaces part thousands");
+    fn spaces_only_join_complete_thousands_groups() {
+        for (text, style, value) in [
+            ("10 000 * 2", DecimalStyle::Dot, "20000"),
+            ("1 000 000.5+1", DecimalStyle::Dot, "1000001.5"),
+            ("1\u{00a0}234,50*2", DecimalStyle::Comma, "2469"),
+            ("1\u{202f}234,50*2", DecimalStyle::Unknown, "2469"),
+            (" 2 * ( 3 + 4 ) ", DecimalStyle::Unknown, "14"),
+        ] { assert_eq!(eval_locale(text, style).map(show).as_deref(), Some(value), "{text}"); }
+        for text in ["7 11", "2026 12", "10 000", " 42 ", "2 3*4", "4*2 3", "1.5 000+1",
+            "1000 000+1", "1 00+1", "0 123+1", "1 234.5 000+1", "1,234 000+1", "1 234,567+1",
+            "1\t000+1", "1\n000+1"] {
+            assert_eq!(eval_locale(text, DecimalStyle::Dot), None, "{text}");
         }
     }
     #[test]
-    fn large_results_have_no_digits_that_nobody_calculated() {
-        for (s, v) in [
-            ("45000.55*12", "540006.6"),
-            ("1234567.89*2", "2469135.78"),
-            ("999999.99*1.2", "1199999.988"),
-            ("-650000.1*3", "-1950000.3"),
-            ("12345678.25+1", "12345679.25"),
-            ("1000000/3", "333333.333333333"),
-            ("10/3", "3.3333333333"),
-            ("10^15+0.5", "1000000000000000.5"),
-        ] {
-            assert_eq!(eval(s, false, false).map(|v| show(v, false)).as_deref(), Some(v), "{s}");
+    fn upstream_functions_and_exponents_keep_local_number_grammar() {
+        for style in [DecimalStyle::Dot, DecimalStyle::Comma, DecimalStyle::Unknown] {
+            for (expr, value) in [("Ln(E)", "1"), ("ＳＱＲＴ(１６)", "4"), ("۱۲+۳", "15"),
+                ("٢٫٥*٢", "5"), ("15% OF 80", "12"), ("1/8000000", "1.25e-7"),
+                ("1.234e-7/1e-7", "1.234"), ("45000.55*12", "540006.6"),
+                ("100+10%", "100.1"), ("1-0.9-0.1", "0"), ("5-5+1/10^15", "1e-15"),
+                ("10000000000000000-9999999999999998", "2"), ("1-0.9999999999999999", "1e-16"),
+                ("sin(1e-16)", "1e-16"), ("-sin(pi)", "0"), ("cos(pi/2)", "0")] {
+                assert_eq!(eval_locale(expr, style).map(show).as_deref(), Some(value), "{expr} {style:?}");
+            }
+            for bad in ["e", "2027-02-01", "1e-7", "1e+", "1/(1/0)", "sqrt(-1)^0",
+                "1/(10^400)", "1/(10^200*10^200)", "1e309*0", "1,234.50e-7*2", "1 234e-7*2"] {
+                assert_eq!(eval_locale(bad, style), None, "{bad} {style:?}");
+            }
+            let displayed = show(eval_locale("1/8000000", style).unwrap());
+            assert_eq!(eval_locale(&format!("{displayed}*2"), style), Some(2.5e-7));
         }
     }
     #[test]
-    fn a_result_is_written_like_what_was_typed() {
-        for (s, point, comma) in [("3/2", "1.5", "1,5"), ("-1/4", "-0.25", "-0,25"), ("1/8+1000", "1000.125", "1000,125"), ("2*3", "6", "6"), ("1/8000000", "1.25e-7", "1,25e-7")] {
-            assert_eq!(eval(s, false, false).map(|v| show(v, false)).as_deref(), Some(point), "{s}");
-            let shown = eval(s, true, true).map(|v| show(v, true)).unwrap();
-            assert_eq!(shown, comma, "{s} where decimals have a comma");
-            assert!(eval(&format!("{shown}*1"), true, true) == eval(s, true, true), "{shown} can be used again");
+    fn works() {
+        let ok = |s: &str, v: &str| assert_eq!(eval(s).map(show).as_deref(), Some(v), "{s}");
+        ok("2*(3+4)", "14");
+        ok("2×3", "6");
+        ok("8÷2", "4");
+        ok("2+3*4-1", "13");
+        ok("-2^2", "-4");
+        ok("15% of 80", "12");
+        ok("1,5 * 2", "3");
+        ok("0.1+0.2", "0.3");
+        ok("1-0.9-0.1", "0");
+        ok("-sin(pi)", "0");
+        ok("sqrt(2)*10", "14.1421356237");
+        ok("2(3)", "6");
+        for bad in ["42", "disc", "3+", "1/0", "c++", "2026-", "x64"] {
+            assert_eq!(eval(bad), None, "{bad}");
         }
+        assert_eq!(eval(&"(".repeat(100_000)), None);
+        assert_eq!(eval(&"2^".repeat(100_000)), None);
+        ok("2^3^2", "512");
     }
 }

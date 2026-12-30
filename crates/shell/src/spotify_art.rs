@@ -4,7 +4,7 @@ use windows::{
     Win32::{
         Foundation::{HWND, RECT},
         Graphics::Gdi::*,
-        UI::WindowsAndMessaging::{GetWindowRect, IsHungAppWindow, IsIconic},
+        UI::WindowsAndMessaging::{GetWindowRect, IsHungAppWindow, IsIconic, IsWindowVisible},
     },
 };
 #[link(name = "user32")]
@@ -18,9 +18,9 @@ pub(super) struct Frame {
     pixels: Pixels,
 }
 impl Frame {
-    pub fn new(hwnd: HWND) -> Option<Self> {
+    pub fn new(hwnd:HWND,allowed:&impl Fn()->bool)->Option<Self>{
         unsafe {
-            if IsHungAppWindow(hwnd).as_bool() {
+            if IsHungAppWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                 return None;
             }
             let mut rect = RECT::default();
@@ -42,7 +42,7 @@ impl Frame {
             let mut pixels = None;
             if !mem.is_invalid() && !bmp.is_invalid() {
                 let old = SelectObject(mem, bmp.into());
-                let painted = PrintWindow(hwnd, mem, 2).as_bool();
+                let painted = allowed()&&PrintWindow(hwnd,mem,2).as_bool()&&allowed();
                 SelectObject(mem, old);
                 if painted {
                     pixels = image::from_hbitmap(bmp);
@@ -105,7 +105,8 @@ impl Covers {
             self.boxes.insert((col, index), RECT { left: x, top: y, right: x + size, bottom: y + size });
         }
     }
-    pub fn finish(&self, h: HWND, limit: i32, snap: &mut super::Snapshot) {
+    pub fn finish(&self,h:HWND,limit:i32,snap:&mut super::Snapshot,allowed:impl Fn()->bool){
+        if !allowed(){return;}
         let dir = smooth_platform::util::data_dir().join("spotify-art");
         if fs::create_dir_all(&dir).is_err() {
             return;
@@ -118,11 +119,17 @@ impl Covers {
                 let file = path(&dir, col == 0, title, artist);
                 if !file.exists() {
                     let Some(r) = self.boxes.get(&key).filter(|r| r.bottom <= limit) else { continue };
-                    let Some(pic) = frame.get_or_init(|| Frame::new(h)) else { continue };
+                    let Some(pic) = frame.get_or_init(|| {
+                        if !allowed(){return None;}
+                        let frame=Frame::new(h,&allowed);
+                        if !allowed(){return None;}
+                        frame
+                    }) else { continue };
                     let Some(tile) = pic.sample(r.left, r.top, r.right - r.left, r.bottom - r.top) else { continue };
                     if !has_art(&tile) {
                         continue;
                     }
+                    if !allowed(){return;}
                     if image::save_png(&file, &tile.shrink(80, 80)).is_err() {
                         continue;
                     }
@@ -131,7 +138,7 @@ impl Covers {
                 snap.art.insert(key, file.to_string_lossy().into_owned());
             }
         }
-        if written {
+        if written&&allowed() {
             trim(&dir);
         }
     }

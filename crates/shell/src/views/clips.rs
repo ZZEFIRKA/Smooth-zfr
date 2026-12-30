@@ -5,8 +5,9 @@ use crate::icons::BIG;
 use crate::state::*;
 use crate::ui::*;
 use smooth_compose::{Align, TextStyle};
-use smooth_core::i18n::{pair, plural, tr};
-use smooth_core::qr::Code;
+use smooth_core::i18n::{plural, tr};
+use smooth_core::config::Lang;
+use std::time::Instant;
 use smooth_core::stash::{Sort, StashItem, StashKind};
 use smooth_core::{rect, Rect};
 
@@ -22,7 +23,7 @@ const CELL: f32 = 138.0;
 pub const PAGE: usize = 6;
 
 pub fn size(ctx: Ctx) -> (f32, f32) {
-    (800.0f32.min(ctx.w - 24.0), (PAD + TOP + 12.0 + LIST + 12.0 + 20.0 + PAD).min(ctx.h - 24.0))
+    (800.0f32.min(ctx.w - 24.0), (PAD + TOP + 12.0 + LIST + PAD).min(ctx.h - 24.0))
 }
 fn grid(st: &State) -> bool {
     st.sort == Sort::Pictures
@@ -36,42 +37,19 @@ pub fn draw(ui: &mut Ui) {
     let w: f32 = sorts.iter().map(|s| ui.p.measure(&s.0, 12.5, 600) + 26.0).fold(0.0, f32::max) * sorts.len() as f32;
     ui.segments(top.cut_right(w.min(top.w * 0.55)), &sorts);
     top.cut_right(10.0);
-    // What is kept for good stays, so there has to be something else to clear.
-    if st.clips.iter().any(|id| st.stash.get(*id).is_some_and(|i| !i.pinned)) {
-        let b = top.cut_left(TOP);
-        top.cut_left(10.0);
-        // The shape of the field it stands next to.
-        ui.plate(b, 14.0, c.well);
-        ui.p.icon(g::DELETE, b, 16.0, c.dim);
-        let clear = tr("Clear everything");
-        // Without words on it, it says them when pointed at.
-        ui.spot(b, clear, 14.0, Act::StashClear).tip = Some(clear.to_string());
+    // The full unfiltered list is the only place where a clear-all-unpinned
+    // affordance cannot surprise the user by removing a hidden filter result.
+    if top.w >= 144.0 {
+        if let Some(ids)=clear_snapshot(st,Instant::now()){
+            let r=top.cut_left(36.0).center(34.0,34.0);
+            top.cut_left(6.0);
+            let label=clear_label(smooth_core::i18n::language());
+            ui.p.fill(r,12.0,c.well);
+            ui.icon_button(r,g::DELETE,label,Act::StashClearSnapshot(ids)).tip=Some(label.into());
+        }
     }
     ui.field(top, Field::Clips, tr("Search what you copied"), Some(g::SEARCH), 15.0);
     a.cut_top(12.0);
-
-    let mut foot = a.cut_bottom(20.0);
-    a.cut_bottom(12.0);
-    let n = plural(st.clips.len() as u64, "item", "items");
-    let w = ui.p.measure(&n, 11.5, 400) + 4.0;
-    ui.right(&n, foot.cut_right(w), 11.5, 400, c.faint);
-    // With something typed, the space belongs to the search.
-    let space = (!st.peek && st.draft(Field::Clips).is_empty()).then(|| (tr("Space"), tr("Enlarge")));
-    for (key, what) in [("Enter", tr("Paste")), ("Ctrl + Enter", tr("Only copy"))].into_iter().chain(space).chain([
-        ("Ctrl + P", tr("Keep")),
-        ("Del", tr("Delete")),
-        ("Esc", if st.peek { tr("Back") } else { tr("Close") }),
-    ]) {
-        if foot.w < ui.p.measure(key, 11.0, 600) + ui.p.measure(what, 11.5, 400) + 19.0 {
-            break;
-        }
-        let k = foot.cut_left(ui.p.measure(key, 11.0, 600) + 12.0);
-        ui.plate(k, 6.0, c.track);
-        ui.center(key, k, 11.0, 600, c.dim);
-        foot.cut_left(7.0);
-        let w = ui.p.measure(what, 11.5, 400) + 18.0;
-        ui.text(what, foot.cut_left(w), 11.5, 400, c.faint);
-    }
 
     if st.clips.is_empty() {
         if !st.draft(Field::Clips).trim().is_empty() {
@@ -84,10 +62,6 @@ pub fn draw(ui: &mut Ui) {
         }
         return ui.empty(a, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you"));
     }
-    let chosen = st.clips.get(st.selected).and_then(|id| st.stash.get(*id));
-    if let Some(i) = chosen.filter(|_| st.peek) {
-        return closer(ui, i, a);
-    }
     if grid(st) {
         ui.out.body = Some((a, st.clips.len().div_ceil(COLS) as f32 * CELL));
         return;
@@ -96,8 +70,44 @@ pub fn draw(ui: &mut Ui) {
     a.cut_right(14.0);
     let pins = pins(st);
     ui.out.body = Some((a, st.clips.len() as f32 * ROW + if pins > 0 { HEAD * if pins < st.clips.len() { 2.0 } else { 1.0 } } else { 0.0 }));
-    if let Some(i) = chosen {
+    if let Some(i) = st.clips.get(st.selected).and_then(|id| st.stash.fresh(*id,Instant::now())) {
         closer(ui, i, side);
+    }
+}
+
+/// All actual live unpinned history, never a filtered subset. The complete
+/// sorted ID snapshot is part of the rendered action and must still match.
+pub(crate) fn clear_snapshot(st:&State,now:Instant)->Option<Vec<u64>> {
+    if st.sort!=Sort::All || !st.draft(Field::Clips).trim().is_empty(){return None;}
+    let mut displayed=st.clips.clone();
+    displayed.sort_unstable();
+    if displayed!=st.stash.live_snapshot(now)?{return None;}
+    if !st.clips.iter().any(|id| st.stash.fresh(*id,now).is_some_and(|i|!i.pinned||!i.can_keep())){
+        return None;
+    }
+    st.stash.clear_snapshot()
+}
+/// Fork-only, explicit label. Keep the original/upstream catalogs and each
+/// established translation exact; use English for new locales where absent.
+fn clear_label(lang:Lang)->&'static str {
+    match lang {
+        Lang::Auto|Lang::En=>"Clear unpinned history",
+        Lang::Ru=>"Очистить незакреплённое",
+        Lang::Pl=>"Wyczyść nieprzypiętą historię",
+        Lang::De=>"Nicht angehefteten Verlauf leeren",
+        Lang::Fr=>"Effacer l’historique non épinglé",
+        Lang::Es=>"Borrar historial no fijado",
+        Lang::It=>"Cancella cronologia non fissata",
+        Lang::Pt=>"Limpar histórico não fixado",
+        Lang::Cs=>"Vymazat nepřipnutou historii",
+        Lang::Hu=>"Nem rögzített előzmények törlése",
+        Lang::Tr=>"Sabitlenmemiş geçmişi temizle",
+        Lang::Vi=>"Xóa lịch sử chưa ghim",
+        Lang::Ja=>"固定していない履歴を消去",
+        Lang::Ko=>"고정하지 않은 기록 지우기",
+        Lang::ZhCn=>"清除未固定的历史记录",
+        Lang::ZhTw=>"清除未釘選的歷程記錄",
+        _=>"Clear unpinned history",
     }
 }
 
@@ -117,10 +127,11 @@ fn pins(st: &State) -> usize {
 pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let mut a = ui.p.area();
+    let now=Instant::now();
     if grid(st) {
         for (n, row) in st.clips.chunks(COLS).enumerate() {
             for (k, (id, r)) in row.iter().zip(a.cut_top(CELL).columns(COLS, 10.0)).enumerate() {
-                if let Some(i) = st.stash.get(*id) {
+                if let Some(i) = st.stash.fresh(*id,now) {
                     cell(ui, i, r, n * COLS + k);
                 }
             }
@@ -128,53 +139,61 @@ pub fn body(ui: &mut Ui) {
         return;
     }
     let pins = pins(st);
-    let mut chosen = None;
     for (n, id) in st.clips.iter().enumerate() {
         if pins > 0 && (n == 0 || n == pins) {
             ui.text(if n == 0 { tr("Kept") } else { tr("Recent") }, a.cut_top(HEAD).inset(6.0, 0.0), 12.0, 600, c.faint);
         }
         let r = a.cut_top(ROW);
-        if let Some(i) = st.stash.get(*id) {
+        if let Some(i) = st.stash.fresh(*id,now) {
             row(ui, i, r, n);
-            if n == st.selected {
-                chosen = Some((i, r));
-            }
         }
     }
-    // After all rows, so that no row changes its place among the others when the pointer chooses another one.
-    if let Some((i, r)) = chosen {
-        actions(ui, i, r.inset(2.0, 1.5));
-    }
 }
 
-/// Room at the end of the chosen row for what can be done with it.
-const ACTIONS: f32 = 3.0 * 32.0 + 6.0;
-/// What can be done with the chosen row without going to the other side for it.
-fn actions(ui: &mut Ui, i: &StashItem, q: Rect) {
-    let mut r = q.inset(10.0, 0.0);
-    let pin = if i.pinned { (g::UNPIN, tr("Unpin")) } else { (g::PIN, tr("Keep")) };
-    // From the right, in the order they have next to the big button.
-    for (glyph, label, act) in [(g::DELETE, tr("Delete"), Act::StashDelete(i.id)), (pin.0, pin.1, Act::StashPin(i.id)), (g::COPY, tr("Only copy"), Act::StashCopy(i.id))] {
-        ui.icon_button(r.cut_right(32.0).center(30.0, 30.0), glyph, label, act).tip = Some(label.into());
-    }
-}
-
-/// Makes a place in the list behave: choose, paste, menu, drag.
+/// Makes a place in the list behave: choose, copy, menu, drag.
 fn choice(ui: &mut Ui, i: &StashItem, q: Rect, radius: f32, n: usize) {
     let on = n == ui.st.selected;
     if on {
         ui.out.ring = Some((q, radius));
     }
-    let label = format!("{}, {}", title(i), ago(ui.st, i.at));
-    let s = ui.spot(q, &label, radius, Act::Paste(i.id));
+    let label = format!("{}, {}", title(i,ui.st.cfg.alerts.mask_codes), ago(ui.st, i.at));
+    let s = ui.spot(q, &label, radius, Act::StashCopy(i.id));
     s.role = Role::Radio(on);
     s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
-    s.take = Some(i.id);
+    s.take = i.can_keep().then_some(i.id);
+}
+// Fixed per-row geometry, independent of hover/selection and kept state.
+// The small list keeps its existing detail/context and keyboard controls.
+const ROW_ACTIONS:f32=2.0*46.0;
+fn row_action_strip(q:Rect)->Option<[Rect;2]> {
+    (q.w>=310.0 && q.h>=32.0).then(||{
+        let x=q.right()-5.0-ROW_ACTIONS;
+        std::array::from_fn(|i|rect(x+i as f32*46.0,q.y,46.0,q.h).center(46.,q.h.min(48.)))
+    })
+}
+fn row_commands(i:&StashItem)->[Option<Act>;2] {
+    let open=match &i.kind {StashKind::Image(p)=>Some(Act::Url(p.clone())),_=>None};
+    [open,Some(Act::StashDelete(i.id))]
+}
+fn row_actions(ui:&mut Ui,i:&StashItem,areas:[Rect;2],n:usize){
+    let names=[(g::WINDOW,tr("Open")),(g::DELETE,tr("Delete"))];
+    for ((area,name),act) in areas.into_iter().zip(names).zip(row_commands(i)){
+        if let Some(act)=act{
+            let button=ui.icon_button(area,name.0,name.1,act);
+            button.tip=Some(name.1.into());
+            button.detail=format!("#{}",n+1); // accessible row context, never clipboard contents
+        }
+    }
 }
 fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     let (st, c) = (ui.st, ui.c);
     let q = r.inset(2.0, 1.5);
     choice(ui, i, q, 14.0, n);
+    let actions=row_action_strip(q);
+    // Above the primary row hit, but never part of its drag/reveal target.
+    // These are normal distinct UIA buttons; their positions do not move
+    // when the cheap ring-only hover refresh changes selection.
+    if let Some(areas)=actions{row_actions(ui,i,areas,n);}
     if !ui.p.sees(q) {
         return;
     }
@@ -182,14 +201,13 @@ fn row(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     tile(ui, i, r.cut_left(44.0).center(43.0, 43.0), 10.0);
     r.cut_left(12.0);
     r.cut_right(5.0);
-    if n == st.selected {
-        r.cut_right(ACTIONS);
-    } else if i.pinned {
+    if actions.is_some(){
+        r.cut_right(ROW_ACTIONS+2.0);
+    }else if i.pinned {
         ui.p.icon(g::PIN, r.cut_right(18.0), 12.0, c.accent);
     }
-    let weight = if matches!(i.kind, StashKind::Text(_)) { 400 } else { 600 };
-    ui.p.verbatim(|| ui.text(&title(i), rect(r.x, r.y + 8.0, r.w, 20.0), 13.0, weight, c.text));
-    let sub = [ago(st, i.at), about(i)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    ui.text(&title(i,ui.st.cfg.alerts.mask_codes), rect(r.x, r.y + 8.0, r.w, 20.0), 13.0, if matches!(i.kind, StashKind::Text(_)) { 400 } else { 600 }, c.text);
+    let sub = [ago(st, i.at), about(i,ui.st.cfg.alerts.mask_codes)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
     ui.text(&sub, rect(r.x, r.y + 28.0, r.w, 17.0), 11.5, 400, c.dim);
 }
 fn cell(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
@@ -211,14 +229,14 @@ fn cell(ui: &mut Ui, i: &StashItem, r: Rect, n: usize) {
     let w = ui.p.measure(&when, 11.0, 400) + 3.0;
     let mut line = line.inset(4.0, 0.0);
     ui.right(&when, line.cut_right(w), 11.0, 400, c.faint);
-    ui.p.verbatim(|| ui.text(&title(i), line, 11.5, 400, c.dim));
+    ui.text(&title(i,ui.st.cfg.alerts.mask_codes), line, 11.5, 400, c.dim);
 }
 
 fn base(path: &str) -> &str {
     path.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(path)
 }
 /// What a copied thing is called.
-pub fn title(i: &StashItem) -> String {
+pub fn title(i: &StashItem,mask:bool) -> String {
     match &i.kind {
         StashKind::Text(_) => match i.link() {
             Some(l) => l.split_once("://").map_or(l, |x| x.1).trim_start_matches("www.").trim_end_matches('/').to_string(),
@@ -234,16 +252,16 @@ pub fn title(i: &StashItem) -> String {
         }
         StashKind::Image(_) if i.shot() => tr("Screenshot").into(),
         StashKind::Image(_) => tr("Picture").into(),
-        StashKind::Code { code, .. } => super::bar::spaced(code),
+        StashKind::Code { code, .. } => super::bar::spaced(if mask{"******"}else{code}),
     }
 }
 /// A few words more.
-pub fn about(i: &StashItem) -> String {
+pub fn about(i: &StashItem,mask:bool) -> String {
     match &i.kind {
-        StashKind::Image(_) => i.picture.map_or(String::new(), |p| smooth_core::i18n::together(format!("{} × {}", p.w, p.h))),
-        StashKind::Code { from, .. } => tr("Code from {}").replace("{}", from),
+        StashKind::Image(_) => i.picture.map_or(String::new(), |p| format!("{} × {}", p.w, p.h)),
+        StashKind::Code { from, .. } => if mask {String::new()}else{format!("{} {from}", tr("Code from"))},
         StashKind::Text(t) => match t.chars().filter(|c| !c.is_whitespace()).count() {
-            n if n > 60 && i.link().is_none() => plural(n as u64, "character", "characters"),
+            n if n > 60 && i.link().is_none() => plural(n as u64, "character", "characters", ["znak", "znaki", "znaków"], ["символ", "символа", "символов"]),
             _ => String::new(),
         },
         StashKind::Files(f) => f.first().and_then(|f| f.rsplit_once(['\\', '/'])).map(|(dir, _)| base(dir).to_string()).unwrap_or_default(),
@@ -278,7 +296,7 @@ pub fn tile(ui: &Ui, i: &StashItem, r: Rect, radius: f32) {
         }
         StashKind::Image(_) => g::PICTURE,
     };
-    ui.plate(r, radius, c.track);
+    ui.p.fill(r, radius, c.track);
     ui.p.icon(sign, r, (r.h * 0.4).min(22.0), c.dim);
 }
 
@@ -287,46 +305,73 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
     let (st, c) = (ui.st, ui.c);
     ui.card(a);
     let mut a = a.inset(12.0, 12.0);
-    let mut row = a.cut_bottom(36.0);
-    let mut more = vec![(g::COPY, tr("Only copy"), Act::StashCopy(i.id))];
-    match &i.kind {
-        StashKind::Image(p) => {
-            more.extend((st.reads == Some(true)).then(|| (g::TEXT, tr("Copy the text in it"), Act::Words(p.clone()))));
-            more.extend([(g::EDIT, tr("Draw on it"), Act::Edit(p.clone())), (g::FOLDER, tr("Show in folder"), Act::Reveal(p.clone()))]);
+    let mut row = a.cut_bottom(48.0);
+    for (act,(glyph,label)) in row_commands(i).into_iter().zip([(g::WINDOW,tr("Open")),(g::DELETE,tr("Delete"))]).rev() {
+        if let Some(act)=act {
+            ui.icon_button(row.cut_right(50.0).center(48.0,48.0),glyph,label,act).tip=Some(label.into());
         }
-        StashKind::Files(f) => more.extend(f.first().map(|f| (g::FOLDER, tr("Show in folder"), Act::Reveal(f.clone())))),
-        StashKind::Text(_) => {
-            more.extend(i.link().map(|l| (g::GLOBE, tr("Open link"), Act::Url(l.into()))));
-            more.extend(i.link().filter(|_| !st.peek).map(|_| (g::QR, tr("QR code"), Act::Peek)));
+    }
+    if row.w >= 44.0 && st.cfg.feeds.clipboard {
+        if let Some(target) = crate::clips::QrTarget::for_item(i) {
+            let on = target.active(st);
+            let name = if on { tr("Hide QR code") } else { tr("Show link as QR code") };
+            ui.icon_button(row.cut_left(42.0).center(38.0, 38.0), '\u{ED14}', name, Act::StashQr(target, !on))
+                .tip = Some(name.into());
         }
-        StashKind::Code { .. } => {}
     }
-    more.push(if i.pinned { (g::UNPIN, tr("Unpin"), Act::StashPin(i.id)) } else { (g::PIN, tr("Keep"), Act::StashPin(i.id)) });
-    more.push((g::DELETE, tr("Delete"), Act::StashDelete(i.id)));
-    for (glyph, label, act) in more.into_iter().rev() {
-        ui.icon_button(row.cut_right(36.0).center(34.0, 34.0), glyph, label, act).tip = Some(label.into());
+    if row.w>=44.0&&st.cfg.feeds.clipboard{
+        use smooth_core::image_ocr::{Command,Display,Outcome,Target};
+        if let Some(target)=Target::from_item(&smooth_platform::util::data_dir().join("stash"),i){
+            if let Some(p)=st.clip_ocr.preview.as_ref().filter(|p|p.target==target){
+                let label=tr("Hide recognized text");
+                ui.icon_button(row.cut_left(42.0).center(38.0,38.0),g::CLOSE,label,Act::StashOcr(target.clone(),Command::Hide(p.stamp))).tip=Some(label.into());
+                if row.w>=44.0&&matches!(&p.display,Display::Ready(Outcome::Text(_))){
+                    let label=tr("Copy recognized text");
+                    ui.icon_button(row.cut_left(42.0).center(38.0,38.0),g::COPY,label,Act::StashOcr(target,Command::Copy(p.stamp))).tip=Some(label.into());
+                }
+            }else if st.clip_ocr.available(){
+                let label=tr("Read text in picture");
+                ui.icon_button(row.cut_left(42.0).center(38.0,38.0),g::TEXT,label,Act::StashOcr(target,Command::Start(st.clip_ocr.stamp()))).tip=Some(label.into());
+            }
+        }
     }
-    row.cut_right(6.0);
-    ui.button(row, None, tr("Paste"), Kind::Primary, Act::Paste(i.id));
     a.cut_bottom(10.0);
 
-    let mut facts = vec![ago(st, i.at), about(i)];
+    let mut facts = vec![ago(st, i.at), about(i,ui.st.cfg.alerts.mask_codes)];
     if let Some(p) = i.picture.filter(|p| p.bytes > 0) {
         facts.push(bytes(p.bytes));
     }
     facts.retain(|f| !f.is_empty());
     ui.center(&facts.join(" · "), a.cut_bottom(18.0), 11.5, 400, c.dim);
     if !matches!(i.kind, StashKind::Text(_)) {
-        let line = a.cut_bottom(22.0);
-        ui.p.verbatim(|| ui.center(&title(i), line, 14.0, 600, c.text));
+        ui.center(&title(i,ui.st.cfg.alerts.mask_codes), a.cut_bottom(22.0), 14.0, 600, c.text);
     }
     a.cut_bottom(8.0);
 
-    let s = ui.spot(a, if st.peek { tr("Back") } else { tr("Enlarge") }, 12.0, Act::Peek);
-    s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
-    s.take = Some(i.id);
-    // Light over it would only dull the picture.
-    s.glow = None;
+    if let Some(p)=st.clip_ocr.preview.as_ref().filter(|p|p.target.matches(i)&&st.cfg.feeds.clipboard){
+        use smooth_core::image_ocr::{Display,Outcome};
+        match &p.display{
+            Display::Pending=>ui.center(tr("Reading text on this PC…"),a,13.0,400,c.dim),
+            Display::Ready(Outcome::Text(text))=>{
+                let text_area=a.cut_top((a.h-24.0).max(0.0));
+                if text_area.h>10.0{
+                    ui.p.clip(text_area);
+                    ui.p.text(text,text_area,TextStyle{size:13.0,weight:400,align:Align::Left,color:c.text,wrap:true});
+                    ui.p.unclip();
+                }
+                ui.center(tr("Preview · Copy recognized text"),a,11.0,400,c.dim);
+            }
+            Display::Ready(Outcome::Empty)=>ui.center(tr("No text was found"),a,13.0,400,c.dim),
+            Display::Ready(Outcome::Blocked)=>ui.center(tr("Possible authentication text was not shown"),a,13.0,400,c.dim),
+            Display::Ready(Outcome::TooLong)=>ui.center(tr("The recognized text is too long"),a,13.0,400,c.dim),
+            Display::Ready(Outcome::Unavailable)=>ui.center(tr("Text recognition is unavailable for this picture"),a,13.0,400,c.dim)
+        }
+        return;
+    }
+    if let Some(preview) = st.clip_qr.as_ref().filter(|p| p.target.active(st)) {
+        draw_qr(ui, &preview.code, a);
+        return;
+    }
     if let Some(p) = i.face() {
         // The small one stands in until the large one is there.
         let large = st.icon(&format!("{BIG}{p}"));
@@ -341,22 +386,15 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
             Some(col) => {
                 ui.p.fill(a, 12.0, col);
                 let ink = if col.luminance() > 0.4 { smooth_core::color::Color::BLACK } else { smooth_core::color::Color::WHITE };
-                ui.p.verbatim(|| ui.center(t.trim(), a, 22.0, 600, ink));
+                ui.center(t.trim(), a, 22.0, 600, ink);
             }
             None if i.link().is_some() => {
                 let (t, w) = (t.trim(), a.w - 24.0);
-                let code = smooth_core::qr::code(t).filter(|_| st.peek);
-                let h = ui.p.height(t, 12.5, 400, w).min(if code.is_some() { 36.0 } else { 120.0 });
-                // For the camera of a phone, so as large as there is room for.
-                let mark = if code.is_some() { (a.h - 16.0 - 24.0 - 4.0 - h).clamp(72.0, 300.0) } else { 72.0 };
-                let mut a = a.center(w, mark + 16.0 + 24.0 + 4.0 + h);
-                let at = a.cut_top(mark).center(mark, mark);
-                match code {
-                    Some(q) => squares(ui, &q, at),
-                    None => tile(ui, i, at, 20.0),
-                }
+                let h = ui.p.height(t, 12.5, 400, w).min(120.0);
+                let mut a = a.center(w, 72.0 + 16.0 + 24.0 + 4.0 + h);
+                tile(ui, i, a.cut_top(72.0).center(72.0, 72.0), 20.0);
                 a.cut_top(16.0);
-                let site = title(i);
+                let site = title(i,ui.st.cfg.alerts.mask_codes);
                 ui.center(site.split(['/', '?', '#']).next().unwrap_or(&site), a.cut_top(24.0), 17.0, 600, c.text);
                 a.cut_top(4.0);
                 ui.p.clip(a);
@@ -365,15 +403,15 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
             }
             // A few words get the whole place.
             None if t.trim().chars().count() <= 90 && t.trim().lines().count() <= 3 => {
-                let (t, w, size) = (t.trim(), a.w - 24.0, if st.peek { 26.0 } else { 19.0 });
-                let h = ui.p.height(t, size, 400, w).min(a.h);
-                ui.p.verbatim(|| ui.p.text(t, a.center(w, h + 2.0), TextStyle { size, weight: 400, align: Align::Center, color: c.text, wrap: true }));
+                let (t, w) = (t.trim(), a.w - 24.0);
+                let h = ui.p.height(t, 19.0, 400, w).min(a.h);
+                ui.p.text(t, a.center(w, h + 2.0), TextStyle { size: 19.0, weight: 400, align: Align::Center, color: c.text, wrap: true });
             }
             None => {
                 let a = a.inset(3.0, 2.0);
-                let t: String = t.trim_matches(['\r', '\n']).replace('\t', "    ").chars().take(if st.peek { 5000 } else { 1600 }).collect();
+                let t: String = t.trim_matches(['\r', '\n']).replace('\t', "    ").chars().take(1600).collect();
                 ui.p.clip(a);
-                ui.p.verbatim(|| ui.p.text(&t, a, TextStyle { size: 13.0, weight: 400, align: Align::Left, color: c.text, wrap: true }));
+                ui.p.text(&t, a, TextStyle { size: 13.0, weight: 400, align: Align::Left, color: c.text, wrap: true });
                 ui.p.unclip();
             }
         },
@@ -385,31 +423,37 @@ fn closer(ui: &mut Ui, i: &StashItem, a: Rect) {
                 let mut r = a.cut_top(30.0);
                 ui.picture(&IconRef::File(f.clone()), r.cut_left(24.0).center(22.0, 22.0));
                 r.cut_left(9.0);
-                ui.p.verbatim(|| ui.text(base(f), r, 12.5, 400, c.text));
+                ui.text(base(f), r, 12.5, 400, c.text);
             }
         }
         _ => tile(ui, i, a.center(96.0, 96.0), 22.0),
     }
 }
-/// A QR code, dark on light in every look: some cameras want it that way.
-fn squares(ui: &Ui, q: &Code, a: Rect) {
+/// Keep the entire four-module quiet zone and use the same integer-sized
+/// squares in light and dark themes. Do not show an unreadably small pattern.
+fn draw_qr(ui: &mut Ui, code: &smooth_core::qr::Code, a: Rect) {
     use smooth_core::color::Color;
-    // With the empty edge that belongs to it.
-    let k = a.w / (q.size + 8) as f32;
-    ui.p.fill(a, 14.0, Color::WHITE);
-    for y in 0..q.size {
+    let width = (code.size + 8) as f32;
+    let cell = (a.w.min(a.h).min(300.0) / width).floor();
+    if cell < 2.0 {
+        ui.center(tr("Not enough room for a readable QR code"), a, 12.5, 400, ui.c.dim);
+        return;
+    }
+    let area = a.center(cell * width, cell * width);
+    ui.p.fill(area, 0.0, Color::WHITE);
+    for y in 0..code.size {
         let mut x = 0;
-        while x < q.size {
-            let run = (x..q.size).take_while(|x| q.dark(*x, y)).count();
+        while x < code.size {
+            let run = (x..code.size).take_while(|x| code.dark(*x, y)).count();
             if run > 0 {
-                // A little too large, so that no light comes through between two of them.
-                let run = rect(a.x + (x + 4) as f32 * k, a.y + (y + 4) as f32 * k, run as f32 * k + 0.2, k + 0.2);
-                ui.p.fill(ui.fixed(run, a), 0.0, Color::BLACK);
+                ui.p.fill(rect(area.x + (x + 4) as f32 * cell, area.y + (y + 4) as f32 * cell,
+                    run as f32 * cell, cell), 0.0, Color::BLACK);
             }
             x += run + 1;
         }
     }
 }
+
 /// A picture as large as fits, but a small one is not blown up much.
 fn framed(ui: &Ui, b: &smooth_compose::Bitmap, a: Rect) {
     let (w, h) = (b.w as f32, b.h as f32);
@@ -422,7 +466,7 @@ fn framed(ui: &Ui, b: &smooth_compose::Bitmap, a: Rect) {
 
 const SHOT_W: f32 = 380.0;
 const SHOT_PAD: f32 = 10.0;
-const SHOT_FOOT: f32 = 40.0;
+const SHOT_FOOT: f32 = 52.0;
 
 fn shot_item(st: &State) -> Option<&StashItem> {
     st.stash.get(st.shot?.id)
@@ -439,33 +483,212 @@ pub fn shot(ui: &mut Ui) {
     let mut a = ui.p.area().inset(SHOT_PAD, SHOT_PAD);
     let mut foot = a.cut_bottom(SHOT_FOOT);
     a.cut_bottom(8.0);
-    ui.plate(a, 18.0, c.well);
+    ui.p.fill(a, 18.0, c.well);
     if let Some(b) = st.icon(&format!("{BIG}{p}")) {
         let (w, h) = (b.w as f32, b.h as f32);
         let k = (a.w / w).min(a.h / h).min(2.0);
         let r = a.center(w * k, h * k);
         ui.p.image(&b, r, if r.h > a.h - 2.0 && r.w > a.w - 2.0 { 18.0 } else { 6.0 }, 1.0);
     }
-    let s = ui.spot(a, &pair(tr("Screenshot"), tr("Draw on it")), 18.0, Act::Edit(p.into()));
+    let s = ui.spot(a, &format!("{}: {}", tr("Screenshot"), tr("Edit a copy")), 18.0, Act::Edit(p.into()));
     s.alt = Act::Open(What::Menu(Menu::Stash(i.id)));
     s.take = Some(i.id);
     // Light over it would only dull the picture.
     s.glow = None;
-    let keep = if i.pinned { (g::UNPIN, tr("Unpin")) } else { (g::PIN, tr("Keep")) };
-    let read = (st.reads == Some(true)).then(|| (g::TEXT, tr("Copy the text in it"), Act::Words(p.into())));
     for (glyph, label, act) in [
         (g::DELETE, tr("Delete"), Act::StashDelete(i.id)),
-        (keep.0, keep.1, Act::StashPin(i.id)),
+        (g::WINDOW,tr("Open"),Act::Url(p.into())),
         (g::FOLDER, tr("Show in folder"), Act::Reveal(p.into())),
-        (g::EDIT, tr("Draw on it"), Act::Edit(p.into())),
-    ]
-    .into_iter()
-    .chain(read)
-    {
-        ui.icon_button(foot.cut_right(36.0).center(34.0, 34.0), glyph, label, act);
+        (g::EDIT, tr("Edit a copy"), Act::Edit(p.into())),
+    ] {
+        ui.icon_button(foot.cut_right(48.0).center(46.0, 48.0), glyph, label, act);
     }
     foot.cut_left(8.0);
     foot.cut_right(4.0);
     ui.text(tr("Drag it anywhere"), rect(foot.x, foot.y + 3.0, foot.w, 19.0), 13.0, 600, c.text);
-    ui.text(&about(i), rect(foot.x, foot.y + 21.0, foot.w, 16.0), 11.5, 400, c.dim);
+    ui.text(&about(i,ui.st.cfg.alerts.mask_codes), rect(foot.x, foot.y + 21.0, foot.w, 16.0), 11.5, 400, c.dim);
+}
+
+#[cfg(test)]
+mod row_review_tests {
+    use super::*;
+    use smooth_core::config::Config;
+    use smooth_platform::util::SystemLook;
+    fn state()->State{
+        State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En})
+    }
+    fn item(kind:StashKind,pinned:bool)->StashItem{
+        StashItem{id:19,at:1,pinned,kind,picture:None}
+    }
+
+    #[test]
+    fn stable_strip_has_fixed_nonoverlapping_targets_and_narrow_fallback(){
+        assert!(row_action_strip(rect(0.0,0.0,309.0,50.0)).is_none());
+        assert!(row_action_strip(rect(0.0,0.0,400.0,30.0)).is_none());
+        let q=rect(14.0,20.0,410.0,50.0);
+        let buttons=row_action_strip(q).unwrap();
+        for r in buttons{
+            assert!(r.w==46.0 && r.h==48.0 && r.x>=q.x && r.right()<=q.right() && r.y>=q.y && r.bottom()<=q.bottom());
+        }
+        assert!(buttons[0].right()<=buttons[1].x );
+        for p in [false,true]{
+            let ordinary=item(StashKind::Text("fixture".into()),p);
+            assert!(matches!(row_commands(&ordinary),[None,Some(Act::StashDelete(19))]));
+        }
+        let otp=item(StashKind::Code{code:"fixture".into(),from:"fixture".into()},true);
+        assert!(matches!(row_commands(&otp),[None,Some(Act::StashDelete(19))]));
+        let image=item(StashKind::Image("image.png".into()),false);
+        assert!(matches!(row_commands(&image),[Some(Act::Url(_)),Some(Act::StashDelete(19))]));
+    }
+
+    #[test]
+    fn clear_button_is_only_a_live_complete_unfiltered_history_snapshot(){
+        let mut st=state();
+        let now=Instant::now();
+        st.stash.push(StashKind::Text("kept fixture".into()),1,None);
+        let keep=st.stash.items[0].id;
+        assert!(st.stash.set_pinned(keep,true));
+        st.stash.push(StashKind::Text("recent fixture".into()),2,None);
+        let recent=st.stash.items[0].id;
+        st.clips=st.stash.find("",Sort::All);
+        assert_eq!(clear_snapshot(&st,now),Some(vec![recent]));
+        let complete=st.clips.clone();
+        st.clips.retain(|id|*id!=keep);
+        assert!(clear_snapshot(&st,now).is_none(),"even a hidden kept row invalidates a supposedly complete All view");
+        st.clips=complete.clone();st.clips.push(recent);
+        assert!(clear_snapshot(&st,now).is_none(),"duplicate displayed ID");
+        st.clips=complete;
+        let command=Act::StashClearSnapshot(vec![recent]);
+        assert!(action_available(&st,&command));
+        st.sort=Sort::Texts;
+        assert!(clear_snapshot(&st,now).is_none());
+        assert!(!action_available(&st,&command));
+        st.sort=Sort::All;
+        st.drafts.insert(Field::Clips,smooth_core::edit::TextBox::new("fixture"));
+        assert!(clear_snapshot(&st,now).is_none());
+        st.drafts.remove(&Field::Clips);
+        st.stash.push(StashKind::Text("new fixture".into()),3,None);
+        let added=st.stash.items[0].id;
+        st.clips=st.stash.find("",Sort::All);
+        assert!(!action_available(&st,&command),"a newly copied item invalidates the rendered clear");
+        st.clips.retain(|id|*id!=added);
+        assert!(clear_snapshot(&st,now).is_none(),"a live unpinned item hidden by stale list cannot be swept");
+        st.stash.set_pinned(recent,true);
+        st.stash.set_pinned(added,true);
+        st.clips=st.stash.find("",Sort::All);
+        assert!(clear_snapshot(&st,now).is_none());
+        let (code,_)=st.stash.offer_notification_code("fixture-auth".into(),"fixture".into(),4,4,now,false).unwrap();
+        st.clips=st.stash.find("",Sort::All);
+        assert_eq!(clear_snapshot(&st,now),Some(vec![code]));
+        assert!(clear_snapshot(&st,now+smooth_core::stash::Stash::CODE_TTL).is_none());
+        for &lang in Lang::ALL {assert!(!clear_label(lang).is_empty());}
+        assert_eq!(clear_label(Lang::Ru),"Очистить незакреплённое");
+    }
+
+    #[test]
+    fn duplicate_legacy_id_disables_shared_copy_delete_pin_and_menu(){
+        let mut st=state();
+        st.stash.push(StashKind::Text("kept fixture".into()),1,None);
+        let id=st.stash.items[0].id;
+        st.stash.set_pinned(id,true);
+        let mut same=st.stash.items[0].clone();
+        same.kind=StashKind::Text("other fixture".into());same.pinned=false;
+        st.stash.items.push(same);
+        st.clips=vec![id];
+        for act in [Act::StashCopy(id),Act::Paste(id),Act::StashDelete(id),Act::StashPin(id),
+            Act::StashSetPinned(id,false),Act::Open(What::Menu(Menu::Stash(id)))]{
+            assert!(!action_available(&st,&act));
+        }
+        assert!(clear_snapshot(&st,Instant::now()).is_none());
+        assert!(st.stash.live_items(Instant::now()).is_empty());
+    }
+
+    #[test]
+    #[ignore="Windows native offscreen QR preview and controls; run alone"]
+    fn clipboard_qr_adds_only_a_bound_button_to_the_existing_link_detail() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::clipboard_qr_adds_only_a_bound_button_to_the_existing_link_detail")) { return Ok(()); }
+        use windows::Win32::System::WinRT::*;
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+        let gfx = smooth_compose::Gfx::new()?;
+        let mut st = state();
+        let link = "https://example.test/fixture";
+        st.stash.push(StashKind::Text(link.into()), 1, None);
+        let id = st.stash.items[0].id;
+        st.clips = vec![id];
+        st.selected = 0;
+        let target = crate::clips::QrTarget::for_item(st.stash.get(id).unwrap()).unwrap();
+        let mut old = None;
+        for (enabled, show) in [(false, false), (true, false), (true, true), (false, true)] {
+            st.cfg.feeds.clipboard = enabled;
+            st.clip_qr = show.then(|| crate::clips::QrPreview { target: target.clone(), code: smooth_core::qr::code(link).unwrap() });
+            gfx.offscreen(340, 380, 1.0, |p| {
+                let mut ui = Ui::new(p, &st, Ctx { apps: 0, monitor: 0, w: 340.0, h: 380.0 });
+                closer(&mut ui, st.stash.get(id).unwrap(), rect(0.0, 0.0, 320.0, 360.0));
+                let delete = ui.out.spots.iter().find(|s| matches!(s.act, Act::StashDelete(i) if i == id)).unwrap().r;
+                if let Some(before) = old {
+                    assert_eq!((delete.x, delete.y, delete.w, delete.h), before);
+                } else {
+                    old = Some((delete.x, delete.y, delete.w, delete.h));
+                }
+                let button = ui.out.spots.iter().find(|s| matches!(&s.act, Act::StashQr(k, on) if k == &target && *on != show));
+                assert_eq!(button.is_some(), enabled);
+                if let Some(button) = button {
+                    assert!(button.r.right() <= delete.x && !button.label.contains(link));
+                    assert!(crate::search_identity::activation_key(&button.act, None).is_some());
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore="Windows native offscreen clipboard row geometry; run alone"]
+    fn private_clipboard_row_controls_and_clear_geometry()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::private_clipboard_row_controls_and_clear_geometry")){return Ok(());}
+        use smooth_compose::Gfx;
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>() as u32,threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=Gfx::new()?;
+        let mut st=state();
+        st.stash.push(StashKind::Text("ordinary synthetic fixture".into()),1,None);
+        let id=st.stash.items[0].id;
+        let (code,_)=st.stash.offer_notification_code("synthetic-offer".into(),"fixture".into(),2,2,Instant::now(),false).unwrap();
+        st.clips=st.stash.find("",Sort::All);
+        st.selected=0;
+        for (width,wide) in [(450,true),(290,false)]{
+            gfx.offscreen(width,220,1.0,|p|{
+                let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:0,w:width as f32,h:220.0});
+                body(&mut ui);
+                let normal=ui.out.spots.iter().find(|s|matches!(s.act,Act::StashCopy(x) if x==id)).unwrap();
+                let otp=ui.out.spots.iter().find(|s|matches!(s.act,Act::StashCopy(x) if x==code)&&matches!(s.role,Role::Radio(_))).unwrap();
+                assert_eq!(normal.take,Some(id));assert!(otp.take.is_none());
+                let controls:Vec<_>=ui.out.spots.iter().filter(|s|matches!(s.act,Act::StashCopy(_)|Act::StashSetPinned(..)|Act::StashDelete(_)) && s.role==Role::Button).collect();
+                assert_eq!(controls.len(),if wide{2}else{0});
+                for button in controls{
+                    assert!(button.take.is_none() && button.drag.is_none());
+                    assert!(button.detail.starts_with('#'));
+                    let parent=match &button.act{
+                        Act::StashCopy(x)|Act::StashDelete(x) if *x==code=>otp,
+                        _=>normal,
+                    };
+                    assert!(button.r.x>=parent.r.x && button.r.right()<=parent.r.right() && button.r.y>=parent.r.y && button.r.bottom()<=parent.r.bottom());
+                    assert!(!matches!(button.act,Act::StashSetPinned(x,_) if x==code));
+                }
+            })?;
+        }
+        gfx.offscreen(800,620,1.0,|p|{
+            let mut ui=Ui::new(p,&st,Ctx{apps:0,monitor:0,w:800.0,h:620.0});
+            draw(&mut ui);
+            let ids=st.stash.clear_snapshot().unwrap();
+            let controls:Vec<_>=ui.out.spots.iter().filter(|s|matches!(&s.act,Act::StashClearSnapshot(x) if x==&ids)).collect();
+            assert_eq!(controls.len(),1);
+            assert_eq!(controls[0].role,Role::Button);
+            assert_eq!(controls[0].label,clear_label(smooth_core::i18n::language()));
+            let field=ui.out.edits.iter().find(|x|x.0==Field::Clips).unwrap();
+            assert!(controls[0].r.right()<field.1.x,"clear and search cannot overlap");
+        })?;
+        Ok(())
+    }
 }

@@ -9,11 +9,18 @@ permissions: {}
 env:
   TAG: ${{ github.ref_name }}
 
+concurrency:
+  group: smooth-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   # Everything that runs code of others, such as the build scripts of libraries, happens here and may only read.
   build:
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: windows-latest
+    if: github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref_type == 'tag'
+    runs-on: windows-2022
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: '0'
     permissions:
       contents: read
     defaults:
@@ -23,8 +30,17 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: The tag, the program and the changelog agree
+      - name: The tag, source, program and changelog agree
         run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$GITHUB_REF" = "refs/tags/$TAG"
+          checked_out="$(git rev-parse 'HEAD^{commit}')"
+          remote="$(git ls-remote --exit-code origin "$GITHUB_REF" "$GITHUB_REF^{}")"
+          direct="$(awk -v ref="$GITHUB_REF" '$2 == ref { print $1 }' <<<"$remote")"
+          peeled="$(awk -v ref="$GITHUB_REF^{}" '$2 == ref { print $1 }' <<<"$remote")"
+          test -n "$direct"
+          test "${peeled:-$direct}" = "$checked_out"
           test ! -f crates/shell/src/files.rs
           test -f crates/shell/src/notebook.rs
           test -f crates/shell/src/views/notebook.rs
@@ -33,19 +49,56 @@ jobs:
           test ! -f crates/shell/src/views/phone.rs
           test ! -f crates/shell/src/channel.rs
           test ! -d crates/shell/notes
-          ! grep -Eq 'mod (inbox|telegram|phone|files);' crates/shell/src/{main,views/mod}.rs
-          ! grep -Fq -- "--gallery" crates/shell/src/main.rs
+          must_be_absent() {
+            local rc=0
+            grep "$@" || rc=$?
+            test "$rc" = 1
+          }
+          must_be_absent -Eq 'mod (inbox|telegram|phone|files);' crates/shell/src/{main,views/mod}.rs
+          must_be_absent -Fq -- "--gallery" crates/shell/src/main.rs
           v="${TAG#v}"
           grep -qx "version = \"$v\"" Cargo.toml
           awk -v v="$v" '/^## /{on = (index($2, "[" v "](") == 1)} on && !/^## /' CHANGELOG.md > notes.md
           grep -q '[^[:space:]]' notes.md
-      - run: rustup update stable --no-self-update && rustup default stable
-      - run: LOCALAPPDATA="$RUNNER_TEMP/smooth-tests" cargo test --workspace --locked -- --test-threads=1
-      - run: cargo build --release --locked --no-default-features -p smooth-shell
-      - name: It says what it should
-        run: test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth ${TAG#v}"
-      - run: mkdir out && cp target/release/smooth.exe notes.md out && cd out && sha256sum -t smooth.exe > SHA256SUMS.txt
-      - uses: actions/upload-artifact@v4
+      - name: Prepare pinned Windows MSVC toolchain
+        run: |
+          rustup toolchain install 1.90.0-x86_64-pc-windows-msvc --profile minimal --no-self-update
+          rustc +1.90.0-x86_64-pc-windows-msvc --version
+      - name: Check Windows x64 targets
+        run: cargo +1.90.0-x86_64-pc-windows-msvc check --target x86_64-pc-windows-msvc --workspace --all-targets --locked --no-default-features --jobs 2
+      - name: Run default tests in an isolated profile
+        run: SMOOTH_HOME="$RUNNER_TEMP/smooth-release-tests" cargo +1.90.0-x86_64-pc-windows-msvc test --target x86_64-pc-windows-msvc --workspace --locked --no-default-features --jobs 2 -- --test-threads=1
+      - name: Build Windows x64
+        run: cargo +1.90.0-x86_64-pc-windows-msvc build --target x86_64-pc-windows-msvc --release --locked --no-default-features --jobs 2 -p smooth-shell
+      - name: Require a bounded AMD64 PE32+ executable before running it
+        shell: pwsh
+        run: |
+          $stream = [System.IO.File]::OpenRead((Join-Path $PWD 'target/x86_64-pc-windows-msvc/release/smooth.exe'))
+          try {
+            if ($stream.Length -lt 64 -or $stream.Length -gt 67108864) { throw 'Unexpected updater asset size' }
+            $reader = [System.IO.BinaryReader]::new($stream)
+            if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Missing DOS signature' }
+            $stream.Position = 60
+            $offset = [long]$reader.ReadUInt32()
+            if ($offset -lt 64 -or $offset -gt ($stream.Length - 26)) { throw 'PE offset outside file' }
+            $stream.Position = $offset
+            if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne 0x8664) { throw 'Expected AMD64 PE' }
+            $stream.Position = $offset + 24
+            if ($reader.ReadUInt16() -ne 0x020b) { throw 'Expected PE32+' }
+          } finally {
+            $stream.Dispose()
+          }
+      - name: Verify the binary's embedded version
+        run: test "$(target/x86_64-pc-windows-msvc/release/smooth.exe --version | tr -d '\r')" = "Smooth ${TAG#v}"
+      - name: Stage the binary, checksum and source receipt
+        run: |
+          set -euo pipefail
+          mkdir out
+          cp target/x86_64-pc-windows-msvc/release/smooth.exe notes.md out/
+          git rev-parse 'HEAD^{commit}' 'HEAD^{tree}' > out/SOURCE.txt
+          cd out
+          sha256sum -b smooth.exe > SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release
           path: out
@@ -55,6 +108,7 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       id-token: write
@@ -66,15 +120,35 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: release
           path: out
-      - run: sha256sum --check --strict SHA256SUMS.txt
-        working-directory: out
+      - name: Verify the staged source receipt and binary
+        run: |
+          set -euo pipefail
+          git rev-parse 'HEAD^{commit}' 'HEAD^{tree}' | cmp - out/SOURCE.txt
+          cd out
+          bytes="$(wc -c < smooth.exe)"
+          test "$bytes" -ge 64
+          test "$bytes" -le 67108864
+          sha256sum -b smooth.exe | cmp - SHA256SUMS.txt
+          sha256sum --check --strict SHA256SUMS.txt
       - name: Attest build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: out/smooth.exe
       # Running copies look for a file of this name, and compare it with the sum GitHub keeps.
-      - run: gh release create "$TAG" out/smooth.exe out/SHA256SUMS.txt --verify-tag --draft --title "Smooth-zfr ${TAG#v}" --notes-file out/notes.md
+      - name: Recheck the remote tag and create only a draft
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$GITHUB_REF" = "refs/tags/$TAG"
+          checked_out="$(git rev-parse 'HEAD^{commit}')"
+          remote="$(git ls-remote --exit-code origin "$GITHUB_REF" "$GITHUB_REF^{}")"
+          direct="$(awk -v ref="$GITHUB_REF" '$2 == ref { print $1 }' <<<"$remote")"
+          peeled="$(awk -v ref="$GITHUB_REF^{}" '$2 == ref { print $1 }' <<<"$remote")"
+          test -n "$direct"
+          test "${peeled:-$direct}" = "$checked_out"
+          git rev-parse 'HEAD^{commit}' 'HEAD^{tree}' | cmp - out/SOURCE.txt
+          gh release create "$TAG" out/smooth.exe out/SHA256SUMS.txt --verify-tag --draft --title "Smooth-zfr ${TAG#v}" --notes-file out/notes.md

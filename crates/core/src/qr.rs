@@ -1,3 +1,4 @@
+//! From Smooth v0.7.1, commit b39194d1 (fursonek and Danick), GPL-3.0.
 //! A QR code for a short text, by ISO/IEC 18004: bytes, the lowest level of error correction, versions 1 to 20.
 //! Read from a clean screen it needs no more, and the smaller code is easier to catch.
 
