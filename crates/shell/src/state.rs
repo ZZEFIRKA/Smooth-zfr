@@ -187,6 +187,8 @@ pub enum ColourSetting {
 }
 
 impl ColourSetting {
+    const ALL: [Self; 6] = [Self::Panel, Self::Glass, Self::Accent, Self::Shadow, Self::Outline, Self::Bar];
+
     pub fn stored(self, c: &Config) -> &str {
         match self {
             Self::Glass => &c.look.background,
@@ -221,8 +223,8 @@ impl ColourSetting {
         Color::parse(self.stored(&s.cfg)).unwrap_or_else(|| self.automatic(s))
     }
     pub fn channels(self,s:&State)->(f32,f32,f32) {
-        if let Some((key,hex,hsl))=&s.colour_edit {
-            if *key==self && self.stored(&s.cfg)==hex { return *hsl; }
+        if let Some(edit) = &s.colour_edits[self as usize] {
+            if self.stored(&s.cfg) == edit.hex { return edit.hsl; }
         }
         self.color(s).hsl()
     }
@@ -231,10 +233,16 @@ impl ColourSetting {
         let value=v.clamp(0.,1.);
         match axis {0=>hsl.0=value*360.,1=>hsl.1=value,_=>hsl.2=value}
         let hex=Color::from_hsl(hsl.0,hsl.1,hsl.2).hex();
-        // Retain hue at zero saturation and avoid RGB rounding drift during a drag.
-        s.colour_edit=Some((self,hex.clone(),hsl));
+        // RGB cannot encode every HSL choice (black, grey or rounding).
+        // Keep the precision local to this picker, not just the last picker.
+        s.colour_edits[self as usize] = Some(ColourEdit { hex: hex.clone(), hsl });
         hex
     }
+}
+
+struct ColourEdit {
+    hex: String,
+    hsl: (f32, f32, f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -583,6 +591,7 @@ pub enum Act {
     SettingsChoice(SettingsChoice),
     SettingsLanguage(Lang),
     SettingsColour(ColourSetting, String),
+    ApplyAppearance(Rc<smooth_core::config::Appearance>),
     SettingsHue(ColourSetting),
     SettingsGrip,
     HeadsetControlSettings,
@@ -911,7 +920,7 @@ pub struct State {
     pub diagnostics: crate::diagnostics::Diagnostics,
     pub choosing_project: bool,
     pub advanced_look:bool,
-    pub colour_edit: Option<(ColourSetting,String,(f32,f32,f32))>,
+    colour_edits: [Option<ColourEdit>; ColourSetting::ALL.len()],
     pub settings_choice: Option<SettingsChoice>,
     pub status_selected: Option<smooth_core::status_order::Item>,
     pub workspace_observation:Option<smooth_core::workspace_suggestions::Observation>,
@@ -1231,7 +1240,7 @@ impl State {
             diagnostics: Default::default(),
             choosing_project: false,
             advanced_look:false,
-            colour_edit: None,
+            colour_edits: Default::default(),
             settings_choice: None,
             status_selected: None,
             workspace_observation:None,
@@ -1483,6 +1492,23 @@ impl State {
         self.clear_panel_merge_source();
         self.panel_merge_source=smooth_core::panel_merge::Selection::bind(&self.cfg.bar,id,self.panel_merge_preview_revision);
     }
+    pub(crate) fn clear_colour_edit(&mut self, key: ColourSetting) {
+        self.colour_edits[key as usize] = None;
+    }
+    pub(crate) fn clear_colour_edits(&mut self) {
+        self.colour_edits = Default::default();
+    }
+    pub(crate) fn retain_current_colour_edits(&mut self) {
+        // Retire changed RGB values at each settings transaction, even if a
+        // later transaction changes the value back to the same hex.
+        for key in ColourSetting::ALL {
+            let edit = &mut self.colour_edits[key as usize];
+            if edit.as_ref().is_some_and(|e| key.stored(&self.cfg) != e.hex) {
+                *edit = None;
+            }
+        }
+    }
+
     pub fn retire_theme_share(&mut self) {
         self.settings_file.retire_view();
         self.theme_share_revisions.retire_all();
@@ -2517,6 +2543,61 @@ mod tests {
             k.put(&mut st.cfg,hex);
             assert_eq!(k.channels(&st),expected);
         }
+    }
+    #[test]
+    fn hsl_edits_are_independent_across_colour_pickers() {
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let panel = ColourSetting::Panel;
+        let bar = ColourSetting::Bar;
+        panel.put(&mut st.cfg, "#000000".into());
+        bar.put(&mut st.cfg, "#000000".into());
+        let before = st.cfg.clone();
+        let adjust = |st: &mut State, key: ColourSetting, axis, value| {
+            let hex = key.adjust(st, axis, value);
+            key.put(&mut st.cfg, hex);
+            st.retain_current_colour_edits();
+        };
+        adjust(&mut st, panel, 0, 0.75);
+        adjust(&mut st, panel, 1, 0.25);
+        adjust(&mut st, bar, 0, 0.5);
+        adjust(&mut st, bar, 1, 0.75);
+        assert!(st.cfg == before, "latent hue/saturation must not modify the RGB profile");
+        assert_eq!(panel.channels(&st), (270., 0.25, 0.));
+        assert_eq!(bar.channels(&st), (180., 0.75, 0.));
+
+        // Re-selecting the same black swatch authoritatively resets just Bar.
+        st.clear_colour_edit(bar);
+        bar.put(&mut st.cfg, "#000000".into());
+        st.retain_current_colour_edits();
+        assert_eq!(bar.channels(&st), (0., 0., 0.));
+        adjust(&mut st, panel, 2, 0.5);
+        assert_eq!(panel.channels(&st), (270., 0.25, 0.5));
+        assert_ne!(panel.stored(&st.cfg), "#808080", "raising lightness must use the chosen violet");
+    }
+    #[test]
+    fn hsl_edit_intent_retires_on_rgb_aba_and_context_replacement() {
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        let panel = ColourSetting::Panel;
+        let bar = ColourSetting::Bar;
+        for (key, hue) in [(panel, 0.75), (bar, 0.5)] {
+            key.put(&mut st.cfg, "#000000".into());
+            let hex = key.adjust(&mut st, 0, hue);
+            key.put(&mut st.cfg, hex);
+            st.retain_current_colour_edits();
+        }
+        panel.put(&mut st.cfg, "#ffffff".into());
+        st.retain_current_colour_edits();
+        panel.put(&mut st.cfg, "#000000".into());
+        st.retain_current_colour_edits();
+        assert_eq!(panel.channels(&st), (0., 0., 0.));
+        assert_eq!(bar.channels(&st), (180., 0., 0.));
+
+        // A theme or workspace transaction can replace the full context
+        // without changing the saved hex. Its old transient intent must go.
+        let before = st.cfg.clone();
+        st.clear_colour_edits();
+        assert!(st.cfg == before);
+        assert_eq!(bar.channels(&st), (0., 0., 0.));
     }
     #[test]
     fn mixer_actions_bind_exact_flow_id_generation_and_explicit_routing_opt_in(){

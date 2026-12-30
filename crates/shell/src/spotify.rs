@@ -1051,7 +1051,7 @@ impl VolumeRequest{
         view_epoch()==self.view&&self.auth.is_some()&&self.until.is_some_and(|t|std::time::Instant::now()<t)&&accepts(&self.source)&&!crate::spotify_web::login_pending()&&crate::spotify_web::connection()==self.auth
     }
 }
-use std::sync::{Mutex,OnceLock,mpsc::{Sender,channel},atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}};
+use std::sync::{Mutex,OnceLock,mpsc::{Sender,channel},atomic::{AtomicU64, Ordering::SeqCst}};
 static CONTROL:Scope=Scope::new();
 static VIEW:AtomicU64=AtomicU64::new(1);
 static WEB_VOLUME:Mutex<Latest<VolumeRequest>>=Mutex::new(Latest::new());
@@ -1103,7 +1103,37 @@ fn action_done(link:&crate::jobs::Link,t:ActionTicket,note:Option<String>){
     ACTION_SLOT.lock().unwrap().finish(t);
     if view_epoch()==t.view{link.send(crate::jobs::Msg::SpotifyActionDone(t,note));}
 }
-static READING:AtomicBool=AtomicBool::new(false);
+#[derive(Default)]
+struct ReadSlots{automatic:Option<u64>,manual:Option<u64>}
+impl ReadSlots{
+    fn slot(&mut self,manual:bool)->&mut Option<u64>{if manual{&mut self.manual}else{&mut self.automatic}}
+    fn admit(&mut self,view:u64,manual:bool)->bool{
+        let slot=self.slot(manual);
+        if slot.is_some_and(|queued|queued>=view){return false;}
+        *slot=Some(view);true
+    }
+    fn finish(&mut self,view:u64,manual:bool){
+        let slot=self.slot(manual);if *slot==Some(view){*slot=None;}
+    }
+}
+static READING:Mutex<ReadSlots>=Mutex::new(ReadSlots{automatic:None,manual:None});
+
+#[test]
+fn explicit_refresh_is_not_discarded_by_a_queued_automatic_read(){
+    let mut reads=ReadSlots::default();
+    assert!(reads.admit(1,false));
+    assert!(reads.admit(1,true));
+    assert!(!reads.admit(1,false));
+    assert!(!reads.admit(1,true));
+    assert!(reads.admit(2,true));
+    reads.finish(1,true);
+    assert!(!reads.admit(2,true));
+    assert!(!reads.admit(1,true));
+    reads.finish(1,false);
+    assert!(!reads.admit(2,true));
+    reads.finish(2,true);
+    assert!(reads.admit(2,true));
+}
 #[path="spotify_refresh_policy.rs"] mod refresh_policy;
 pub(crate) use refresh_policy::{Cadence,PLAYER_MS};
 use refresh_policy::PlayerDemand;
@@ -1120,7 +1150,6 @@ pub fn rotate_view(source:Option<&Source>)->(u64,Option<Source>){
     let view=VIEW.fetch_add(1,SeqCst)+1;
     let next=source.and_then(|s|CONTROL.remint(s));
     if next.is_none(){CONTROL.set(Mode::Off,true);}
-    READING.store(false,SeqCst);
     (view,next)
 }
 pub fn fresh_observation(seen:std::time::Instant,now:std::time::Instant,max:Duration)->bool{
@@ -1211,7 +1240,8 @@ impl Drop for NavGuard{fn drop(&mut self){NAVIGATION.lock().unwrap().finish(&sel
 fn navigation_current(n:&Navigation)->bool{NAVIGATION.lock().unwrap().current(n)}
 pub(crate) fn navigation_latest(n:&Navigation)->bool{NAVIGATION.lock().unwrap().latest(n)}
 fn navigation_waiting(view:u64,auth:Option<crate::spotify_web::Ticket>)->bool{auth.is_some_and(|a|NAVIGATION.lock().unwrap().waiting(view,a))}
-type CommandJob=(u64,Option<ProviderKey>,Command,Option<ActionTicket>,bool,Option<Navigation>); // true: explicit Refresh
+struct ManualRead(Option<crate::spotify_web::Ticket>);
+type CommandJob=(u64,Option<ProviderKey>,Command,Option<ActionTicket>,Option<ManualRead>,Option<Navigation>);
 fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
     static TX:OnceLock<Sender<CommandJob>>=OnceLock::new();
     TX.get_or_init(||{
@@ -1224,10 +1254,11 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
             let mut desktop_actions=DesktopActions::default();
             let mut recent:Option<RecentPlayer>=None;
             let mut bootstrap=refresh_policy::Bootstrap::new();
-            for (epoch,expected,cmd,action,manual_refresh,nav) in rx {
+            for (epoch,expected,cmd,action,manual,nav) in rx {
+                let manual_refresh=manual.is_some();
                 let _nav_guard=nav.clone().map(NavGuard);
                 if nav.as_ref().is_some_and(|n|!navigation_current(n)){continue;}
-                if matches!(cmd,Command::Read){READING.store(false,SeqCst);}
+                if matches!(cmd,Command::Read){READING.lock().unwrap().finish(epoch,manual_refresh);}
                 let player_only=matches!(cmd,Command::Player(_));
                 // Hold the single slot for the entire actual call, even when
                 // visible demand revokes it or a library command runs first.
@@ -1237,7 +1268,14 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                 if automatic&&action_waiting(epoch){continue;}
                 if let Some(t)=action{if !action_current(t){action_done(&link,t,Some(tr("Spotify command expired. Try again.").into()));continue;}}
                 let connection=crate::spotify_web::connection();
-                let nav_waits=||automatic&&!player_only&&navigation_waiting(epoch,connection);
+                if manual.is_some_and(|read|read.0!=connection){continue;}
+                // Explicit Web Refresh can page the catalogue now. Yield at
+                // the same read boundaries to a newer transport/navigation
+                // intent; never publish its dropped copy over that intent.
+                let yield_read=automatic||(manual_refresh&&connection.is_some());
+                let action_waits=||yield_read&&action_waiting(epoch);
+                let nav_waits=||yield_read&&!player_only&&navigation_waiting(epoch,connection);
+                if action_waits(){continue;}
                 if nav_waits(){continue;}
                 if nav.as_ref().is_some_and(|n|Some(n.auth)!=connection){continue;}
                 if let Command::Player(ticket)=&cmd{if connection!=Some(*ticket)||crate::spotify_web::login_pending(){continue;}}
@@ -1290,7 +1328,7 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                 if let Some(t)=action{if moved||connection.is_none(){action_done(&link,t,Some(tr("Playback moved to another device. Try again.").into()));continue;}}
                 let cmd=if moved{Command::Read}else{cmd};
                 let allowed=||view_epoch()==epoch&&crate::spotify_web::connection()==connection
-                    &&(!automatic||!action_waiting(epoch))&&!boot_expired()&&!priority_waits()&&!nav_waits()&&action.is_none_or(action_current);
+                    &&!action_waits()&&!boot_expired()&&!priority_waits()&&!nav_waits()&&action.is_none_or(action_current);
                 let failure=volume_failure();
                 let read_only=matches!(cmd,Command::Player(_)|Command::Read|Command::Queue|Command::History|Command::Browse(_)|Command::Select(0,..));
                 let mut snap=if let Some(ticket)=connection{
@@ -1339,9 +1377,9 @@ fn worker(link:&crate::jobs::Link)->&'static Sender<CommandJob> {
                 if view_epoch()!=epoch||crate::spotify_web::connection()!=connection{
                     if let Some(t)=action{action_done(&link,t,Some(tr("Playback moved to another device. Try again.").into()));}continue;
                 }
-                // A cancelled automatic pagination cannot wipe a newer visible
+                // A cancelled catalogue read cannot wipe a newer visible
                 // player's proof or cached rows just when the user presses Next.
-                if automatic&&(action_waiting(epoch)||boot_expired()||priority_waits()||nav_waits()){
+                if yield_read&&(action_waits()||boot_expired()||priority_waits()||nav_waits()){
                     // A very large/slow first collection can finish via the
                     // existing exact-account collection preloader. It never
                     // binds a player or grants write authority. It is already
@@ -1395,7 +1433,7 @@ pub fn request_player(link:&crate::jobs::Link){
     if crate::spotify_web::login_pending()||action_waiting(view){return;}
     let lease=PlayerDemand{view,auth:ticket};
     {let mut pending=PLAYER_READING.lock().unwrap();if pending.is_some(){return;}*pending=Some(lease);}
-    if worker(link).send((view,None,Command::Player(ticket),None,false,None)).is_err(){drop(PlayerSlot(lease));}
+    if worker(link).send((view,None,Command::Player(ticket),None,None,None)).is_err(){drop(PlayerSlot(lease));}
 }
 fn request_from(link:&crate::jobs::Link,cmd:Command,expected:Option<ProviderKey>,manual_refresh:bool){
     // All Device writes must pass through the exact, bounded action slot.
@@ -1407,15 +1445,20 @@ fn request_from(link:&crate::jobs::Link,cmd:Command,expected:Option<ProviderKey>
         let more=if let Command::MoreCollection(r)=&cmd{Some(r.clone())}else{None};
         let Some(nav)=NAVIGATION.lock().unwrap().begin(view,auth,more)else{return;};Some(nav)
     }else{if matches!(cmd,Command::MoreCollection(_)){return;}None};
-    if matches!(cmd,Command::Read) && READING.swap(true,SeqCst){return;}
-    if worker(link).send((view,expected,cmd,None,manual_refresh,nav.clone())).is_err(){READING.store(false,SeqCst);if let Some(n)=nav{drop(NavGuard(n));}}
+    let read=matches!(cmd,Command::Read);
+    if read&&!READING.lock().unwrap().admit(view,manual_refresh){return;}
+    let manual=manual_refresh.then(||ManualRead(crate::spotify_web::connection()));
+    if worker(link).send((view,expected,cmd,None,manual,nav.clone())).is_err(){
+        if read{READING.lock().unwrap().finish(view,manual_refresh);}
+        if let Some(n)=nav{drop(NavGuard(n));}
+    }
 }
 pub fn request_action(link:&crate::jobs::Link,cmd:Command,provider:ProviderKey)->Option<ActionTicket>{
     let view=view_epoch();
     if !matches!(cmd,Command::Device(..))||!provider.web||provider.view!=view||crate::spotify_web::login_pending(){return None;}
     let auth=crate::spotify_web::connection()?;
     let action=ACTION_SLOT.lock().unwrap().start(view,Some(auth),std::time::Instant::now())?;
-    if worker(link).send((view,Some(provider),cmd,Some(action),false,None)).is_err(){
+    if worker(link).send((view,Some(provider),cmd,Some(action),None,None)).is_err(){
         ACTION_SLOT.lock().unwrap().finish(action);return None;
     }
     Some(action)

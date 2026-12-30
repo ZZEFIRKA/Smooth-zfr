@@ -1527,8 +1527,7 @@ impl App {
                 }
             }
             Slide::Colour(k, axis) => {
-                let color = k.adjust(&mut self.st, *axis, v);
-                self.settings_colour(*k, color);
+                self.adjust_settings_colour(*k, *axis, v);
             }
         }
     }

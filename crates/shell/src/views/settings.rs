@@ -694,6 +694,7 @@ fn page_rows(l: &mut List, p: Page) {
                 Act::ShowAppAudioRouting(!cfg.general.show_app_audio_routing));
             l.section(tr("Quick settings"));
             l.toggle(tr("Show slider percentages"), tr("Brightness and volume in Quick settings"), cfg.general.quick_slider_percent, |c| c.general.quick_slider_percent ^= true);
+            l.toggle(tr("Show battery saver status"), tr("Only in the Power panel; read-only"), cfg.general.quick_power_saver_status, |c| c.general.quick_power_saver_status ^= true);
             l.toggle(tr("Group brightness slider"),tr("Apply only to supported visible displays; individual sliders remain"),cfg.general.group_brightness,|c|c.general.group_brightness^=true);
             quick_tile_order(l);
             l.section(tr("Windows"));
@@ -2098,8 +2099,7 @@ fn themes(l:&mut List) {
                     l.ui.icon_button(del,g::CLOSE,tr("Delete"),Act::Set(Rc::new(move|c|{c.saved_themes.remove(&key);}))).detail=name.to_string();
                 }
                 l.ui.text(desc,inside,11.5,400,c.dim);
-                let theme=a.clone();
-                let spot=l.ui.spot(action,tr("Apply"),14.,Act::Set(Rc::new(move|c|theme.apply(c))));
+                let spot=l.ui.spot(action,tr("Apply"),14.,Act::ApplyAppearance(Rc::new(a.clone())));
                 spot.role=Role::Radio(active);
                 spot.detail=format!("{name} · {desc}");
                 spot.tip=Some(format!("{name} · {desc}"));
@@ -2114,7 +2114,7 @@ fn themes(l:&mut List) {
             l.ui.button(save,None,tr("Save"),Kind::Normal,Act::SaveTheme);
         }
     }
-    l.button(tr("Reset appearance"),tr("Keep your saved themes and layout"),tr("Reset"),Act::Set(Rc::new(|c|Appearance::default().apply(c))));
+    l.button(tr("Reset appearance"),tr("Keep your saved themes and layout"),tr("Reset"),Act::ApplyAppearance(Rc::new(Appearance::default())));
 }
 
 fn idle_label(mode:IdlePill)->&'static str{
@@ -2922,6 +2922,16 @@ mod tests {
             st.cfg.save_workspace("Desk".into());
             st.drafts.insert(Field::PaletteCode, smooth_core::edit::TextBox::new("SZ1-D-abcdef-_-_-_-_-_"));
             st.cfg.bar.flat_bar=true;
+            let panel_colour = ColourSetting::Panel;
+            let bar_colour = ColourSetting::Bar;
+            for (key, hue, saturation) in [(panel_colour, 0.75, 0.25), (bar_colour, 0.5, 0.75)] {
+                key.put(&mut st.cfg, "#000000".into());
+                for (axis, value) in [(0, hue), (1, saturation)] {
+                    let hex = key.adjust(&mut st, axis, value);
+                    key.put(&mut st.cfg, hex);
+                    st.retain_current_colour_edits();
+                }
+            }
             for (page, choice, label) in [
                 (Page::Look, SettingsChoice::PaletteShare, "Apply"),
                 (Page::About, SettingsChoice::Diagnostics, "Refresh"),
@@ -2931,13 +2941,20 @@ mod tests {
                 (Page::Look, SettingsChoice::Themes, "Apply"),
                 (Page::General, SettingsChoice::Language, "Polski"),
                 (Page::Look, SettingsChoice::Colour(ColourSetting::Glass), "Saturation"),
-                (Page::Look, SettingsChoice::Colour(ColourSetting::Bar), "Saturation"),
+                (Page::Look, SettingsChoice::Colour(panel_colour), "Saturation"),
+                (Page::Look, SettingsChoice::Colour(bar_colour), "Saturation"),
             ] {
                 st.settings_choice = Some(choice);
                 let pixels = gfx.offscreen(410, 1600, 1.0, |p| {
                     let mut ui = Ui::new(p, &st, ctx);
                     body(&mut ui, page);
                     assert!(ui.out.spots.iter().any(|s| s.label == label));
+                    if let SettingsChoice::Colour(key @ (ColourSetting::Panel | ColourSetting::Bar)) = choice {
+                        let (hue, saturation) = if key == panel_colour { ("270°", "25%") } else { ("180°", "75%") };
+                        for (axis, expected) in [(0, hue), (1, saturation)] {
+                            assert!(ui.out.spots.iter().any(|s| matches!(&s.act, Act::Slide(Slide::Colour(k, a)) if *k == key && *a == axis) && s.detail == expected));
+                        }
+                    }
                     assert!(ui.out.spots.iter().all(|s| s.r.w > 0.0 && s.r.x >= 0.0 && s.r.right() <= 410.1));
                 })?;
                 assert!(pixels.chunks_exact(4).any(|p| p[3] > 32));

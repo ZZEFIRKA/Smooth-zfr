@@ -351,6 +351,9 @@ pub struct General {
     /// Optional text in the existing Quick Main sliders, never mixer layout.
     #[serde(skip_serializing_if="quick_slider_percent_off")]
     pub quick_slider_percent: bool,
+    /// Optional read-only Windows battery saver status in the Power header.
+    #[serde(skip_serializing_if="switch_screen_off")]
+    pub quick_power_saver_status: bool,
     /// A separate optional draft/Apply brightness slider for measured displays.
     #[serde(skip_serializing_if="switch_screen_off")]
     pub group_brightness: bool,
@@ -732,6 +735,7 @@ impl Default for General {
             regional_clock_digits: false,
             show_app_audio_routing: false,
             quick_slider_percent: false,
+            quick_power_saver_status: false,
             group_brightness: false,
             pause_wave_on_saver:false,
             quick_tile_order: Default::default(),
@@ -1459,7 +1463,7 @@ impl Config {
             if let Some(calendar)=general.remove("secondary_calendar"){
                 if !matches!(calendar.as_str(),Some("off"|"persian"|"islamic"|"hebrew")){return false;}
             }
-            for reviewed in ["switch_this_screen", "quick_slider_percent", "system_tools_key", "lock_key_hint", "regional_clock_digits", "layout_language_hint", "pause_wave_on_saver", "volume_feedback", "group_brightness", "hibernate_menu", "secondary_calendar_month"] {
+            for reviewed in ["switch_this_screen", "quick_slider_percent", "quick_power_saver_status", "system_tools_key", "lock_key_hint", "regional_clock_digits", "layout_language_hint", "pause_wave_on_saver", "volume_feedback", "group_brightness", "hibernate_menu", "secondary_calendar_month"] {
                 if let Some(extra) = general.remove(reviewed) {
                     if extra.as_bool().is_none() { return false; }
                 }
@@ -1701,6 +1705,28 @@ fn master_volume_feedback_is_default_off_and_strictly_additive(){
     assert!(Config::downgrade_profile(raw.into_bytes()));
     assert!(!Config::downgrade_profile(b"[general]\nvolume_feedback=1\n".to_vec()));
     assert!(!Config::downgrade_profile(b"[bar]\nvolume_feedback=true\n".to_vec()));
+}
+
+#[test]
+fn quick_power_saver_status_is_default_off_and_strictly_additive() {
+    let old = Config::parse("[general]\nmedia_keys=false\npause_wave_on_saver=true\n[bar]\nspotify_only=true\n");
+    assert!(!old.general.quick_power_saver_status);
+    assert!(!toml::to_string(&old).unwrap().contains("quick_power_saver_status"));
+    let mut next = old.clone();
+    next.general.quick_power_saver_status = true;
+    let raw = toml::to_string(&next).unwrap();
+    let mut round = Config::parse(&raw);
+    assert!(round.general.quick_power_saver_status);
+    round.general.quick_power_saver_status = false;
+    assert_eq!(round, old);
+    assert!(Config::downgrade_profile(raw.into_bytes()));
+    for invalid in [
+        "[general]\nquick_power_saver_status=1\n",
+        "[bar]\nquick_power_saver_status=true\n",
+        "[bar.displays.fixture]\nquick_power_saver_status=true\n",
+    ] {
+        assert!(!Config::downgrade_profile(invalid.as_bytes().to_vec()));
+    }
 }
 
 #[test]

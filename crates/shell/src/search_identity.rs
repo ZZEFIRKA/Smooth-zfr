@@ -472,6 +472,11 @@ struct Swatch(String);
 impl std::fmt::Debug for Swatch {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Swatch(<redacted>)")}
 }
+#[derive(Clone,PartialEq)]
+struct ThemeAppearance(std::rc::Rc<smooth_core::config::Appearance>);
+impl std::fmt::Debug for ThemeAppearance {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("ThemeAppearance(<redacted>)")}
+}
 #[derive(Clone,PartialEq,Eq)]
 struct StatusSelection(smooth_core::status_order::Item);
 impl std::fmt::Debug for StatusSelection {
@@ -487,6 +492,7 @@ enum TypedControl {
     Choice(crate::state::SettingsChoice),
     Language(smooth_core::config::Lang),
     Swatch(crate::state::ColourSetting,Swatch),
+    Appearance(ThemeAppearance),
     Hue(crate::state::ColourSetting),
     Page(crate::state::Page),
     Autostart(bool),
@@ -527,6 +533,7 @@ impl TypedControl{
             Act::SettingsChoice(k)=>Self::Choice(*k),
             Act::SettingsLanguage(k)=>Self::Language(*k),
             Act::SettingsColour(k,value)=>Self::Swatch(*k,Swatch(value.clone())),
+            Act::ApplyAppearance(appearance)=>Self::Appearance(ThemeAppearance(appearance.clone())),
             Act::SettingsHue(k)=>Self::Hue(*k),
             Act::Open(What::Settings(p))=>Self::Page(*p),
             Act::Autostart(on)=>Self::Autostart(*on),
@@ -1163,6 +1170,19 @@ mod tests {
 
 }
 
+
+#[test]
+fn appearance_activation_cannot_retarget_a_different_theme_at_the_same_position() {
+    use smooth_core::config::Appearance;
+    use std::rc::Rc;
+    let theme = Act::ApplyAppearance(Rc::new(Appearance::preset(0)));
+    let rebuilt = Act::ApplyAppearance(Rc::new(Appearance::preset(0)));
+    let different = Act::ApplyAppearance(Rc::new(Appearance::preset(5)));
+    let key = activation_key(&theme, None).unwrap();
+    assert_eq!(Some(key.clone()), activation_key(&rebuilt, None));
+    assert_ne!(Some(key), activation_key(&different, None));
+    assert_ne!(press_key(&theme, &Act::None, None), press_key(&different, &Act::None, None));
+}
 
 #[test]
 fn spotify_volume_activation_cannot_retarget_same_position_or_provider() {

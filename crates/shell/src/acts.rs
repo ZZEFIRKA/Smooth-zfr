@@ -436,14 +436,22 @@ impl App {
             Act::ChooseHeadsetControl => self.choose_headsetcontrol(at.monitor),
             Act::ApproveHeadsetControl => self.approve_headsetcontrol(),
             Act::RemoveHeadsetControl => self.remove_headsetcontrol(),
-            Act::SettingsColour(k, hex) => { self.st.colour_edit=None; self.settings_colour(k, hex); }
+            Act::SettingsColour(k, hex) => {
+                self.set_field(None);
+                self.st.clear_colour_edit(k);
+                self.settings_colour(k, hex);
+            }
+            Act::ApplyAppearance(appearance) => {
+                self.st.clear_colour_edits();
+                self.set(|c| appearance.apply(c));
+                self.dirty |= topic::EDIT;
+            }
             Act::SettingsHue(k) => {
                 let (dx, dy) = (at.x - at.from.cx(), at.y - at.from.cy());
                 let r = dx.hypot(dy);
                 if (at.from.w * 0.34..=at.from.w * 0.52).contains(&r) {
                     let turn = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
-                    let hex = k.adjust(&mut self.st, 0, turn);
-                    self.settings_colour(k, hex);
+                    self.adjust_settings_colour(k, 0, turn);
                 }
             }
             Act::Open(What::Menu(m)) => {
@@ -1125,6 +1133,7 @@ impl App {
                         let mut applied=false;
                         self.set(|c|applied=plan.apply(c,rev));
                         if applied {
+                            self.st.clear_colour_edits();
                             self.st.previous_palette=plan.inverse(&self.st.cfg,self.st.theme_share_revisions.get(plan.full()));
                         }
                         self.st.drafts.remove(&Field::Background);
@@ -1135,7 +1144,9 @@ impl App {
                         self.set_field(None);
                         if !crate::views::settings::theme_share_action_current(&self.st,&Act::UndoPalette(undo.clone())){return;}
                         let rev=self.st.theme_share_revisions.get(undo.full());
-                        self.set(|c|{undo.apply(c,rev);});
+                        let mut applied=false;
+                        self.set(|c|applied=undo.apply(c,rev));
+                        if applied { self.st.clear_colour_edits(); }
                         self.st.previous_palette=None;
                         self.st.drafts.remove(&Field::Background);
                         self.dirty|=topic::VIEW;
@@ -1169,14 +1180,18 @@ impl App {
                     // A Settings invocation keeps the sheet open, as before;
                     // a Start/search result closes it.
                     if !matches!(self.panel(),Some(What::Settings(_))) { self.close(true); }
+                    self.st.clear_colour_edits();
                     self.set(|c| c.switch_workspace(&name));
+                    self.dirty |= topic::EDIT;
                 }
             }
             Act::UndoWorkspace => {
                 if self.st.cfg.previous_workspace.is_some(){
                     self.st.dismiss_current_workspace_suggestion();self.st.retire_theme_share();
                     self.st.retire_panel_merge();
+                    self.st.clear_colour_edits();
                     self.set(smooth_core::config::Config::undo_workspace);
+                    self.dirty |= topic::EDIT;
                 }
             }
             Act::SaveWorkspace => self.save_workspace(),
@@ -1819,12 +1834,20 @@ if !matches!(self.panel(),Some(What::Settings(_))){self.expect();self.close(fals
         self.st.settings_choice=Some(SettingsChoice::Themes);
         self.dirty|=topic::VIEW;
     }
-    pub fn settings_colour(&mut self, k: ColourSetting, hex: String) {
+    pub(crate) fn adjust_settings_colour(&mut self, k: ColourSetting, axis: usize, value: f32) {
+        // Finish any exact hex edit before recording the new HSL edit.
         self.set_field(None);
+        let hex = k.adjust(&mut self.st, axis, value);
+        self.settings_colour(k, hex);
+    }
+    fn settings_colour(&mut self, k: ColourSetting, hex: String) {
         if k == ColourSetting::Glass {
             self.st.drafts.insert(Field::Background, TextBox::new(&hex));
         }
         self.set(|c| k.put(c, hex));
+        // A change in the picker can have the same encoded RGB. Repaint its
+        // wheel and sliders without forcing a config save or shell restyle.
+        self.dirty |= topic::EDIT;
     }
 
     /// Fields that hold a setting take effect when they are left.

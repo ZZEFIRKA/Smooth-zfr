@@ -5064,6 +5064,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.st.battery=sample.battery;
             self.dirty|=topic::POWER;
         }
+        if self.st.cfg.general.quick_power_saver_status && self.st.power_saver != sample.saver {
+            self.dirty |= topic::POWER;
+        }
         self.st.power_saver=sample.saver;
         self.saver_wave_changed(was);
     }
@@ -6707,6 +6710,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 if repaired!=candidate{
                     self.st.settings_file.fail(Notice::Changed);self.dirty|=topic::VIEW;return;
                 }
+                self.st.clear_colour_edits();
                 self.set(|c|*c=candidate);
                 let saved=self.flush_config(ConfigFlush::Explicit);
                 self.st.settings_file.finish_apply(plan,&self.st.cfg,saved,command.op==Op::Undo);
@@ -6759,7 +6763,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 // Existing workspace semantics, including one-step layout
                 // undo; no auto-save of a profile or mutation of live pins.
                 let mut applied=false;self.set(|c|{applied=plan.apply_proven(c);});
-                if applied{self.st.retire_theme_share();self.st.retire_panel_merge();self.st.workspace_suggestion_dismissed=Some(plan.dismissed());}
+                if applied{self.st.clear_colour_edits();self.st.retire_theme_share();self.st.retire_panel_merge();self.st.workspace_suggestion_dismissed=Some(plan.dismissed());}
             }
         }
         self.dirty|=topic::VIEW;
@@ -6944,6 +6948,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let saver_was=self.st.pause_wave_for_saver();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        self.st.retain_current_colour_edits();
         if was.bar.disk!=self.st.cfg.bar.disk||was.bar.order.contains(&Island::Disk)!=self.st.cfg.bar.order.contains(&Island::Disk){
             self.st.disk_choice.clear_selection();self.dirty|=topic::DISK_TARGETS;
         }

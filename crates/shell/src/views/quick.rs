@@ -385,11 +385,16 @@ fn head(ui: &mut Ui, a: &mut Rect, title: &str, switch: Option<(bool, Act)>) {
     head_to(ui, a, title, Quick::Main, switch.map(|(on, act)| (title, on, act)));
 }
 
-fn head_to(ui: &mut Ui, a: &mut Rect, title: &str, back: Quick, switch: Option<(&str, bool, Act)>) {
+fn header_space(ui: &mut Ui, a: &mut Rect, back: Quick) -> Rect {
     let mut h = a.cut_top(36.0);
     a.cut_top(12.0);
     ui.icon_button(h.cut_left(34.0).center(32.0, 32.0), g::BACK, tr("Back"), Act::Open(What::Quick(back)));
     h.cut_left(8.0);
+    h
+}
+
+fn head_to(ui: &mut Ui, a: &mut Rect, title: &str, back: Quick, switch: Option<(&str, bool, Act)>) {
+    let mut h = header_space(ui, a, back);
     if let Some((label, on, act)) = switch {
         ui.toggle(h.cut_right(46.0), on, label, act);
     }
@@ -811,9 +816,123 @@ fn wireless_device_rows(ui: &mut Ui, mut a: Rect) {
     }
 }
 
+const SAVER_STATUS_GAP: f32 = 12.0;
+
+fn saver_status_rect(h: Rect, title: (f32, f32), status: (f32, f32)) -> Option<Rect> {
+    let (title_w, title_h) = title;
+    let (status_w, status_h) = status;
+    let status_width = status_w.ceil() + 2.0;
+    if ![h.x, h.y, h.right(), h.bottom()].into_iter().all(f32::is_finite)
+        || ![title_w, title_h, status_w, status_h].into_iter().all(|v| v.is_finite() && v > 0.0)
+        || h.w < title_w.ceil() + 2.0 + SAVER_STATUS_GAP + status_width
+        || h.h < title_h.max(status_h).ceil() + 2.0
+    {
+        return None;
+    }
+    Some(rect(h.right() - status_width, h.y, status_width, h.h))
+}
+
+fn power_head(ui: &mut Ui, a: &mut Rect) -> Option<(Rect, &'static str)> {
+    let mut h = header_space(ui, a, Quick::Main);
+    let title = tr("Power");
+    // Use the existing Windows power sample. Unknown is not equivalent to off;
+    // a passive reading must never add a control or surviving stale state.
+    let readout = ui.st.power_saver.filter(|_| ui.st.cfg.general.quick_power_saver_status)
+        .and_then(|active| {
+            let status = if active { tr("Battery saver on") } else { tr("Battery saver off") };
+            let measure = |text, size, weight| ui.p.shared().measure(text, size, weight, None);
+            let r = saver_status_rect(h, measure(title, 15.0, 600), measure(status, 12.0, 500))?;
+            h.w = r.x - h.x - SAVER_STATUS_GAP;
+            ui.right(status, r, 12.0, 500, if active { ui.c.text } else { ui.c.dim });
+            Some((r, status))
+        });
+    ui.text(title, h, 15.0, 600, ui.c.text);
+    readout
+}
+
+#[test]
+fn saver_status_needs_room_for_the_complete_title_and_readout() {
+    let h = rect(40.0, 16.0, 138.0, 36.0);
+    let title = (31.7, 17.0);
+    let status = (89.5, 15.0);
+    assert_eq!(saver_status_rect(h, title, status), Some(rect(86.0, 16.0, 92.0, 36.0)));
+    assert!(saver_status_rect(rect(h.x, h.y, 137.9, h.h), title, status).is_none());
+    assert!(saver_status_rect(rect(h.x, h.y, h.w, 18.0), title, status).is_none());
+    assert!(saver_status_rect(h, title, (f32::NAN, 15.0)).is_none());
+    assert!(saver_status_rect(h, (0.0, 0.0), status).is_none());
+}
+
+#[test]
+#[ignore = "requires isolated Windows offscreen rendering; synthetic power flags only"]
+fn quick_power_saver_status_is_passive_and_preserves_every_control() -> windows::core::Result<()> {
+    if crate::isolated_graphics_test(concat!(module_path!(), "::quick_power_saver_status_is_passive_and_preserves_every_control")) { return Ok(()); }
+    use smooth_core::config::Lang;
+    use windows::Win32::System::WinRT::*;
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+    let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions {
+        dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT,
+        apartmentType: DQTAT_COM_STA
+    })? };
+    let gfx = smooth_compose::Gfx::new()?;
+    for (language, scale) in [(Lang::En, 1.0), (Lang::Ru, 1.25), (Lang::Pl, 1.5)] {
+        smooth_core::i18n::set_language(language);
+        let mut st = synthetic_mixer();
+        let ctx = Ctx { apps: 0, monitor: 1, w: 940.0, h: 620.0 };
+        let (w, h) = size(&st, ctx, Quick::Power);
+        let paint = |st: &State, width: f32| -> windows::core::Result<_> {
+            let mut labels = Vec::new();
+            let mut controls = Vec::new();
+            let image = gfx.offscreen((width * scale).ceil() as u32, (h * scale).ceil() as u32, scale, |p| {
+                let mut ui = Ui::new(p, st, ctx);
+                draw(&mut ui, Quick::Power);
+                for (i, s) in ui.out.spots.into_iter().enumerate() {
+                    if s.role == Role::Label {
+                        assert!(!s.role.focusable() && !action_available(st, &s.act));
+                        assert!(!action_available(st, &s.alt) && s.glow.is_none());
+                        labels.push((s.r, s.label));
+                    } else {
+                        controls.push((i, s.r, s.label, s.role, std::mem::discriminant(&s.act)));
+                    }
+                }
+            })?;
+            Ok((image, labels, controls))
+        };
+        // A missing battery reading must not be used to manufacture saver
+        // state. This desktop fixture has only synthetic system flags.
+        assert!(st.battery.is_none());
+        let old = paint(&st, w)?;
+        let narrow = paint(&st, 124.0)?;
+        assert!(old.1.is_empty());
+        st.power_saver = Some(true);
+        assert_eq!(paint(&st, w)?, old);
+        st.cfg.general.quick_power_saver_status = true;
+        assert_eq!(size(&st, ctx, Quick::Power), (w, h));
+        for (flag, label) in [(true, tr("Battery saver on")), (false, tr("Battery saver off"))] {
+            st.power_saver = Some(flag);
+            let (image, labels, controls) = paint(&st, w)?;
+            assert_eq!(controls, old.2);
+            assert_ne!(image, old.0);
+            assert_eq!(labels.len(), 1);
+            let (r, actual) = &labels[0];
+            assert_eq!(actual, label);
+            assert!(r.x >= PAD + 42.0 && r.y >= PAD && r.bottom() <= PAD + 36.0);
+            let px = (w * scale).ceil() as usize;
+            for (i, _) in image.chunks_exact(4).zip(old.0.chunks_exact(4)).enumerate().filter(|(_, (a, b))| a != b) {
+                let x = (i % px) as f32 / scale;
+                let y = (i / px) as f32 / scale;
+                assert!(x >= r.x - 1.0 && x <= r.right() + 1.0 && y >= r.y - 1.0 && y <= r.bottom() + 1.0);
+            }
+            assert_eq!(paint(&st, 124.0)?, narrow);
+        }
+        st.power_saver = None;
+        assert_eq!(paint(&st, w)?, old);
+    }
+    Ok(())
+}
+
 fn power(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
-    head(ui, &mut a, tr("Power"), None);
+    let readout = power_head(ui, &mut a);
     if let Some(b) = &st.battery {
         let mut r = a.cut_top(64.0);
         a.cut_top(12.0);
@@ -849,6 +968,13 @@ fn power(ui: &mut Ui, mut a: Rect) {
     ui.icon_button(foot.cut_right(38.0), g::POWER, tr("Power menu"), Act::Open(What::Menu(Menu::Power)));
     foot.cut_right(8.0);
     ui.button(foot, None, tr("Power settings"), Kind::Normal, Act::Url("ms-settings:powersleep".into()));
+    if let Some((r, status)) = readout {
+        // Keep every existing action at its old spot/UIA index when the
+        // sampled status appears, changes or disappears.
+        let label = ui.spot(r, status, 0.0, Act::None);
+        label.role = Role::Label;
+        label.glow = None;
+    }
 }
 
 fn choice(ui: &mut Ui, r: Rect, label: &str, on: bool, act: Act) {

@@ -488,9 +488,9 @@ pub fn maintain_library() {
         let mut fresh=Library::default();
         let requested=selected;
         let result=Api::new(ticket).and_then(|api|{
-            fresh.load_lists(&api,&allowed)?;
+            fresh.load_lists(&api,&Command::Read,false,&allowed)?;
             fresh.selected=fresh.lists.iter().position(|row| row.uri==requested).unwrap_or(0);
-            fresh.load_collection(&api,&Command::Read,&allowed)
+            fresh.load_collection(&api,&Command::Read,false,&allowed)
         });
         let current=allowed();
         let mut c=preload();
@@ -909,8 +909,7 @@ impl Library {
         // sequence just like a periodic Read. Do not retain partial rows or
         // a new collection selection from that retired view.
         let mut copy=self.clone();
-        if manual_refresh&&matches!(cmd,Command::Read){copy.collection_freshness.clear_selection();copy.collection_paging=None;copy.tracks.clear();}
-        copy.load_collection(&api,cmd,&allowed)?;
+        copy.load_collection(&api,cmd,manual_refresh,&allowed)?;
         let queue_denial=match copy.load_queue(&api,prefetched,manual_refresh,&allowed,&mut self.liked_read) {
             Ok(())=>None,
             Err(error)=>{
@@ -950,15 +949,25 @@ impl Library {
         self.tracks.clone_from(&fresh.tracks);
         self.collection_paging=paging;
     }
-    fn load_lists(&mut self, api: &Api, allowed: &impl Fn()->bool) -> Result<()> {
-            let mut lists = vec![Row { label: "Liked Songs".into(), artist: "Library".into(), ..Row::default() }];
+    fn refresh_catalogue(&mut self,cmd:&Command,manual_refresh:bool,allowed:&impl Fn()->bool,read:impl FnOnce()->Result<Vec<Row>>)->Result<()> {
+        // Refresh means the catalogue as well as its selected first page.
+        // Automatic reads and collection navigation keep the warm catalogue.
+        if !self.lists.is_empty()&&!(manual_refresh&&matches!(cmd,Command::Read)){return Ok(());}
+        let lists=scoped_read(allowed,read)?;
+        self.selected=self.lists.get(self.selected).and_then(|old|lists.iter().position(|row|row.uri==old.uri)).unwrap_or_default();
+        self.collection_cache.retain(|entry|lists.iter().any(|row|row.uri==entry.uri));
+        self.lists=lists;
+        self.collection_freshness.clear_selection();
+        self.tracks.clear();self.collection_paging=None;
+        Ok(())
+    }
+    fn load_lists(&mut self,api:&Api,cmd:&Command,manual_refresh:bool,allowed:&impl Fn()->bool)->Result<()> {
+        self.refresh_catalogue(cmd,manual_refresh,allowed,||{
+            let mut lists=vec![Row{label:"Liked Songs".into(),artist:"Library".into(),..Row::default()}];
             lists.extend(api.pages("me/playlists",tr("Playlist"),allowed)?);
             lists.extend(api.pages("me/albums",tr("Album"),allowed)?);
-            self.selected = self.lists.get(self.selected).and_then(|old| lists.iter().position(|l| l.uri == old.uri)).unwrap_or_default();
-            self.lists = lists;
-            self.collection_freshness.clear_selection();
-            self.tracks.clear();self.collection_paging=None;
-            Ok(())
+            Ok(lists)
+        })
     }
     fn remember_collection(&mut self){
         let Some(row)=self.lists.get(self.selected)else{return;};
@@ -992,8 +1001,8 @@ impl Library {
         }
         Ok(())
     }
-    fn load_collection(&mut self, api: &Api, cmd: &Command, allowed: &impl Fn()->bool) -> Result<()> {
-        if self.lists.is_empty(){self.load_lists(api,allowed)?;}
+    fn load_collection(&mut self,api:&Api,cmd:&Command,manual_refresh:bool,allowed:&impl Fn()->bool)->Result<()> {
+        self.load_lists(api,cmd,manual_refresh,allowed)?;
         self.choose_collection(cmd)?;
         let list = &self.lists[self.selected];
         let more=if let Command::MoreCollection(r)=cmd{Some(r)}else{None};
@@ -1020,7 +1029,7 @@ impl Library {
             let cached=if !copy.lists.is_empty()&&!matches!(cmd,Command::MoreCollection(_)){
                 copy.choose_collection(cmd).map(|_|copy.lists.get(copy.selected).is_some_and(|r|copy.collection_freshness.is_loaded(&r.uri)&&copy.collection_paging.is_some()))
             }else{Ok(false)};
-            cached.and_then(|hit|if hit{Ok(())}else{scoped_read(&allowed,||Api::new(ticket)).and_then(|api|copy.load_collection(&api,cmd,&allowed))})
+            cached.and_then(|hit|if hit{Ok(())}else{scoped_read(&allowed,||Api::new(ticket)).and_then(|api|copy.load_collection(&api,cmd,false,&allowed))})
         };
         if result.is_ok()&&allowed(){*self=copy;if let Some(row)=self.lists.get(self.selected){preload().selected=Some((ticket,row.uri.clone()));}}
         let mut q=Snapshot{web:true,auth:Some(ticket),..Default::default()};self.rows(&mut q,false);
@@ -1242,6 +1251,44 @@ fn switching_back_to_a_cached_prefix_remints_without_fetch_and_preload_cannot_sh
     assert_eq!(lib.collection_paging.as_ref().unwrap().next,Some(100));assert!(!lib.collection_paging.as_ref().unwrap().matches(a,&old));
     let mut preload=Library{lists:lib.lists.clone(),collection_paging:Some(first),tracks:lib.tracks[..50].to_vec(),..Default::default()};preload.collection_freshness.finish(a,now+Duration::from_secs(1));
     lib.adopt_collection(&preload,now+Duration::from_secs(2));assert_eq!(lib.tracks.len(),100);
+}
+#[test]
+fn explicit_refresh_reloads_the_catalogue_without_background_refetch_or_losing_exact_selection(){
+    let row=|uri:&str,label:&str|Row{uri:uri.into(),label:label.into(),..Default::default()};
+    let selected="spotify:playlist:A";
+    let removed="spotify:playlist:gone";
+    let mut lib=Library{lists:vec![row("","Liked Songs"),row(selected,"Before rename"),row(removed,"Removed")],
+        tracks:vec![row("spotify:track:one","Old first page")],selected:1,..Default::default()};
+    let paging=Paging::first(Span::checked(0,50,0,1,1,None).unwrap()).unwrap();
+    lib.collection_paging=Some(paging.clone());lib.collection_freshness.finish(selected,Instant::now());
+    lib.collection_cache.push(CachedCollection{uri:removed.into(),tracks:vec![],paging,freshness:CollectionFreshness::default()});
+    lib.refresh_catalogue(&Command::Read,false,&||true,||panic!("a background read must keep the warm catalogue")).unwrap();
+    lib.refresh_catalogue(&Command::Queue,true,&||true,||panic!("queue is not an explicit refresh")).unwrap();
+    assert_eq!(lib.lists[1].label,"Before rename");
+    assert_eq!(lib.tracks.len(),1);
+    lib.refresh_catalogue(&Command::Read,true,&||true,||Ok(vec![row("","Liked Songs"),row("spotify:album:new","Added"),row(selected,"Renamed")])).unwrap();
+    assert_eq!(lib.selected,2);assert_eq!(&lib.lists[2].uri,selected);assert_eq!(lib.lists[2].label,"Renamed");
+    assert!(lib.collection_paging.is_none()&&!lib.collection_freshness.is_loaded(selected)&&lib.tracks.is_empty());
+    assert!(lib.collection_cache.is_empty());
+    // An empty remote catalogue still displays the synthetic Liked Songs row;
+    // a removed selection cannot silently select an unrelated playlist.
+    lib.refresh_catalogue(&Command::Read,true,&||true,||Ok(vec![row("","Liked Songs")])).unwrap();
+    assert_eq!(lib.selected,0);assert_eq!(lib.lists.len(),1);assert!(lib.lists[0].uri.is_empty());
+}
+
+#[test]
+fn failed_or_revoked_explicit_catalogue_refresh_keeps_the_old_display(){
+    use std::cell::Cell;
+    let mut lib=Library{lists:vec![Row{uri:"spotify:playlist:keep".into(),label:"Original".into(),..Default::default()}],
+        tracks:vec![Row{label:"Exact track".into(),..Default::default()}],..Default::default()};
+    let seen=Instant::now();
+    lib.collection_freshness.finish("spotify:playlist:keep",seen);
+    assert_eq!(lib.refresh_catalogue(&Command::Read,true,&||true,||Err(RATE_LIMITED.into())).unwrap_err(),RATE_LIMITED);
+    let live=Cell::new(true);
+    assert!(lib.refresh_catalogue(&Command::Read,true,&||live.get(),||{live.set(false);Ok(vec![Row::default()])}).is_err());
+    assert!(lib.refresh_catalogue(&Command::Read,true,&||false,||panic!("revoked view cannot start a catalogue read")).is_err());
+    assert_eq!(lib.lists[0].label,"Original");assert_eq!(lib.tracks[0].label,"Exact track");
+    assert!(lib.collection_freshness.is_loaded("spotify:playlist:keep"));
 }
 #[test]
 fn cached_rows_are_account_bound_and_exclude_queue_and_device() {
