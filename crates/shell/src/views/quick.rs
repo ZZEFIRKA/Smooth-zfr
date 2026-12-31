@@ -160,18 +160,18 @@ pub fn draw(ui: &mut Ui, q: Quick) {
 const ENDPOINT_HEADER: f32 = 38.0;
 const ENDPOINT_OPTION: f32 = 40.0;
 
-fn selectable_endpoints(st: &State, kind: EndpointKind) -> impl Iterator<Item=&smooth_platform::audio::Device> {
+fn visible_endpoints(st: &State, kind: EndpointKind) -> impl Iterator<Item=&smooth_platform::audio::Device> {
     st.sound.endpoints(kind).iter().filter(move |d|st.sound.endpoint(kind,&d.id).is_some())
 }
 fn sound_rows(st: &State) -> f32 {
     let s = &st.sound;
     let endpoints = 2.0 * ENDPOINT_HEADER + st.sound_endpoint_menu
-        .map_or(0, |kind| selectable_endpoints(st,kind).count()) as f32 * ENDPOINT_OPTION;
+        .map_or(0, |kind| visible_endpoints(st,kind).count()) as f32 * ENDPOINT_OPTION;
     let apps = s.sessions.len().max(1) as f32 * 56.0;
     let routing = if st.app_audio_routing() {
         let rows = s.sessions.iter().filter(|app| st.sound_session(&app.exe).is_some()).count();
         let options = st.app_output_menu.as_deref().and_then(|exe|st.sound_session(exe)).map_or(0, |app| {
-            selectable_endpoints(st,EndpointKind::Output).filter(|d| app.output.as_ref() != Some(&d.id)).count()
+            visible_endpoints(st,EndpointKind::Output).filter(|d| app.output.as_ref() != Some(&d.id)).count()
         });
         rows as f32 * 37.0 + options as f32 * 38.0 + 24.0
     } else {
@@ -189,23 +189,35 @@ fn endpoint_dropdown(ui: &mut Ui, a: &mut Rect, label: &str, kind: EndpointKind)
     let selected = st.sound.endpoint(kind,selected_id).map(|d|d.name.as_str())
         .filter(|name| !name.is_empty()).unwrap_or(tr("Unavailable device"));
     let expanded = st.sound_endpoint_menu == Some(kind);
-    let available = selectable_endpoints(st,kind).next().is_some();
+    let available = visible_endpoints(st,kind).next().is_some();
+    let incomplete = st.sound.endpoints_incomplete(kind);
     ui.text(label,a.cut_top(28.0).inset(4.0,0.0),12.5,600,c.dim);
     let row = a.cut_top(ENDPOINT_HEADER).inset(0.0,2.0);
     ui.p.fill(row,9.0,c.card);
     let mut inner = row.inset(12.0,0.0);
     ui.p.icon(if expanded { '\u{E70E}' } else { g::DOWN },inner.cut_right(20.0),11.0,c.dim);
     inner.cut_right(4.0);
-    ui.text(selected,inner,13.0,500,if available{c.text}else{c.dim});
+    ui.text(selected,inner,13.0,500,if available&&!incomplete{c.text}else{c.dim});
     if available {
         let spot=ui.spot(row,&format!("{label}: {selected}"),9.0,st.sound_edit(SoundChoice::EndpointMenu(kind,!expanded)));
         spot.role=Role::Toggle(expanded);
         spot.tip=Some(selected.into());
     }
     if expanded {
-        for d in selectable_endpoints(st,kind) {
+        for d in visible_endpoints(st,kind) {
             let option=a.cut_top(ENDPOINT_OPTION).inset(8.0,1.0);
-            choice(ui,option,&d.name,d.id==selected_id,st.sound_edit(SoundChoice::Endpoint(kind,d.id.clone())));
+            if incomplete {
+                ui.p.fill(option,12.0,c.card);
+                let mut row=option.inset(14.0,0.0);
+                ui.p.icon(g::LOCK,row.cut_right(20.0),11.0,c.dim);
+                ui.text(&d.name,row,13.0,400,c.dim);
+                let label=ui.spot(option,&d.name,0.0,Act::None);
+                label.role=Role::Label;
+                label.glow=None;
+                label.detail=tr("Not available").into();
+            }else{
+                choice(ui,option,&d.name,d.id==selected_id,st.sound_edit(SoundChoice::Endpoint(kind,d.id.clone())));
+            }
         }
     }
 }
@@ -376,6 +388,33 @@ fn compact_mixer_actual_spots_show_only_current_requested_dropdown()->windows::c
             assert!(choices.iter().all(|e|st.sound_control_current(e)));
             assert_eq!(choices.iter().any(|e|matches!(&e.choice,SoundChoice::AppMenu(..)|SoundChoice::AppRoute(..))),routing);
             assert!(ui.out.spots.iter().any(|s|matches!(&s.act,Act::Slide(Slide::App(exe)) if exe=="fixture.exe")));
+        })?;
+    }
+    for kind in [EndpointKind::Output,EndpointKind::Input]{
+        let mut st=synthetic_mixer();
+        st.cfg.general.show_app_audio_routing=true;
+        st.sound_endpoint_menu=Some(kind);
+        let id=st.sound.selected_endpoint(kind).to_owned();
+        let Act::SoundControl(saved)=st.sound_edit(SoundChoice::Endpoint(kind,id.clone()))else{unreachable!()};
+        assert!(st.sound_control_current(&saved));
+        let mut incoming=st.sound.clone();
+        match kind{
+            EndpointKind::Output=>incoming.incomplete_outputs=true,
+            EndpointKind::Input=>incoming.incomplete_inputs=true,
+        }
+        assert!(st.sound_controls_changed(&incoming));
+        st.sound=incoming;
+        assert!(st.sound.endpoint(kind,&id).is_some(),"keep the proven name");
+        assert!(!st.sound_control_current(&saved),"never invoke from partial inventory");
+        assert_eq!(st.app_audio_routing(),kind==EndpointKind::Input);
+        gfx.offscreen(352,sound_rows(&st).ceil() as u32,1.0,|p|{
+            let mut ui=Ui::new(p,&st,ctx);body(&mut ui,Quick::Sound);
+            assert!(ui.out.spots.iter().any(|s|matches!(&s.act,Act::SoundControl(e)
+                if matches!(&e.choice,SoundChoice::EndpointMenu(k,false) if *k==kind))));
+            assert!(!ui.out.spots.iter().any(|s|matches!(&s.act,Act::SoundControl(e)
+                if matches!(&e.choice,SoundChoice::Endpoint(..)))));
+            assert_eq!(ui.out.spots.iter().filter(|s|s.role==Role::Label &&
+                matches!(s.act,Act::None)&&s.label=="Duplicate friendly name"&&s.detail==tr("Not available")).count(),2);
         })?;
     }
     Ok(())
@@ -1095,7 +1134,7 @@ let n=&st.net;
                     ui.text(label, inner, 11.5, 500, c.text);
                     ui.spot(route, &format!("{name} · {}: {label}", tr("Audio output")), 8.0, st.sound_edit(SoundChoice::AppMenu(s.exe.clone(),!expanded))).tip = Some(label.into());
                     if expanded {
-                        for d in selectable_endpoints(st,EndpointKind::Output).filter(|d| s.output.as_ref() != Some(&d.id)) {
+                        for d in visible_endpoints(st,EndpointKind::Output).filter(|d| s.output.as_ref() != Some(&d.id)) {
                             let mut option = a.cut_top(38.0).inset(4.0, 1.0);
                             option.cut_left(44.0);
                             choice(ui, option, &d.name, false, st.sound_edit(SoundChoice::AppRoute(s.exe.clone(), Some(d.id.clone()))));

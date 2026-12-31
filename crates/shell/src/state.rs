@@ -1976,7 +1976,7 @@ impl State {
         self.taskbar_pins = source.resolved(&apps).into_iter().map(|(id, _)| id).collect();
     }
     pub fn app_audio_routing(&self) -> bool {
-        self.cfg.general.show_app_audio_routing && self.sound.routing
+        self.cfg.general.show_app_audio_routing && self.sound.routing && !self.sound.incomplete_outputs
     }
     pub fn sound_edit(&self, choice: SoundChoice) -> Act {
         Act::SoundControl(SoundEdit { generation: self.sound_control_generation, choice })
@@ -1994,7 +1994,8 @@ impl State {
                 *open != (self.sound_endpoint_menu == Some(*kind)) &&
                 self.sound.endpoints(*kind).iter().any(|d|self.sound.endpoint(*kind,&d.id).is_some()),
             SoundChoice::Endpoint(kind,id) =>
-                self.sound_endpoint_menu == Some(*kind) && self.sound.endpoint(*kind,id).is_some(),
+                !self.sound.endpoints_incomplete(*kind) && self.sound_endpoint_menu == Some(*kind) &&
+                self.sound.endpoint(*kind,id).is_some(),
             SoundChoice::AppMenu(exe,open) =>
                 self.app_audio_routing() && self.sound_session(exe).is_some() &&
                     *open != (self.app_output_menu.as_ref() == Some(exe)),
@@ -2016,6 +2017,7 @@ impl State {
     /// endpoint lists/defaults and visible app-route rows retire old actions.
     pub fn sound_controls_changed(&self, next: &os::audio::Sound) -> bool {
         self.sound.devices != next.devices || self.sound.inputs != next.inputs ||
+            self.sound.incomplete_outputs != next.incomplete_outputs || self.sound.incomplete_inputs != next.incomplete_inputs ||
             self.sound.device != next.device || self.sound.input != next.input ||
             self.cfg.general.show_app_audio_routing &&
                 (self.sound.routing != next.routing ||

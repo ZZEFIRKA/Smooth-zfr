@@ -648,8 +648,30 @@ fn same_wireless_path(cached: &str, live: &str) -> bool {
     cached.to_ascii_lowercase().ends_with(r"\wirelessbattery.exe") && live.eq_ignore_ascii_case(cached)
 }
 
-/// The tray catalogue's executable cache is keyed by HWND; a recycled handle
-/// must not turn a stale WirelessBattery badge into a click on another app.
+/// Presentation cache identity is not callback authority. Use the process
+/// lifetime already observed at ADD, never an HWND that Windows can recycle.
+fn path_owner(icon: &Icon) -> Option<(u32, u64)> {
+    icon.native_birth.map(|n| (n.pid, n.process_created))
+}
+
+pub fn icon_paths(previous: &[Icon], paths: &[String], current: &[Icon]) -> Vec<String> {
+    path_snapshot(previous, paths, current, crate::util::process_path_at)
+}
+
+fn path_snapshot(previous: &[Icon], paths: &[String], current: &[Icon],
+    mut read: impl FnMut(u32, u64) -> Option<String>) -> Vec<String> {
+    let mut known: HashMap<_, _> = previous.iter().zip(paths).filter_map(|(icon, path)| {
+        if path.is_empty() { return None; }
+        Some((path_owner(icon)?, path.clone()))
+    }).collect();
+    current.iter().map(|icon| {
+        let Some((pid, created)) = path_owner(icon) else { return String::new(); };
+        known.entry((pid, created)).or_insert_with(|| read(pid, created).unwrap_or_default()).clone()
+    }).collect()
+}
+
+/// Cache identity alone must not authorize a click on the legacy badge.
+/// Recheck its exact full executable path at dispatch.
 pub fn wireless_callback_matches(i: &Icon, expected_pid: u32, cached: &str) -> bool {
     expected_pid != 0 && owner_pid(i) == expected_pid
         && crate::util::process_path(expected_pid).is_some_and(|live| same_wireless_path(cached, &live))
@@ -742,6 +764,60 @@ mod tests {
         assert_eq!(go(&mut l, wire(DELETE, 7, 0, "")), Some(true));
         assert!(l.is_empty());
     }
+    fn path_fixture(hwnd: isize, uid: u32, guid: u128, owner: Option<callback::NativeOwner>) -> Icon {
+        let mut req = parse(&wire(ADD, uid, 5, "Fixture")).unwrap();
+        req.hwnd = hwnd;
+        req.guid = guid;
+        if guid != 0 { req.flags |= NIF_GUID.0; }
+        let mut icons = vec![];
+        observed_request(&mut icons, &req, |_| None, |_| owner, || Some(1), |_| {}).unwrap();
+        icons.pop().unwrap()
+    }
+
+    #[test]
+    fn tray_path_cache_does_not_transfer_a_saved_group_on_reused_hwnd_and_pid() {
+        use smooth_core::{config::Config, tray_keys::Keys};
+        let old_owner = callback::NativeOwner { pid: 7, thread: 8, process_created: 9, thread_created: 10 };
+        let new_owner = callback::NativeOwner { process_created: 19, thread_created: 20, ..old_owner };
+        let old = path_fixture(-256, 7, 0, Some(old_owner));
+        let current = [path_fixture(old.hwnd, old.uid, 0, Some(new_owner)),
+            path_fixture(-257, 8, 0, Some(new_owner))];
+        let old_path = r"C:\Apps\Before.exe";
+        let new_path = r"C:\Apps\After.exe";
+        let first = Keys::new([old.group_identity(Some(old_path))]);
+        let old_key = first.get(0).unwrap().clone();
+        let mut cfg = Config::default();
+        let saved = cfg.bar.place_tray_icon(old_key.clone(), None, None).unwrap();
+
+        let mut reads = vec![];
+        let paths = path_snapshot(&[old], &[old_path.into()], &current, |pid, birth| {
+            reads.push((pid, birth));
+            Some(new_path.into())
+        });
+        assert_eq!(reads, [(7, 19)], "one lookup for both icons from the new process");
+        assert_eq!(paths, [new_path, new_path]);
+        let next = first.refresh(current.iter().zip(&paths).map(|(i, p)| i.group_identity(Some(p))), &cfg.bar);
+        let new_key = next.get(0).unwrap();
+        assert_ne!(new_key, &old_key);
+        assert_eq!(next.group_of(&cfg.bar, new_key), None);
+        assert_eq!(cfg.bar.tray_group(saved).unwrap().icons, [old_key]);
+        assert_eq!(path_snapshot(&current, &paths, &current, |_, _| panic!("exact birth already cached")), paths);
+    }
+
+    #[test]
+    fn tray_path_cache_never_borrows_a_path_for_an_unproved_add() {
+        use smooth_core::tray_keys::Keys;
+        let old_owner = callback::NativeOwner { pid: 7, thread: 8, process_created: 9, thread_created: 10 };
+        let old = path_fixture(-256, 7, 0, Some(old_owner));
+        let current = [path_fixture(old.hwnd, old.uid, 0, None), path_fixture(-257, 8, 0x123, None)];
+        let paths = path_snapshot(&[old], &[r"C:\Apps\Before.exe".into()], &current,
+            |_, _| panic!("no observed birth, no path lookup"));
+        assert!(paths.iter().all(String::is_empty));
+        let keys = Keys::new(current.iter().map(|i| i.group_identity(None)));
+        assert!(keys.get(0).is_none());
+        assert_eq!(keys.get(1).map(String::as_str), Some("guid:00000000000000000000000000000123"));
+    }
+
     #[test]
     fn wireless_badge_path_must_match_the_actual_full_executable() {
         let cached = r"C:\Devices\WirelessBattery.exe";

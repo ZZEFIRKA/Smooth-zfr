@@ -404,14 +404,40 @@ pub fn thread(name: &str, f: impl FnOnce() + Send + 'static) {
 }
 
 pub fn process_path(pid: u32) -> Option<String> {
+    read_process_path(pid, None)
+}
+
+/// Read the image only from the same process lifetime as the tray ADD.
+pub(crate) fn process_path_at(pid: u32, created: u64) -> Option<String> {
+    (pid != 0 && created != 0).then(|| read_process_path(pid, Some(created))).flatten()
+}
+
+fn read_process_path(pid: u32, created: Option<u64>) -> Option<String> {
     unsafe {
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let matches = created.is_none_or(|want| {
+            let (mut birth, mut exit, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            GetProcessTimes(p, &mut birth, &mut exit, &mut kernel, &mut user).is_ok()
+                && ((u64::from(birth.dwHighDateTime) << 32) | u64::from(birth.dwLowDateTime)) == want
+        });
         let (mut b, mut n) = ([0u16; 1024], 1024u32);
-        let r = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n);
+        let read = matches && QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n).is_ok();
         let _ = CloseHandle(p);
-        r.ok()?;
-        Some(String::from_utf16_lossy(&b[..n as usize]))
+        read.then(|| String::from_utf16_lossy(&b[..n as usize]))
     }
+}
+#[test]
+fn tray_process_path_requires_own_exact_creation_time() {
+    let (mut birth, mut exit, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut birth, &mut exit, &mut kernel, &mut user).unwrap(); }
+    let created = (u64::from(birth.dwHighDateTime) << 32) | u64::from(birth.dwLowDateTime);
+    let pid = std::process::id();
+    assert_ne!(created, 0);
+    let ordinary = process_path(pid).expect("test image path");
+    assert!(process_path_at(pid, created).as_deref() == Some(ordinary.as_str()));
+    assert!(process_path_at(pid, created ^ 1).is_none());
+    assert!(process_path_at(pid, 0).is_none());
+    assert!(process_path_at(0, created).is_none());
 }
 /// SHA-256 in small hexadecimal letters; empty if Windows cannot say.
 pub fn sha256(b: &[u8]) -> String {

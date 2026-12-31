@@ -764,6 +764,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         ],
         routing: true,
         route_error: None,
+        ..Default::default()
     };
     let wifi = |s: &str, signal, secure, known, connected| os::net::Wifi { ssid: s.into(), signal, secure, known, connected, profile: String::new() };
     let bt = |n: &str, connected, battery| os::net::Bluetooth { id: format!("demo:{n}"), name: n.into(), connected, battery };

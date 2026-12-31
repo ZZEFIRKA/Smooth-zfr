@@ -63,6 +63,9 @@ pub struct Sound {
     /// Id of the output in use; empty when there is none.
     pub device: String,
     pub devices: Vec<Device>,
+    /// A failed row or enumeration makes only that flow read-only.
+    pub incomplete_outputs: bool,
+    pub incomplete_inputs: bool,
     pub sessions: Vec<Session>,
     pub routing: bool,
     /// Report a failed user action once, even if the surrounding snapshot is delayed.
@@ -79,6 +82,9 @@ pub fn unique_device<'a>(devices: &'a [Device], id: &str) -> Option<&'a Device> 
 impl Sound {
     pub fn endpoints(&self, kind: EndpointKind) -> &[Device] {
         match kind { EndpointKind::Output => &self.devices, EndpointKind::Input => &self.inputs }
+    }
+    pub fn endpoints_incomplete(&self, kind: EndpointKind) -> bool {
+        match kind { EndpointKind::Output => self.incomplete_outputs, EndpointKind::Input => self.incomplete_inputs }
     }
     pub fn selected_endpoint(&self, kind: EndpointKind) -> &str {
         match kind { EndpointKind::Output => &self.device, EndpointKind::Input => &self.input }
@@ -193,18 +199,42 @@ pub fn capture_meters(matches: impl Fn(&str) -> bool) -> Vec<IAudioMeterInformat
 fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
-fn devices(e: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<Vec<Device>> {
+// One unavailable endpoint must not erase the other devices from a snapshot.
+// A partial list is presentation only: retain the previous complete scan
+// requirement for native endpoint choices and per-app audio commands.
+#[derive(Default)]
+struct EndpointScan {
+    rows: Vec<Device>,
+    complete: bool,
+}
+impl EndpointScan {
+    fn from_rows<E>(rows: impl IntoIterator<Item = std::result::Result<Device, E>>) -> Self {
+        let mut scan = Self { rows: vec![], complete: true };
+        for row in rows {
+            match row {
+                Ok(row) => scan.rows.push(row),
+                Err(_) => scan.complete = false,
+            }
+        }
+        scan
+    }
+
+    fn complete_rows(&self) -> &[Device] {
+        if self.complete { &self.rows } else { &[] }
+    }
+}
+
+fn devices(e: &IMMDeviceEnumerator, flow: EDataFlow) -> Result<EndpointScan> {
     unsafe {
         let c = e.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
-        let mut out = vec![];
-        for i in 0..c.GetCount()? {
+        let rows = (0..c.GetCount()?).map(|i| -> Result<Device> {
             let d = c.Item(i)?;
             let p = d.OpenPropertyStore(STGM_READ)?;
             let key = PROPERTYKEY { fmtid: DEVPKEY_Device_FriendlyName.fmtid, pid: DEVPKEY_Device_FriendlyName.pid };
             let form = p.GetValue(&PKEY_AudioEndpoint_FormFactor).ok().and_then(|v| u32::try_from(&v).ok()).unwrap_or(1);
-            out.push(Device { id: take(d.GetId()?), name: p.GetValue(&key)?.to_string(), headphones: matches!(form as i32, 3 | 5) });
-        }
-        Ok(out)
+            Ok(Device { id: take(d.GetId()?), name: p.GetValue(&key)?.to_string(), headphones: matches!(form as i32, 3 | 5) })
+        });
+        Ok(EndpointScan::from_rows(rows))
     }
 }
 
@@ -360,8 +390,9 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 watch = *w;
             }
             let outputs = devices(&e, eRender).unwrap_or_default();
+            let complete_outputs = outputs.complete_rows();
             let controls = if watch || matches!(next, Cmd::Session(..) | Cmd::SessionMute(..) | Cmd::Route(..)) {
-                all_controls(&e, &outputs, &id)
+                all_controls(&e, complete_outputs, &id)
             } else {
                 vec![]
             };
@@ -408,7 +439,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     if let Ok(p) = CoCreateInstance::<_, IPolicyConfig>(&POLICY, None, CLSCTX_ALL) {
                         let native_id = HSTRING::from(id);
                         for role in [eConsole, eMultimedia, eCommunications] {
-                            if !devices(&e, kind.flow()).ok().is_some_and(|live| unique_device(&live, id).is_some()) {
+                            if !devices(&e, kind.flow()).ok().is_some_and(|live| unique_device(live.complete_rows(), id).is_some()) {
                                 break;
                             }
                             let _ = p.SetDefaultEndpoint(PCWSTR(native_id.as_ptr()), role).ok();
@@ -430,13 +461,16 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                 }
                 Cmd::Route(exe, output) => {
                     route_serial = route_serial.wrapping_add(1);
-                    route_error = route_app(policy.as_ref(), &controls, &outputs, exe, output.as_deref()).err().map(|error| (route_serial, error));
+                    route_error = route_app(policy.as_ref(), &controls, complete_outputs, exe, output.as_deref()).err().map(|error| (route_serial, error));
                 }
                 _ => {}
             }
-            let mut now = Sound { device: id, devices: outputs, routing: policy.is_some(), route_error: route_error.clone(), ..Default::default() };
+            let mut now = Sound { device: id, devices: outputs.rows, incomplete_outputs: !outputs.complete,
+                routing: policy.is_some(), route_error: route_error.clone(), ..Default::default() };
             if watch || matches!(next, Cmd::ToggleMic | Cmd::Mic(_)) {
-                now.inputs = devices(&e, eCapture).unwrap_or_default();
+                let inputs = devices(&e, eCapture).unwrap_or_default();
+                now.incomplete_inputs = !inputs.complete;
+                now.inputs = inputs.rows;
                 if let Ok(d) = e.GetDefaultAudioEndpoint(eCapture, eMultimedia) {
                     now.input = d.GetId().ok().map(take).unwrap_or_default();
                     if let Ok(v) = d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
@@ -737,6 +771,25 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_scan_preserves_healthy_rows_without_partial_write_authority() {
+        let d = |id: &str| Device { id: id.into(), name: "same friendly name".into(), headphones: false };
+        let before = d("speaker-before");
+        let after = d("speaker-after");
+        let rows = [Ok(before.clone()), Err("endpoint went away during enumeration"), Ok(after.clone())];
+        let scan = EndpointScan::from_rows(rows.clone());
+        assert_eq!(scan.rows, [before.clone(), after.clone()]);
+        assert!(scan.complete_rows().is_empty());
+        assert!(unique_device(scan.complete_rows(), "speaker-after").is_none());
+        // The old first-failure collection erased both healthy endpoints.
+        assert!(rows.into_iter().collect::<std::result::Result<Vec<_>, _>>().unwrap_or_default().is_empty());
+
+        let complete = EndpointScan::from_rows([Ok::<_, ()>(before), Ok(after)]);
+        assert_eq!(complete.complete_rows(), complete.rows.as_slice());
+        assert!(unique_device(complete.complete_rows(), "speaker-after").is_some());
+        assert!(EndpointScan::default().complete_rows().is_empty());
+    }
+
+    #[test]
     fn endpoint_choice_is_exact_unique_and_flow_bound() {
         let d = |id: &str| Device { id: id.into(), name: "same friendly name".into(), headphones: false };
         let mut sound = Sound { devices: vec![d("speaker-a"), d("speaker-b")], inputs: vec![d("mic-a")],
@@ -759,7 +812,7 @@ mod tests {
         let policy = route::Policy::open().expect("Windows must expose the expected audio routing interface");
         let e = enumerator().unwrap();
         let outputs = devices(&e, eRender).unwrap();
-        let queries: Vec<_> = all_controls(&e, &outputs, "")
+        let queries: Vec<_> = all_controls(&e, outputs.complete_rows(), "")
             .into_iter()
             .filter(|(_, _, exe, pid)| !exe.is_empty() && *pid > 0)
             .map(|(_, _, _, pid)| policy.preferred(pid))
