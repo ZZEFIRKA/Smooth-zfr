@@ -71,6 +71,7 @@ fn after_commit(ok: bool, rebuilt: bool) -> Recovery {
 fn settled(healthy: bool, exact: bool, sources_live: bool) -> bool { healthy && exact && sources_live }
 
 pub struct Thumbs {
+    allow_rounded: bool,
     win: HWND,
     tree: Option<Tree>,
     shown: Vec<Pic>,
@@ -89,8 +90,8 @@ struct Pic {
 }
 
 impl Thumbs {
-    pub fn new(win: isize) -> Thumbs {
-        Thumbs { win: HWND(win as _), tree: None, shown: vec![] }
+    pub fn new(win: isize, allow_rounded: bool) -> Thumbs {
+        Thumbs { allow_rounded, win: HWND(win as _), tree: None, shown: vec![] }
     }
     fn tree(&mut self) -> Option<&Tree> {
         if self.tree.is_none() { self.tree = Tree::new(self.win); }
@@ -126,7 +127,7 @@ impl Thumbs {
             if settled(self.healthy(), true, list.iter().all(|(h, pid, _)| source_live(*h, *pid))) { return; }
             self.recover();
         }
-        self.apply(list, radius, true);
+        self.apply(list, radius, self.allow_rounded);
         let mut rebuilt = false;
         loop {
             let committed = self.tree.as_ref().is_none_or(Tree::commit);
@@ -135,7 +136,7 @@ impl Thumbs {
                 Recovery::Rebuild => {
                     rebuilt = true;
                     self.recover();
-                    self.apply(list, radius, true);
+                    self.apply(list, radius, self.allow_rounded);
                 }
                 Recovery::Plain => {
                     self.recover();

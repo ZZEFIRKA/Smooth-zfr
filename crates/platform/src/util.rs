@@ -102,6 +102,26 @@ pub(crate) fn windows_build()->Option<u32>{
         .and_then(|v|v.parse::<u32>().ok()))
 }
 
+// Only try the private DWM thumbnail export on Windows 11. Its ordinal
+// alone is insufficient evidence of a compatible signature on Windows 10.
+fn rounded_thumbnails_for_build(build: Option<u32>) -> bool {
+    matches!(build, Some(22000..))
+}
+
+pub fn rounded_thumbnails_supported() -> bool {
+    rounded_thumbnails_for_build(windows_build())
+}
+
+#[test]
+fn thumbnail_policy_for_windows_10_and_11() {
+    for build in [None, Some(19045), Some(21999)] {
+        assert!(!rounded_thumbnails_for_build(build));
+    }
+    for build in [22000, 22631, 26100] {
+        assert!(rounded_thumbnails_for_build(Some(build)));
+    }
+}
+
 /// Live host blur is supported on Windows 11 (build 22000+).
 /// Unavailable build metadata chooses the wallpaper/solid fallback.
 pub fn live_glass_supported() -> bool {

@@ -370,7 +370,7 @@ impl Overlay {
             style: GlassStyle::with_shadow(gfx, Backdrop::Solid, scale, Self::shadow(st), ColourSetting::Shadow.color(st))?,
             wall: None,
             lens: Lens::new(gfx)?,
-            thumbs: Thumbs::new(show),
+            thumbs: Thumbs::new(show, smooth_platform::util::rounded_thumbnails_supported()),
             thumbs_at: None,
             thumb_sources: vec![],
             slide: None,

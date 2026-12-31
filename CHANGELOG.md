@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.9.2](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.9.2)
+
+- One smooth.exe targets Windows 10 22H2 (build 19045) and Windows 11, both x64. Desktop testing on both systems is pending.
+- Windows 10 uses standard square window previews and wallpaper or solid backgrounds. Windows 11 retains rounded previews and live blur where available. Windows 10 Start tile import is unavailable.
+- Tray actions check that the original process still owns the icon. Sound controls retain readable device names when the device list is incomplete.
+
 ## [1.9.1](https://github.com/ZZEFIRKA/Smooth-zfr/releases/tag/v1.9.1)
 
 - Rebuild from Smooth-zfr 1.8.3 with selected upstream additions, preserving existing bars, saved panel layouts and app integrations.

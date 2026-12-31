@@ -2,7 +2,7 @@
 
 Settings → About → Return to an earlier stable version is separate from the
 existing local Dev switch. The first compatible pair is the published standard
-Windows x64 1.9.1 → 1.8.3, contingent on an eligible published binary. Tag-only, draft, prerelease, local preview, portable,
+Windows x64 1.9.2 → 1.8.3, contingent on an eligible published binary. Tag-only, draft, prerelease, local preview, portable,
 Dev, diagnostics, and Files-enabled binaries are not eligible. No version
 is downloaded or installed merely because it appears on GitHub.
 
@@ -52,7 +52,7 @@ compatibility are separate from an actual successful downgrade test.
 ## Extending the rollback table
 
 `crates/core/src/release_rollback.rs` contains an audited one-way matrix.
-The only reviewed source row is 1.9.1. It still needs an eligible published
+The only reviewed source row is 1.9.2. It still needs an eligible published
 binary before it can match an installation. The existing withdrawn 1.9.0
 tag cannot activate rollback; do not repoint it.
 
