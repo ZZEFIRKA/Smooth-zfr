@@ -6332,12 +6332,9 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                     icons.insert(format!("tray:{i}"), b);
                 }
                 drop(icons);
-                // Resolve executable paths once per live tray owner instead of
-                // reopening every process whenever a dynamic icon updates.
-                let previous:std::collections::HashMap<_,_>=self.st.tray.iter().zip(&self.st.tray_paths)
-                    .filter(|(_,p)|!p.is_empty()).map(|(i,p)|(i.hwnd,p)).collect();
-                self.st.tray_paths=v.iter().map(|i|previous.get(&i.hwnd).map(|p|(*p).clone())
-                    .unwrap_or_else(||util::process_path(tray::owner_pid(i)).unwrap_or_default())).collect();
+                // A recycled handle must not inherit another app's path or
+                // its saved fallback tray grouping. GUID identity is unchanged.
+                self.st.tray_paths=tray::icon_paths(&self.st.tray,&self.st.tray_paths,&v);
                 self.st.tray_keys = self.st.tray_keys.refresh(v.iter().zip(&self.st.tray_paths).map(|(i,path)| {
                     i.group_identity((!path.is_empty()).then_some(path.as_str()))
                 }), &self.st.cfg.bar);
