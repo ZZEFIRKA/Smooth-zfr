@@ -7248,7 +7248,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 || preview==Preview::Off)
         }) {self.st.toast=None;self.dirty|=topic::NOTES;}
         if was.alerts.calendar_reminders != now.alerts.calendar_reminders {
-            self.calendar_reminders.option_changed();
+            self.calendar_reminders.option_changed(&was.alerts.calendar_reminders,&now.alerts.calendar_reminders);
             self.calendar_inventory_changed();
             if !now.alerts.calendar_reminders.enabled { self.tick_calendar_reminders(); }
         }

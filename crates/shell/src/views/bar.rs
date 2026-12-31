@@ -98,6 +98,16 @@ pub(crate) fn size_for(st:&State,sh:&Shared,ctx:Ctx,i:Island,side:bool)->(f32,f3
     let width = if i == Island::Pill && !matches!(st.pill(), Pill::Toast|Pill::Resume) { st.cfg.bar.player_width.clamp(224, 320) as f32 } else { f.x.ceil() };
     if down{(h,width)}else if rows{(width.max(f.widest),if width==0.{0.}else{f.y+h})}else{(width,h)}
 }
+/// Measure the same strip we draw, with or without the optional controls,
+/// using the caller's existing per-display task list.
+pub(crate) fn horizontal_apps_width(st: &State, sh: &Shared, ctx: Ctx, tasks: &[smooth_core::tasks::Task], voice: Option<crate::discord::Voice>) -> f32 {
+    let mut f = Flow {
+        ui: None, sh, c: st.pal, x: 0.0, down: false, rows: false, y: 0.0,
+        widest: 0.0, h: height(st),
+    };
+    app_strip(&mut f, st, ctx, tasks, voice);
+    f.x.ceil()
+}
 pub fn pill_height(st: &State) -> f32 {
     match st.pill() {
         Pill::Toast => 62.0,
@@ -1122,7 +1132,23 @@ fn app_icon_size(st: &State) -> f32 {
     f32::from(st.cfg.bar.icon_size.clamp(APP_ICON_MIN, APP_ICON_MAX))
 }
 
+pub(crate) fn inline_app_voice(st: &State, ctx: Ctx) -> Option<crate::discord::Voice> {
+    let b = &st.cfg.bar;
+    st.discord.filter(|v| b.discord_enabled && (b.discord_mic || b.discord_ears) && match b.discord_mode {
+        1 => st.discord_hover == Some(ctx.monitor),
+        2 => v.call,
+        _ => false,
+    })
+}
+
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
+    let tasks = st.tasks_on(ctx.monitor);
+    let voice = inline_app_voice(st, ctx).filter(|v| f.down || f.ui.as_ref().is_none_or(|ui|
+        horizontal_apps_width(st, f.sh, ctx, &tasks, Some(*v)) <= ui.p.area().w));
+    app_strip(f, st, ctx, &tasks, voice);
+}
+
+fn app_strip(f: &mut Flow, st: &State, ctx: Ctx, tasks: &[smooth_core::tasks::Task], voice: Option<crate::discord::Voice>) {
     let size = app_icon_size(st);
     let c = f.c;
     f.gap(5.0);
@@ -1133,7 +1159,6 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         s.alt = Act::Open(What::Menu(Menu::Power));
         s.pic = Some(START.into());
     }); }
-    let tasks = st.tasks_on(ctx.monitor);
     let n = tasks.len().min(ctx.apps);
     for t in &tasks[..n] {
         f.add(SLOT, |ui, r| {
@@ -1163,9 +1188,9 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 ui.out.sprites.push(Sprite { key: format!("dot:{}", t.id), r: rect(r.cx() - w / 2.0, r.bottom() - 4.7, w, 3.0), draw: Drawn::Dot(col), magnify: false });
             }
         });
-        if let Some(v)=st.discord.filter(|v|st.cfg.bar.discord_enabled && t.windows.contains(&v.hwnd) && match st.cfg.bar.discord_mode{
-            1=>st.discord_hover==Some(ctx.monitor),2=>v.call,_=>false
-        }) { voice_buttons(f,st,v,false,None); }
+        if let Some(v) = voice.filter(|v| t.windows.contains(&v.hwnd)) {
+            voice_buttons(f, st, v, false, None);
+        }
     }
     if n < tasks.len() {
         f.add(SLOT, |ui, r| {

@@ -121,15 +121,17 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         .filter(|i| !matches!(i.kind, Island::TrayGroup(_) | Island::Status) || i.w > 0.0)
         .collect();
     // The apps take what the others leave.
-    let n = if items.iter().any(|i|i.kind==Island::Apps) {st.tasks_on(ctx.monitor).len()} else {0};
+    let tasks = if items.iter().any(|i| i.kind == Island::Apps) { st.tasks_on(ctx.monitor) } else { Vec::new() };
+    let n = tasks.len();
     let hide_start=st.hide_start(ctx.monitor);
     if n==0 && hide_start {items.retain(|i|i.kind!=Island::Apps);}
     ctx.apps=0;
-    while items.iter().any(|i|i.kind==Island::Apps) {
+    let mut room = 0.0;
+    while items.iter().any(|i| i.kind == Island::Apps) {
         let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + spacing).sum();
         let pad=10.0+if hide_start {0.0}else{bar::SLOT};
         let least=10.0+bar::SLOT;
-        let room=ctx.w-MARGIN*2.0-others;
+        room=ctx.w-MARGIN*2.0-others;
         ctx.apps = fit_apps(n, bar::SLOT, pad, room);
         if ctx.apps >= n.min(4) && room >= least {
             break;
@@ -139,8 +141,14 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         let Some(out) = items.iter().filter(|i| !i.kind.fixed()).max_by_key(|i| far(i)).map(|i| i.kind) else { break };
         items.retain(|i| i.kind != out);
     }
-    for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
-        i.w = measure(*ctx,Island::Apps);
+    if let Some(apps) = items.iter_mut().find(|i| i.kind == Island::Apps) {
+        // Grow into spare room only. Inline Voice must not make the row
+        // wider than its budget or push the hovered app itself into More.
+        // Keep the normal task count and widget-removal decisions unchanged.
+        let expanded = bar::inline_app_voice(st, *ctx).map(|voice|
+            bar::horizontal_apps_width(st, sh, *ctx, &tasks, Some(voice)));
+        apps.w = expanded.filter(|width| *width <= room)
+            .unwrap_or_else(|| bar::horizontal_apps_width(st, sh, *ctx, &tasks, None));
     }
     let mut placed = anchored_row(&items, ctx.w, spacing, MARGIN, |i|st.display_profiles.island_anchor(&st.cfg.bar,ctx.monitor,i));
     if let Some((i, s)) = grown {
@@ -380,6 +388,106 @@ mod tests {
         assert!(custom.iter().all(|(i,_)|!matches!(i,Island::Apps|Island::Pill)));assert_eq!(ctx.apps,0);
         ctx.monitor=1;
         assert!(islands(&st,&sh,&mut ctx,None).iter().any(|(i,_)|*i==Island::Apps));
+    }
+    fn inline_voice_fixture() -> (Ctx, State, usize, f32) {
+        use crate::discord::Voice;
+        use smooth_core::tasks::Task;
+        let n = 12;
+        let room = (n + 1) as f32 * bar::SLOT + 10.0;
+        let (ctx, mut st) = screen(2.0 * MARGIN + room, 520.0);
+        st.cfg.bar.order = vec![Island::Apps];
+        st.cfg.bar.discord_mode = 1;
+        st.cfg.bar.discord_mic = true;
+        st.cfg.bar.discord_ears = true;
+        st.cfg.bar.discord_voice_grouped = true;
+        st.tasks = (0..n).map(|i| Task {
+            id: format!("fixture-{i}"),
+            pinned: false,
+            windows: vec![100 + i as isize],
+        }).collect();
+        st.discord = Some(Voice { hwnd: 100, pid: 40, muted: Some(false),
+            deaf: Some(false), call: false, instance: None });
+        st.discord_hover = Some(2);
+        (ctx, st, n, room)
+    }
+    #[test]
+    fn horizontal_app_strip_fits_inline_discord_without_clipping_start_or_more() {
+        let sh = shared();
+        let (mut ctx, mut st, n, room) = inline_voice_fixture();
+        ctx.monitor = 1;
+        let baseline = islands(&st, &sh, &mut ctx, None);
+        assert_eq!(ctx.apps, n);
+        assert_eq!(baseline.len(), 1);
+        assert_eq!((baseline[0].0, baseline[0].1.x, baseline[0].1.w), (Island::Apps, MARGIN, room));
+
+        ctx.monitor = 2;
+        for at in [0, n - 1] {
+            st.discord.as_mut().unwrap().hwnd = 100 + at as isize;
+            // The old layout estimates 'n' slots correctly but measures
+            // the complete strip at 60 DIP beyond that monitor's room.
+            assert_eq!(bar::size_for(&st, &sh, ctx, Island::Apps, false).0, room + 60.0);
+            assert_eq!(islands(&st, &sh, &mut ctx, None), baseline);
+            assert_eq!(ctx.apps, n);
+            assert_eq!(islands(&st, &sh, &mut ctx, None), baseline, "stable hover layout");
+        }
+        ctx.w += 60.0;
+        let r = islands(&st, &sh, &mut ctx, None)[0].1;
+        assert_eq!(ctx.apps, n);
+        assert_eq!(r.w, room + 60.0);
+        assert_eq!((r.x, r.right()), (MARGIN, ctx.w - MARGIN));
+        ctx.w -= 60.0;
+        st.discord_hover = None;
+        assert_eq!(islands(&st, &sh, &mut ctx, None), baseline);
+        assert_eq!(ctx.apps, n);
+    }
+    #[test]
+    #[ignore = "Windows native offscreen app bar; synthetic task list and Discord observations"]
+    fn horizontal_app_strip_actual_inline_voice_hit_map_stays_on_screen() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::horizontal_app_strip_actual_inline_voice_hit_map_stays_on_screen")) {
+            return Ok(());
+        }
+        use crate::{state::{Act, What}, ui::Ui};
+        use std::mem::size_of;
+        use windows::Win32::System::WinRT::*;
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions {
+            dwSize: size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA,
+        })? };
+        let gfx = Gfx::new()?;
+        for (monitor, scale, spare, hovered, extra_task, shown, voices, more) in [
+            (1, 1.0_f32, 0.0, 0, false, 12, 0, 0),
+            (2, 1.5, 0.0, 0, false, 12, 0, 0),
+            (2, 2.0, 0.0, 11, false, 12, 0, 0),
+            (2, 1.5, 0.0, 10, true, 11, 0, 1),
+            (2, 2.0, 60.0, 11, false, 12, 2, 0),
+        ] {
+            let (mut ctx, mut st, _, _) = inline_voice_fixture();
+            ctx.monitor = monitor;
+            ctx.w += spare;
+            st.discord.as_mut().unwrap().hwnd = 100 + hovered;
+            if extra_task {
+                st.tasks.push(smooth_core::tasks::Task {
+                    id: "fixture-more".into(), windows: vec![112], pinned: false,
+                });
+            }
+            let r = islands(&st, &gfx.shared, &mut ctx, None)[0].1;
+            gfx.offscreen((r.w * scale).ceil() as u32, (r.h * scale).ceil() as u32, scale, |p| {
+                let mut ui = Ui::new(p, &st, ctx);
+                bar::draw(&mut ui, Island::Apps);
+                let spots = &ui.out.spots;
+                let start = spots.iter().filter(|s| matches!(s.act, Act::Toggle(What::Start))).count();
+                let voice_spots = spots.iter().filter(|s| matches!(s.act, Act::Discord(..))).count();
+                let more_spots = spots.iter().filter(|s| matches!(s.act, Act::Toggle(What::Widget(Island::Apps)))).count();
+                let apps = spots.iter().filter_map(|s| match &s.act { Act::App(id) => Some(id), _ => None });
+                assert!(apps.eq(st.tasks[..ctx.apps].iter().map(|t| &t.id)));
+                assert_eq!((start, voice_spots, more_spots, ctx.apps), (1, voices, more, shown));
+                assert!(spots.iter().all(|s| s.r.x >= 0.0 && s.r.right() <= r.w
+                    && r.x + s.r.x >= MARGIN && r.x + s.r.right() <= ctx.w - MARGIN));
+                assert!(spots.windows(2).all(|pair| pair[0].r.right() <= pair[1].r.x));
+            })?;
+        }
+        Ok(())
     }
     #[test]
     fn private_popovers_leave_toggle_targets_exposed() {

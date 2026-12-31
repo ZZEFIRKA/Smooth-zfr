@@ -14,7 +14,13 @@ pub(crate) struct Runtime {
 impl Runtime {
     pub fn invalidate(&mut self) { self.evaluated=None; }
     pub fn inventory_current(&self)->bool { self.evaluated.is_some() }
-    pub fn option_changed(&mut self) { self.rearm=true; }
+    pub fn option_changed(&mut self, was: &Settings, now: &Settings) {
+        // A newly enabled offset must not retroactively deliver an alarm.
+        // Removing offsets adds no new phase: preserve the grace window for
+        // the start and any remaining offsets, even if a tick was delayed.
+        self.rearm |= !was.enabled || !now.enabled
+            || now.before_minutes.iter().any(|lead| !was.before_minutes.contains(lead));
+    }
     pub fn needs_inventory(&self, now: i64, local: i64) -> bool {
         // Re-evaluate the eight-day horizon hourly and promptly after a
         // timezone transition; ordinary countdown ticks don't scan feeds.
@@ -89,6 +95,59 @@ pub(crate) fn displayed_title(title:&str, mask:bool)->&str{
 mod tests {
     use super::*;
     use smooth_core::{calendar_reminders::collect,date::Date,store::OwnEvent};
+
+    #[test]
+    fn removing_offsets_keeps_due_phases_without_replaying_additions_or_reenable() {
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("smooth-reminder-offsets-{}-{nonce}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path=dir.join("ledger.json");
+        let day=Date::new(2026,12,27);let at=day.at(600);
+        let event=[OwnEvent::on_day("Synthetic appointment".into(),day,Some(600))];
+        let config=|before_minutes| Settings{enabled:true,before_minutes};
+        let inventory=|run:&mut Runtime,now,cfg:&Settings| {
+            run.inventory(now,now,collect(&event,[],&[],cfg,now,now,Some,smooth_platform::util::sha256));
+        };
+
+        let original=config(vec![5,6,15]);
+        let mut run=Runtime::default();inventory(&mut run,at-900,&original);
+        assert_eq!(run.tick(&path,at-900,&original).1.unwrap().lead(),15);
+        let kept=config(vec![6,15]);
+        run.option_changed(&original,&kept);
+        inventory(&mut run,at-298,&kept);
+        let (rows,popup,_)=run.tick(&path,at-298,&kept);
+        assert_eq!(popup.as_ref().map(Notice::lead),Some(6),"only the still-enabled offset was due");
+        assert_eq!(rows.iter().map(Notice::lead).collect::<Vec<_>>(),[6]);
+
+        let kept_start=config(vec![15]);
+        run.option_changed(&kept,&kept_start);
+        inventory(&mut run,at+2,&kept_start);
+        let (rows,popup,_)=run.tick(&path,at+2,&kept_start);
+        assert_eq!(popup.as_ref().map(Notice::lead),Some(0),"the appointment start was already due");
+        assert_eq!(rows.iter().map(Notice::lead).collect::<Vec<_>>(),[0]);
+        let mut restarted=Runtime::default();inventory(&mut restarted,at+3,&kept_start);
+        let (rows,popup,_)=restarted.tick(&path,at+3,&kept_start);
+        assert!(popup.is_none());assert_eq!(rows.iter().map(Notice::lead).collect::<Vec<_>>(),[0]);
+
+        let other_path=dir.join("guard.json");
+        let mut guard=Runtime::default();
+        let no_offsets=config(vec![]);
+        inventory(&mut guard,at-910,&no_offsets);
+        assert!(guard.tick(&other_path,at-910,&no_offsets).1.is_none());
+        guard.option_changed(&no_offsets,&kept_start);
+        // A deletion before the next tick cannot erase a pending rearm.
+        let added=config(vec![5,15]);
+        guard.option_changed(&kept_start,&added);
+        guard.option_changed(&added,&kept_start);
+        inventory(&mut guard,at-898,&kept_start);
+        assert!(guard.tick(&other_path,at-898,&kept_start).1.is_none(),"don't fire the newly added 15-minute offset late");
+        let disabled=Settings{enabled:false,..kept_start.clone()};
+        guard.option_changed(&kept_start,&disabled);
+        guard.option_changed(&disabled,&kept_start);
+        inventory(&mut guard,at+2,&kept_start);
+        assert!(guard.tick(&other_path,at+2,&kept_start).1.is_none(),"don't fire a start missed while disabled");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn committed_history_survives_restart_and_corrupt_file_is_preserved() {
