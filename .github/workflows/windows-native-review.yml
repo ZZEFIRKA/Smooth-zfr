@@ -4,7 +4,7 @@ name: Windows native review gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9-next-calendar-layout-dec31-x64
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -12,12 +12,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-review
+  group: windows-native-review-dec31-evening
   cancel-in-progress: true
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9-next-calendar-layout-dec31-x64' && github.event.created }}
     runs-on: windows-2022
     timeout-minutes: 25
     env:
@@ -30,6 +30,13 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Verify the exact review parent and tree
+        shell: pwsh
+        run: |
+          $raw = @(git cat-file -p HEAD)
+          $parents = @($raw | Where-Object { $_ -like 'parent *' })
+          if ($parents.Count -ne 1 -or $parents[0] -ne 'parent 15eb7182f94ddf2a51cf1d164c96c0306fd8a4fe') { throw "unexpected review parent" }
+          git show -s --format='%H %T' HEAD
       - name: Install pinned Rust MSVC toolchain
         shell: pwsh
         run: |
@@ -49,3 +56,10 @@ jobs:
         run: |
           $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
           cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+
+      - name: Verify app strip native offscreen hit maps at mixed scales
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci-voice-layout'
+          cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --locked --jobs 2 horizontal_app_strip_actual_inline_voice_hit_map_stays_on_screen -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
