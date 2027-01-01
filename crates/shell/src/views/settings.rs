@@ -256,6 +256,9 @@ impl List<'_, '_, '_> {
     }
     fn setting_card(&mut self, title: &str, sub: &str, ctl: f32) -> Option<(Rect, Rect)> {
         if !self.matches(title,sub){return None;}
+        self.matched_setting_card(title,sub,ctl)
+    }
+    fn matched_setting_card(&mut self, title: &str, sub: &str, ctl: f32) -> Option<(Rect, Rect)> {
         self.group_heading();
         let sub = if !self.query.is_empty() && sub.is_empty() { self.section } else { sub };
         let ctl = self.control_width(ctl);
@@ -1441,7 +1444,7 @@ fn status_order_name(st:&State,key:&smooth_core::status_order::Item)->String {
             }else {tr("Device battery").into()}
         },
         _=>match key {
-            Weather=>tr("Weather"),Desktop=>tr("Show desktop"),VirtualDesktop=>tr("Virtual desktop indicator"),DiscordMic=>tr("Discord microphone"),
+            Notes=>tr("Notes"),Weather=>tr("Weather"),Desktop=>tr("Show desktop"),VirtualDesktop=>tr("Virtual desktop indicator"),DiscordMic=>tr("Discord microphone"),
             DiscordEars=>tr("Headphones button"),DiscordVoice=>tr("Discord Voice"),Discord=>tr("Discord status dot"),Layout=>tr("Keyboard layout"),
             Tray=>tr("Tray"),Power=>tr("Power"),MoreBatteries=>tr("More device batteries"),HeadsetFallback=>tr("Headset battery"),
             Network=>if st.cfg.bar.split_controls {tr("Network")}else{tr("Quick settings")},Sound=>tr("Sound"),Clock=>tr("Date and time"),
@@ -2101,12 +2104,17 @@ fn themes(l:&mut List) {
             }
         }
         let w=l.control_width(290.);
-        if let Some(q)=l.row(tr("Save current theme"),"",w){
-            let mut r=rect(q.right()-w,q.cy()-17.,w,34.);
-            let save=r.cut_right((l.ui.p.measure(tr("Save"),13.,600)+24.).min(w*0.52));
-            r.cut_right(6.);
-            l.ui.field(r,Field::ThemeName,tr("Theme name"),None,13.);
-            l.ui.button(save,None,tr("Save"),Kind::Normal,Act::SaveTheme);
+        let title=tr("Save current theme");
+        let name=tr("Theme name");
+        // "Theme name" is the embedded field label, not a second row.
+        if l.matches(title,name) {
+            if let Some((_,q))=l.matched_setting_card(title,"",w){
+                let mut r=rect(q.right()-w,q.cy()-17.,w,34.);
+                let save=r.cut_right((l.ui.p.measure(tr("Save"),13.,600)+24.).min(w*0.52));
+                r.cut_right(6.);
+                l.ui.field(r,Field::ThemeName,name,None,13.);
+                l.ui.button(save,None,tr("Save"),Kind::Normal,Act::SaveTheme);
+            }
         }
     }
     l.button(tr("Reset appearance"),tr("Keep your saved themes and layout"),tr("Reset"),Act::ApplyAppearance(Rc::new(Appearance::default())));
@@ -2240,8 +2248,15 @@ fn colour(l: &mut List, title: &str, sub: &str, k: ColourSetting) {
     let col = k.color(st);
     let choice = SettingsChoice::Colour(k);
     let open = st.settings_choice == Some(choice);
+    let exact_title = tr("Exact colour");
+    let exact_help = tr("Hex colour or leave blank for automatic");
+    // Match the glass picker when its nested field matches, but keep the
+    // normal picker button and do not open it implicitly during search.
+    let matched = l.matches(title,sub)
+        || k==ColourSetting::Glass && l.matches(exact_title,exact_help);
+    if !matched { return; }
     let width = l.control_width(140.0_f32.min(if l.a.w < 400.0 { l.a.w } else { l.a.w * 0.47 }));
-    if let Some(q) = l.row(title, sub, width) {
+    if let Some((_,q)) = l.matched_setting_card(title, sub, width) {
         let mut r = rect(q.right() - width, q.cy() - 17.0, width, 34.0);
         let all = r;
         l.ui.p.fill(r, 12.0, l.ui.c.track);
@@ -2251,7 +2266,7 @@ fn colour(l: &mut List, title: &str, sub: &str, k: ColourSetting) {
         l.ui.text(if current.is_empty() { tr("Automatic") } else { current }, r, 12.5, 600, l.ui.c.text);
         l.ui.spot(all, &format!("{title}: {}", tr("choose colour")), 12.0, Act::SettingsChoice(choice));
     }
-    if !open || !l.matches(title,sub) {
+    if !open {
         return;
     }
     let choices = ["", "#000000", "#ffffff", "#141925", "#e8eaf3", "#7aa2f7", "#a78bfa", "#f472b6", "#fb923c", "#4ade80", "#2dd4bf"];
@@ -2300,7 +2315,7 @@ fn colour(l: &mut List, title: &str, sub: &str, k: ColourSetting) {
         }
     }
     if k == ColourSetting::Glass {
-        l.field(tr("Exact colour"), tr("Hex colour or leave blank for automatic"), Field::Background, "#152033");
+        l.field(exact_title, exact_help, Field::Background, "#152033");
     }
 }
 fn short_url(u: &str) -> String {
@@ -2646,6 +2661,29 @@ mod tests {
         assert_eq!(status_order_items(&st,1),rows,"shared display untouched");
     }
     #[test]
+    fn notes_status_editor_binds_the_exact_neighbor_and_excludes_hidden_or_detached(){
+        use smooth_core::status_order::{Item::Notes,Step,Direction};
+        let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.display_profiles.replace(vec![(1,"first".into())]);
+        st.settings_choice=Some(SettingsChoice::StatusOrder);
+        st.status_selected=Some(Notes);
+        let target=st.display_profiles.status_target(&st.cfg.bar,1).unwrap();
+        let rows=status_order_items(&st,1);
+        assert_eq!(rows.first(),Some(&Notes));
+        assert_eq!(status_order_name(&st,&Notes),tr("Notes"));
+        let step=Step::new(&rows,&Notes,Direction::Later).unwrap();
+        let action=Act::StatusMove(target,step);
+        assert!(status_order_action_current(&st,&action));
+        st.cfg.bar.hidden_controls.push("control:notes".into());
+        assert!(!status_order_items(&st,1).contains(&Notes));
+        assert!(!status_order_action_current(&st,&action));
+        st.cfg.bar.hidden_controls.retain(|k|k!="control:notes");
+        st.cfg.bar.place_tray_icon("control:notes".into(),None,None);
+        assert!(!status_order_items(&st,1).contains(&Notes));
+        assert!(!status_order_action_current(&st,&action));
+    }
+
+    #[test]
     #[ignore="Windows synthetic offscreen Status ordering controls"]
     fn keyboard_status_editor_renders_exact_localized_controls()->windows::core::Result<()> {
         if crate::isolated_graphics_test(concat!(module_path!(),"::keyboard_status_editor_renders_exact_localized_controls")){return Ok(());}
@@ -2688,6 +2726,49 @@ mod tests {
         let narrow = navigation(416.0, 620.0);
         assert!(narrow.compact && narrow.columns == 1 && narrow.width < 60.0);
         assert!(navigation(456.0, 180.0).columns >= 3);
+    }
+
+    #[test]
+    #[ignore = "requires Windows native offscreen text rendering; run alone"]
+    fn settings_search_reaches_embedded_theme_name_and_exact_glass_colour() -> windows::core::Result<()> {
+        if crate::isolated_graphics_test(concat!(module_path!(), "::settings_search_reaches_embedded_theme_name_and_exact_glass_colour")) { return Ok(()); }
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED)?; }
+        let _queue = unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
+        let gfx = Gfx::new()?;
+        let glass=SettingsChoice::Colour(ColourSetting::Glass);
+        for language in [Lang::En,Lang::Ru] {
+            smooth_core::i18n::set_language(language);
+            let mut st=State::new(Config::default(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language});
+            let original=st.cfg.clone();
+            for (w,h) in [(880,620),(416,290)] {
+                let ctx=Ctx{apps:0,monitor:1,w:w as f32,h:h as f32};
+                for (query,choice,theme,hex) in [
+                    (tr("Theme name"),None,true,false),
+                    (tr("Exact colour"),None,false,false),
+                    (tr("Exact colour"),Some(glass),false,true),
+                ] {
+                    st.settings_choice=choice;
+                    st.drafts.insert(Field::SettingsSearch,smooth_core::edit::TextBox::new(query));
+                    gfx.offscreen(w,h,1.0,|p|{
+                        let mut ui=Ui::new(p,&st,ctx);
+                        draw(&mut ui,Page::General);
+                        let (area,total)=ui.out.body.expect("settings scroll body");
+                        p.inner(rect(0.,0.,area.w,total),|p|{
+                            let mut ui=Ui::new(p,&st,ctx);
+                            body(&mut ui,Page::General);
+                            let spots=&ui.out.spots;
+                            assert_eq!(spots.iter().filter(|s|matches!(s.act,Act::Field(Field::ThemeName))).count(),usize::from(theme),"{language:?} {w} {query}");
+                            assert_eq!(spots.iter().filter(|s|matches!(s.act,Act::SaveTheme)).count(),usize::from(theme));
+                            assert_eq!(spots.iter().filter(|s|matches!(s.act,Act::SettingsChoice(k) if k==glass)).count(),usize::from(!theme));
+                            assert_eq!(spots.iter().filter(|s|matches!(s.act,Act::Field(Field::Background))).count(),usize::from(hex));
+                        });
+                    })?;
+                }
+            }
+            assert_eq!(st.cfg,original);
+        }
+        smooth_core::i18n::set_language(Lang::En);
+        Ok(())
     }
 
     #[test]

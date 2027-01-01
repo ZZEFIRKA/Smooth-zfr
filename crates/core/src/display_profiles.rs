@@ -327,7 +327,7 @@ mod tests {
         c.bar.displays.insert("inherited".into(),DisplayPanels::apps_and_time());
         c.save_workspace("one".into());
         assert!(c.promote_battery_pin(&legacy,"device:exact".into()));
-        let d=c.bar.default_status_order();assert_eq!(c.bar.displays["offline"].status_order.as_ref().unwrap().complete(&d).first(),Some(&Battery("device:exact".into())));
+        let d=c.bar.default_status_order();assert_eq!(c.bar.displays["offline"].status_order.as_ref().unwrap().complete(&d).get(1),Some(&Battery("device:exact".into())));
         let saved=c.bar.displays.clone();let text=toml::to_string_pretty(&c).unwrap();let mut c=Config::parse(&text);
         assert_eq!(c.bar.displays,saved);assert_eq!(c.bar.displays["empty-local"].status_order,Some(Order::default()));assert_eq!(c.bar.displays["inherited"].status_order,None);
         c.bar.edge=Edge::Top;c.switch_workspace("one");assert_eq!(c.bar.displays,saved);c.undo_workspace();assert_eq!(c.bar.displays,saved);

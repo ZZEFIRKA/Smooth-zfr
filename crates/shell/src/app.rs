@@ -6818,7 +6818,6 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
                 self.set(|c|*c=candidate);
                 let saved=self.flush_config(ConfigFlush::Explicit);
                 self.st.settings_file.finish_apply(plan,&self.st.cfg,saved,command.op==Op::Undo);
-                self.st.drafts.remove(&Field::Background);
             }
         }
         self.dirty|=topic::VIEW;
@@ -7052,6 +7051,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         let saver_was=self.st.pause_wave_for_saver();
         f(&mut self.st.cfg);
         self.st.cfg.repair();
+        if self.st.reconcile_glass_colour_draft(&was.look.background){self.dirty|=topic::EDIT;}
         self.st.retain_current_colour_edits();
         if was.bar.disk!=self.st.cfg.bar.disk||was.bar.order.contains(&Island::Disk)!=self.st.cfg.bar.order.contains(&Island::Disk){
             self.st.disk_choice.clear_selection();self.dirty|=topic::DISK_TARGETS;

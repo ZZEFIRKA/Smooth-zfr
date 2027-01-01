@@ -7,7 +7,7 @@ use std::collections::HashSet;
 pub enum Item {
     Weather, Desktop, DiscordMic, DiscordEars, Discord, Layout, Tray, Power,
     Battery(String), LegacyBattery(String), MoreBatteries, HeadsetFallback,
-    Network, Sound, Clock, VirtualDesktop, DiscordVoice,
+    Network, Sound, Clock, VirtualDesktop, DiscordVoice, Notes,
 }
 impl Item {
     const FIXED: &'static [(Self, &'static str)] = &[
@@ -16,6 +16,7 @@ impl Item {
         (Self::Tray,"tray"),(Self::Power,"power"),(Self::MoreBatteries,"more-batteries"),
         (Self::HeadsetFallback,"headset-fallback"),(Self::Network,"network"),
         (Self::Sound,"sound"),(Self::Clock,"clock"),(Self::VirtualDesktop,"virtual-desktops"),(Self::DiscordVoice,"discord-voice"),
+        (Self::Notes,"notes"),
     ];
     pub fn battery(id: Option<&str>, name: &str) -> Self {
         id.map_or_else(||Self::LegacyBattery(name.to_lowercase()), |id|Self::Battery(id.to_owned()))
@@ -42,12 +43,12 @@ impl Item {
             Self::DiscordMic|Self::DiscordEars|Self::DiscordVoice=>"control:voice",Self::Discord=>"control:discord",
             Self::Layout=>"control:layout",Self::Tray=>"control:tray",Self::Power=>"control:power",
             Self::HeadsetFallback=>"control:headset",Self::Network=>"control:network",
-            Self::Sound=>"control:sound",Self::Clock=>"control:clock",_=>return None,
+            Self::Sound=>"control:sound",Self::Clock=>"control:clock",Self::Notes=>"control:notes",_=>return None,
         })
     }
     pub fn defaults(batteries: impl IntoIterator<Item=Self>) -> Vec<Self> {
-        Self::FIXED[..8].iter().map(|(i,_)|i.clone()).chain(batteries)
-            .chain(Self::FIXED[8..].iter().map(|(i,_)|i.clone()).filter(|i|!matches!(i,Self::VirtualDesktop|Self::DiscordVoice))).collect()
+        std::iter::once(Self::Notes).chain(Self::FIXED[..8].iter().map(|(i,_)|i.clone())).chain(batteries)
+            .chain(Self::FIXED[8..].iter().map(|(i,_)|i.clone()).filter(|i|!matches!(i,Self::VirtualDesktop|Self::DiscordVoice|Self::Notes))).collect()
     }
 }
 
@@ -87,7 +88,7 @@ impl Order {
         let mut next=None;
         // A grouped item has its own learned slot. On first opt-in use the
         // earliest legacy voice position, without deleting either old slot.
-        for item in default.iter().rev().filter(|i|**i!=Item::DiscordVoice) {
+        for item in default.iter().rev().filter(|i|!matches!(i,Item::DiscordVoice|Item::Notes)) {
             let index=match order.iter().position(|key|key==item) {
                 Some(i)=>i,
                 None=>{let i=next.unwrap_or(order.len());order.insert(i,item.clone());i}
@@ -97,6 +98,11 @@ impl Order {
         if default.contains(&Item::DiscordVoice)&&!order.contains(&Item::DiscordVoice){
             let at=order.iter().position(|i|matches!(i,Item::DiscordMic|Item::DiscordEars)).unwrap_or(order.len());
             order.insert(at,Item::DiscordVoice);
+        }
+        // Notes was painted before every item, even in a learned legacy
+        // order. Do not infer its initial slot from Weather's saved position.
+        if default.contains(&Item::Notes)&&!order.contains(&Item::Notes){
+            order.insert(0,Item::Notes);
         }
         order
     }
@@ -115,6 +121,9 @@ impl Order {
         let Some(at)=insert else{return false;};
         order.insert(at,source.clone());
         if order.iter().filter(|key|visible.contains(key)).eq(old.iter().filter(|key|visible.contains(key))) {return false;}
+        // The implicit leading Notes slot needs no new saved key. Preserve
+        // it explicitly only when a user arranges a widget before it.
+        if default.contains(&Item::Notes)&&order.first()==Some(&Item::Notes){order.remove(0);}
         self.0=order;
         true
     }
@@ -178,6 +187,27 @@ mod tests {
         assert_eq!(c.bar.status_order.complete(&old).iter().filter(|i|**i!=DiscordVoice).cloned().collect::<Vec<_>>(),original);
     }
     #[test]
+    fn notes_has_an_implicit_first_slot_until_an_explicit_move(){
+        let a=mouse("one");
+        let d=Item::defaults([a.clone()]);
+        let mut old=Order(vec![Clock,a.clone(),Weather,Tray]);
+        let before=old.0.clone();
+        let projected=old.complete(&d);
+        assert_eq!(projected.first(),Some(&Notes));
+        assert!(projected.iter().filter(|i|before.contains(i)).eq(before.iter()));
+        assert_eq!(old.0,before);
+        assert!(old.move_before(&d,&[Clock,Weather],&Weather,Some(&Clock)));
+        assert!(!old.0.contains(&Notes),"unrelated reorder need not save the implicit slot");
+        assert!(old.move_before(&d,&[Notes,Weather,Clock],&Notes,Some(&Clock)));
+        let visible=[Weather,Notes,Clock];
+        assert!(old.0.contains(&Notes));
+        assert!(old.complete(&d).iter().filter(|i|visible.contains(i)).eq(visible.iter()));
+        let all=old.complete(&d);
+        assert!(old.move_before(&d,&all,&Notes,all.first()));
+        assert!(!old.0.contains(&Notes));
+        assert_eq!(old.complete(&d).first(),Some(&Notes));
+    }
+    #[test]
     fn same_name_pins_move_independently_and_inactive_slots_remain() {
         let (a,b)=(mouse("one"),mouse("two"));
         let default=Item::defaults([a.clone(),b.clone()]);
@@ -197,7 +227,7 @@ mod tests {
         assert_eq!(order.complete(&default),default);
         assert!(order.move_before(&default,&[Weather,a.clone(),Clock],&a,Some(&Weather)));
         let new=order.complete(&Item::defaults([a.clone(),b.clone()]));
-        assert_eq!(new.first(),Some(&a));
+        assert_eq!(new.iter().take(2).cloned().collect::<Vec<_>>(),[Notes,a.clone()]);
         assert!(new.contains(&b));
         let gone=order.complete(&Item::defaults([]));
         assert!(gone.contains(&a)); // re-pin restores the slot without storing the pin.
@@ -226,16 +256,16 @@ mod tests {
         c.previous_workspace=Some(Workspace::capture(&c));
         assert!(c.promote_battery_pin(&legacy,"container:one".into()));
         let d=c.bar.default_status_order();
-        assert_eq!(c.bar.status_order.complete(&d).first(),Some(&exact));
+        assert_eq!(c.bar.status_order.complete(&d).get(1),Some(&exact));
         let serialized=toml::to_string(&c).unwrap();
         let mut reloaded=Config::parse(&serialized);
         reloaded.bar.status_order=Order::default();
         reloaded.switch_workspace("Before");
-        assert_eq!(reloaded.bar.status_order.complete(&d).first(),Some(&exact));
+        assert_eq!(reloaded.bar.status_order.complete(&d).get(1),Some(&exact));
         assert_eq!(reloaded.bar.battery_pins[0].id.as_deref(),Some("container:one"));
         let mut reloaded=Config::parse(&serialized);
         reloaded.bar.status_order=Order::default();reloaded.undo_workspace();
-        assert_eq!(reloaded.bar.status_order.complete(&d).first(),Some(&exact));
+        assert_eq!(reloaded.bar.status_order.complete(&d).get(1),Some(&exact));
         assert!(!reloaded.promote_battery_pin(&legacy,"container:wrong".into()));
     }
     #[test]

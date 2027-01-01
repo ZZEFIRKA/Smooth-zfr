@@ -1498,6 +1498,20 @@ impl State {
     pub(crate) fn clear_colour_edits(&mut self) {
         self.colour_edits = Default::default();
     }
+    /// A theme/import/workspace may change the glass colour without reopening
+    /// Settings. Never let a passive exact-colour field write the old value back.
+    pub(crate) fn reconcile_glass_colour_draft(&mut self, before: &str) -> bool {
+        let now = &self.cfg.look.background;
+        if now == before { return false; }
+        let Some(draft) = self.drafts.get_mut(&Field::Background) else { return false; };
+        // Do not discard text or composition in a live, genuinely modified editor.
+        if self.field == Some(Field::Background) && (draft.text != before || draft.preedit.is_some()) {
+            return false;
+        }
+        if draft.text == *now && draft.preedit.is_none() { return false; }
+        draft.set(now);
+        true
+    }
     pub(crate) fn retain_current_colour_edits(&mut self) {
         // Retire changed RGB values at each settings transaction, even if a
         // later transaction changes the value back to the same hex.
@@ -2543,6 +2557,38 @@ mod tests {
         assert!(!st.hover_previewed("fixture",1));assert!(!st.hover_previewed("fixture",2));
         assert_eq!(st.windows_on("fixture",1).iter().map(|w|w.hwnd).collect::<Vec<_>>(),[10,20]);
         assert!(!st.hover_previewed("missing",1));
+    }
+    #[test]
+    fn exact_glass_colour_draft_follows_theme_without_overwriting_live_text() {
+        let mut st=State::new(Config::default(),os::util::SystemLook{dark:true,transparency:false,animations:false,h24:true,language:smooth_core::config::Lang::En});
+        st.cfg.look.background="#223344".into();
+        st.drafts.insert(Field::Background,TextBox::new("#223344"));
+        st.drafts.insert(Field::ThemeName,TextBox::new("My theme"));
+        let before=st.cfg.look.background.clone();
+        let mut appearance=smooth_core::config::Appearance::capture(&st.cfg);
+        appearance.look.background="#abcdef".into();
+        appearance.apply(&mut st.cfg);
+        st.cfg.repair();
+        assert!(st.reconcile_glass_colour_draft(&before));
+        assert_eq!(st.draft(Field::Background),"#abcdef");
+        assert_eq!(st.draft(Field::ThemeName),"My theme");
+
+        // A no-op settings transaction leaves the editor and its caret alone.
+        let draft=st.drafts.get_mut(&Field::Background).unwrap();
+        draft.caret=1;
+        assert!(!st.reconcile_glass_colour_draft("#abcdef"));
+        assert_eq!(st.drafts[&Field::Background].caret,1);
+        // Do not discard live manual text when applying a background update.
+        st.field=Some(Field::Background);
+        st.drafts.get_mut(&Field::Background).unwrap().set("#789012");
+        st.cfg.look.background="#123456".into();
+        assert!(!st.reconcile_glass_colour_draft("#abcdef"));
+        assert_eq!(st.draft(Field::Background),"#789012");
+        // Source-of-truth empty means Automatic, not a stale explicit colour.
+        st.field=None;
+        st.cfg.look.background.clear();
+        assert!(st.reconcile_glass_colour_draft("#123456"));
+        assert_eq!(st.draft(Field::Background),"");
     }
     #[test]
     fn hsl_edits_keep_other_axes_even_at_black_and_grey(){

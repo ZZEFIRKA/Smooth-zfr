@@ -1136,7 +1136,6 @@ impl App {
                             self.st.clear_colour_edits();
                             self.st.previous_palette=plan.inverse(&self.st.cfg,self.st.theme_share_revisions.get(plan.full()));
                         }
-                        self.st.drafts.remove(&Field::Background);
                         self.st.drafts.remove(&Field::PaletteCode);
                         self.dirty|=topic::VIEW;
                     }
@@ -1148,7 +1147,6 @@ impl App {
                         self.set(|c|applied=undo.apply(c,rev));
                         if applied { self.st.clear_colour_edits(); }
                         self.st.previous_palette=None;
-                        self.st.drafts.remove(&Field::Background);
                         self.dirty|=topic::VIEW;
                     }
                     _=>unreachable!(),

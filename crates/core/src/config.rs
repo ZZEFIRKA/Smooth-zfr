@@ -1426,25 +1426,25 @@ impl Config {
                 _ => old == again,
             }
         }
-        fn remove_desktop_slot(table:&mut toml::Table)->bool{
+        fn remove_additive_status_slots(table:&mut toml::Table)->bool{
             let Some(value)=table.get_mut("status_order")else{return true;};
             let Some(rows)=value.as_array_mut()else{return false;};
             if !rows.iter().all(|v|v.as_str().is_some())
-                ||["virtual-desktops","discord-voice"].into_iter().any(|key|rows.iter().filter(|v|v.as_str()==Some(key)).count()>1){return false;}
-            rows.retain(|v|!matches!(v.as_str(),Some("virtual-desktops"|"discord-voice")));true
+                ||["virtual-desktops","discord-voice","notes"].into_iter().any(|key|rows.iter().filter(|v|v.as_str()==Some(key)).count()>1){return false;}
+            rows.retain(|v|!matches!(v.as_str(),Some("virtual-desktops"|"discord-voice"|"notes")));true
         }
-        fn projected_desktop_slots(root:&mut toml::Table)->bool{
+        fn projected_status_slots(root:&mut toml::Table)->bool{
             if let Some(Table(bar))=root.get_mut("bar"){
                 if let Some(extra)=bar.remove("virtual_desktop_indicator"){if extra.as_bool().is_none(){return false;}}
-                if !remove_desktop_slot(bar){return false;}
+                if !remove_additive_status_slots(bar){return false;}
                 if let Some(Table(displays))=bar.get_mut("displays"){
-                    for (_,profile) in displays.iter_mut(){if let Table(p)=profile{if !remove_desktop_slot(p){return false;}}}
+                    for (_,profile) in displays.iter_mut(){if let Table(p)=profile{if !remove_additive_status_slots(p){return false;}}}
                 }
             }
             if let Some(Table(workspaces))=root.get_mut("workspaces"){
-                for (_,workspace) in workspaces.iter_mut(){if let Table(w)=workspace{if !remove_desktop_slot(w){return false;}}}
+                for (_,workspace) in workspaces.iter_mut(){if let Table(w)=workspace{if !remove_additive_status_slots(w){return false;}}}
             }
-            if let Some(Table(previous))=root.get_mut("previous_workspace"){if !remove_desktop_slot(previous){return false;}}
+            if let Some(Table(previous))=root.get_mut("previous_workspace"){if !remove_additive_status_slots(previous){return false;}}
             true
         }
         let read = crate::store::decode_text(raw);
@@ -1545,9 +1545,9 @@ impl Config {
         // to f64 and spuriously changes legacy values such as tint=0.62.
         let Ok(saved) = toml::to_string(&Self::parse(&read.text)) else { return false; };
         let Ok(mut saved) = saved.parse::<toml::Table>() else { return false; };
-        // Exact additive slot has no meaning in 1.8.3. Never change any
+        // Exact additive slots have no meaning in 1.8.3. Never change any
         // other status item, array ordering, unknown key or raw backup.
-        if !projected_desktop_slots(&mut original)||!projected_desktop_slots(&mut saved){return false;}
+        if !projected_status_slots(&mut original)||!projected_status_slots(&mut saved){return false;}
         let saved = Table(saved);
         let original = Table(original);
         crate::rollback_schema_183::config(&original) && preserved(&original, &saved)
@@ -2460,6 +2460,36 @@ mod tests {
         assert!(!Config::downgrade_profile(b"[bar]\nstatus_order=[\"virtual-desktops\",\"virtual-desktops\"]\n".to_vec()));
         assert!(!Config::downgrade_profile(b"[bar]\nstatus_order=[\"virtual-desktops\",\"unknown\"]\n".to_vec()));
         assert!(!Config::downgrade_profile(b"[bar.displays.fixture]\nvirtual_desktop_indicator=true\n".to_vec()));
+    }
+    #[test]
+    fn notes_order_roundtrips_and_only_its_exact_slot_is_projected_on_rollback(){
+        use crate::status_order::Item::*;
+        let raw="[bar]\nstatus_order=['clock','tray']\nhidden_controls=['control:notes']\n[bar.displays.second]\nstatus_order=['sound','clock']\n";
+        let old=Config::parse(raw);
+        let mut c=old.clone();
+        let default=c.bar.default_status_order();
+        assert_eq!(c.bar.status_order.complete(&default).first(),Some(&Notes));
+        assert!(Config::downgrade_profile(raw.as_bytes().to_vec()));
+        assert!(!toml::to_string(&old).unwrap().contains("\"notes\""));
+        let mut order=c.bar.status_order.clone();
+        assert!(order.move_before(&default,&[Notes,Clock,Tray],&Notes,None));
+        c.bar.status_order=order.clone();
+        c.bar.displays.get_mut("second").unwrap().status_order=Some(order.clone());
+        c.save_workspace("Notes layout".into());
+        c.previous_workspace=Some(crate::workspace::Workspace::capture(&c));
+        let saved=toml::to_string_pretty(&c).unwrap();
+        assert_eq!(Config::parse(&saved),c);
+        assert!(Config::downgrade_profile(saved.as_bytes().to_vec()));
+        let mut loaded=Config::parse(&saved);
+        loaded.bar.status_order=Default::default();loaded.switch_workspace("Notes layout");
+        assert_eq!(loaded.bar.status_order,order);
+        loaded.previous_workspace=Some(crate::workspace::Workspace::capture(&c));
+        loaded.bar.status_order=Default::default();loaded.undo_workspace();
+        assert_eq!(loaded.bar.status_order,order);
+        assert_eq!(c.bar.hidden_controls,old.bar.hidden_controls);
+        assert!(!Config::downgrade_profile(b"[bar]\nstatus_order=['notes','notes']\n".to_vec()));
+        assert!(!Config::downgrade_profile(b"[bar.displays.second]\nstatus_order=['notes','unknown']\n".to_vec()));
+        assert!(!Config::downgrade_profile(b"[bar.displays.second]\nstatus_order=['notes',1]\n".to_vec()));
     }
     #[test]
     fn experimental_touch_defaults_off_and_only_the_known_bool_downgrades(){

@@ -957,11 +957,6 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
         let by_key:std::collections::HashMap<_,_>=badges.iter().map(|b|(badge_key(b),b)).collect();
         ordered.iter().filter_map(|key|by_key.get(key).map(|&b|(key.clone(),b))).take(shown).collect()
     };
-    if control_visible(bar,"control:notes",only){
-        f.next_row();let from=f.x;f.gap(6.);f.icon(g::EDIT,16.,c.text);f.gap(6.);
-        let r=rect(from,f.y+4.,f.x-from,f.h-8.);
-        if let Some(ui)=&mut f.ui{let s=ui.spot(r,tr("Notes"),12.,Act::Toggle(What::Notebook));s.drag=Some("control:notes".into());s.tip=Some(tr("Notes").into());}
-    }
     let voice=st.discord.filter(|_|bar.discord_enabled);
     let network_visible=control_visible(bar,"control:network",None);
     for item in &ordered {
@@ -1003,6 +998,17 @@ fn controls(f:&mut Flow,st:&State,only:Option<&str>,ctx:Ctx) {
         };
         match item {
             VirtualDesktop=>{}, // separate read-only typed status marker above
+            Notes=>{
+                // Keep the original icon, click, tooltip and hit geometry.
+                // A detached Notes control stays in the generic tray path.
+                f.next_row();let from=f.x;f.gap(6.);f.icon(g::EDIT,16.,c.text);f.gap(6.);
+                let r=rect(from,f.y+4.,f.x-from,f.h-8.);
+                if let Some(ui)=&mut f.ui{
+                    let s=ui.spot(r,tr("Notes"),12.,Act::Toggle(What::Notebook));
+                    s.drag=Some(key.into());s.tip=Some(tr("Notes").into());
+                    if only.is_none(){s.status=Some(Notes);}
+                }
+            },
             Weather=>if let Some(w)=&st.weather{
                 chunk(f,tr("Weather"),degrees(st,w.temp),Act::Toggle(What::Weather),&mut |f|{
                     if !st.cfg.weather.temperature_only {
@@ -2515,6 +2521,73 @@ mod tests {
     }
 
     #[test]
+    #[ignore="Windows native offscreen Notes status placement; no live shell or desktop"]
+    fn notes_keeps_legacy_first_hit_and_reorders_only_the_current_resting_display()->windows::core::Result<()>{
+        if crate::isolated_graphics_test(concat!(module_path!(),"::notes_keeps_legacy_first_hit_and_reorders_only_the_current_resting_display")){return Ok(());}
+        use smooth_core::config::{Config,DisplayPanels,Lang};
+        use windows::Win32::System::WinRT::*;
+        unsafe{RoInitialize(RO_INIT_SINGLETHREADED)?;}
+        let _queue=unsafe{CreateDispatcherQueueController(DispatcherQueueOptions{dwSize:size_of::<DispatcherQueueOptions>()as u32,
+            threadType:DQTYPE_THREAD_CURRENT,apartmentType:DQTAT_COM_STA})?};
+        let gfx=smooth_compose::Gfx::new()?;
+        let old=Config::parse("[bar]\nstatus_order=['clock','tray']\n");
+        let mut st=State::new(old.clone(),SystemLook{dark:true,transparency:true,animations:false,h24:true,language:Lang::En});
+        st.display_profiles.replace(vec![(1,"first".into()),(2,"second".into())]);
+        st.now=13*3600+5*60;
+        for side in [false,true]{
+            for scale in [1.0f32,1.5,2.0]{
+                st.cfg=old.clone();
+                let render=|st:&State,monitor,island_id|->windows::core::Result<_>{
+                    let ctx=Ctx{apps:1,monitor,w:1200.,h:900.};
+                    let (w,h)=size_for(st,&gfx.shared,ctx,island_id,side);
+                    let mut spots=Vec::new();
+                    let pixels=gfx.offscreen((w*scale).ceil()as u32,(h*scale).ceil()as u32,scale,|p|{
+                        let mut ui=Ui::new(p,st,ctx);let (down,rows)=column(side,island_id);
+                        island(&mut Flow{ui:Some(&mut ui),sh:&gfx.shared,c:st.island_palette(),x:0.,down,rows,y:0.,widest:0.,h:height(st)},
+                            st,ctx,island_id,side);
+                        spots=ui.out.spots;
+                    })?;
+                    Ok(((w,h),spots,pixels))
+                };
+                let (size,before,pixels)=render(&st,1,Island::Status)?;
+                let note=before.first().unwrap();
+                assert_eq!(note.status,Some(StatusItem::Notes));
+                assert_eq!(note.r,rect(6.,4.,30.,height(&st)-8.));
+                assert!(matches!(note.act,Act::Toggle(What::Notebook))&&matches!(note.alt,Act::None));
+                assert_eq!(note.tip.as_deref(),Some(tr("Notes")));
+                assert_eq!(note.drag.as_deref(),Some("control:notes"));
+                let keys=|spots:&[Spot]|spots.iter().filter_map(|s|s.status.clone()).collect::<Vec<_>>();
+                let previous=keys(&before);
+                let mut local=st.cfg.bar.status_order.clone();
+                assert!(local.move_before(&st.cfg.bar.default_status_order(),&previous,&StatusItem::Notes,None));
+                st.cfg.bar.displays.insert("second".into(),DisplayPanels{status_order:Some(local),..Default::default()});
+                let (shared_size,shared,shared_pixels)=render(&st,1,Island::Status)?;
+                assert_eq!(shared_size,size);assert_eq!(keys(&shared),previous);
+                assert!(shared_pixels==pixels,"local drag must not change the shared display");
+                let (_,moved,_)=render(&st,2,Island::Status)?;
+                assert_eq!(keys(&moved),previous[1..].iter().cloned().chain([StatusItem::Notes]).collect::<Vec<_>>());
+                let note=moved.last().unwrap();
+                assert!(matches!(note.act,Act::Toggle(What::Notebook))&&note.r!=before[0].r);
+                let ordered=moved.iter().filter(|s|s.status.is_some()).collect::<Vec<_>>();
+                assert!(ordered.windows(2).all(|p|if side{p[0].r.bottom()<=p[1].r.y+0.01}else{p[0].r.right()<=p[1].r.x+0.01}));
+                st.cfg.bar.hidden_controls.push("control:notes".into());
+                assert!(!keys(&render(&st,2,Island::Status)?.1).contains(&StatusItem::Notes));
+                st.cfg.bar.hidden_controls.retain(|k|k!="control:notes");
+                let id=st.cfg.bar.place_tray_icon("control:notes".into(),None,None).unwrap();
+                assert!(!keys(&render(&st,2,Island::Status)?.1).contains(&StatusItem::Notes));
+                let (_,detached,_)=render(&st,2,Island::TrayGroup(id))?;
+                let note=detached.iter().find(|s|s.drag.as_deref()==Some("control:notes")).unwrap();
+                assert!(note.status.is_none()&&matches!(note.act,Act::Toggle(What::Notebook)));
+                st.cfg.bar.remove_tray_group(id);
+                assert_eq!(keys(&render(&st,2,Island::Status)?.1),keys(&moved));
+                st.cfg.bar.displays.get_mut("second").unwrap().time_only=true;
+                assert!(!keys(&render(&st,2,Island::Status)?.1).contains(&StatusItem::Notes));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore="Windows native offscreen rendering; no real desktop or wireless devices"]
     fn reordered_status_keeps_individual_battery_and_clock_actions_across_scales()->windows::core::Result<()>{
         if crate::isolated_graphics_test(concat!(module_path!(),"::reordered_status_keeps_individual_battery_and_clock_actions_across_scales")){return Ok(());}
@@ -2535,7 +2608,7 @@ mod tests {
         let default=st.cfg.bar.default_status_order();
         let prior=[StatusItem::Weather,StatusItem::Layout,StatusItem::Tray,a.clone(),b.clone(),StatusItem::Sound,StatusItem::Clock];
         assert!(st.cfg.bar.status_order.move_before(&default,&prior,&b,Some(&StatusItem::Weather)));
-        let mut expected=vec![b.clone()];expected.extend(prior.into_iter().filter(|i|i!=&b));
+        let mut expected=vec![StatusItem::Notes,b.clone()];expected.extend(prior.into_iter().filter(|i|i!=&b));
         for scale in [1.0f32,1.5,2.0]{
             let ctx=Ctx{apps:0,monitor:1,w:1920.0,h:1080.0};
             let (w,h)=size(&st,&gfx.shared,ctx,Island::Status);
