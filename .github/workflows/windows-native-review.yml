@@ -4,7 +4,7 @@ name: Windows native review gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9-next-notes-appearance-jan01-x64
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -12,12 +12,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-review
+  group: windows-native-review-jan01-evening
   cancel-in-progress: true
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9-next-notes-appearance-jan01-x64' && github.event.created }}
     runs-on: windows-2022
     timeout-minutes: 25
     env:
@@ -30,6 +30,13 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Verify the exact review parent and tree
+        shell: pwsh
+        run: |
+          $raw = @(git cat-file -p HEAD)
+          $parents = @($raw | Where-Object { $_ -like 'parent *' })
+          if ($parents.Count -ne 1 -or $parents[0] -ne 'parent b0f4d6470bebbfc98c633ee6a9ea17687feef2ef') { throw "unexpected review parent" }
+          git show -s --format='%H %T' HEAD
       - name: Install pinned Rust MSVC toolchain
         shell: pwsh
         run: |
@@ -49,3 +56,15 @@ jobs:
         run: |
           $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
           cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+
+      - name: Verify Notes and appearance settings offscreen
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci-notes-appearance'
+          cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --locked --jobs 2 notes_keeps_legacy_first_hit_and_reorders_only_the_current_resting_display -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --locked --jobs 2 settings_search_reaches_embedded_theme_name_and_exact_glass_colour -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --locked --jobs 2 reordered_status_keeps_individual_battery_and_clock_actions_across_scales -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --locked --jobs 2 keyboard_status_editor_renders_exact_localized_controls -- --ignored --test-threads=1
