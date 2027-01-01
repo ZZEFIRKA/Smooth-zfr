@@ -4206,10 +4206,8 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if self.focus.is_some_and(|(_,slot,_)|matches!(slot,Slot::Bar(_))){self.show_focus(None);}
         // Never finish a stale drag (which could commit its drop, slider or
         // pending playback seek). Preserve the Settings draft and keyboard.
-        // A retired continuously adjusted master slider still needs a readback.
-        if matches!(self.grab,crate::input::Grab::Slide(Slide::Volume,..)){
-            let _=self.to.audio.send(audio::Cmd::VolumeReadback);
-        }
+        // A retired continuously adjusted mixer slider still needs a readback.
+        self.grab.read_back_audio_slide(&self.to.audio);
         self.grab=crate::input::Grab::None;
         self.st.pin_drag=None;self.shown.held=None;self.shown.cargo=None;
         self.cancel(Tick::SpotifyVolumeDrag);
@@ -4456,9 +4454,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.cancel(Tick::Outside);
         (self.shown, self.hover, self.pointer, self.focus) = (Shown::default(), None, None, None);
         self.clear_stats_scope();
-        if matches!(self.grab,crate::input::Grab::Slide(Slide::Volume,..)){
-            let _=self.to.audio.send(audio::Cmd::VolumeReadback);
-        }
+        self.grab.read_back_audio_slide(&self.to.audio);
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
         if self.build().is_ok() {

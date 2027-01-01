@@ -119,6 +119,9 @@ pub enum Cmd {
     ToggleMute,
     Device(EndpointKind, String),
     Session(String, f32),
+    /// Read-only mixer snapshot obligation. The exact executable only scopes
+    /// adjacent queue coalescing; this is never an audio gain target.
+    SessionReadback(String),
     SessionMute(String, bool),
     Route(String, Option<String>),
     /// Keep the per-app list fresh; only while someone is looking at it.
@@ -352,6 +355,26 @@ fn merge_master_volume(next: &mut Cmd, incoming: &Cmd, force: &mut bool) -> bool
     }
 }
 
+fn volume_readback_requested(cmd: &Cmd) -> bool {
+    matches!(cmd, Cmd::VolumeReadback | Cmd::SessionReadback(_))
+}
+
+// Keep the pre-existing same-executable absolute-edit coalescing across
+// that app's own readback marker (keyboard/UIA edits can enqueue both).
+// A readback is not a setter, and no marker permits merging through a
+// different app, master/microphone edit, mute or route command.
+fn merge_session_volume(next: &mut Cmd, incoming: Cmd, force: &mut bool) -> std::result::Result<(), Cmd> {
+    let same = match (&*next, &incoming) {
+        (Cmd::Session(a, _) | Cmd::SessionReadback(a),
+         Cmd::Session(b, _) | Cmd::SessionReadback(b)) => a == b,
+        _ => false,
+    };
+    if !same { return Err(incoming); }
+    *force |= volume_readback_requested(next) || volume_readback_requested(&incoming);
+    if matches!(&incoming, Cmd::Session(..)) { *next = incoming; }
+    Ok(())
+}
+
 /// Runs until the sender is dropped.
 pub fn start(post: Post<Sound>) -> Sender<Cmd> {
     let (tx, rx) = channel();
@@ -509,17 +532,20 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     Err(_) => break,
                 },
             };
-            force_volume_readback = matches!(next, Cmd::VolumeReadback);
+            force_volume_readback = volume_readback_requested(&next);
             // A dragged slider sends many values; only the latest matters.
             while let Ok(c) = rx.try_recv() {
                 if merge_master_volume(&mut next, &c, &mut force_volume_readback) { continue; }
+                let c = match merge_session_volume(&mut next, c, &mut force_volume_readback) {
+                    Ok(()) => continue,
+                    Err(c) => c,
+                };
                 match (&next, &c) {
                     (_, Cmd::Refresh) => {}
                     (Cmd::Refresh, _) | (Cmd::Mic(_), Cmd::Mic(_)) => {
-                        force_volume_readback |= matches!(c, Cmd::VolumeReadback);
+                        force_volume_readback |= volume_readback_requested(&c);
                         next = c;
                     },
-                    (Cmd::Session(a, _), Cmd::Session(b, _)) if a == b => next = c,
                     (Cmd::Step(a), Cmd::Step(b)) => next = Cmd::Step(a + b),
                     (Cmd::StepCue(a,old,id),Cmd::StepCue(b,new,next_id)) if id==next_id&&old.same_group(*new) =>
                         next=Cmd::StepCue(a.saturating_add(*b),*new,next_id.clone()),
@@ -743,6 +769,72 @@ mod tests {
         assert!(!sound_snapshot_due(&last, &observed, false));
         assert!(sound_snapshot_due(&last, &observed, true));
         assert!(sound_snapshot_due(&held_preview, &observed, false));
+    }
+
+    #[test]
+    fn app_slider_release_republishes_same_native_gain_without_crossing_command_barriers() {
+        let mut last = Sound { device: "fixture".into(), ..Default::default() };
+        last.sessions.push(Session { exe: "fixture.exe".into(), volume: 0.4,
+            muted: true, playing: true, output: None });
+        let mut preview = last.clone();
+        (preview.sessions[0].volume, preview.sessions[0].muted) = (0.75, false);
+        assert_ne!(last, preview);
+        assert!(!sound_snapshot_due(&last, &last, false));
+        assert!(sound_snapshot_due(&last, &last, true));
+
+        let value = |x| Cmd::Session("fixture.exe".into(), x);
+        let release = || Cmd::SessionReadback("fixture.exe".into());
+        let mut next = value(0.1);
+        let mut force = false;
+        // Keyboard/UIA repeat may enqueue an absolute value followed by
+        // each release marker. Still keep only the latest same-app value.
+        assert!(merge_session_volume(&mut next, release(), &mut force).is_ok());
+        assert!(merge_session_volume(&mut next, value(0.4), &mut force).is_ok());
+        assert!(merge_session_volume(&mut next, release(), &mut force).is_ok());
+        assert!(merge_session_volume(&mut next, value(0.75), &mut force).is_ok());
+        assert!(matches!(&next, Cmd::Session(exe, v) if exe == "fixture.exe" && *v == 0.75));
+        assert!(force);
+        assert!(sound_snapshot_due(&last, &last, force));
+
+        // A standalone/deferred release must post even if the native
+        // observation is unchanged. An adjacent same-app edit can take
+        // over its queue slot, retaining that obligation.
+        let mut next = release();
+        let mut force = volume_readback_requested(&next);
+        assert!(force);
+        assert!(merge_session_volume(&mut next, release(), &mut force).is_ok());
+        assert!(matches!(&next, Cmd::SessionReadback(exe) if exe == "fixture.exe"));
+        assert!(merge_session_volume(&mut next, value(0.3), &mut force).is_ok());
+        assert!(matches!(&next, Cmd::Session(exe, v) if exe == "fixture.exe" && *v == 0.3));
+        assert!(force);
+
+        for barrier in [Cmd::Session("fixture.exe.other".into(), 0.75),
+            Cmd::SessionReadback("fixture.exe.other".into()),
+            Cmd::Session("Fixture.exe".into(), 0.75),
+            Cmd::SessionReadback("Fixture.exe".into()),
+            Cmd::SessionMute("fixture.exe".into(), true), Cmd::Route("fixture.exe".into(), None),
+            Cmd::Volume(0.5), Cmd::VolumeReadback, Cmd::ToggleMute, Cmd::Step(1),
+            Cmd::Mic(0.5), Cmd::ToggleMic, Cmd::Watch(false),
+            Cmd::Device(EndpointKind::Output, "output".into())] {
+            for mut pending in [value(0.2), release()] {
+                let mut force = false;
+                let incoming = merge_session_volume(&mut pending, barrier.clone(), &mut force);
+                assert!(incoming.is_err());
+                assert!(!force);
+                assert!(!merge_master_volume(&mut pending, &barrier, &mut force));
+                assert!(!force);
+            }
+        }
+        // A master readback and master absolute value cannot absorb an
+        // app-scoped readback, nor can a different app or a mute/route.
+        for mut pending in [Cmd::VolumeReadback, Cmd::Volume(0.4), Cmd::Mic(0.5),
+            Cmd::Session("other.exe".into(), 0.75), Cmd::SessionReadback("other.exe".into()),
+            Cmd::SessionMute("fixture.exe".into(), true), Cmd::Route("fixture.exe".into(), None)] {
+            let mut force = false;
+            assert!(!merge_master_volume(&mut pending, &release(), &mut force));
+            assert!(merge_session_volume(&mut pending, release(), &mut force).is_err());
+            assert!(!force);
+        }
     }
 
     #[test]

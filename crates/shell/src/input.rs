@@ -75,6 +75,14 @@ pub enum Grab {
     Window,
 }
 
+impl Grab {
+    pub(crate) fn read_back_audio_slide(&self, worker: &std::sync::mpsc::Sender<audio::Cmd>) {
+        if let Self::Slide(slide, ..) = self {
+            read_back_audio_slide(slide, worker);
+        }
+    }
+}
+
 /// The held pointer belongs to the exact composed monitor/surface, not
 /// the next panel or its scaled geometry at the same slot number.
 #[derive(Clone,Copy,Debug,PartialEq)]
@@ -393,6 +401,18 @@ fn preview_master_volume(
     if worker.send(audio::Cmd::Volume(level)).is_err() { return false; }
     (sound.volume, sound.muted) = (level, muted);
     true
+}
+
+fn read_back_audio_slide(slide: &Slide, worker: &std::sync::mpsc::Sender<audio::Cmd>) {
+    // The worker may have already posted the actual volume while the
+    // gesture still owned its displayed preview. An unchanged native
+    // observation must be published again, not a second gain adjustment.
+    let cmd = match slide {
+        Slide::Volume => audio::Cmd::VolumeReadback,
+        Slide::App(exe) => audio::Cmd::SessionReadback(exe.clone()),
+        _ => return,
+    };
+    let _ = worker.send(cmd);
 }
 
 impl App {
@@ -1551,9 +1571,7 @@ impl App {
         }
     }
     fn slide_end(&mut self, s: &Slide) {
-        if matches!(s, Slide::Volume) {
-            let _ = self.to.audio.send(audio::Cmd::VolumeReadback);
-        }
+        read_back_audio_slide(s, &self.to.audio);
         // Reconcile the released preview with the actual/quantized hardware
         // level, including a rejected or disconnected target.
         if matches!(s, Slide::Brightness(_)) {
@@ -1829,7 +1847,7 @@ impl App {
                     // Read back a continuously adjusted brightness without
                     // sending another scalar on the retiring geometry.
                     if matches!(s,Slide::Brightness(_)){let _=self.to.light.send(smooth_platform::power::Cmd::Refresh);}
-                    if matches!(s,Slide::Volume){let _=self.to.audio.send(audio::Cmd::VolumeReadback);}
+                    read_back_audio_slide(&s,&self.to.audio);
                 }
                 Grab::BookGrip(..)=>{} // leave live drafts/preferences unsaved here
                 _=>unreachable!(),
@@ -3494,6 +3512,29 @@ mod tests {
         drop(rx);
         assert!(!preview_master_volume(&mut sound, &worker, 0.6));
         assert_eq!((sound.volume, sound.muted), (1.0, false));
+    }
+
+    #[test]
+    fn app_slider_release_and_retirement_request_readback_not_another_edit() {
+        let (worker, rx) = std::sync::mpsc::channel();
+        let slider = Slide::App("fixture.exe".into());
+        // Release and lost capture share the same slide-end path.
+        worker.send(audio::Cmd::Session("fixture.exe".into(), 0.75)).unwrap();
+        read_back_audio_slide(&slider, &worker);
+        assert!(matches!(rx.try_recv(), Ok(audio::Cmd::Session(exe, v)) if exe == "fixture.exe" && v == 0.75));
+        assert!(matches!(rx.try_recv(), Ok(audio::Cmd::SessionReadback(exe)) if exe == "fixture.exe"));
+        assert!(rx.try_recv().is_err());
+        // Display/geometry retirement should read only, without replaying
+        // an old coordinate or handing its gain to any replacement app.
+        let bounds = rect(0.0, 0.0, 100.0, 20.0);
+        Grab::Slide(slider, bounds, false).read_back_audio_slide(&worker);
+        assert!(matches!(rx.try_recv(), Ok(audio::Cmd::SessionReadback(exe)) if exe == "fixture.exe"));
+        Grab::Slide(Slide::Volume, bounds, false).read_back_audio_slide(&worker);
+        assert!(matches!(rx.try_recv(), Ok(audio::Cmd::VolumeReadback)));
+        Grab::Slide(Slide::Mic, bounds, false).read_back_audio_slide(&worker);
+        Grab::None.read_back_audio_slide(&worker);
+        read_back_audio_slide(&Slide::Seek(1), &worker);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use smooth_core::color::Color;
 use smooth_core::config::BatteryPin;
 use smooth_core::i18n::tr;
 use smooth_core::{Rect, rect};
-use smooth_platform::net::Bluetooth;
+use smooth_platform::net::{Bluetooth, Net};
 use smooth_platform::radio_battery::{Device, Kind, Source};
 
 pub fn receiver_id(id: &str) -> bool {
@@ -42,6 +42,13 @@ fn bluetooth_charge(d: &Bluetooth) -> Option<Charge> {
 
 type Value = (Charge, Option<Source>);
 
+fn incomplete_container_disconnect(net: &Net, d: &Bluetooth) -> bool {
+    // A container's connected flag is the union of Classic and LE siblings.
+    // One disconnected endpoint in a partial scan cannot prove the whole
+    // device disconnected. A standalone exact AEP has no such siblings.
+    net.bluetooth == Some(true) && !net.devices_complete && !d.connected && d.id.starts_with("container:")
+}
+
 /// Separate transport namespaces. Only observations enter the cache. Neither
 /// past sightings nor cached names/containers can create live device rows.
 #[derive(Default)]
@@ -52,14 +59,15 @@ pub(crate) struct Memory {
 impl Memory {
     pub(crate) fn bluetooth_at(&self)->Option<Instant>{self.bluetooth.last()}
     pub(crate) fn radio_at(&self)->Option<Instant>{self.radio.last()}
-    pub(crate) fn observe_bt(&mut self,net:&smooth_platform::net::Net,now:Instant){
+    pub(crate) fn observe_bt(&mut self,net:&Net,now:Instant){
         let Some(stamp)=net.battery_scan_started else{return;};
         let on=net.bluetooth==Some(true);
         self.bluetooth.accept(stamp,now,net.bluetooth==Some(false)||on&&net.devices_complete,net.devices.iter().filter(|_|on).map(|d|{
             // Legacy name-linked reports may still be displayed by Windows'
             // current inventory. They are not an observation of this exact
             // physical ID and must never survive into a subsequent poll.
-            let v=if !d.connected||net.battery_uncacheable_ids.iter().any(|id|id==&d.id) {Report::Invalidate}
+            let v=if !d.connected && !incomplete_container_disconnect(net,d)
+                || net.battery_uncacheable_ids.iter().any(|id|id==&d.id) {Report::Invalidate}
                 else if net.battery_os_cached_ids.iter().any(|id|id==&d.id) {Report::NoLevel}
                 else {bluetooth_charge(d).map_or(Report::NoLevel,|c|Report::Read((c,None)))};
             (d.id.as_str(),(),v)
@@ -285,6 +293,12 @@ fn observed_at(st:&State,row:Row<'_>,now:Instant)->Option<Value>{
                         .and(raw).map(|v|(v,true)))
             } else {st.battery_history.bluetooth.get(id,true,raw,now)}
         },
+        Row::Bluetooth(d) if incomplete_container_disconnect(&st.net,d)&&unique_row(st,row)
+            && st.net.battery_scan_started.is_some_and(|stamp| stamp<=now && Some(stamp)==st.battery_history.bluetooth_at())
+            && !st.net.battery_uncacheable_ids.iter().any(|blocked|blocked==id)=>
+            // Treat the absent live evidence like an enumeration gap, not
+            // like a connected row eligible for the longer retention window.
+            st.battery_history.bluetooth.get(id,false,None,now),
         Row::Missing(pin) if pin.id.is_some() && receiver_id(id) && !radios(st).iter().any(|d|d.id==id)=>
             st.battery_history.radio.get(id,false,None,now),
         Row::Missing(pin) if pin.id.is_some() && !receiver_id(id) && st.net.bluetooth!=Some(false)
@@ -628,6 +642,64 @@ mod tests {
         st.net.bluetooth=Some(false);let off=miss+Duration::from_secs(1);st.net.battery_scan_started=Some(off);
         st.battery_history.observe_bt(&st.net,off);assert!(pinned(&st)[0].charge.is_none());
         st.net.bluetooth=None;assert!(pinned(&st)[0].charge.is_none(),"an unknown lookup cannot revive a confirmed-off reading");
+    }
+
+    #[test]
+    fn incomplete_disconnected_container_uses_only_exact_short_battery_history() {
+        let mut st=state();let t=Instant::now()-Duration::from_secs(5);
+        let (container,aep)=("container:buds","aep:single");
+        st.cfg.bar.battery_pins=vec![BatteryPin{name:"Buds".into(),id:Some(container.into())}];
+        st.net.bluetooth=Some(true);st.net.devices_complete=true;st.net.battery_scan_started=Some(t);
+        st.net.devices=vec![bt(container,Some(65)),bt(aep,Some(19))];
+        st.battery_history.observe_bt(&st.net,t);
+
+        // A partial Classic/LE enumeration sees a disconnected sibling and
+        // misses the previously connected one. No raw reading is admissible.
+        st.net.devices_complete=false;
+        let miss=t+Duration::from_secs(1);st.net.battery_scan_started=Some(miss);
+        for d in &mut st.net.devices {d.connected=false;d.battery=None;}
+        assert!(pinned(&st)[0].charge.is_none(),"a not-yet-accepted partial snapshot has no live receipt");
+        st.battery_history.observe_bt(&st.net,miss);
+        let c=pinned(&st)[0].charge.expect("a partial snapshot must not erase the exact prior charge");
+        assert_eq!((c.percent,c.last_known,c.charging),(65,true,false));
+        let row=Row::Bluetooth(&st.net.devices[0]);
+        assert_eq!(observed_charge(&st,row),Some(c));
+        assert_eq!(observed_status(&st,row),tr("Last known battery level"));
+        assert!(observed_detail(&st,row).contains("65%"));
+        assert_eq!(observed_at(&st,row,t+crate::battery_history::FRESH),None,"partial rows get only the original short grace");
+        assert_eq!(observed_charge(&st,Row::Bluetooth(&st.net.devices[1])),None,"an exact standalone AEP disconnect still clears immediately");
+        st.net.battery_uncacheable_ids=vec![container.into()];
+        assert!(pinned(&st)[0].charge.is_none(),"a blocked receipt cannot display prior history");
+        st.net.battery_uncacheable_ids.clear();
+        st.net.bluetooth=Some(false);
+        assert!(pinned(&st)[0].charge.is_none(),"explicit radio off suppresses early presentation");
+        st.net.bluetooth=Some(true);
+
+        let confirmed=miss+Duration::from_secs(1);st.net.battery_scan_started=Some(confirmed);
+        st.net.devices_complete=true;st.battery_history.observe_bt(&st.net,confirmed);
+        assert!(pinned(&st)[0].charge.is_none());
+        st.net.devices_complete=false;
+        assert!(pinned(&st)[0].charge.is_none(),"another partial snapshot cannot revive the confirmed disconnect");
+    }
+
+    #[test]
+    fn incomplete_disconnected_container_does_not_retain_ambiguous_or_blocked_readings() {
+        for duplicate in [false,true] {
+            let mut st=state();let t=Instant::now()-Duration::from_secs(2);
+            let id="container:buds";
+            st.cfg.bar.battery_pins=vec![BatteryPin{name:"Buds".into(),id:Some(id.into())}];
+            st.net.bluetooth=Some(true);st.net.devices_complete=true;st.net.battery_scan_started=Some(t);
+            st.net.devices=vec![bt(id,Some(65))];
+            st.battery_history.observe_bt(&st.net,t);
+            st.net.devices_complete=false;st.net.battery_scan_started=Some(t+Duration::from_secs(1));
+            st.net.devices[0].connected=false;st.net.devices[0].battery=None;
+            if duplicate {st.net.devices.push(st.net.devices[0].clone());}
+            else {st.net.battery_uncacheable_ids=vec![id.into()];}
+            st.battery_history.observe_bt(&st.net,t+Duration::from_secs(1));
+            assert!(pinned(&st)[0].charge.is_none());
+            st.net.devices.clear();
+            assert!(pinned(&st)[0].charge.is_none(),"rejected previous charge must not reappear in an inventory gap");
+        }
     }
 
     #[test]

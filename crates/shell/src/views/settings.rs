@@ -530,16 +530,11 @@ fn display_panels(l:&mut List) {
         let profile=current.cloned().unwrap_or_default();
         let change=|next:Option<DisplayPanels>|st.display_profiles.edit(&st.cfg.bar,*monitor,next).map_or(Act::None,Act::DisplayProfile);
         let title=format!("{} {} · {}",tr("Display"),index+1,key.trim_start_matches(r"\\.\"));
-        // Preserve the saved Status order through compact/full preset
-        // changes. Only an explicit Shared/reset action discards it.
-        let compact=if profile.compact{profile.clone()}else{DisplayPanels{mount:profile.mount,status_order:profile.status_order.clone(),anchor_overrides:profile.anchor_overrides.clone(),..DisplayPanels::apps_and_time()}};
-        let custom=if profile.compact{DisplayPanels{mount:profile.mount,status_order:profile.status_order.clone(),anchor_overrides:profile.anchor_overrides.clone(),..DisplayPanels::default()}}else{profile.clone()};
+        let preset=|compact|st.display_profiles.preset(&st.cfg.bar,*monitor,compact).map_or(Act::None,Act::DisplayProfile);
         l.pick_actions(&title,if *monitor==st.main{tr("Main display")}else{""},&[
             (tr("Shared"),current.is_none(),change(None)),
-            // Re-selecting a preset does not silently reset its explicit
-            // local-app or hide-Start choices. Switching to it uses PR #7.
-            (tr("Apps and time"),profile.compact,change(Some(compact))),
-            (tr("Custom"),current.is_some()&&!profile.compact,change(Some(custom))),
+            (tr("Apps and time"),profile.compact,preset(true)),
+            (tr("Custom"),current.is_some()&&!profile.compact,preset(false)),
         ]);
         let placement=|mount|{let mut p=profile.clone();p.mount=mount;change(Some(p))};
         l.pick_actions(tr("Place on the screen"),&title,&[

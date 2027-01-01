@@ -160,6 +160,22 @@ impl Topology {
         let edit=Edit{monitor,generation:self.generation,previous:bar.displays.get(&name).cloned(),name,next};
         edit.initial_order_current(bar).then_some(edit)
     }
+    pub fn preset(&self,bar:&Bar,monitor:isize,compact:bool)->Option<Edit> {
+        let next=if let Some(current)=self.profile(bar,monitor) {
+            let mut next=current.clone();
+            if next.compact!=compact {
+                // Compact hides non-Apps/Status islands independently of the
+                // saved list. Keep that list and the explicit app/Start scope
+                // when changing modes; Shared is the explicit profile reset.
+                next.compact=compact;
+                // Preserve preset clock semantics: a legacy compact entry's
+                // true flag cannot distinguish the preset from a custom edit.
+                next.time_only=compact;
+            }
+            next
+        }else if compact {DisplayPanels::apps_and_time()}else{DisplayPanels::default()};
+        self.edit(bar,monitor,Some(next))
+    }
     pub fn valid(&self,bar:&Bar,edit:&Edit)->bool {
         !self.pending && bar.all_screens && self.generation==edit.generation && self.key(edit.monitor)==Some(edit.name.as_str()) &&
             bar.displays.get(&edit.name)==edit.previous.as_ref()&&edit.initial_order_current(bar)
@@ -406,5 +422,61 @@ mod tests {
         c.switch_workspace("fixture");
         assert!(c.bar.displays["second"].hide_start);
         c.undo_workspace();assert!(c.bar.displays["second"].hide_start);
+    }
+    #[test]
+    fn display_presets_keep_hidden_islands_and_explicit_app_scope_after_restart() {
+        use crate::config::{Config,Mount};
+        let mut t=Topology::default();
+        t.replace(vec![(1,"primary".into()),(2,"secondary".into())]);
+        let mut c=Config::default();
+        let mut original=DisplayPanels{
+            mount:Mount::Right,hidden:vec![Island::Pill,Island::Status],
+            hide_start:true,local_apps:true,status_order:Some(c.bar.status_order.clone()),
+            ..Default::default()
+        };
+        use crate::status_order::Item::{Clock,Weather};
+        assert!(original.status_order.as_mut().unwrap().move_before(
+            &c.bar.default_status_order(),&[Weather,Clock],&Clock,Some(&Weather)));
+        assert!(original.set_anchor_override(Island::Apps,Some(IslandAnchor::Left)));
+        c.bar.displays.insert("secondary".into(),original.clone());
+        c.bar.displays.insert("offline".into(),DisplayPanels{hide_start:true,..Default::default()});
+        c.repair();
+        let before=c.bar.clone();
+
+        let compact=t.preset(&c.bar,2,true).unwrap();
+        assert!(t.apply(&mut c.bar,compact));
+        let current=&c.bar.displays["secondary"];
+        assert_eq!(current.hidden,original.hidden);
+        assert!(current.compact&&current.only_time()&&current.shows(Island::Status));
+        assert!(!current.shows(Island::Pill)&&current.shows(Island::Apps));
+        assert!(current.hide_start&&t.own_only(&c.bar,2,1));
+
+        c=Config::parse(&toml::to_string(&c).unwrap());
+        assert_eq!(c.bar.displays["secondary"].hidden,original.hidden);
+        t.replace(vec![(3,"secondary".into()),(4,"primary".into())]);
+        // An explicitly changed control in compact still takes effect when
+        // returning to Custom, not the value from before the mode change.
+        let mut current=c.bar.displays["secondary"].clone();
+        current.hide_start=false;
+        let change=t.edit(&c.bar,3,Some(current)).unwrap();
+        assert!(t.apply(&mut c.bar,change));
+        let custom=t.preset(&c.bar,3,false).unwrap();
+        assert!(t.apply(&mut c.bar,custom));
+        original.hide_start=false;
+        assert_eq!(c.bar.displays["secondary"],original);
+        assert!(!t.shows(&c.bar,3,Island::Status));
+        let mut expected=before;
+        expected.displays.insert("secondary".into(),original);
+        assert_eq!(c.bar,expected);
+
+        let reset=t.edit(&c.bar,3,None).unwrap();
+        assert!(t.apply(&mut c.bar,reset));
+        let fresh=t.preset(&c.bar,3,true).unwrap();
+        assert!(t.apply(&mut c.bar,fresh));
+        assert_eq!(c.bar.displays["secondary"],DisplayPanels::apps_and_time());
+        let full=t.preset(&c.bar,3,false).unwrap();
+        assert!(t.apply(&mut c.bar,full));
+        assert_eq!(c.bar.displays["secondary"],DisplayPanels::default());
+        assert!(!c.bar.displays["secondary"].only_time());
     }
 }
