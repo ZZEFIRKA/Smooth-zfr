@@ -4,7 +4,7 @@ name: Windows native review gate
 on:
   push:
     branches:
-      - review/windows-native-ci
+      - review/ci-1.9-next-calendar-dock-mic-battery-jan02-x64
     paths:
       - .github/workflows/windows-native-review.yml
 
@@ -12,12 +12,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-native-review
+  group: windows-native-review-jan02-morning
   cancel-in-progress: true
 
 jobs:
   native-tests:
-    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/windows-native-ci' && github.event.created }}
+    if: ${{ github.repository == 'ZZEFIRKA/Smooth-zfr' && github.ref == 'refs/heads/review/ci-1.9-next-calendar-dock-mic-battery-jan02-x64' && github.event.created }}
     runs-on: windows-2022
     timeout-minutes: 25
     env:
@@ -30,6 +30,13 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Verify the exact review parent and tree
+        shell: pwsh
+        run: |
+          $raw = @(git cat-file -p HEAD)
+          $parents = @($raw | Where-Object { $_ -like 'parent *' })
+          if ($parents.Count -ne 1 -or $parents[0] -ne 'parent 0250447337f7f57ae054ac50a987c28513532854') { throw "unexpected review parent" }
+          git show -s --format='%H %T' HEAD
       - name: Install pinned Rust MSVC toolchain
         shell: pwsh
         run: |
@@ -49,3 +56,11 @@ jobs:
         run: |
           $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci'
           cargo +1.90.0-x86_64-pc-windows-msvc test --workspace --locked --jobs 2 -- --test-threads=1
+
+      - name: Verify existing mixer and dock lock offscreen
+        shell: pwsh
+        run: |
+          $env:SMOOTH_HOME = Join-Path $env:RUNNER_TEMP 'smooth-native-ci-dock-mic'
+          cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --locked --jobs 2 compact_mixer_actual_spots_show_only_current_requested_dropdown -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.90.0-x86_64-pc-windows-msvc test -p smooth-shell --locked --jobs 2 locked_bar_keeps_status_dock_and_detached_hit_maps_unchanged -- --ignored --test-threads=1
