@@ -124,6 +124,13 @@ impl Ledger {
         (next, popup, wake)
     }
 
+    /// Session-only dismissal keys name a committed phase, not its current
+    /// presence in the calendar view. Advancing or pruning the ledger
+    /// retires only that exact key.
+    pub fn contains_notice(&self, key: &NoticeKey) -> bool {
+        self.stages.get(&key.id).is_some_and(|s| s.lead == key.lead && s.at == key.at)
+    }
+
     pub fn notices(&self, calendar: &[Candidate]) -> Vec<Notice> {
         let mut v: Vec<_> = calendar.iter().filter_map(|e| self.stages.get(&e.id).map(|s| notice(e,s))).collect();
         v.sort_unstable_by(|a,b| b.key.at.cmp(&a.key.at).then_with(|| a.key.id.cmp(&b.key.id)));

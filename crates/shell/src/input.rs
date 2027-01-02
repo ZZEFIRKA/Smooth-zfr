@@ -144,15 +144,51 @@ fn explicit_paging_demand_accepts_downward_tail_not_stationary_or_upward_list_mo
     assert!(music_rail_demands_page(44,44,50,6,104.,100.));
     assert!(!music_rail_demands_page(44,44,50,6,90.,100.));
 }
-fn scroll_capture_current(owner:isize,event_input:isize,native_capture:isize)->bool{
+fn input_capture_current(owner:isize,event_input:isize,native_capture:isize)->bool{
     owner!=0&&event_input==owner&&native_capture==owner
+}
+fn app_drag_release_current(owner:isize,event_input:isize,native_capture:isize,button:Button)->bool{
+    button==Button::Left&&input_capture_current(owner,event_input,native_capture)
 }
 #[test]
 fn scrollbar_requires_the_exact_native_capture_not_a_foreign_or_missing_owner(){
-    assert!(scroll_capture_current(17,17,17));
+    assert!(input_capture_current(17,17,17));
     for (a,b,c) in [(0,0,0),(17,18,17),(17,17,0),(17,17,18)]{
-        assert!(!scroll_capture_current(a,b,c));
+        assert!(!input_capture_current(a,b,c));
     }
+}
+#[test]
+fn dock_preview_commit_requires_origin_left_release_and_preserves_arrived_tasks_on_cancel(){
+    use smooth_core::tasks;
+    let before=vec!["a".into(),"b".into(),"c".into()];
+    let prior=vec!["a".into(),"b".into()];
+    let held=Grab::App("a".into(),17,before.clone(),prior.clone());
+    assert!(!held.ignores_app_drag_button(Button::Left));
+    for button in [Button::Right,Button::Middle]{
+        assert!(held.ignores_app_drag_button(button));
+        assert!(!Grab::None.ignores_app_drag_button(button));
+        assert!(!app_drag_release_current(17,17,17,button));
+    }
+    assert!(app_drag_release_current(17,17,17,Button::Left));
+    assert!(held.capture_may_release(17));
+    assert!(!held.capture_may_release(18));
+    assert!(!held.capture_may_release(0));
+    for (owner,input,capture) in [(0,0,0),(17,18,17),(17,17,18),(17,17,0)]{
+        assert!(!app_drag_release_current(owner,input,capture,Button::Left));
+    }
+
+    // A window arrived and a was unpinned while the preview was held.
+    // Cancellation must restore only its surviving order, not the old pins
+    // or an obsolete enumeration. The running unpinned app stays visible.
+    let mut order=vec!["c".into(),"a".into(),"b".into(),"new".into()];
+    let pins=vec!["b".into()];
+    let windows=vec![(4,"new".into()),(3,"c".into()),(2,"b".into()),(1,"a".into())];
+    let mut live=tasks::arrange(&mut order,&pins,&windows,&[]);
+    let changed=(pins!=prior).then_some(pins.as_slice());
+    tasks::cancel_drag_preview(&mut order,&mut live,&before,changed);
+    assert_eq!(order,["b","a","c","new"]);
+    assert_eq!(live.iter().map(|t|(t.id.as_str(),t.pinned,t.windows[0])).collect::<Vec<_>>(),
+        [("b",true,2),("a",false,1),("c",false,3),("new",false,4)]);
 }
 const STATUS_SLOT:Slot=Slot::Bar(Island::Status);
 
@@ -298,6 +334,19 @@ fn layout_press_threshold(slot:Slot,button:Button,drag:bool,status:bool,take:boo
     }
 }
 impl Grab {
+    fn ignores_app_drag_button(&self,button:Button)->bool{
+        button!=Button::Left&&matches!(self,Grab::App(..))
+    }
+    fn capture_may_release(&self,capture:isize)->bool{
+        match self{
+            Grab::App(_,owner,..)=>input_capture_current(*owner,*owner,capture),
+            _=>true,
+        }
+    }
+    /// Cancel the old grip without clearing capture that another input owns.
+    pub(crate) fn release_capture(&self){
+        if self.capture_may_release(win::capture_owner()){win::capture(None);}
+    }
     fn layout_active(&self)->bool{
         matches!(self,Self::App(..)|Self::IslandPress{..}|Self::Island(..)|Self::LocalIsland(_)|Self::TrayIcon{..}|Self::Status(_))
     }
@@ -409,6 +458,7 @@ fn read_back_audio_slide(slide: &Slide, worker: &std::sync::mpsc::Sender<audio::
     // observation must be published again, not a second gain adjustment.
     let cmd = match slide {
         Slide::Volume => audio::Cmd::VolumeReadback,
+        Slide::Mic => audio::Cmd::MicReadback,
         Slide::App(exe) => audio::Cmd::SessionReadback(exe.clone()),
         _ => return,
     };
@@ -573,7 +623,10 @@ impl App {
                         self.hide_tip();
                         self.grab = Grab::Pin(id);
                     }
-                    (Slot::Bar(Island::Apps), Some(key)) if far > APP_DRAG => {
+                    (Slot::Bar(Island::Apps), Some(key)) if *win==h&&far > APP_DRAG => {
+                        // Bind the receipt to the original pressed input, not a queued
+                        // move from another HWND or a capture already lost.
+                        if !input_capture_current(*win,h,win::capture_owner()){self.let_go();return;}
                         let place = *place;
                         self.hide_tip();
                         self.feel(n, Slot::Bar(Island::Apps), place, None);
@@ -612,7 +665,7 @@ impl App {
             }
             Grab::Scrollbar { win,slot,what,key,frame,drag } => {
                 let (win,slot,what,key,frame,drag)=(*win,*slot,what.clone(),key.clone(),*frame,drag.clone());
-                if !scroll_capture_current(win,h,util::id(unsafe{GetCapture()}))
+                if !input_capture_current(win,h,util::id(unsafe{GetCapture()}))
                     ||!self.drag_scrollbar(n,slot,&what,&key,frame,&drag,y){self.cancel_scrollbar_drag();}
             }
             Grab::SpotifyVolume { win, .. } => {
@@ -882,6 +935,14 @@ impl App {
     }
     fn press(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayDown>,modifier:MouseChord,scroll:Option<win::ScrollDown>) {
         let Some(n)=self.index(h)else{return;};
+        if self.grab.ignores_app_drag_button(button){return;}
+        if matches!(self.grab,Grab::App(..)){
+            // A new left press cannot replace an unfinished drop receipt.
+            self.grab.release_capture();
+            self.let_go();
+            // A capture held by another input belongs to that gesture.
+            if win::captured(){return;}
+        }
         let touch_tap=self.touch.action_point.is_some();
         if self.cancel_status_drag(){return;}
         self.before_tray_pointer(h,button,x,y,native);
@@ -926,7 +987,7 @@ impl App {
                         let capture=util::id(unsafe{GetCapture()});
                         if capture!=0&&capture!=h{return;} // never steal another gesture's native capture
                         if capture==0{win::capture(Some(h));}
-                        if scroll_capture_current(h,h,util::id(unsafe{GetCapture()})){
+                        if input_capture_current(h,h,util::id(unsafe{GetCapture()})){
                             let key=crate::views::key(&self.st,&what);
                             if let ScrollDrag::Music{extent,..}=&drag{
                                 self.st.music_scroll_extent=extent.clone();
@@ -1164,7 +1225,7 @@ impl App {
     }
     pub(crate) fn retire_stale_scrollbar(&mut self){
         let stale=matches!(&self.grab,Grab::Scrollbar{win,slot,what,key,frame,drag,..}
-            if !scroll_capture_current(*win,*win,util::id(unsafe{GetCapture()}))
+            if !input_capture_current(*win,*win,util::id(unsafe{GetCapture()}))
                 ||self.index(*win).is_none_or(|n|!self.scrollbar_paint_current(n,*slot,what,key,*frame,drag)));
         if stale{self.cancel_scrollbar_drag();}
     }
@@ -1193,7 +1254,8 @@ impl App {
     }
 
     fn release(&mut self,h:isize,button:Button,x:i32,y:i32,native:Option<win::NativeTrayUp>,modifier:MouseChord) {
-        if button!=Button::Left&&matches!(self.grab,Grab::Scrollbar{..}|Grab::Status(_)|Grab::LocalIsland(_)){return;}
+        if self.grab.ignores_app_drag_button(button)
+            ||button!=Button::Left&&matches!(self.grab,Grab::Scrollbar{..}|Grab::Status(_)|Grab::LocalIsland(_)){return;}
         self.release_inner(h,button,x,y,native,modifier);
         self.clear_tray_release();
         self.finish_click_activation();
@@ -1219,11 +1281,16 @@ impl App {
         let shift_captured=matches!(&self.grab,Grab::Press{win,shift_click,..} if *win==h&&shift_click.armed())&&util::id(unsafe{GetCapture()})==h;
         let native_capture=util::id(unsafe{GetCapture()});
         let scrollbar_captured=matches!(&self.grab,Grab::Scrollbar{win,..}
-            if button==Button::Left&&scroll_capture_current(*win,h,native_capture));
-        let scrollbar_owned=matches!(&self.grab,Grab::Scrollbar{win,..} if scroll_capture_current(*win,*win,native_capture));
+            if button==Button::Left&&input_capture_current(*win,h,native_capture));
+        let app_captured=matches!(&self.grab,Grab::App(_,win,..)
+            if app_drag_release_current(*win,h,native_capture,button));
+        let capture_owned=match &self.grab{
+            Grab::Scrollbar{win,..}=>input_capture_current(*win,*win,native_capture),
+            _=>self.grab.capture_may_release(native_capture),
+        };
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         if self.touch.action_point.is_some(){win::release_touch_capture(h);}
-        else if !matches!(&grab,Grab::Scrollbar{..})||scrollbar_owned{win::capture(None);}
+        else if capture_owned{win::capture(None);}
         match grab {
             Grab::Press {win,slot,place,label,search,button:b,tray,local_headset_menu,status,shift_click,x:px,y:py,..} if win==h&&b==button=>{
                 self.squeeze(n, slot, false);
@@ -1308,9 +1375,10 @@ impl App {
                     }
                 }
             }
-            Grab::App(_,win,before,pins_before) => {
-                let cancel=crate::layout::vertical(&self.st,self.screens[n].ctx)&&(win!=h||button!=Button::Left);
-                self.finish_app_drag(Some(n),&before,&pins_before,cancel);
+            Grab::App(_,_,before,pins_before) => {
+                // Both axes need the original input's captured left-up.
+                // Drag coordinates may cross a monitor without changing that owner.
+                self.finish_app_drag(Some(n),&before,&pins_before,!app_captured);
             },
             Grab::Island(i, grip) => {
                 self.shown.held = None;
@@ -1383,11 +1451,9 @@ impl App {
                 self.end_spotify_volume_drag(win, slot, rect, pace, None, false);
             }
             Grab::Slide(s, ..) => self.slide_end(&s),
-            Grab::App(_,win,before,pins_before) => {
-                let n=self.index(win);
-                let side=n.is_some_and(|n|crate::layout::vertical(&self.st,self.screens[n].ctx));
-                // On an upright dock capture loss is not a proved drop.
-                self.finish_app_drag(n,&before,&pins_before,side);
+            Grab::App(_,_,before,pins_before) => {
+                // Capture loss and the outside-button poll are not a drop.
+                self.finish_app_drag(None,&before,&pins_before,true);
             }
             Grab::Island(..)|Grab::LocalIsland(_) => {
                 self.shown.held = None;
@@ -1821,7 +1887,7 @@ impl App {
     /// all other layout branches already release without mutating config.
     pub(crate) fn cancel_locked_layout_drag(&mut self)->bool{
         if !self.st.cfg.bar.locked||!self.grab.layout_active()&&self.grab.layout_press(self.panel()==Some(&What::Quick(Quick::Tray)),self.shown.panel.is_none()||self.soft).is_none(){return false;}
-        win::capture(None);self.let_go();true
+        self.grab.release_capture();self.let_go();true
     }
     /// A measured side admission can change the physical axis or band while
     /// a gesture is held. Cancel the exact old press/drag and roll back only
@@ -1837,7 +1903,7 @@ impl App {
         }
         if matches!(self.grab,Grab::Slide(..)|Grab::BookGrip(..)|Grab::App(..)){
             let retired=std::mem::replace(&mut self.grab,Grab::None);
-            win::capture(None);
+            retired.release_capture();
             match retired {
                 Grab::App(_,win,before,pins_before)=>{
                     let n=self.index(win);self.finish_app_drag(n,&before,&pins_before,true);
@@ -3531,9 +3597,23 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(audio::Cmd::SessionReadback(exe)) if exe == "fixture.exe"));
         Grab::Slide(Slide::Volume, bounds, false).read_back_audio_slide(&worker);
         assert!(matches!(rx.try_recv(), Ok(audio::Cmd::VolumeReadback)));
-        Grab::Slide(Slide::Mic, bounds, false).read_back_audio_slide(&worker);
         Grab::None.read_back_audio_slide(&worker);
         read_back_audio_slide(&Slide::Seek(1), &worker);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn mic_slider_release_and_retirement_send_only_readback() {
+        let (worker, rx) = std::sync::mpsc::channel();
+        worker.send(audio::Cmd::Mic(0.75)).unwrap();
+        read_back_audio_slide(&Slide::Mic, &worker);
+        assert!(matches!(rx.try_recv(), Ok(audio::Cmd::Mic(v)) if v == 0.75));
+        assert!(matches!(rx.try_recv(), Ok(audio::Cmd::MicReadback)));
+        assert!(rx.try_recv().is_err());
+
+        let bounds = rect(0.0, 0.0, 100.0, 20.0);
+        Grab::Slide(Slide::Mic, bounds, false).read_back_audio_slide(&worker);
+        assert!(matches!(rx.try_recv(), Ok(audio::Cmd::MicReadback)));
         assert!(rx.try_recv().is_err());
     }
 

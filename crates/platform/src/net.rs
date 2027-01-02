@@ -60,7 +60,7 @@ pub struct Net {
     pub battery_scan_started: Option<std::time::Instant>,
     /// Legacy name compatibility is valid only for this one complete inventory.
     pub battery_uncacheable_ids: Vec<String>,
-    /// BAS cache was read without polling the peripheral. Its age is unknown.
+    /// BAS cache or alternate Windows battery metadata of unknown age.
     pub battery_os_cached_ids: Vec<String>,
     /// True only after both Classic and LE paired-device enumerations succeed.
     pub devices_complete: bool,

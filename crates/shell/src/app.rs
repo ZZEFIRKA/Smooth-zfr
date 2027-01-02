@@ -5702,7 +5702,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if down == 0 && !matches!(self.grab, crate::input::Grab::None) {
             // Windows may not deliver a release outside a background window's input region.
             // End the gesture without invoking its click action when the button is no longer held.
-            win::capture(None);
+            self.grab.release_capture();
             self.let_go();
         }
         let at = self.pointer();
@@ -6171,8 +6171,7 @@ let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
             self.calendar_reminders.inventory(now,local,v);
         }
         let (mut rows,popup,wake)=self.calendar_reminders.tick(&file("calendar-reminders.json"),now,settings);
-        self.st.cleared_calendar.retain(|k|rows.iter().any(|n|&n.key==k));
-        rows.retain(|n|!self.st.cleared_calendar.contains(&n.key));
+        self.calendar_reminders.filter_cleared(&mut rows,&mut self.st.cleared_calendar);
         if rows!=self.st.calendar_notices {
             self.st.calendar_notices=rows;
             if self.st.toast.as_ref().is_some_and(|t|match &t.to {

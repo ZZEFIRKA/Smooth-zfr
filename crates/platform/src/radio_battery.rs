@@ -123,6 +123,16 @@ fn node_container(node: u32) -> Option<String> {
     if t != DEVPROP_TYPE_GUID || b.len() != size_of::<GUID>() { return None; }
     exact_container(unsafe { b.as_ptr().cast::<GUID>().read_unaligned() })
 }
+fn identity_from_evidence(parent_container:Option<String>,leaf_container:impl FnOnce()->Option<String>,
+    parent_instance:impl FnOnce()->Option<String>)->Option<(Option<String>,String)> {
+    let container=parent_container.or_else(leaf_container);
+    let id=container.clone().or_else(parent_instance)?;
+    Some((container,id))
+}
+fn collection_identity(parent:u32,leaf:u32)->Option<(Option<String>,String)> {
+    identity_from_evidence(node_container(parent),||node_container(leaf),
+        ||node_text(parent,&DEVPKEY_Device_InstanceId))
+}
 fn node_battery(node: u32) -> Option<u8> {
     let (t,b) = dev_property(node, &BATTERY_PROPERTY)?;
     let v = if t == DEVPROP_TYPE_BYTE && b.len() == 1 { b[0] as i64 }
@@ -149,6 +159,7 @@ struct Collection {
     path: Vec<u16>,
     vid: u16, pid: u16,
     usb_node: u32,
+    hid_node: u32,
     container: Option<String>,
     physical_id: String,
     model: String,
@@ -210,8 +221,7 @@ fn collect(include_headsetcontrol: bool) -> Vec<Collection> {
         let Some(h) = open(&path, 0, FILE_ATTRIBUTE_NORMAL) else { continue };
         let Some(a) = attributes(&h) else { continue };
         let Some(parent) = usb_parent(dev.DevInst, a.VendorID, a.ProductID) else { continue };
-        let container = node_container(parent).or_else(|| node_container(dev.DevInst));
-        let Some(physical_id) = container.clone().or_else(|| node_text(parent, &DEVPKEY_Device_InstanceId)) else { continue };
+        let Some((container,physical_id)) = collection_identity(parent,dev.DevInst) else { continue };
         let model = node_text(parent, &DEVPKEY_Device_FriendlyName)
             .or_else(|| node_text(parent, &DEVPKEY_Device_BusReportedDeviceDesc)).unwrap_or_default();
         let product = product(&h);
@@ -223,7 +233,7 @@ fn collect(include_headsetcontrol: bool) -> Vec<Collection> {
         if !known_radio && !passive_mouse && !peripheral &&
             !(include_headsetcontrol && headsetcontrol::supports(a.VendorID,a.ProductID)) { continue; }
         let reported = node_battery(dev.DevInst).or_else(|| node_battery(parent));
-        out.push(Collection { path, vid:a.VendorID, pid:a.ProductID, usb_node:parent, container, physical_id,
+        out.push(Collection { path, vid:a.VendorID, pid:a.ProductID, usb_node:parent, hid_node:dev.DevInst, container, physical_id,
             model, product, page:caps.UsagePage, usage:caps.Usage, input:caps.InputReportByteLength,
             output:caps.OutputReportByteLength, passive_xenta:passive_mouse, feature, reported });
     }
@@ -621,6 +631,16 @@ pub fn scan_with_headsetcontrol(config:Option<&ApprovedHeadsetControl>)->Vec<Dev
 mod tests{
     use super::*;
     fn unit()->Vec<u8>{vec![2,1,2,3,4,0,0,0x40,0x86,0xc0,0x90,0,0,0,0,0]}
+    #[test]
+    fn collection_identity_keeps_parent_leaf_instance_precedence(){
+        let value=|id:&str|Some(id.to_owned());
+        assert_eq!(identity_from_evidence(value("parent"),||panic!("don't query leaf"),||panic!("don't query instance")),
+            Some((value("parent"),"parent".into())));
+        assert_eq!(identity_from_evidence(None,||value("leaf"),||panic!("don't query instance")),
+            Some((value("leaf"),"leaf".into())));
+        assert_eq!(identity_from_evidence(None,||None,||value("instance")),Some((None,"instance".into())));
+        assert_eq!(identity_from_evidence(None,||None,||None),None);
+    }
     #[test]
     fn battery_strength_real_logical_range_not_signal_or_unknown(){
         assert_eq!(standard_percent(0,0,255),Some(0));

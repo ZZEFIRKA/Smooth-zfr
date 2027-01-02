@@ -1,5 +1,5 @@
 //! Own local alerts, separate from the optional Windows notification listener.
-use smooth_core::calendar_reminders::{Candidate, Ledger, Notice, Settings};
+use smooth_core::calendar_reminders::{Candidate, Ledger, Notice, NoticeKey, Settings};
 use smooth_core::i18n::tr;
 use std::{io::{self, Read}, path::Path};
 
@@ -30,6 +30,14 @@ impl Runtime {
         self.inventory=v;
         self.evaluated=Some((now.div_euclid(3600),local.saturating_sub(now)));
     }
+    pub fn filter_cleared(&self, rows: &mut Vec<Notice>, cleared: &mut Vec<NoticeKey>) {
+        // A refresh can temporarily omit a live occurrence without changing
+        // its delivered phase. Keep the session clear until the committed
+        // phase advances or the bounded ledger retires it.
+        cleared.retain(|key| self.ledger.as_ref().is_some_and(|ledger| ledger.contains_notice(key)));
+        rows.retain(|n| !cleared.contains(&n.key));
+    }
+
     pub fn tick(&mut self, path:&Path, now:i64, cfg:&Settings)->(Vec<Notice>,Option<Notice>,i64) {
         let retry=now.saturating_add(60);
         let current=match &self.ledger {
@@ -146,6 +154,58 @@ mod tests {
         guard.option_changed(&disabled,&kept_start);
         inventory(&mut guard,at+2,&kept_start);
         assert!(guard.tick(&other_path,at+2,&kept_start).1.is_none(),"don't fire a start missed while disabled");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cleared_calendar_phase_stays_cleared_across_hidden_inventory_and_retires_on_start() {
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir=std::env::temp_dir().join(format!("smooth-reminder-clear-{}-{nonce}",std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path=dir.join("ledger.json");
+        let day=Date::new(2026,12,27);let at=day.at(600);
+        let source="BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:fixture\nDTSTART:20261227T100000Z\nSUMMARY:Synthetic appointment\nEND:VEVENT\nEND:VCALENDAR";
+        let events=smooth_core::ics::subscription(source,1,day,day.add(1),&|t|t);
+        let hidden=[smooth_core::ics::HiddenEvent{key:events[0].key.clone().unwrap(),label:"Synthetic appointment".into()}];
+        let cfg=Settings{enabled:true,before_minutes:vec![15]};
+        let inventory=|run:&mut Runtime,now,hide:&[smooth_core::ics::HiddenEvent]| {
+            run.inventory(now,now,collect(&[],[("fixture source",&events[..])],hide,&cfg,now,now,Some,smooth_platform::util::sha256));
+        };
+
+        let mut run=Runtime::default();
+        inventory(&mut run,at-900,&[]);
+        let (mut rows,popup,_)=run.tick(&path,at-900,&cfg);
+        assert_eq!(popup.as_ref().map(Notice::lead),Some(15));
+        let mut cleared=vec![rows[0].key.clone()];
+        run.filter_cleared(&mut rows,&mut cleared);
+        assert!(rows.is_empty());
+        let original=std::fs::read(&path).unwrap();
+
+        // Simulate Hide, then undo it: neither operation delivered a new phase.
+        inventory(&mut run,at-899,&hidden);
+        let (mut rows,popup,_)=run.tick(&path,at-899,&cfg);
+        assert!(rows.is_empty() && popup.is_none());
+        run.filter_cleared(&mut rows,&mut cleared);
+        assert_eq!(cleared.len(),1,"temporary absence did not supersede the cleared phase");
+        inventory(&mut run,at-898,&[]);
+        let (mut rows,popup,_)=run.tick(&path,at-898,&cfg);
+        assert_eq!(rows.len(),1,"the already-delivered phase was joined to the current event");
+        assert!(popup.is_none());
+        run.filter_cleared(&mut rows,&mut cleared);
+        assert!(rows.is_empty() && cleared.len()==1);
+        assert_eq!(std::fs::read(&path).unwrap(),original,"clear did not change disk history");
+
+        let (mut rows,popup,_)=run.tick(&path,at,&cfg);
+        run.filter_cleared(&mut rows,&mut cleared);
+        assert!(cleared.is_empty(),"the old phase is no longer committed");
+        assert_eq!(popup.as_ref().map(Notice::lead),Some(0));
+        assert_eq!(rows.iter().map(Notice::lead).collect::<Vec<_>>(),[0]);
+
+        cleared.push(rows[0].key.clone());
+        inventory(&mut run,at+8*86400,&[]);
+        let (mut rows,popup,_)=run.tick(&path,at+8*86400,&cfg);
+        run.filter_cleared(&mut rows,&mut cleared);
+        assert!(rows.is_empty() && popup.is_none() && cleared.is_empty(),"expired ledger entries bound the session clears");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

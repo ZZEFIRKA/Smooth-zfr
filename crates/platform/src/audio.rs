@@ -105,6 +105,8 @@ impl Sound {
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Mic(f32),
+    // Reconcile capture after a held preview without another volume/mute write.
+    MicReadback,
     ToggleMic,
     Refresh,
     Volume(f32),
@@ -356,7 +358,29 @@ fn merge_master_volume(next: &mut Cmd, incoming: &Cmd, force: &mut bool) -> bool
 }
 
 fn volume_readback_requested(cmd: &Cmd) -> bool {
-    matches!(cmd, Cmd::VolumeReadback | Cmd::SessionReadback(_))
+    matches!(cmd, Cmd::VolumeReadback | Cmd::MicReadback | Cmd::SessionReadback(_))
+}
+
+// Preserve microphone slider coalescing across its own readback marker, but
+// never across mute, endpoint, watch or another source. A standalone marker
+// remains a read: replacing it requires an explicitly queued absolute edit.
+fn merge_mic_volume(next: &mut Cmd, incoming: &Cmd, force: &mut bool) -> bool {
+    match (&*next, incoming) {
+        (Cmd::Mic(_) | Cmd::MicReadback, Cmd::MicReadback) => {
+            *force = true;
+            true
+        }
+        (Cmd::Mic(_) | Cmd::MicReadback, Cmd::Mic(level)) => {
+            *force |= matches!(next, Cmd::MicReadback);
+            *next = Cmd::Mic(*level);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn mic_sample_requested(watch: bool, cmd: &Cmd) -> bool {
+    watch || matches!(cmd, Cmd::ToggleMic | Cmd::Mic(_))
 }
 
 // Keep the pre-existing same-executable absolute-edit coalescing across
@@ -490,7 +514,8 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             }
             let mut now = Sound { device: id, devices: outputs.rows, incomplete_outputs: !outputs.complete,
                 routing: policy.is_some(), route_error: route_error.clone(), ..Default::default() };
-            if watch || matches!(next, Cmd::ToggleMic | Cmd::Mic(_)) {
+            let sample_mic = mic_sample_requested(watch, &next);
+            if sample_mic {
                 let inputs = devices(&e, eCapture).unwrap_or_default();
                 now.incomplete_inputs = !inputs.complete;
                 now.inputs = inputs.rows;
@@ -520,7 +545,10 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             if watch {
                 now.sessions = sessions(&controls, policy.as_ref());
             }
-            if sound_snapshot_due(&last, &now, force_volume_readback) {
+            // A trailing microphone marker must not open the capture
+            // endpoint or force an empty mic snapshot after the mixer closes.
+            let force_snapshot = force_volume_readback && (sample_mic || !matches!(next, Cmd::MicReadback));
+            if sound_snapshot_due(&last, &now, force_snapshot) {
                 last = now.clone();
                 post(now);
             }
@@ -535,14 +563,15 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
             force_volume_readback = volume_readback_requested(&next);
             // A dragged slider sends many values; only the latest matters.
             while let Ok(c) = rx.try_recv() {
-                if merge_master_volume(&mut next, &c, &mut force_volume_readback) { continue; }
+                if merge_master_volume(&mut next, &c, &mut force_volume_readback) ||
+                    merge_mic_volume(&mut next, &c, &mut force_volume_readback) { continue; }
                 let c = match merge_session_volume(&mut next, c, &mut force_volume_readback) {
                     Ok(()) => continue,
                     Err(c) => c,
                 };
                 match (&next, &c) {
                     (_, Cmd::Refresh) => {}
-                    (Cmd::Refresh, _) | (Cmd::Mic(_), Cmd::Mic(_)) => {
+                    (Cmd::Refresh, _) => {
                         force_volume_readback |= volume_readback_requested(&c);
                         next = c;
                     },
@@ -860,6 +889,53 @@ mod tests {
         let mut force = false;
         assert!(!merge_master_volume(&mut next, &Cmd::VolumeReadback, &mut force));
         assert!(!force);
+    }
+
+    #[test]
+    fn mic_readback_republishes_actual_value_and_does_not_cross_mute_or_watch() {
+        let actual = Sound { input: "fixture".into(), mic: 0.4, mic_muted: true, ..Default::default() };
+        let held_preview = Sound { mic: 0.75, ..actual.clone() };
+        assert_ne!(held_preview, actual);
+        // Same driver read while held was already recorded by the worker.
+        assert!(!sound_snapshot_due(&actual, &actual, false));
+        let mut next = Cmd::Mic(0.75);
+        let mut force = false;
+        assert!(merge_mic_volume(&mut next, &Cmd::MicReadback, &mut force));
+        assert!(sound_snapshot_due(&actual, &actual, force));
+        assert!(merge_mic_volume(&mut next, &Cmd::Mic(0.6), &mut force));
+        assert!(merge_mic_volume(&mut next, &Cmd::MicReadback, &mut force));
+        assert!(matches!(next, Cmd::Mic(v) if v == 0.6));
+        assert!(force);
+
+        let mut next = Cmd::MicReadback;
+        let mut force = volume_readback_requested(&next);
+        assert!(force);
+        assert!(merge_mic_volume(&mut next, &Cmd::MicReadback, &mut force));
+        assert!(matches!(next, Cmd::MicReadback));
+        assert!(mic_sample_requested(true, &next));
+        assert!(!mic_sample_requested(false, &next));
+        assert!(merge_mic_volume(&mut next, &Cmd::Mic(0.2), &mut force));
+        assert!(matches!(next, Cmd::Mic(v) if v == 0.2));
+        assert!(force);
+        assert!(mic_sample_requested(false, &next));
+        assert!(mic_sample_requested(false, &Cmd::ToggleMic));
+
+        for barrier in [Cmd::ToggleMic, Cmd::Watch(false), Cmd::Watch(true),
+            Cmd::Device(EndpointKind::Input, "replacement".into()), Cmd::Volume(0.5),
+            Cmd::VolumeReadback, Cmd::ToggleMute, Cmd::Step(1), Cmd::Session("app".into(), 0.75),
+            Cmd::SessionReadback("app".into()), Cmd::Route("app".into(), None)] {
+            let mut next = Cmd::Mic(0.75);
+            let mut force = false;
+            assert!(!merge_mic_volume(&mut next, &barrier, &mut force));
+            assert!(matches!(next, Cmd::Mic(v) if v == 0.75));
+            assert!(!force);
+            let mut next = barrier;
+            assert!(!merge_mic_volume(&mut next, &Cmd::MicReadback, &mut force));
+            assert!(!force);
+            assert!(!merge_master_volume(&mut next, &Cmd::MicReadback, &mut force));
+            assert!(merge_session_volume(&mut next, Cmd::MicReadback, &mut force).is_err());
+            assert!(!force);
+        }
     }
 
     #[test]

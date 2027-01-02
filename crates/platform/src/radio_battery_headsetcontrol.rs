@@ -792,6 +792,7 @@ mod tests {
             vid: 0x1038,
             pid: 0x2232,
             usb_node: node,
+            hid_node: node,
             container: Some(container.into()),
             physical_id: container.into(),
             model: String::new(),

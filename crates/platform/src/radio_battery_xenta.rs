@@ -1,7 +1,7 @@
 //! Xenta directly broadcasts its battery. Never send a query or open its feature
 //! (configuration), keyboard, consumer or pointer collection for input.
-use super::{attributes, io_scoped, node_container, node_text, open, preparsed, stable, usb_parent, xenta_model, Collection, Device, Kind, Source};
-use super::{DEVPKEY_Device_InstanceId, FILE_FLAG_OVERLAPPED, GENERIC_READ, HIDP_CAPS};
+use super::{attributes, collection_identity, io_scoped, open, preparsed, stable, usb_parent, xenta_model, Collection, Device, Kind, Source};
+use super::{FILE_FLAG_OVERLAPPED, GENERIC_READ, HIDP_CAPS};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -14,10 +14,16 @@ pub(super) fn path_matches(path: &[u16]) -> bool {
     let path=String::from_utf16_lossy(path).to_ascii_lowercase();
     path.split('#').nth(1).is_some_and(|instance| instance.ends_with("&mi_02&col03"))
 }
+fn physical_proof(leaf:u32,parent:u32,id:&str,ancestry:impl FnOnce(u32)->Option<u32>,
+    identity:impl FnOnce(u32,u32)->Option<(Option<String>,String)>)->bool {
+    // Reprove the original HID leaf's USB ancestry before consulting the
+    // same physical key precedence used when the collection was admitted.
+    ancestry(leaf)==Some(parent) && identity(parent,leaf)
+        .is_some_and(|(_,current)|current.eq_ignore_ascii_case(id))
+}
 fn physical_still_present(c: &Collection) -> bool {
-    usb_parent(c.usb_node,c.vid,c.pid) == Some(c.usb_node) &&
-        node_container(c.usb_node).or_else(||node_text(c.usb_node,&DEVPKEY_Device_InstanceId))
-            .is_some_and(|id| id.eq_ignore_ascii_case(&c.physical_id))
+    physical_proof(c.hid_node,c.usb_node,&c.physical_id,
+        |leaf|usb_parent(leaf,c.vid,c.pid),collection_identity)
 }
 
 static QUARANTINED:AtomicBool=AtomicBool::new(false);
@@ -78,6 +84,19 @@ pub(super) fn scan(collections: &[Collection]) -> Vec<(u32,u16,String,Device)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn xenta_revalidates_exact_hid_leaf_identity_without_crossing_usb_ancestors() {
+        let leaf=21;let parent=17;let id="container:leaf";
+        let on_parent=|found|{assert_eq!(found,leaf);Some(parent)};
+        let identity=|root,row|{
+            assert_eq!((root,row),(parent,leaf));
+            super::super::identity_from_evidence(None,||Some("CONTAINER:leaf".into()),||None)
+        };
+        assert!(physical_proof(leaf,parent,id,on_parent,identity));
+        assert!(!physical_proof(leaf,parent,id,|_|Some(18),|_,_|panic!("reparented")));
+        assert!(!physical_proof(leaf,parent,id,|_|None,|_,_|panic!("missing leaf")));
+        assert!(!physical_proof(leaf,parent,id,on_parent,|_,_|None));
+        assert!(!physical_proof(leaf,parent,id,on_parent,|_,_|Some((None,"different".into()))));
+    }
     #[test] fn only_published_battery_collection_path_is_read() {
         let path=|s:&str|s.encode_utf16().chain([0]).collect::<Vec<_>>();
         assert!(path_matches(&path(r"\\?\HID#VID_1D57&PID_FA60&MI_02&Col03#b&3&0&2#{GUID}")));

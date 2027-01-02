@@ -14,6 +14,7 @@ const AEP_ADDRESS: &HSTRING = h!("System.Devices.Aep.DeviceAddress");
 const PROFILE_ADDRESS: &HSTRING = h!("System.DeviceInterface.Bluetooth.DeviceAddress");
 const HFP_LEVEL: &HSTRING = h!("{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2");
 const BATTERY_LIFE: &HSTRING = h!("System.Devices.BatteryLife");
+const BATTERY_PLUS_CHARGING: &HSTRING = h!("System.Devices.BatteryPlusCharging");
 const INSTANCE: &HSTRING = h!("System.Devices.DeviceInstanceId");
 const ENABLED: &HSTRING = h!("System.Devices.InterfaceEnabled");
 const AEP_CONTAINER_ID: &HSTRING = h!("System.Devices.AepContainer.ContainerId");
@@ -29,6 +30,40 @@ fn level(d: &DeviceInformation, key: &HSTRING) -> Option<u32> {
 fn levels(d: &DeviceInformation) -> impl Iterator<Item=u32> + '_ {
     [HFP_LEVEL,BATTERY_LIFE].into_iter().filter_map(move |k|level(d,k))
 }
+// Microsoft's byte property also encodes charging (101..=200) and unknown
+// (201+). Only the directly represented percentage is supported here.
+// https://learn.microsoft.com/windows/win32/properties/props-system-devices-batterypluscharging
+fn combined_percent(value:u8)->Option<u8> { (value<=100).then_some(value) }
+fn combined_level(d:&DeviceInformation)->Option<u8> {
+    prop(d,BATTERY_PLUS_CHARGING)?.GetUInt8().ok()
+}
+
+#[derive(Clone, Copy, Default)]
+struct Combined {
+    value: Option<u8>,
+    conflict: bool,
+}
+fn record_combined(out:&[Bluetooth], rows:&mut [Combined], id:&str, value:Option<u8>) {
+    let Some(value)=value.and_then(combined_percent) else{return;};
+    let mut same=out.iter().enumerate().filter(|(_,d)| d.id==id);
+    let Some((i,d))=same.next() else{return;};
+    if !d.connected || same.next().is_some(){return;}
+    let Some(row)=rows.get_mut(i) else{return;};
+    row.conflict|=row.value.is_some_and(|old|old!=value);
+    row.value=Some(value);
+}
+fn apply_combined(out:&[Bluetooth], direct:&mut [BatteryEvidence], rows:&[Combined], os_cached:&mut Vec<String>) {
+    for ((d,e),candidate) in out.iter().zip(direct).zip(rows) {
+        // Preserve the established direct level and standard BAS paths, and
+        // never turn shell metadata of unknown age into a fresh measurement.
+        if !d.connected||e.exact.is_some()||candidate.conflict{continue;}
+        if let Some(value)=candidate.value {
+            e.observe(true,u32::from(value));
+            os_cached.push(d.id.clone());
+        }
+    }
+}
+
 fn address(d: &DeviceInformation, key: &HSTRING) -> Option<Address> {
     Address::parse(&prop(d,key)?.GetString().ok()?.to_string_lossy())
 }
@@ -37,10 +72,11 @@ struct Endpoint {
     raw_id: HSTRING,
     row: Bluetooth,
     levels: Vec<u32>,
+    combined: Option<u8>,
     le: bool,
 }
 fn enumerate(selector: Result<HSTRING>, le: bool) -> Result<(Vec<Endpoint>, bool)> {
-    let props: windows_collections::IIterable<HSTRING> = vec![CONNECTED.clone(),AEP_CONTAINER.clone(),AEP_ADDRESS.clone(),HFP_LEVEL.clone(),BATTERY_LIFE.clone()].into();
+    let props: windows_collections::IIterable<HSTRING> = vec![CONNECTED.clone(),AEP_CONTAINER.clone(),AEP_ADDRESS.clone(),HFP_LEVEL.clone(),BATTERY_LIFE.clone(),BATTERY_PLUS_CHARGING.clone()].into();
     let all=DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(&selector?, &props, DeviceInformationKind::AssociationEndpoint)?.join()?;
     let count=all.Size()?;
     let mut complete=count <= 512;
@@ -56,7 +92,7 @@ fn enumerate(selector: Result<HSTRING>, le: bool) -> Result<(Vec<Endpoint>, bool
             if name.is_empty(){return None;}
             Some(Endpoint{
                 alias:Alias{owner:owner.clone(),endpoint,address:address(&d,AEP_ADDRESS)},
-                raw_id, row:Bluetooth{id:owner,name,connected,battery:None},levels:levels(&d).collect(),le,
+                raw_id, row:Bluetooth{id:owner,name,connected,battery:None},levels:levels(&d).collect(),combined:combined_level(&d),le,
             })
         })() else {complete=false;continue};
         rows.push(e);
@@ -111,13 +147,13 @@ fn profile_addresses(ids:Vec<String>,deadline:Instant)->BTreeMap<String,AddressC
     }
     ids
 }
-fn drivers(out:&[Bluetooth], aliases:&[Alias], complete:bool, active_battery:bool, evidence:&mut [BatteryEvidence]) {
+fn drivers(out:&[Bluetooth], aliases:&[Alias], complete:bool, active_battery:bool, evidence:&mut [BatteryEvidence], combined:&mut [Combined]) {
     // Also admit HID/media/other profile siblings *of an exact paired
     // container*. Some audio nodes do not have a BTH-prefixed instance ID.
     let mut filters=vec![r#"System.Devices.DeviceInstanceId:~<"BTH""#.to_string()];
     filters.extend(out.iter().filter(|d| d.connected).filter_map(|d|guid_filter(&d.id)).take(64));
     let selector=HSTRING::from(format!("({}) AND System.Devices.Present:=System.StructuredQueryType.Boolean#True",filters.join(" OR ")));
-    let props:windows_collections::IIterable<HSTRING>=vec![HFP_LEVEL.clone(),BATTERY_LIFE.clone(),PNP_CONTAINER.clone(),AEP_ID.clone(),PROFILE_ADDRESS.clone(),PRESENT.clone()].into();
+    let props:windows_collections::IIterable<HSTRING>=vec![HFP_LEVEL.clone(),BATTERY_LIFE.clone(),BATTERY_PLUS_CHARGING.clone(),PNP_CONTAINER.clone(),AEP_ID.clone(),PROFILE_ADDRESS.clone(),PRESENT.clone()].into();
     let Ok(all)=DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(&selector,&props,DeviceInformationKind::Device).and_then(|op|op.join()) else{return};
     let Ok(count)=all.Size() else{return};
     if count>4096 {return;}
@@ -126,33 +162,40 @@ fn drivers(out:&[Bluetooth], aliases:&[Alias], complete:bool, active_battery:boo
         let Ok(d)=all.GetAt(i) else{continue};
         if prop(&d,PRESENT).and_then(|p|p.GetBoolean().ok())!=Some(true){continue;}
         let reports:Vec<_>=levels(&d).collect();
-        if reports.is_empty(){continue;}
+        let fallback=combined_level(&d);
+        if reports.is_empty()&&fallback.is_none(){continue;}
         let c=container(&d,PNP_CONTAINER);
         let a=prop(&d,AEP_ID).and_then(|v|v.GetString().ok()).filter(|v|!v.is_empty()).map(|v|format!("aep:{}",v.to_string_lossy().to_lowercase()));
         let mac=address(&d,PROFILE_ADDRESS);
         match bt_identity::match_report(aliases,c.as_deref(),a.as_deref(),mac,complete) {
-            Match::Exact(id) if battery_report_allowed(complete,out,Some(id))=>for n in reports {attach_battery(out,evidence,Some(id),"",n)},
+            Match::Exact(id) if battery_report_allowed(complete,out,Some(id))=>{
+                for n in reports {attach_battery(out,evidence,Some(id),"",n)}
+                record_combined(out,combined,id,fallback);
+            },
             Match::Legacy if a.is_none() && mac.is_none()=>{
                 let Some(hfp)=level(&d,HFP_LEVEL) else{continue};
                 let id=d.Id().ok().map(|s|s.to_string_lossy()).unwrap_or_default();
                 if !id.get(..3).is_some_and(|p|p.eq_ignore_ascii_case("BTH")){continue;}
                 let name=d.Name().map(|n|n.to_string()).unwrap_or_default();
-                unresolved.push((bt_identity::profile_instance(&id),c,hfp,name));
+                unresolved.push((bt_identity::profile_instance(&id),c,hfp,name,fallback));
             }
             _=>{}
         }
     }
     // Never open an interface or start GATT. This is a bounded read of
     // enabled interface metadata only, on a dedicated battery refresh.
-    let ids:Vec<_>=unresolved.iter().filter_map(|(id,_,_,_)|id.clone()).take(32).collect();
+    let ids:Vec<_>=unresolved.iter().filter_map(|(id,_,_,_,_)|id.clone()).take(32).collect();
     let interfaces=if active_battery && complete && !ids.is_empty() {
         metadata_read(move|deadline|profile_addresses(ids,deadline))
     }else{BTreeMap::new()};
-    for (instance,container,hfp,name) in unresolved {
+    for (instance,container,hfp,name,fallback) in unresolved {
         match instance.as_ref().and_then(|id|interfaces.get(id)).copied().unwrap_or_default() {
             AddressClaim::Known(mac)=>{
                 if let Match::Exact(id)=bt_identity::match_report(aliases,container.as_deref(),None,Some(mac),complete) {
-                    if battery_report_allowed(complete,out,Some(id)){attach_battery(out,evidence,Some(id),"",hfp);}
+                    if battery_report_allowed(complete,out,Some(id)){
+                        attach_battery(out,evidence,Some(id),"",hfp);
+                        record_combined(out,combined,id,fallback);
+                    }
                 }
             }
             AddressClaim::Conflict=>{}
@@ -169,12 +212,12 @@ fn drivers(out:&[Bluetooth], aliases:&[Alias], complete:bool, active_battery:boo
 // Some drivers project BatteryLife only on Windows' physical DeviceContainer,
 // not onto an AEP or any single HFP child. Query just the typed GUIDs of the
 // connected devices that still have no authoritative reading.
-fn containers(out:&[Bluetooth], evidence:&mut [BatteryEvidence]) {
+fn containers(out:&[Bluetooth], evidence:&mut [BatteryEvidence], combined:&mut [Combined]) {
     let ids:Vec<_>=out.iter().zip(evidence.iter()).filter(|(d,e)|d.connected && e.exact.is_none())
         .filter_map(|(d,_)|guid_filter(&d.id)).take(64).collect();
     if ids.is_empty(){return;}
     let query=HSTRING::from(ids.join(" OR "));
-    let props:windows_collections::IIterable<HSTRING>=vec![PNP_CONTAINER.clone(),BATTERY_LIFE.clone()].into();
+    let props:windows_collections::IIterable<HSTRING>=vec![PNP_CONTAINER.clone(),BATTERY_LIFE.clone(),BATTERY_PLUS_CHARGING.clone()].into();
     let Ok(result)=DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(&query,&props,DeviceInformationKind::DeviceContainer).and_then(|op|op.join()) else{return};
     let Ok(count)=result.Size() else{return};
     if count>64{return;}
@@ -183,27 +226,29 @@ fn containers(out:&[Bluetooth], evidence:&mut [BatteryEvidence]) {
         let Some(id)=container(&d,PNP_CONTAINER) else{continue};
         // Never attach by name or by interpreting a GUID as a display value.
         if !out.iter().any(|d|d.connected && d.id==id){continue;}
-        if let Some(n)=prop(&d,BATTERY_LIFE).and_then(|v|v.GetUInt8().map(u32::from).or_else(|_|v.GetUInt32()).ok()){
+        if let Some(n)=level(&d,BATTERY_LIFE) {
             attach_battery(out,evidence,Some(&id),"",n);
         }
+        record_combined(out,combined,&id,combined_level(&d));
     }
 }
 
 // A PnP DeviceContainer property is not the self id of an AEP container.
 // Query the documented AEP kind/id and insist on the current paired GUID.
-fn aep_containers(out:&[Bluetooth], evidence:&mut [BatteryEvidence]) {
+fn aep_containers(out:&[Bluetooth], evidence:&mut [BatteryEvidence], combined:&mut [Combined]) {
     static NEXT:AtomicUsize=AtomicUsize::new(0);
     let ids:Vec<_>=out.iter().zip(evidence.iter()).filter(|(d,e)|d.connected && e.exact.is_none())
         .filter_map(|(d,_)|container_guid(&d.id).map(|id|(d.id.clone(),id.into()))).collect();
     if ids.is_empty(){return;}
     let start=NEXT.fetch_add(1,Ordering::Relaxed)%ids.len();
     let ids=(0..ids.len().min(8)).map(|offset|ids[(start+offset)%ids.len()].clone()).collect();
-    for (id,n) in metadata_read(move|deadline|aep_levels(ids,deadline)) {
-        attach_battery(out,evidence,Some(&id),"",n);
+    for (id,n,fallback) in metadata_read(move|deadline|aep_levels(ids,deadline)) {
+        if let Some(n)=n {attach_battery(out,evidence,Some(&id),"",n);}
+        record_combined(out,combined,&id,fallback);
     }
 }
-fn aep_levels(ids:Vec<(String,String)>,deadline:Instant)->Vec<(String,u32)> {
-    let props:windows_collections::IIterable<HSTRING>=vec![AEP_CONTAINER_ID.clone(),AEP_CONTAINER_PAIRED.clone(),BATTERY_LIFE.clone()].into();
+fn aep_levels(ids:Vec<(String,String)>,deadline:Instant)->Vec<(String,Option<u32>,Option<u8>)> {
+    let props:windows_collections::IIterable<HSTRING>=vec![AEP_CONTAINER_ID.clone(),AEP_CONTAINER_PAIRED.clone(),BATTERY_LIFE.clone(),BATTERY_PLUS_CHARGING.clone()].into();
     let mut result=Vec::new();
     for (owner,guid) in ids {
         if Instant::now()>=deadline{break;}
@@ -214,7 +259,8 @@ fn aep_levels(ids:Vec<(String,String)>,deadline:Instant)->Vec<(String,u32)> {
             || container(&d,AEP_CONTAINER_ID).as_deref()!=Some(owner.as_str()){continue;}
         let Some(raw)=d.Id().ok().map(|s|s.to_string_lossy()) else{continue};
         if !guid.eq_ignore_ascii_case(raw.trim_matches(['{','}'])){continue;}
-        if let Some(n)=level(&d,BATTERY_LIFE){result.push((owner,n));}
+        let (n,fallback)=(level(&d,BATTERY_LIFE),combined_level(&d));
+        if n.is_some()||fallback.is_some(){result.push((owner,n,fallback));}
     }
     result
 }
@@ -231,14 +277,16 @@ pub(super) fn paired(active_battery:bool) -> (Vec<Bluetooth>, bool, Vec<String>,
     let complete=classic_ok && le_ok;
     let aliases:Vec<_>=entries.iter().map(|e|e.alias.clone()).collect();
     let mut evidence=vec![BatteryEvidence::default();out.len()];
+    let mut combined=vec![Combined::default();out.len()];
     for e in entries.iter().filter(|e|e.row.connected) {
         if bt_identity::match_report(&aliases,None,Some(&e.alias.endpoint),e.alias.address,complete) != Match::Exact(&e.row.id){continue;}
         for &v in &e.levels{attach_battery(&out,&mut evidence,Some(&e.row.id),"",v);}
+        record_combined(&out,&mut combined,&e.row.id,e.combined);
     }
     if out.iter().any(|d| d.connected) {
-        drivers(&out,&aliases,complete,active_battery,&mut evidence);
-        containers(&out,&mut evidence);
-        if active_battery && complete {aep_containers(&out,&mut evidence);}
+        drivers(&out,&aliases,complete,active_battery,&mut evidence,&mut combined);
+        containers(&out,&mut evidence,&mut combined);
+        if active_battery && complete {aep_containers(&out,&mut evidence,&mut combined);}
     }
     let mut os_cached=Vec::new();
     if active_battery {
@@ -259,8 +307,43 @@ pub(super) fn paired(active_battery:bool) -> (Vec<Bluetooth>, bool, Vec<String>,
             }
         }
     }
+    apply_combined(&out,&mut evidence,&combined,&mut os_cached);
     let weak=out.iter().zip(&evidence).filter(|(d,e)| d.connected && !e.exact_seen && e.legacy.is_some()).map(|(d,_)|d.id.clone()).collect();
     apply_batteries(&mut out,&evidence);
     out.sort_by_key(|d|(!d.connected,d.name.to_lowercase(),d.id.clone()));
     (out,complete,weak,os_cached)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn combined_windows_battery_accepts_only_direct_percentage_band() {
+        for value in 0..=u8::MAX {
+            assert_eq!(combined_percent(value), (value<=100).then_some(value));
+        }
+    }
+
+    #[test]
+    fn combined_windows_battery_is_exact_cached_fallback_only() {
+        let row=|id:&str,connected|Bluetooth{id:id.into(),name:"Same name".into(),connected,battery:None};
+        let mut out=[row("aep:primary",true),row("aep:fallback",true),row("aep:off",false),
+            row("aep:duplicate",true),row("aep:duplicate",false),row("container:conflict",true)];
+        let mut resolved=[BatteryEvidence::default();6];
+        let mut fallback=[Combined::default();6];
+        // Strong existing provider wins even if a projection reports less.
+        resolved[0].observe(true,89);
+        resolved[1].observe(true,101); // existing authoritative unknown
+        for (id,value) in [("aep:primary",0),("aep:fallback",73),("aep:fallback",73),("aep:off",44),
+            ("aep:duplicate",41),("aep:absent",44),("aep:fallback",101),("aep:fallback",201),
+            ("container:conflict",10),("container:conflict",11)] {
+            record_combined(&out,&mut fallback,id,Some(value));
+        }
+        let mut cached=vec!["aep:existing".into()];
+        apply_combined(&out,&mut resolved,&fallback,&mut cached);
+        apply_batteries(&mut out,&resolved);
+        assert_eq!(out.map(|d|d.battery),[Some(89),Some(73),None,None,None,None]);
+        assert_eq!(cached,["aep:existing","aep:fallback"]);
+        assert!(resolved[1].exact_seen);
+    }
 }
